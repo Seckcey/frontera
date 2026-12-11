@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -15,17 +16,26 @@ import (
 
 func allocateForTest(t *testing.T, ice iceServer) (*turn.Client, net.PacketConn, error) {
 	t.Helper()
-	addr, _, ok := strings.Cut(strings.TrimPrefix(ice.URLs[0], "turn:"), "?")
-	if !ok || !strings.HasPrefix(addr, "127.0.0.1:") {
-		t.Fatal("test TURN address was not loopback UDP")
+	return allocateScopedForTest(t, ice, turnLoopback, turnLoopback)
+}
+
+func loopbackTURNEndpoint(t *testing.T, raw string, expectedIP netip.Addr) netip.AddrPort {
+	t.Helper()
+	text := strings.TrimSuffix(strings.TrimPrefix(raw, "turn:"), "?transport=udp")
+	address, err := netip.ParseAddrPort(text)
+	if err != nil || raw != "turn:"+address.String()+"?transport=udp" ||
+		!address.Addr().Is4() || !address.Addr().IsLoopback() || address.Addr() != expectedIP || address.Port() < 1024 {
+		t.Fatal("test TURN address was not the expected numeric loopback UDP endpoint")
 	}
-	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: turnLoopback})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = socket.Close() })
+	return address
+}
+
+func allocateScopedForTest(t *testing.T, ice iceServer, relayIP, sourceIP netip.Addr) (*turn.Client, net.PacketConn, error) {
+	t.Helper()
+	addr := loopbackTURNEndpoint(t, ice.URLs[0], relayIP)
+	socket := loopbackUDPSocket(t, sourceIP)
 	client, err := turn.NewClient(&turn.ClientConfig{
-		TURNServerAddr: addr, Username: ice.Username, Password: ice.Credential, Realm: turnRealm, Conn: socket,
+		TURNServerAddr: addr.String(), Username: ice.Username, Password: ice.Credential, Realm: turnRealm, Conn: socket,
 		LoggerFactory: &logging.DefaultLoggerFactory{Writer: io.Discard, DefaultLogLevel: logging.LogLevelDisabled},
 	})
 	if err != nil {
@@ -40,11 +50,24 @@ func allocateForTest(t *testing.T, ice iceServer) (*turn.Client, net.PacketConn,
 	conn, err := client.AllocateWithContext(ctx)
 	if conn != nil {
 		t.Cleanup(func() { _ = conn.Close() })
-		if relayPort(conn.LocalAddr()) == 0 {
-			t.Fatal("TURN allocated a non-loopback relay address")
+		if relayPort(conn.LocalAddr(), relayIP) < 1024 {
+			t.Fatal("TURN allocation did not use the scoped relay IP and an unprivileged port")
 		}
 	}
 	return client, conn, err
+}
+
+func loopbackUDPSocket(t *testing.T, ip netip.Addr) *net.UDPConn {
+	t.Helper()
+	if !ip.Is4() || !ip.IsLoopback() {
+		t.Fatal("test socket must bind to IPv4 loopback")
+	}
+	socket, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = socket.Close() })
+	return socket
 }
 
 func expectNoPacket(t *testing.T, conn net.PacketConn) {
@@ -112,11 +135,7 @@ func testLocalTURNIsolationAndRevocation(t *testing.T, command, reason string) {
 		t.Fatalf("authorized TURN allocation did not carry UDP: %v", err)
 	}
 
-	localService, err := net.ListenUDP("udp4", &net.UDPAddr{IP: turnLoopback})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = localService.Close() })
+	localService := loopbackUDPSocket(t, turnLoopback)
 	if _, err := first.WriteTo([]byte("must be dropped"), localService.LocalAddr()); err != nil {
 		t.Fatal(err)
 	}
@@ -149,8 +168,8 @@ func testLocalTURNIsolationAndRevocation(t *testing.T, command, reason string) {
 		t.Fatal("TURN accepted a revoked credential")
 	}
 	relay.mu.Lock()
-	firstPort := relay.ports[relayPort(first.LocalAddr())]
-	secondPort := relay.ports[relayPort(second.LocalAddr())]
+	firstPort := relay.ports[relayPort(first.LocalAddr(), turnLoopback)]
+	secondPort := relay.ports[relayPort(second.LocalAddr(), turnLoopback)]
 	relay.mu.Unlock()
 	if firstPort != nil || secondPort != nil {
 		t.Fatal("TURN retained a revoked session's relay ports")
