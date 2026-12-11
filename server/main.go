@@ -28,6 +28,14 @@ type options struct {
 	cert     string
 	key      string
 	testTURN bool
+
+	viewerListen string
+	viewerOrigin string
+	viewerIP     string
+	viewerIP6    string
+	viewerLogin  string
+	hostIP       string
+	relayIP      string
 }
 
 func main() {
@@ -38,11 +46,18 @@ func main() {
 	flag.StringVar(&opt.cert, "tls-cert", "", "TLS certificate path")
 	flag.StringVar(&opt.key, "tls-key", "", "TLS private key path")
 	flag.BoolVar(&opt.testTURN, "test-turn", true, "enable the local test TURN fixture on IPv4 loopback")
+	flag.StringVar(&opt.viewerListen, "viewer-listen", "", "private viewer loopback backend address and port")
+	flag.StringVar(&opt.viewerOrigin, "viewer-origin", "", "private Tailscale HTTPS viewer origin")
+	flag.StringVar(&opt.viewerIP, "viewer-ip", "", "authorized viewer Tailscale IPv4")
+	flag.StringVar(&opt.viewerIP6, "viewer-ip6", "", "optional authorized viewer Tailscale IPv6 for HTTPS")
+	flag.StringVar(&opt.hostIP, "host-ip", "", "attended host Tailscale IPv4")
+	flag.StringVar(&opt.relayIP, "relay-ip", "", "local Tailscale IPv4 for private TURN")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "frontera: unexpected positional arguments")
 		os.Exit(1)
 	}
+	opt.viewerLogin = os.Getenv(viewerLoginEnv)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if err := run(ctx, opt); err != nil {
@@ -53,6 +68,10 @@ func main() {
 
 func run(ctx context.Context, opt options) error {
 	ip, err := validateListen(opt)
+	if err != nil {
+		return err
+	}
+	pairing, err := validatePairing(opt)
 	if err != nil {
 		return err
 	}
@@ -80,47 +99,78 @@ func run(ctx context.Context, opt options) error {
 	if tlsConfig != nil {
 		listener = tls.NewListener(listener, tlsConfig)
 	}
+	listeners := []net.Listener{listener}
+	if pairing != nil {
+		viewerListener, err := net.Listen("tcp4", pairing.listen)
+		if err != nil {
+			return fmt.Errorf("listen for private viewer: %w", err)
+		}
+		defer viewerListener.Close()
+		listeners = append(listeners, viewerListener)
+	}
 
 	var relay *testRelay
-	if opt.testTURN && ip.Is4() && ip.IsLoopback() {
+	if pairing != nil {
+		relay, err = startPrivateRelay(pairing.relayIP, pairing.hostIP, pairing.viewerIP)
+		if err != nil {
+			return fmt.Errorf("start private TURN: %w", err)
+		}
+	} else if opt.testTURN && ip.Is4() && ip.IsLoopback() {
 		relay, err = startTestRelay()
 		if err != nil {
 			return fmt.Errorf("start local TURN: %w", err)
 		}
+	}
+	if relay != nil {
 		defer relay.close()
 	}
 	app := newService(origin, ip, webDirectory(opt.web), relay)
+	servers := []*http.Server{newHTTPServer(app)}
+	if pairing != nil {
+		app.pairing = newPairingState(*pairing)
+		servers = append(servers, newHTTPServer(http.HandlerFunc(app.servePrivateViewer)))
+	}
 	maintenance, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go app.maintain(maintenance)
-	httpServer := &http.Server{
-		Handler:           app,
+	serveErr := make(chan error, len(servers))
+	for i, server := range servers {
+		go func() { serveErr <- server.Serve(listeners[i]) }()
+	}
+	fmt.Fprintln(os.Stdout, origin.String())
+
+	var runErr error
+	select {
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			runErr = err
+		}
+	case <-ctx.Done():
+	}
+	app.shutdown()
+	for _, listener := range listeners {
+		_ = listener.Close()
+	}
+	deadline, stop := context.WithTimeout(context.Background(), 7*time.Second)
+	defer stop()
+	for _, server := range servers {
+		if err := server.Shutdown(deadline); err != nil {
+			_ = server.Close()
+		}
+	}
+	app.waitForSockets(deadline)
+	return runErr
+}
+
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       5 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       20 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- httpServer.Serve(listener) }()
-	fmt.Fprintln(os.Stdout, origin.String())
-
-	select {
-	case err := <-serveErr:
-		app.shutdown()
-		if !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-	case <-ctx.Done():
-		app.shutdown()
-		deadline, cancel := context.WithTimeout(context.Background(), 7*time.Second)
-		defer cancel()
-		if err := httpServer.Shutdown(deadline); err != nil {
-			_ = httpServer.Close()
-		}
-		app.waitForSockets(deadline)
-	}
-	return nil
 }
 
 func validateListen(opt options) (netip.Addr, error) {

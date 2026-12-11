@@ -32,6 +32,7 @@ type service struct {
 	web     string
 	relay   *testRelay
 	timing  sessionTiming
+	pairing *pairingState
 
 	mu           sync.Mutex
 	sessions     map[string]*session
@@ -70,41 +71,70 @@ func newService(origin *url.URL, localIP netip.Addr, web string, relay *testRela
 }
 
 func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	header := w.Header()
-	header.Set("Cache-Control", "no-store")
-	header.Set("Referrer-Policy", "no-referrer")
-	header.Set("X-Content-Type-Options", "nosniff")
-	header.Set("Cross-Origin-Resource-Policy", "same-origin")
-	wsScheme := "ws"
-	if s.origin.Scheme == "https" {
-		wsScheme = "wss"
-	}
-	header.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; "+
-		"img-src 'self' data:; media-src 'self' blob:; connect-src 'self' "+wsScheme+"://"+s.origin.Host+"; "+
-		"base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+	setResponseHeaders(w, s.origin)
 	if r.Host != s.origin.Host || r.URL.IsAbs() || (r.TLS != nil) != (s.origin.Scheme == "https") {
 		http.Error(w, "invalid host", http.StatusForbidden)
 		return
 	}
-	if r.URL.RawQuery != "" || r.URL.ForceQuery {
-		http.Error(w, "query parameters are not accepted", http.StatusBadRequest)
+	if s.pairing != nil && !s.isLocalOperator(r) {
+		http.Error(w, "operator access denied", http.StatusForbidden)
+		return
+	}
+	if !allowRequestPath(w, r) {
 		return
 	}
 	switch r.URL.Path {
 	case "/api/sessions":
 		s.createSession(w, r)
 	case "/api/capabilities":
-		s.capabilities(w, r)
+		s.operatorCapabilities(w, r)
 	case "/ws":
-		s.serveSocket(w, r)
+		scope := labSocket
+		if s.pairing != nil {
+			scope = hostSocket
+		}
+		s.serveSocket(w, r, scope, s.origin.String(), nativeOrigin)
 	default:
+		if s.pairing != nil && strings.HasPrefix(r.URL.Path, "/api/") {
+			http.NotFound(w, r)
+			return
+		}
 		s.serveWeb(w, r)
 	}
+}
+
+func setResponseHeaders(w http.ResponseWriter, origin *url.URL) {
+	header := w.Header()
+	header.Set("Cache-Control", "no-store")
+	header.Set("Referrer-Policy", "no-referrer")
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("Cross-Origin-Resource-Policy", "same-origin")
+	wsScheme := "ws"
+	if origin.Scheme == "https" {
+		wsScheme = "wss"
+	}
+	header.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; "+
+		"img-src 'self' data:; media-src 'self' blob:; connect-src 'self' "+wsScheme+"://"+origin.Host+"; "+
+		"base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+}
+
+func allowRequestPath(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		http.Error(w, "query parameters are not accepted", http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 func (s *service) isLocalOperator(r *http.Request) bool {
 	for header := range r.Header {
 		name := strings.ToLower(header)
+		if s.pairing != nil {
+			name = strings.ReplaceAll(name, "_", "-")
+			if strings.HasPrefix(name, "tailscale-") {
+				return false
+			}
+		}
 		if strings.HasPrefix(name, "x-forwarded-") || strings.HasPrefix(name, "cf-connecting-") {
 			return false
 		}
@@ -121,19 +151,30 @@ func (s *service) isLocalOperator(r *http.Request) bool {
 	return err == nil && (ip.Unmap().IsLoopback() || ip.Unmap() == s.localIP)
 }
 
-func (s *service) capabilities(w http.ResponseWriter, r *http.Request) {
+func (s *service) operatorCapabilities(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && !s.isLocalOperator(r) {
+		http.Error(w, "operator access denied", http.StatusForbidden)
+		return
+	}
+	result := capabilities{Relay: s.relay != nil}
+	if s.pairing != nil {
+		result.Pairing = "operator"
+		result.ViewerOrigin = s.pairing.config.origin.String()
+	}
+	serveCapabilities(w, r, s.origin.String(), result)
+}
+
+func serveCapabilities(w http.ResponseWriter, r *http.Request, origin string, result capabilities) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.isLocalOperator(r) || (len(r.Header.Values("Origin")) != 0 && !allowsOrigin(r, s.origin.String())) {
-		http.Error(w, "operator access denied", http.StatusForbidden)
+	if len(r.Header.Values("Origin")) != 0 && !allowsOrigin(r, origin) {
+		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	writeJSON(w, http.StatusOK, struct {
-		Relay bool `json:"relay"`
-	}{Relay: s.relay != nil})
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
@@ -146,10 +187,7 @@ func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "operator access denied", http.StatusForbidden)
 		return
 	}
-	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || len(r.Header.Values("Content-Type")) != 1 || mediaType != "application/json" ||
-		(len(params) != 0 && (len(params) != 1 || !strings.EqualFold(params["charset"], "utf-8"))) {
-		http.Error(w, "application/json required", http.StatusUnsupportedMediaType)
+	if !requireJSON(w, r) {
 		return
 	}
 	now := time.Now()
@@ -160,15 +198,8 @@ func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
-	body := http.MaxBytesReader(w, r.Body, 256)
-	payload, err := io.ReadAll(body)
-	if err != nil {
-		http.Error(w, "unable to read session request", http.StatusBadRequest)
-		return
-	}
-	fields, err := readObject(bytes.NewReader(payload))
-	if err != nil || !utf8.Valid(payload) {
-		http.Error(w, "invalid session request", http.StatusBadRequest)
+	fields, ok := readRequestObject(w, r, "session")
+	if !ok {
 		return
 	}
 	var relayRequested bool
@@ -180,6 +211,10 @@ func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
 		}
 		relayRequested = *requested
 	}
+	if s.pairing != nil && !relayRequested {
+		http.Error(w, "pairing requires relay", http.StatusBadRequest)
+		return
+	}
 	if relayRequested && s.relay == nil {
 		http.Error(w, "local TURN is unavailable", http.StatusServiceUnavailable)
 		return
@@ -190,6 +225,31 @@ func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, invite)
+}
+
+func requireJSON(w http.ResponseWriter, r *http.Request) bool {
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || len(r.Header.Values("Content-Type")) != 1 || mediaType != "application/json" ||
+		(len(params) != 0 && (len(params) != 1 || !strings.EqualFold(params["charset"], "utf-8"))) {
+		http.Error(w, "application/json required", http.StatusUnsupportedMediaType)
+		return false
+	}
+	return true
+}
+
+func readRequestObject(w http.ResponseWriter, r *http.Request, name string) (map[string]json.RawMessage, bool) {
+	body := http.MaxBytesReader(w, r.Body, 256)
+	payload, err := io.ReadAll(body)
+	if err != nil {
+		http.Error(w, "unable to read "+name+" request", http.StatusBadRequest)
+		return nil, false
+	}
+	fields, err := readObject(bytes.NewReader(payload))
+	if err != nil || !utf8.Valid(payload) {
+		http.Error(w, "invalid "+name+" request", http.StatusBadRequest)
+		return nil, false
+	}
+	return fields, true
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -248,6 +308,7 @@ type peer struct {
 	conn       *websocket.Conn
 	queue      chan any
 	overloaded chan struct{}
+	scope      socketScope
 
 	// The service lock guards fields below, along with queue sends and closure.
 	session       *session
@@ -256,6 +317,14 @@ type peer struct {
 	closed        bool
 	slow          bool
 }
+
+type socketScope int
+
+const (
+	labSocket socketScope = iota
+	hostSocket
+	viewerSocket
+)
 
 func (p *peer) send(message any) {
 	if p == nil || p.closed || p.slow {
@@ -275,8 +344,8 @@ func (p *peer) closeQueue() {
 	close(p.queue)
 }
 
-func (s *service) serveSocket(w http.ResponseWriter, r *http.Request) {
-	if !allowsOrigin(r, s.origin.String(), nativeOrigin) {
+func (s *service) serveSocket(w http.ResponseWriter, r *http.Request, scope socketScope, origins ...string) {
+	if !allowsOrigin(r, origins...) {
 		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
@@ -300,7 +369,7 @@ func (s *service) serveSocket(w http.ResponseWriter, r *http.Request) {
 
 	var pingQuota timeQuota
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		OriginPatterns: []string{nativeOrigin},
+		OriginPatterns: origins,
 		OnPingReceived: func(context.Context, []byte) bool {
 			return pingQuota.take(time.Now(), time.Second, 4)
 		},
@@ -309,7 +378,7 @@ func (s *service) serveSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(maxFrameBytes)
-	p := &peer{conn: conn, queue: make(chan any, 16), overloaded: make(chan struct{})}
+	p := &peer{conn: conn, queue: make(chan any, 16), overloaded: make(chan struct{}), scope: scope}
 	written := make(chan struct{})
 	go func() {
 		defer close(written)

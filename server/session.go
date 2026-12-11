@@ -37,6 +37,7 @@ type sessionTiming struct {
 
 type seat struct {
 	keyHash  [sha256.Size]byte
+	issued   bool
 	consumed bool
 	peer     *peer
 }
@@ -48,6 +49,7 @@ type session struct {
 	joinDeadline time.Time
 	lifetime     time.Time
 	iceServers   []iceServer
+	pairCodeHash [sha256.Size]byte
 
 	offerPin      string
 	answerPin     string
@@ -66,30 +68,48 @@ func randomToken(size int) string {
 	return base64.RawURLEncoding.EncodeToString(data)
 }
 
-func (s *service) newInvitation(now time.Time, relayRequested bool) (invitation, bool) {
+func (seat *seat) issueKey() string {
+	key := randomToken(32)
+	seat.keyHash = sha256.Sum256([]byte(key))
+	seat.issued = true
+	return key
+}
+
+func (s *service) newInvitation(now time.Time, relayRequested bool) (any, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing || len(s.sessions) >= maxSessions {
-		return invitation{}, false
+		return nil, false
 	}
-	invite := invitation{
-		ID: randomToken(16), HostKey: randomToken(32), ViewerKey: randomToken(32),
-		Relay: relayRequested, ICEServers: []iceServer{},
-	}
-	for s.sessions[invite.ID] != nil {
-		invite.ID = randomToken(16)
+	id := randomToken(16)
+	for s.sessions[id] != nil {
+		id = randomToken(16)
 	}
 	current := &session{
-		id: invite.ID, joinDeadline: now.Add(s.timing.join), lifetime: now.Add(s.timing.lifetime),
+		id: id, joinDeadline: now.Add(s.timing.join), lifetime: now.Add(s.timing.lifetime), iceServers: []iceServer{},
 	}
-	current.seats[host].keyHash = sha256.Sum256([]byte(invite.HostKey))
-	current.seats[viewer].keyHash = sha256.Sum256([]byte(invite.ViewerKey))
+	hostKey := current.seats[host].issueKey()
+	var pairCode string
+	if s.pairing != nil {
+		var ok bool
+		pairCode, ok = s.pairing.issueCode(current)
+		if !ok {
+			return nil, false
+		}
+	}
 	if relayRequested {
-		invite.ICEServers = []iceServer{s.relay.issue(current.lifetime)}
+		current.iceServers = []iceServer{s.relay.issue(current.lifetime)}
 	}
-	current.iceServers = invite.ICEServers
-	s.sessions[invite.ID] = current
-	return invite, true
+	s.sessions[id] = current
+	if s.pairing != nil {
+		return pairedInvitation{
+			ID: id, HostKey: hostKey, Relay: true, PairCode: pairCode, ViewerOrigin: s.pairing.config.origin.String(),
+		}, true
+	}
+	return invitation{
+		ID: id, HostKey: hostKey, ViewerKey: current.seats[viewer].issueKey(), Relay: relayRequested,
+		ICEServers: current.iceServers,
+	}, true
 }
 
 func (s *service) apply(p *peer, cmd command) bool {
@@ -165,13 +185,16 @@ func (s *service) join(p *peer, cmd command, now time.Time) bool {
 	default:
 		return false
 	}
+	if (p.scope == hostSocket && role != host) || (p.scope == viewerSocket && role != viewer) {
+		return false
+	}
 	session := s.sessions[cmd.id]
 	if s.closing || session == nil || session.phase != joining || !now.Before(session.joinDeadline) {
 		return false
 	}
 	seat := &session.seats[role]
 	hash := sha256.Sum256([]byte(cmd.key))
-	if seat.consumed || subtle.ConstantTimeCompare(hash[:], seat.keyHash[:]) != 1 {
+	if !seat.issued || seat.consumed || subtle.ConstantTimeCompare(hash[:], seat.keyHash[:]) != 1 {
 		return false
 	}
 	seat.consumed = true
@@ -222,6 +245,9 @@ func (s *service) beginStop(session *session, reason string, now time.Time) {
 	session.phase = stopping
 	session.stopReason = reason
 	session.stopDeadline = now.Add(s.timing.receipt)
+	if s.pairing != nil {
+		s.pairing.revokeCode(session)
+	}
 	if len(session.iceServers) != 0 {
 		s.relay.revoke(session.iceServers[0].Username)
 	}
@@ -315,6 +341,9 @@ func (s *service) maintain(ctx context.Context) {
 				if session.phase == active && !now.Before(session.nextRenewal) {
 					s.sendLease(session, now)
 				}
+			}
+			if s.pairing != nil {
+				s.pairing.expireCodes(now)
 			}
 			s.mu.Unlock()
 		}

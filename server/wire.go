@@ -29,6 +29,25 @@ type invitation struct {
 	ICEServers []iceServer `json:"iceServers"`
 }
 
+type capabilities struct {
+	Relay        bool   `json:"relay"`
+	Pairing      string `json:"pairing,omitempty"`
+	ViewerOrigin string `json:"viewerOrigin,omitempty"`
+}
+
+type pairedInvitation struct {
+	ID           string `json:"id"`
+	HostKey      string `json:"hostKey"`
+	Relay        bool   `json:"relay"`
+	PairCode     string `json:"pairCode"`
+	ViewerOrigin string `json:"viewerOrigin"`
+}
+
+type viewerClaim struct {
+	ID        string `json:"id"`
+	ViewerKey string `json:"viewerKey"`
+}
+
 type joinedMessage struct {
 	Type       string      `json:"type"`
 	ID         string      `json:"id"`
