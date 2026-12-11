@@ -1,0 +1,329 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"time"
+)
+
+type participant int
+
+const (
+	host participant = iota
+	viewer
+)
+
+type phase int
+
+const (
+	joining phase = iota
+	awaitingOffer
+	awaitingAnswer
+	active
+	stopping
+	finished
+)
+
+type sessionTiming struct {
+	join     time.Duration
+	lifetime time.Duration
+	lease    time.Duration
+	renew    time.Duration
+	receipt  time.Duration
+}
+
+type seat struct {
+	keyHash  [sha256.Size]byte
+	consumed bool
+	peer     *peer
+}
+
+type session struct {
+	id           string
+	phase        phase
+	seats        [2]seat
+	joinDeadline time.Time
+	lifetime     time.Time
+	iceServers   []iceServer
+
+	offerPin      string
+	answerPin     string
+	seq           uint64
+	leaseDeadline time.Time
+	nextRenewal   time.Time
+	stopDeadline  time.Time
+	stopReason    string
+}
+
+func tokenSize(size int) int { return base64.RawURLEncoding.EncodedLen(size) }
+
+func randomToken(size int) string {
+	data := make([]byte, size)
+	rand.Read(data)
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func (s *service) newInvitation(now time.Time, relayRequested bool) (invitation, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || len(s.sessions) >= maxSessions {
+		return invitation{}, false
+	}
+	invite := invitation{
+		ID: randomToken(16), HostKey: randomToken(32), ViewerKey: randomToken(32),
+		Relay: relayRequested, ICEServers: []iceServer{},
+	}
+	for s.sessions[invite.ID] != nil {
+		invite.ID = randomToken(16)
+	}
+	current := &session{
+		id: invite.ID, joinDeadline: now.Add(s.timing.join), lifetime: now.Add(s.timing.lifetime),
+	}
+	current.seats[host].keyHash = sha256.Sum256([]byte(invite.HostKey))
+	current.seats[viewer].keyHash = sha256.Sum256([]byte(invite.ViewerKey))
+	if relayRequested {
+		invite.ICEServers = []iceServer{s.relay.issue(current.lifetime)}
+	}
+	current.iceServers = invite.ICEServers
+	s.sessions[invite.ID] = current
+	return invite, true
+}
+
+func (s *service) apply(p *peer, cmd command) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	now := time.Now()
+	if p.session == nil {
+		if cmd.kind == "join" && s.join(p, cmd, now) {
+			return true
+		}
+		s.rejectLocked(p, "invalid or expired invitation", now)
+		return false
+	}
+	session := p.session
+	s.checkExpiry(session, now)
+	if p.closed {
+		return false
+	}
+	switch cmd.kind {
+	case "offer":
+		if p.role == viewer && session.phase == awaitingOffer {
+			session.offerPin = cmd.fingerprint
+			session.phase = awaitingAnswer
+			session.seats[host].peer.send(signalMessage{Type: "offer", SDP: cmd.sdp})
+			return true
+		}
+	case "answer":
+		if p.role == host && session.phase == awaitingAnswer && session.offerPin != cmd.fingerprint {
+			session.answerPin = cmd.fingerprint
+			session.phase = active
+			session.seats[viewer].peer.send(signalMessage{Type: "answer", SDP: cmd.sdp})
+			s.sendLease(session, now)
+			return true
+		}
+	case "decline":
+		if p.role == host && session.phase == awaitingAnswer {
+			s.beginStop(session, "declined", now)
+			return true
+		}
+	case "stop":
+		if !p.requestedStop {
+			p.requestedStop = true
+			reason := "host_stopped"
+			if p.role == viewer {
+				reason = "viewer_stopped"
+			}
+			s.beginStop(session, reason, now)
+			return true
+		}
+	case "stopped":
+		if p.role == host && session.phase == stopping {
+			s.finish(session, true)
+			return false
+		}
+	}
+	s.rejectLocked(p, "message is out of order or is not allowed for this role", now)
+	return false
+}
+
+// State transitions and peer notification run under the service lock.
+func (s *service) join(p *peer, cmd command, now time.Time) bool {
+	role := host
+	switch cmd.role {
+	case "host":
+	case "viewer":
+		role = viewer
+	default:
+		return false
+	}
+	session := s.sessions[cmd.id]
+	if s.closing || session == nil || session.phase != joining || !now.Before(session.joinDeadline) {
+		return false
+	}
+	seat := &session.seats[role]
+	hash := sha256.Sum256([]byte(cmd.key))
+	if seat.consumed || subtle.ConstantTimeCompare(hash[:], seat.keyHash[:]) != 1 {
+		return false
+	}
+	seat.consumed = true
+	seat.keyHash = [sha256.Size]byte{}
+	seat.peer = p
+	p.session = session
+	p.role = role
+	p.send(joinedMessage{
+		Type: "joined", ID: session.id, Role: cmd.role,
+		Technician: "Alex Morgan", Business: "8 West Lab", Device: "DEMO-PC",
+		Relay: len(session.iceServers) != 0, ICEServers: session.iceServers,
+	})
+	if session.seats[host].peer != nil && session.seats[viewer].peer != nil {
+		session.phase = awaitingOffer
+		session.broadcast(signalMessage{Type: "ready"})
+	}
+	return true
+}
+
+func (session *session) broadcast(message any) {
+	for _, seat := range session.seats {
+		seat.peer.send(message)
+	}
+}
+
+func (s *service) sendLease(session *session, now time.Time) {
+	ttl := min(s.timing.lease, session.lifetime.Sub(now)).Truncate(time.Millisecond)
+	if ttl == 0 {
+		s.beginStop(session, "expired", now)
+		return
+	}
+	session.seq++
+	session.leaseDeadline = now.Add(ttl)
+	session.nextRenewal = now.Add(s.timing.renew)
+	if ttl < s.timing.lease {
+		session.nextRenewal = session.leaseDeadline
+	}
+	session.broadcast(leaseMessage{
+		Type: "lease", ID: session.id, Seq: session.seq, TTLMillis: ttl.Milliseconds(),
+		OfferFingerprint: session.offerPin, AnswerFingerprint: session.answerPin,
+	})
+}
+
+func (s *service) beginStop(session *session, reason string, now time.Time) {
+	if session.phase >= stopping {
+		return
+	}
+	session.phase = stopping
+	session.stopReason = reason
+	session.stopDeadline = now.Add(s.timing.receipt)
+	if len(session.iceServers) != 0 {
+		s.relay.revoke(session.iceServers[0].Username)
+	}
+	session.broadcast(signalMessage{Type: "stop", Reason: reason})
+	if session.seats[host].peer == nil {
+		s.finish(session, false)
+	}
+}
+
+func (s *service) finish(session *session, confirmed bool) {
+	session.phase = finished
+	session.broadcast(endedMessage{Type: "ended", Confirmed: confirmed, Reason: session.stopReason})
+	for i := range session.seats {
+		if p := session.seats[i].peer; p != nil {
+			p.closeQueue()
+			session.seats[i].peer = nil
+		}
+	}
+	delete(s.sessions, session.id)
+}
+
+func (s *service) reject(p *peer, message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rejectLocked(p, message, time.Now())
+}
+
+func (s *service) rejectLocked(p *peer, message string, now time.Time) {
+	p.send(signalMessage{Type: "error", Message: message})
+	s.disconnectLocked(p, now)
+}
+
+func (s *service) disconnect(p *peer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.disconnectLocked(p, time.Now())
+}
+
+func (s *service) disconnectLocked(p *peer, now time.Time) {
+	if p.closed {
+		return
+	}
+	session := p.session
+	p.closeQueue()
+	if session == nil {
+		return
+	}
+	session.seats[p.role].peer = nil
+	if session.phase == stopping {
+		if p.role == host {
+			s.finish(session, false)
+		}
+		return
+	}
+	reason := "host_disconnected"
+	if p.role == viewer {
+		reason = "viewer_disconnected"
+	}
+	s.beginStop(session, reason, now)
+}
+
+func (s *service) checkExpiry(session *session, now time.Time) {
+	switch session.phase {
+	case joining, awaitingOffer, awaitingAnswer:
+		if !now.Before(session.joinDeadline) || !now.Before(session.lifetime) {
+			s.beginStop(session, "expired", now)
+		}
+	case active:
+		if !now.Before(session.leaseDeadline) || !now.Before(session.lifetime) {
+			s.beginStop(session, "expired", now)
+		}
+	case stopping:
+		if !now.Before(session.stopDeadline) {
+			s.finish(session, false)
+		}
+	}
+}
+
+func (s *service) maintain(ctx context.Context) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.mu.Lock()
+			now := time.Now()
+			for _, session := range s.sessions {
+				s.checkExpiry(session, now)
+				if session.phase == active && !now.Before(session.nextRenewal) {
+					s.sendLease(session, now)
+				}
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *service) shutdown() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closing = true
+	now := time.Now()
+	for _, session := range s.sessions {
+		s.beginStop(session, "service_shutdown", now)
+	}
+}
