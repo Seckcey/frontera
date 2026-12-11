@@ -10,7 +10,7 @@ Existing trusted enrolled devices should receive the capability through an authe
 
 Employee work-from-home access has a distinct authorization path. Preserve existing device visibility independently of permission to launch a session. Keep the existing on-demand ad hoc support path available.
 
-The isolated broker in `server/internal/managed` holds tickets and sessions in memory and defines an authority interface for current access checks. A separate Milepost prototype reads eligibility from current staff and enrollment data. These source components are not connected. They have no persistence, live authentication adapter, device key verification, public launch flow or signed endpoint rollout yet.
+The isolated broker in `server/internal/managed` holds tickets and sessions in memory. It verifies signed P-256 device challenges against the enrollment key fingerprint when redeeming a ticket and renewing access, with a fresh challenge for each renewal. A separate Milepost prototype reads eligibility from current staff and enrollment data. These source components are not connected or live. Device key provisioning and secure storage, a live Milepost authority adapter, persistence, session transport integration, a signed endpoint rollout and launch UI remain to be built.
 
 ## Existing source context
 
