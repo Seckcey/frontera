@@ -1,0 +1,408 @@
+import { bindViewerInput } from './input';
+import { invitationFrom, nativeInvitation, record, type Invitation } from './protocol';
+import { PeerSession, type SessionView } from './session';
+import { NativeSurface, SyntheticSurface, trustedBridge } from './surfaces';
+
+function element<T extends HTMLElement = HTMLElement>(id: string): T {
+  const value = document.getElementById(id);
+  if (!value) throw new Error(`Missing page element: ${id}`);
+  return value as T;
+}
+
+const app = element('app');
+const bridge = trustedBridge();
+
+function operator(): void {
+  app.innerHTML = `
+    <section class="intro">
+      <h1>Start an attended session</h1>
+      <p>Invite a technician to help at a shared device. The person at the device approves access and can end it at any time.</p>
+    </section>
+    <div class="work-grid">
+      <section class="panel" aria-labelledby="create-title">
+        <h2 id="create-title">Session setup</h2>
+        <form id="create-form">
+          <fieldset class="routes">
+            <legend>Connection route</legend>
+            <label class="route-choice"><input type="radio" name="route" value="direct" checked>
+              <span><strong>Direct connection</strong><small>The two browsers connect to each other.</small></span>
+            </label>
+            <label class="route-choice"><input id="relay-choice" type="radio" name="route" value="relay" disabled>
+              <span><strong>Local relay test</strong><small id="relay-description">Checking relay availability.</small></span>
+            </label>
+          </fieldset>
+          <button id="create-button" class="button primary" type="submit">Create session</button>
+          <p id="create-status" class="notice" role="status" hidden></p>
+        </form>
+        <div id="session-links" hidden>
+          <p id="invitation-instructions" class="muted" aria-live="polite"></p>
+          <section class="invite-row" aria-labelledby="host-link-title">
+            <h3 id="host-link-title">Shared device</h3>
+            <p>Choose the browser test document or paste the one-use link into the Windows helper.</p>
+            <div class="actions">
+              <a id="host-link" class="button secondary" target="_blank" rel="noopener noreferrer">Open test host</a>
+              <button id="copy-link" class="button secondary" type="button">Copy Windows host link</button>
+            </div>
+            <label id="manual-copy" class="manual-copy" hidden>One-use Windows host link
+              <input id="manual-link" type="text" readonly autocomplete="off" spellcheck="false">
+            </label>
+            <p id="copy-status" class="notice" role="status" hidden></p>
+          </section>
+          <section class="invite-row" aria-labelledby="viewer-link-title">
+            <h3 id="viewer-link-title">Technician</h3>
+            <p>Request access and wait for the shared device to accept.</p>
+            <div class="actions">
+              <a id="viewer-link" class="button primary" target="_blank" rel="noopener noreferrer">Open technician view</a>
+              <button id="copy-viewer-link" class="button secondary" type="button">Copy technician link</button>
+            </div>
+            <label id="manual-viewer-copy" class="manual-copy" hidden>One-use technician link
+              <input id="manual-viewer-link" type="text" readonly autocomplete="off" spellcheck="false">
+            </label>
+            <p id="copy-viewer-status" class="notice" role="status" hidden></p>
+          </section>
+          <button id="new-session" class="text-button" type="button">Start another session</button>
+        </div>
+      </section>
+      <aside class="panel lab-panel" aria-labelledby="lab-title">
+        <h2 id="lab-title">Test workspace</h2>
+        <p>Test names only.</p>
+        <dl class="facts">
+          <div><dt>Technician</dt><dd>Alex Morgan</dd></div>
+          <div><dt>Business</dt><dd>8 West Lab</dd></div>
+          <div><dt>Device</dt><dd>DEMO-PC</dd></div>
+        </dl>
+      </aside>
+    </div>`;
+
+  const form = element<HTMLFormElement>('create-form');
+  const create = element<HTMLButtonElement>('create-button');
+  const createStatus = element('create-status');
+  const relay = element<HTMLInputElement>('relay-choice');
+  const relayDescription = element('relay-description');
+  const links = element('session-links');
+  const host = element<HTMLAnchorElement>('host-link');
+  const viewer = element<HTMLAnchorElement>('viewer-link');
+  const title = element('create-title');
+  const instructions = element('invitation-instructions');
+  const clipboardActions = [
+    { link: host, button: 'copy-link', manual: 'manual-link', wrapper: 'manual-copy', status: 'copy-status', name: 'Windows host' },
+    { link: viewer, button: 'copy-viewer-link', manual: 'manual-viewer-link', wrapper: 'manual-viewer-copy', status: 'copy-viewer-status', name: 'Technician' },
+  ];
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  let inviteTimer: number | undefined;
+
+  void fetch('/api/capabilities', { cache: 'no-store', credentials: 'omit', redirect: 'error' }).then(async response => {
+    if (!response.ok) throw new Error('No capabilities response');
+    const capability: unknown = await response.json();
+    const available = record(capability) && capability.relay === true;
+    relay.disabled = !available;
+    relayDescription.textContent = available ? 'Both browsers connect through the local test relay.' : 'The local test relay is unavailable.';
+  }).catch(() => { relayDescription.textContent = 'The local test relay is unavailable.'; });
+
+  const clearLinks = () => {
+    window.clearTimeout(inviteTimer);
+    for (const action of clipboardActions) {
+      action.link.removeAttribute('href');
+      element<HTMLButtonElement>(action.button).disabled = true;
+      element<HTMLInputElement>(action.manual).value = '';
+      element(action.wrapper).hidden = true;
+      const status = element(action.status);
+      status.hidden = true;
+      status.textContent = '';
+    }
+  };
+
+  const reset = () => {
+    clearLinks();
+    links.hidden = true;
+    form.hidden = false;
+    title.textContent = 'Session setup';
+    create.disabled = false;
+  };
+
+  element('new-session').addEventListener('click', () => { reset(); create.focus(); });
+  window.addEventListener('pagehide', reset);
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (create.disabled) return;
+    create.disabled = true;
+    createStatus.hidden = false;
+    createStatus.textContent = 'Creating a local session…';
+    try {
+      const wantsRelay = new FormData(form).get('route') === 'relay';
+      const response = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        credentials: 'omit',
+        redirect: 'error',
+        body: JSON.stringify({ relay: wantsRelay }),
+      });
+      if (!response.ok) throw new Error('The service rejected the creation request');
+      const result: unknown = await response.json();
+      if (!record(result) || typeof result.id !== 'string' || typeof result.hostKey !== 'string' ||
+          typeof result.viewerKey !== 'string' || result.relay !== wantsRelay) throw new Error('Invalid session response');
+      const hostUrl = new URL(`/#host=${result.id}.${result.hostKey}`, location.origin);
+      const viewerUrl = new URL(`/#viewer=${result.id}.${result.viewerKey}`, location.origin);
+      if (!invitationFrom(hostUrl) || !invitationFrom(viewerUrl)) throw new Error('Invalid invitation');
+      host.href = hostUrl.href;
+      viewer.href = viewerUrl.href;
+      form.hidden = true;
+      createStatus.hidden = true;
+      title.textContent = wantsRelay ? 'Relay test session ready' : 'Direct session ready';
+      const originNote = loopback ? ' These loopback links work only on this computer.' : '';
+      instructions.textContent = `Open the host first, then the technician view. Each link can be used once and expires after two minutes.${originNote}`;
+      links.hidden = false;
+      for (const action of clipboardActions) element<HTMLButtonElement>(action.button).disabled = false;
+      inviteTimer = window.setTimeout(() => {
+        clearLinks();
+        instructions.textContent = 'The invitation window ended. Start another session to issue fresh links.';
+      }, 120_000);
+      instructions.tabIndex = -1;
+      instructions.focus();
+    } catch {
+      create.disabled = false;
+      createStatus.textContent = 'Could not create a session. Check that the local service is running and try again.';
+    }
+  });
+
+  for (const action of clipboardActions) {
+    element(action.button).addEventListener('click', async () => {
+      const link = action.link.getAttribute('href');
+      if (!link) return;
+      const status = element(action.status);
+      status.hidden = false;
+      try {
+        await navigator.clipboard.writeText(link);
+        if (action.link.getAttribute('href') === link) status.textContent = `${action.name} link copied.`;
+      } catch {
+        if (action.link.getAttribute('href') !== link) return;
+        const manual = element<HTMLInputElement>(action.manual);
+        element(action.wrapper).hidden = false;
+        manual.value = link;
+        manual.focus();
+        manual.select();
+        status.textContent = 'Copy the selected link.';
+      }
+    });
+  }
+}
+
+function nativeStart(): void {
+  app.innerHTML = `
+    <section class="intro">
+      <h1>Connect the Windows helper</h1>
+      <p>Paste the one-use host link from the Frontera test workspace. You will review who is requesting access before your primary screen is shared.</p>
+    </section>
+    <section class="panel compact" aria-labelledby="native-title">
+      <h2 id="native-title">Host invitation</h2>
+      <form id="native-connect">
+        <label class="manual-copy">Windows host link
+          <input id="native-link" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        </label>
+        <p class="muted" id="native-origin-note">Use the local test service’s loopback HTTP or private HTTPS address.</p>
+        <button class="button primary" type="submit">Connect</button>
+        <p id="native-error" class="notice" role="status" hidden></p>
+      </form>
+    </section>`;
+  const link = element<HTMLInputElement>('native-link');
+  link.setAttribute('aria-describedby', 'native-origin-note');
+  element('native-connect').addEventListener('submit', event => {
+    event.preventDefault();
+    const invitation = nativeInvitation(link.value);
+    link.value = '';
+    if (invitation) openSession(invitation, true);
+    else {
+      const error = element('native-error');
+      error.textContent = 'Paste a valid one-use Windows host link from the local test service.';
+      error.hidden = false;
+      link.focus();
+    }
+  });
+  window.addEventListener('pagehide', () => { link.value = ''; }, { once: true });
+}
+
+function openSession(invitation: Invitation, native = false): void {
+  const host = invitation.role === 'host';
+  app.innerHTML = `
+    <section class="intro">
+      <h1>${host ? (native ? 'Share this Windows device' : 'Share the test document') : 'Technician view'}</h1>
+      <p id="session-intro-detail">${host ? (native ? 'Approve access here and in the Windows helper to share your primary display.' : 'This browser shares only the simulated document shown below.') : 'Request access and wait for the person at the device to accept.'}</p>
+    </section>
+    <div class="status-toolbar">
+      <div class="status-strip" role="status" aria-atomic="true" id="session-status">
+        <strong id="status-label">Connecting to the local service</strong>
+        <span id="status-detail">Checking the one-use invitation.</span>
+      </div>
+      <button id="stop-session" class="button danger" type="button">Stop session</button>
+    </div>
+    <div class="work-grid session-grid">
+      <aside class="panel lab-panel session-facts" aria-labelledby="participant-title">
+        <h2 id="participant-title">Test participants</h2>
+        <p>Test names only.</p>
+        <dl class="facts">
+          <div><dt>Technician</dt><dd id="technician">Verifying</dd></div>
+          <div><dt>Business</dt><dd id="business">Verifying</dd></div>
+          <div><dt>Device</dt><dd id="device">Verifying</dd></div>
+          <div><dt>Signaling service</dt><dd id="signal-origin" class="address"></dd></div>
+        </dl>
+      </aside>
+      <div class="workspace">
+        ${host ? `
+          <section id="consent-card" class="panel consent" aria-labelledby="consent-title" hidden>
+            <h2 id="consent-title">Incoming access request</h2>
+            <p id="consent-identity"></p>
+            <dl class="disclosure">
+              <div><dt>Shared view</dt><dd>${native ? 'The primary Windows display and everything visible on it.' : 'One simulated document on this page.'}</dd></div>
+              <div><dt>Capabilities</dt><dd>View, click, type, and scroll ${native ? 'on the shared display' : 'inside the test document'}.</dd></div>
+            </dl>
+            <div class="actions">
+              <button id="accept" class="button primary" type="button">Accept access</button>
+              <button id="decline" class="button secondary" type="button">Decline</button>
+            </div>
+          </section>
+          ${native ? '' : `<section class="panel media-panel" aria-labelledby="document-title">
+            <div class="media-heading"><h2 id="document-title">Test document</h2><span class="muted">Synthetic content</span></div>
+            <canvas id="test-document" class="document" aria-label="Simulated attended-session test document"></canvas>
+            <p class="media-note" id="document-activity" role="status">Waiting for an approved request.</p>
+          </section>`}
+        ` : `
+          <section class="panel media-panel" aria-labelledby="view-title">
+            <div class="media-heading"><h2 id="view-title">Shared view</h2><button id="request" class="button primary" type="button" disabled>Request access</button></div>
+            <div class="video-stage">
+              <div id="video-placeholder" class="empty-video">The shared view appears after approval.</div>
+              <video id="remote-video" class="remote-video" autoplay muted playsinline aria-label="Shared view from the device" aria-describedby="session-intro-detail" tabindex="-1" hidden></video>
+            </div>
+          </section>`}
+        <section class="panel diagnostics" aria-labelledby="diagnostic-title">
+          <h2 id="diagnostic-title">Connection details</h2>
+          <dl class="stats">
+            <div><dt>Media route</dt><dd id="connection-route">Awaiting connection</dd></div>
+            <div><dt>Picture</dt><dd id="connection-picture">Awaiting video</dd></div>
+            <div><dt>Timing</dt><dd id="connection-timing">Awaiting measurements</dd></div>
+          </dl>
+        </section>
+      </div>
+    </div>`;
+
+  element('signal-origin').textContent = invitation.origin;
+  const stop = element<HTMLButtonElement>('stop-session');
+  const status = element('session-status');
+  const label = element('status-label');
+  const detail = element('status-detail');
+  const introduction = element('session-intro-detail');
+  const consent = host ? element('consent-card') : undefined;
+  const request = host ? undefined : element<HTMLButtonElement>('request');
+  const video = host ? undefined : element<HTMLVideoElement>('remote-video');
+  const placeholder = host ? undefined : element('video-placeholder');
+
+  let session: PeerSession;
+  const view: SessionView = {
+    joined(identity) {
+      element('technician').textContent = identity.technician;
+      element('business').textContent = identity.business;
+      element('device').textContent = identity.device;
+      element('connection-route').textContent = identity.relay ? 'Relay requested' : 'Direct requested';
+      if (host) element('consent-identity').textContent = `${identity.technician} from ${identity.business} is requesting access to ${identity.device}.`;
+      view.progress(host ? 'Waiting for the technician' : 'Waiting for the shared device', 'The participant invitation was verified.');
+    },
+    progress(title, description) {
+      label.textContent = title;
+      detail.textContent = description;
+      if (title === 'Sharing is active') introduction.textContent = native ? 'Your primary display is being shared.' : 'The simulated document is being shared.';
+      if (host && !native && title === 'Sharing is active') {
+        const activity = element('document-activity');
+        if (activity.textContent?.startsWith('Access accepted')) activity.textContent = 'Test document is being shared.';
+      }
+    },
+    ready() {
+      if (request) request.disabled = false;
+      view.progress(host ? 'Waiting for an access request' : 'Shared device is ready',
+        host ? 'You can review the request as soon as it arrives.' : 'Select Request access to ask the person at the device.');
+    },
+    consent() {
+      if (consent) consent.hidden = false;
+      view.progress('Your approval is needed', 'Review the requesting technician and shared view.');
+    },
+    inputs(enabled) {
+      if (!video) return;
+      video.tabIndex = enabled ? 0 : -1;
+      if (enabled) introduction.textContent = 'Focus the shared view to click, type, or scroll. Press Escape to release controls.';
+    },
+    video(stream) {
+      if (!video || !placeholder) return;
+      video.srcObject = stream;
+      video.hidden = !stream;
+      placeholder.hidden = !!stream;
+      if (stream) {
+        video.requestVideoFrameCallback(() => session.presentedFrame());
+        void video.play().catch(() => { /* The picture timeout will report a playback failure. */ });
+      }
+    },
+    stats(route, frame, transport) {
+      element('connection-route').textContent = route;
+      element('connection-picture').textContent = frame;
+      element('connection-timing').textContent = transport;
+    },
+    stopped(title, description) {
+      if (consent) consent.hidden = true;
+      if (request) request.hidden = true;
+      if (placeholder) placeholder.textContent = 'The shared view closed.';
+      stop.hidden = true;
+      introduction.textContent = title === 'Stopping session' ? 'This connection is closing.' : 'Use a fresh invitation for another session.';
+      status.classList.add('ended');
+      view.progress(title, description);
+    },
+  };
+
+  try {
+    const surface = native && bridge ? new NativeSurface(bridge, message => session.stop(message)) : host
+      ? new SyntheticSurface(element<HTMLCanvasElement>('test-document'), element('document-activity')) : undefined;
+    session = new PeerSession(invitation, view, surface);
+  } catch {
+    view.stopped('Session unavailable', 'This browser could not start an attended session.');
+    return;
+  }
+
+  stop.addEventListener('click', () => session.stop());
+  request?.addEventListener('click', () => {
+    request.hidden = true;
+    introduction.textContent = 'Waiting for the shared device to approve access.';
+    stop.focus();
+    void session.request();
+  });
+  if (video) bindViewerInput(video, input => session.sendInput(input));
+  if (consent) {
+    element('accept').addEventListener('click', () => {
+      consent.hidden = true;
+      if (!native) element('document-activity').textContent = 'Access accepted. Preparing the test document.';
+      stop.focus();
+      void session.accept();
+    });
+    element('decline').addEventListener('click', () => session.decline());
+  }
+}
+
+function invalidInvitation(): void {
+  app.innerHTML = `
+    <section class="intro">
+      <h1>Invitation unavailable</h1>
+      <p>Open a fresh one-use link from a Frontera test workspace.</p>
+    </section>
+    <a class="button primary" href="/">Open the test workspace</a>`;
+}
+
+function start(): void {
+  const address = new URL(location.href);
+  if (address.hash) history.replaceState(null, '', address.pathname);
+  if (bridge) nativeStart();
+  else if (address.hash) {
+    const invitation = invitationFrom(address);
+    if (invitation && (address.protocol === 'https:' || address.protocol === 'http:')) openSession(invitation);
+    else invalidInvitation();
+  } else if (address.origin === 'https://frontera-host.invalid') invalidInvitation();
+  else operator();
+}
+
+start();
