@@ -2,6 +2,8 @@
 
 Frontera is an early local lab proof of an attended remote session. It is not ready for production or customer use. The browser lab shares only a synthetic document. [LAB.md](LAB.md) explains how to try the prebuilt local package.
 
+[VM-LAB.md](VM-LAB.md) explains the private Ubuntu VM lab.
+
 ## What is here
 
 The Go service serves the TypeScript web app and provides WebSocket signaling. The two browser peers use WebRTC for video and input. Direct mode uses a local peer connection. Relay mode forces traffic through a Pion TURN fixture bound to loopback. The fixture runs only on this computer.
