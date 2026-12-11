@@ -26,7 +26,8 @@ func (d Destination) valid() bool {
 	return d.TenantID > 0 && d.ClientID > 0 && d.AgentID > 0
 }
 
-// Enrollment is the authority's current binding to one device key. A new
+// Enrollment is the authority's current binding to one device key. DeviceKeyHash
+// is the SHA-256 fingerprint of its uncompressed SEC 1 P-256 public key. A new
 // enrollment must have a new generation even when it uses the same device key.
 type Enrollment struct {
 	Destination
@@ -36,12 +37,6 @@ type Enrollment struct {
 
 func (e Enrollment) valid() bool {
 	return e.Destination.valid() && e.Generation > 0 && e.DeviceKeyHash != [sha256.Size]byte{}
-}
-
-// AuthenticatedEndpoint is populated by the adapter after it authenticates
-// the device using the dedicated enrollment key.
-type AuthenticatedEndpoint struct {
-	Enrollment
 }
 
 type Role string

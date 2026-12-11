@@ -17,7 +17,7 @@ func destination() Destination {
 }
 
 func enrolled(dest Destination) Enrollment {
-	return Enrollment{Destination: dest, Generation: 7, DeviceKeyHash: sha256.Sum256([]byte("synthetic device key"))}
+	return Enrollment{Destination: dest, Generation: 7, DeviceKeyHash: testDeviceFingerprint(1)}
 }
 
 type testClock struct {
@@ -75,11 +75,21 @@ func connect(t *testing.T, b *Broker, actor StaffID, dest Destination) LaunchTic
 
 func redeem(t *testing.T, b *Broker, actor StaffID, device Enrollment, ticket LaunchTicket) Grant {
 	t.Helper()
-	grant, audit := b.Redeem(t.Context(), actor, AuthenticatedEndpoint{device}, ticket.Token)
-	if audit.Outcome != Allowed || grant.Binding.ID == "" {
+	return redeemWithDevice(t, b, actor, device, ticket, 1)
+}
+
+func redeemWithDevice(t *testing.T, b *Broker, actor StaffID, device Enrollment, ticket LaunchTicket, key byte) Grant {
+	t.Helper()
+	grant, audit := b.Redeem(t.Context(), actor, ticket.Token, signDeviceProof(t, ticket.Challenge, key))
+	if audit.Outcome != Allowed || grant.Binding.ID == "" || grant.Binding.Enrollment != device {
 		t.Fatalf("Redeem outcome = %v", audit)
 	}
 	return grant
+}
+
+func renew(t *testing.T, b *Broker, actor StaffID, grant Grant) (Grant, Audit) {
+	t.Helper()
+	return b.Renew(t.Context(), actor, grant.Binding.ID, signDeviceProof(t, grant.RenewalChallenge, 1))
 }
 
 func TestConnectForEnrolledStaff(t *testing.T) {
@@ -92,8 +102,9 @@ func TestConnectForEnrolledStaff(t *testing.T) {
 			if want := clock.now().Add(time.Minute); ticket.ExpiresAt != want {
 				t.Fatalf("ticket expires at %s, want %s", ticket.ExpiresAt, want)
 			}
-			if b.tickets[sha256.Sum256([]byte(ticket.Token))] == nil {
-				t.Fatal("issued ticket missing from digest index")
+			digest := sha256.Sum256([]byte(ticket.Token))
+			if b.tickets[digest] == nil || ticket.Challenge.Nonce != digest {
+				t.Fatal("launch did not use the ticket digest for indexing and signing")
 			}
 			device := enrolled(dest)
 			grant := redeem(t, b, operator, device, ticket)
@@ -103,9 +114,11 @@ func TestConnectForEnrolledStaff(t *testing.T) {
 				grant.ExpiresAt != clock.now().Add(time.Minute) {
 				t.Fatalf("unexpected initial grant: %+v", grant)
 			}
+			challenge := grant.RenewalChallenge
 			grant.Binding.Generation++
+			grant.RenewalChallenge.Nonce[0] ^= 1
 			clock.advance(20 * time.Second)
-			next, audit := b.Renew(t.Context(), operator, AuthenticatedEndpoint{device}, binding.ID)
+			next, audit := b.Renew(t.Context(), operator, binding.ID, signDeviceProof(t, challenge, 1))
 			if audit.Outcome != Allowed || audit.SessionID != binding.ID || audit.Generation != device.Generation ||
 				next.Binding != binding || next.ExpiresAt != clock.now().Add(time.Minute) {
 				t.Fatalf("unexpected renewal: %+v, %+v", next, audit)
@@ -169,10 +182,10 @@ func TestInvalidInputsBypassAuthority(t *testing.T) {
 			t.Fatalf("invalid destination outcome = %v", a)
 		}
 	}
-	if _, a := b.Redeem(t.Context(), operator, AuthenticatedEndpoint{}, ""); a.Outcome != EndpointDenied {
-		t.Fatalf("invalid device proof outcome = %v", a)
+	if _, a := b.Redeem(t.Context(), operator, "", DeviceProof{}); a.Outcome != InvalidTicket {
+		t.Fatalf("invalid ticket outcome = %v", a)
 	}
-	if _, a := b.Renew(t.Context(), -1, AuthenticatedEndpoint{enrolled(destination())}, ""); a.Outcome != InvalidActor {
+	if _, a := b.Renew(t.Context(), -1, "", DeviceProof{}); a.Outcome != InvalidActor {
 		t.Fatalf("invalid staff renewal outcome = %v", a)
 	}
 	if reads.Load() != 0 {
@@ -185,39 +198,43 @@ func TestTicketAndSessionRequireExactAuthenticatedBindings(t *testing.T) {
 	b := brokerWithSnapshot(clock, nil)
 	device := enrolled(destination())
 	ticket := connect(t, b, operator, device.Destination)
-	otherTenant, otherClient, otherAgent, otherGeneration, otherKey := device, device, device, device, device
-	otherTenant.TenantID++
-	otherClient.ClientID++
-	otherAgent.AgentID++
-	otherGeneration.Generation++
-	otherKey.DeviceKeyHash[0] ^= 1
-
-	attempts := []struct {
-		actor StaffID
-		proof Enrollment
-	}{
-		{operator + 1, device},
-		{operator, otherTenant},
-		{operator, otherClient},
-		{operator, otherAgent},
-		{operator, otherGeneration},
-		{operator, otherKey},
+	ticketProof := signDeviceProof(t, ticket.Challenge, 1)
+	if _, a := b.Redeem(t.Context(), operator+1, ticket.Token, ticketProof); a.Outcome != BindingMismatch {
+		t.Fatalf("wrong actor ticket outcome = %v", a)
 	}
-	for _, attempt := range attempts {
-		if _, a := b.Redeem(t.Context(), attempt.actor, AuthenticatedEndpoint{attempt.proof}, ticket.Token); a.Outcome != BindingMismatch {
-			t.Fatalf("mismatched ticket outcome = %v", a)
+	mutations := []func(*DeviceChallenge){
+		func(c *DeviceChallenge) { c.StaffID++ },
+		func(c *DeviceChallenge) { c.Enrollment.TenantID++ },
+		func(c *DeviceChallenge) { c.Enrollment.ClientID++ },
+		func(c *DeviceChallenge) { c.Enrollment.AgentID++ },
+		func(c *DeviceChallenge) { c.Enrollment.Generation++ },
+		func(c *DeviceChallenge) { c.Enrollment.DeviceKeyHash[0] ^= 1 },
+		func(c *DeviceChallenge) { c.Nonce[0] ^= 1 },
+		func(c *DeviceChallenge) { c.SessionID[0] ^= 1 },
+		func(c *DeviceChallenge) { c.Operation ^= 3 },
+	}
+	for i, mutate := range mutations {
+		tampered := ticket.Challenge
+		mutate(&tampered)
+		if _, a := b.Redeem(t.Context(), operator, ticket.Token, signDeviceProof(t, tampered, 1)); a.Outcome != InvalidDeviceProof {
+			t.Fatalf("ticket field mutation %d outcome = %v", i, a)
 		}
 	}
 	grant := redeem(t, b, operator, device, ticket)
-	for _, attempt := range attempts {
-		if _, a := b.Renew(t.Context(), attempt.actor, AuthenticatedEndpoint{attempt.proof}, grant.Binding.ID); a.Outcome != BindingMismatch {
-			t.Fatalf("mismatched session outcome = %v", a)
+	if _, a := renew(t, b, operator+1, grant); a.Outcome != BindingMismatch {
+		t.Fatalf("wrong actor session outcome = %v", a)
+	}
+	for i, mutate := range mutations {
+		tampered := grant.RenewalChallenge
+		mutate(&tampered)
+		if _, a := b.Renew(t.Context(), operator, grant.Binding.ID, signDeviceProof(t, tampered, 1)); a.Outcome != InvalidDeviceProof {
+			t.Fatalf("session field mutation %d outcome = %v", i, a)
 		}
 	}
-	if _, a := b.Renew(t.Context(), operator, AuthenticatedEndpoint{device}, grant.Binding.ID); a.Outcome != Allowed {
+	if _, a := renew(t, b, operator, grant); a.Outcome != Allowed {
 		t.Fatalf("correct renewal outcome = %v", a)
 	}
-	if _, a := b.Redeem(t.Context(), operator, AuthenticatedEndpoint{device}, ticket.Token); a.Outcome != InvalidTicket {
+	if _, a := b.Redeem(t.Context(), operator, ticket.Token, ticketProof); a.Outcome != InvalidTicket {
 		t.Fatalf("ticket replay outcome = %v", a)
 	}
 }
@@ -226,6 +243,7 @@ func TestConcurrentTicketReplayGrantsOneSession(t *testing.T) {
 	b := brokerWithSnapshot(&testClock{}, nil)
 	device := enrolled(destination())
 	ticket := connect(t, b, operator, device.Destination)
+	proof := signDeviceProof(t, ticket.Challenge, 1)
 	start := make(chan struct{})
 	const workers = 24
 	outcomes := make(chan Outcome, workers)
@@ -233,7 +251,7 @@ func TestConcurrentTicketReplayGrantsOneSession(t *testing.T) {
 	for range workers {
 		wg.Go(func() {
 			<-start
-			_, audit := b.Redeem(t.Context(), operator, AuthenticatedEndpoint{device}, ticket.Token)
+			_, audit := b.Redeem(t.Context(), operator, ticket.Token, proof)
 			outcomes <- audit.Outcome
 		})
 	}
@@ -262,7 +280,7 @@ func TestAccessChangeRetiresPriorTicketAndSession(t *testing.T) {
 		want   Outcome
 	}{
 		{"re-enrollment using the same device key", func(s *Snapshot) { s.Endpoint.Enrollment.Generation++ }, EnrollmentChanged},
-		{"device key replacement", func(s *Snapshot) { s.Endpoint.Enrollment.DeviceKeyHash[0] ^= 1 }, EnrollmentChanged},
+		{"device key replacement", func(s *Snapshot) { s.Endpoint.Enrollment.DeviceKeyHash = testDeviceFingerprint(2) }, EnrollmentChanged},
 		{"enrollment revocation", func(s *Snapshot) { s.Endpoint.Status = StateRevoked }, EndpointDenied},
 		{"device isolation", func(s *Snapshot) { s.Endpoint.Device = StateIsolated }, EndpointDenied},
 		{"role loss", func(s *Snapshot) { s.Staff.Role = "employee" }, StaffDenied},
@@ -279,30 +297,34 @@ func TestAccessChangeRetiresPriorTicketAndSession(t *testing.T) {
 				}
 			})
 			device := enrolled(destination())
-			proof := AuthenticatedEndpoint{device}
 			grant := redeem(t, b, operator, device, connect(t, b, operator, device.Destination))
 			pending := connect(t, b, operator, device.Destination)
+			proof := signDeviceProof(t, pending.Challenge, 1)
 			changed.Store(true)
-			if _, a := b.Redeem(t.Context(), operator, proof, pending.Token); a.Outcome != tc.want {
+			if _, a := b.Redeem(t.Context(), operator, pending.Token, proof); a.Outcome != tc.want {
 				t.Fatalf("changed access redemption outcome = %v, want %v", a, tc.want)
 			}
-			if _, a := b.Renew(t.Context(), operator, proof, grant.Binding.ID); a.Outcome != tc.want {
+			if _, a := renew(t, b, operator, grant); a.Outcome != tc.want {
 				t.Fatalf("changed access renewal outcome = %v, want %v", a, tc.want)
 			}
 			if tc.want == EnrollmentChanged {
 				s := Snapshot{Endpoint: EndpointState{Enrollment: device}}
 				tc.change(&s)
 				replacement := s.Endpoint.Enrollment
-				newGrant := redeem(t, b, operator, replacement, connect(t, b, operator, device.Destination))
+				key := byte(1)
+				if replacement.DeviceKeyHash != device.DeviceKeyHash {
+					key = 2
+				}
+				newGrant := redeemWithDevice(t, b, operator, replacement, connect(t, b, operator, device.Destination), key)
 				if newGrant.Binding.Enrollment != replacement {
 					t.Fatalf("replacement grant did not bind the current enrollment: %+v", newGrant.Binding)
 				}
 			}
 			changed.Store(false)
-			if _, a := b.Redeem(t.Context(), operator, proof, pending.Token); a.Outcome != InvalidTicket {
+			if _, a := b.Redeem(t.Context(), operator, pending.Token, proof); a.Outcome != InvalidTicket {
 				t.Fatalf("old ticket revived after restored authority: %v", a)
 			}
-			if _, a := b.Renew(t.Context(), operator, proof, grant.Binding.ID); a.Outcome != InvalidSession {
+			if _, a := renew(t, b, operator, grant); a.Outcome != InvalidSession {
 				t.Fatalf("old session revived after restored authority: %v", a)
 			}
 		})
@@ -313,17 +335,16 @@ func TestTicketAndGrantExpireWithoutRevival(t *testing.T) {
 	clock := &testClock{}
 	b := brokerWithSnapshot(clock, nil)
 	device := enrolled(destination())
-	proof := AuthenticatedEndpoint{device}
 	grant := redeem(t, b, operator, device, connect(t, b, operator, device.Destination))
 	pending := connect(t, b, operator, device.Destination)
 	clock.advance(time.Minute)
-	if _, a := b.Redeem(t.Context(), operator, proof, pending.Token); a.Outcome != Expired {
+	if _, a := b.Redeem(t.Context(), operator, pending.Token, signDeviceProof(t, pending.Challenge, 1)); a.Outcome != Expired {
 		t.Fatalf("expired ticket outcome = %v", a)
 	}
-	if _, a := b.Renew(t.Context(), operator, proof, grant.Binding.ID); a.Outcome != Expired {
+	if _, a := renew(t, b, operator, grant); a.Outcome != Expired {
 		t.Fatalf("expired grant outcome = %v", a)
 	}
-	if _, a := b.Renew(t.Context(), operator, proof, grant.Binding.ID); a.Outcome != InvalidSession {
+	if _, a := renew(t, b, operator, grant); a.Outcome != InvalidSession {
 		t.Fatalf("expired grant revived: %v", a)
 	}
 }
@@ -332,12 +353,11 @@ func TestRenewalCannotExtendHardDeadline(t *testing.T) {
 	clock := &testClock{}
 	b := brokerWithSnapshot(clock, nil)
 	device := enrolled(destination())
-	proof := AuthenticatedEndpoint{device}
 	initial := redeem(t, b, operator, device, connect(t, b, operator, device.Destination))
 	grant := initial
 	for range 30 {
 		clock.advance(59 * time.Second)
-		next, a := b.Renew(t.Context(), operator, proof, grant.Binding.ID)
+		next, a := renew(t, b, operator, grant)
 		if a.Outcome != Allowed || next.Binding != initial.Binding ||
 			next.ExpiresAt.After(clock.now().Add(time.Minute)) || next.ExpiresAt.After(initial.Binding.HardDeadline) {
 			t.Fatalf("renewal outcome = %v, grant = %+v", a, next)
@@ -348,7 +368,7 @@ func TestRenewalCannotExtendHardDeadline(t *testing.T) {
 		t.Fatalf("final grant expires at %s, want %s", grant.ExpiresAt, initial.Binding.HardDeadline)
 	}
 	clock.advance(30 * time.Second)
-	if _, a := b.Renew(t.Context(), operator, proof, grant.Binding.ID); a.Outcome != Expired {
+	if _, a := renew(t, b, operator, grant); a.Outcome != Expired {
 		t.Fatalf("hard deadline renewal outcome = %v", a)
 	}
 }
@@ -380,13 +400,13 @@ func TestStopInvalidatesOnlyTheExactDestination(t *testing.T) {
 	if result.Outcome != Stopped || result.InvalidatedTickets != 1 || result.StoppedSessions != 1 {
 		t.Fatalf("Stop result = %+v", result)
 	}
-	if _, a := b.Redeem(t.Context(), operator, AuthenticatedEndpoint{device}, ticket.Token); a.Outcome != InvalidTicket {
+	if _, a := b.Redeem(t.Context(), operator, ticket.Token, signDeviceProof(t, ticket.Challenge, 1)); a.Outcome != InvalidTicket {
 		t.Fatalf("stopped ticket outcome = %v", a)
 	}
-	if _, a := b.Renew(t.Context(), operator, AuthenticatedEndpoint{device}, grant.Binding.ID); a.Outcome != InvalidSession {
+	if _, a := renew(t, b, operator, grant); a.Outcome != InvalidSession {
 		t.Fatalf("stopped session outcome = %v", a)
 	}
-	if _, a := b.Renew(t.Context(), operator, AuthenticatedEndpoint{otherClient}, otherGrant.Binding.ID); a.Outcome != Allowed {
+	if _, a := renew(t, b, operator, otherGrant); a.Outcome != Allowed {
 		t.Fatalf("different client session outcome = %v", a)
 	}
 	redeem(t, b, operator, otherTenant, otherTicket)
@@ -430,9 +450,8 @@ func TestRevokeStaffInvalidatesOnlyMatchingTenantAndStaff(t *testing.T) {
 	}
 
 	for i, tc := range cases {
-		proof := AuthenticatedEndpoint{tc.device}
-		_, ticketAudit := b.Redeem(t.Context(), tc.actor, proof, tickets[i].Token)
-		_, grantAudit := b.Renew(t.Context(), tc.actor, proof, grants[i].Binding.ID)
+		_, ticketAudit := b.Redeem(t.Context(), tc.actor, tickets[i].Token, signDeviceProof(t, tickets[i].Challenge, 1))
+		_, grantAudit := renew(t, b, tc.actor, grants[i])
 		wantTicket, wantGrant := Allowed, Allowed
 		if tc.revoked {
 			wantTicket, wantGrant = InvalidTicket, InvalidSession
@@ -473,6 +492,8 @@ func TestInvalidationWinsAgainstInFlightAuthorityReads(t *testing.T) {
 				device := enrolled(destination())
 				grant := redeem(t, b, operator, device, connect(t, b, operator, device.Destination))
 				ticket := connect(t, b, operator, device.Destination)
+				launchProof := signDeviceProof(t, ticket.Challenge, 1)
+				renewalProof := signDeviceProof(t, grant.RenewalChallenge, 1)
 				block.Store(true)
 				done := make(chan Outcome, 1)
 				go func() {
@@ -481,9 +502,9 @@ func TestInvalidationWinsAgainstInFlightAuthorityReads(t *testing.T) {
 					case "connect":
 						_, audit = b.Connect(t.Context(), operator, device.Destination)
 					case "redeem":
-						_, audit = b.Redeem(t.Context(), operator, AuthenticatedEndpoint{device}, ticket.Token)
+						_, audit = b.Redeem(t.Context(), operator, ticket.Token, launchProof)
 					case "renew":
-						_, audit = b.Renew(t.Context(), operator, AuthenticatedEndpoint{device}, grant.Binding.ID)
+						_, audit = b.Renew(t.Context(), operator, grant.Binding.ID, renewalProof)
 					}
 					done <- audit.Outcome
 				}()
@@ -545,12 +566,11 @@ func TestAuthorityErrorRejectsAndRetiresGrant(t *testing.T) {
 	device := enrolled(destination())
 	grant := redeem(t, b, operator, device, connect(t, b, operator, device.Destination))
 	unavailable.Store(true)
-	proof := AuthenticatedEndpoint{device}
-	if _, audit := b.Renew(t.Context(), operator, proof, grant.Binding.ID); audit.Outcome != AuthorityUnavailable {
+	if _, audit := renew(t, b, operator, grant); audit.Outcome != AuthorityUnavailable {
 		t.Fatalf("broken authority outcome = %v", audit)
 	}
 	unavailable.Store(false)
-	if _, audit := b.Renew(t.Context(), operator, proof, grant.Binding.ID); audit.Outcome != InvalidSession {
+	if _, audit := renew(t, b, operator, grant); audit.Outcome != InvalidSession {
 		t.Fatalf("session revived after authority outage: %v", audit)
 	}
 }
@@ -570,7 +590,7 @@ func TestTicketAndSessionLimitsReclaimExpiredState(t *testing.T) {
 		redeem(t, b, operator, device, connect(t, b, operator, device.Destination))
 	}
 	pending := connect(t, b, operator, device.Destination)
-	if _, audit := b.Redeem(t.Context(), operator, AuthenticatedEndpoint{device}, pending.Token); audit.Outcome != Capacity {
+	if _, audit := b.Redeem(t.Context(), operator, pending.Token, signDeviceProof(t, pending.Challenge, 1)); audit.Outcome != Capacity {
 		t.Fatalf("session limit outcome = %v", audit)
 	}
 	clock.advance(time.Minute)

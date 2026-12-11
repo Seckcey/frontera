@@ -30,6 +30,7 @@ const (
 	AuthorityUnavailable Outcome = "authority_unavailable"
 	EnrollmentChanged    Outcome = "enrollment_changed"
 	BindingMismatch      Outcome = "binding_mismatch"
+	InvalidDeviceProof   Outcome = "invalid_device_proof"
 	InvalidTicket        Outcome = "invalid_ticket"
 	InvalidSession       Outcome = "invalid_session"
 	Expired              Outcome = "expired"
@@ -50,8 +51,10 @@ type Audit struct {
 }
 
 type LaunchTicket struct {
+	// Token belongs to the authenticated staff side. Only Challenge goes to the device.
 	Token     string
 	ExpiresAt time.Time
+	Challenge DeviceChallenge
 }
 
 // SessionBinding is returned by value. Broker state owns the binding and
@@ -64,8 +67,9 @@ type SessionBinding struct {
 }
 
 type Grant struct {
-	Binding   SessionBinding
-	ExpiresAt time.Time
+	Binding          SessionBinding
+	ExpiresAt        time.Time
+	RenewalChallenge DeviceChallenge
 }
 
 type StopResult struct {
@@ -88,6 +92,12 @@ type ticket struct {
 	enrollment Enrollment
 	expires    time.Time
 	phase      ticketPhase
+}
+
+func (t *ticket) challenge(digest [sha256.Size]byte) DeviceChallenge {
+	return DeviceChallenge{
+		Operation: LaunchDeviceProof, StaffID: t.actor, Enrollment: t.enrollment, Nonce: digest,
+	}
 }
 
 type session struct {
@@ -169,19 +179,15 @@ func (b *Broker) Connect(ctx context.Context, actor StaffID, dest Destination) (
 	pending.expires = earlier(pending.expires, snapshot.ValidUntil)
 	pending.phase = ready
 	audit.Generation = pending.enrollment.Generation
-	return LaunchTicket{Token: token, ExpiresAt: pending.expires}, audit
+	return LaunchTicket{Token: token, ExpiresAt: pending.expires, Challenge: pending.challenge(digest)}, audit
 }
 
-// Redeem requires the authenticated staff and device named by the ticket. A
-// matching attempt consumes the ticket even when current authority denies it.
-func (b *Broker) Redeem(ctx context.Context, actor StaffID, endpoint AuthenticatedEndpoint, token string) (Grant, Audit) {
-	audit := Audit{StaffID: actor, Destination: endpoint.Destination, Generation: endpoint.Generation}
+// Redeem authenticates the ticket's device against the broker's launch
+// challenge. A matching proof consumes the ticket even when authority denies it.
+func (b *Broker) Redeem(ctx context.Context, actor StaffID, token string, proof DeviceProof) (Grant, Audit) {
+	audit := Audit{StaffID: actor}
 	if actor <= 0 {
 		audit.Outcome = InvalidActor
-		return Grant{}, audit
-	}
-	if !endpoint.Enrollment.valid() {
-		audit.Outcome = EndpointDenied
 		return Grant{}, audit
 	}
 	audit.Outcome = InvalidTicket
@@ -191,23 +197,47 @@ func (b *Broker) Redeem(ctx context.Context, actor StaffID, endpoint Authenticat
 	digest := sha256.Sum256([]byte(token))
 	b.mu.Lock()
 	pending := b.tickets[digest]
+	var challenge DeviceChallenge
 	switch {
 	case pending == nil || pending.phase != ready:
 	case !b.now().Before(pending.expires):
 		delete(b.tickets, digest)
 		audit.Outcome = Expired
-	case pending.actor != actor || pending.enrollment != endpoint.Enrollment:
+	case pending.actor != actor:
 		audit.Outcome = BindingMismatch
 	default:
-		pending.phase = redeeming
+		challenge = pending.challenge(digest)
 		audit.Outcome = Allowed
+	}
+	if pending != nil && pending.actor == actor {
+		audit.Destination = pending.dest
+		audit.Generation = pending.enrollment.Generation
+	}
+	b.mu.Unlock()
+	if audit.Outcome != Allowed {
+		return Grant{}, audit
+	}
+	if !proof.verifies(challenge) {
+		audit.Outcome = InvalidDeviceProof
+		return Grant{}, audit
+	}
+
+	b.mu.Lock()
+	switch {
+	case b.tickets[digest] != pending || pending.phase != ready:
+		audit.Outcome = InvalidTicket
+	case !b.now().Before(pending.expires):
+		delete(b.tickets, digest)
+		audit.Outcome = Expired
+	default:
+		pending.phase = redeeming
 	}
 	b.mu.Unlock()
 	if audit.Outcome != Allowed {
 		return Grant{}, audit
 	}
 
-	snapshot := b.currentAccess(ctx, actor, endpoint.Destination)
+	snapshot := b.currentAccess(ctx, actor, audit.Destination)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -217,12 +247,14 @@ func (b *Broker) Redeem(ctx context.Context, actor StaffID, endpoint Authenticat
 	}
 	delete(b.tickets, digest)
 	now := b.now()
-	audit.Outcome = recheck(ctx, snapshot, now, actor, endpoint.Enrollment, pending.expires)
+	audit.Outcome = recheck(ctx, snapshot, now, actor, pending.enrollment, pending.expires)
 	if audit.Outcome != Allowed {
 		return Grant{}, audit
 	}
 	b.expire(now)
-	id := randomToken(sessionIDBytes)
+	var rawID [sessionIDBytes]byte
+	rand.Read(rawID[:])
+	id := base64.RawURLEncoding.EncodeToString(rawID[:])
 	if len(b.sessions) >= maxSessions || b.sessions[id] != nil {
 		audit.Outcome = Capacity
 		return Grant{}, audit
@@ -233,22 +265,25 @@ func (b *Broker) Redeem(ctx context.Context, actor StaffID, endpoint Authenticat
 		Enrollment:   pending.enrollment,
 		HardDeadline: now.Add(sessionLifetime),
 	}
-	grant := Grant{Binding: binding, ExpiresAt: grantExpiry(now, binding, snapshot)}
+	grant := Grant{
+		Binding:   binding,
+		ExpiresAt: grantExpiry(now, binding, snapshot),
+		RenewalChallenge: DeviceChallenge{
+			Operation: RenewDeviceProof, StaffID: actor, Enrollment: binding.Enrollment, SessionID: rawID,
+		},
+	}
+	rand.Read(grant.RenewalChallenge.Nonce[:])
 	b.sessions[id] = &session{grant: grant}
 	audit.SessionID = id
 	return grant, audit
 }
 
-// Renew checks the same binding against a live snapshot before extending a
-// still-current grant. A failed authority check retires the session.
-func (b *Broker) Renew(ctx context.Context, actor StaffID, endpoint AuthenticatedEndpoint, id string) (Grant, Audit) {
-	audit := Audit{StaffID: actor, Destination: endpoint.Destination, Generation: endpoint.Generation}
+// Renew requires the current device challenge and a live authority check.
+// A valid proof followed by a failed authority check retires the session.
+func (b *Broker) Renew(ctx context.Context, actor StaffID, id string, proof DeviceProof) (Grant, Audit) {
+	audit := Audit{StaffID: actor}
 	if actor <= 0 {
 		audit.Outcome = InvalidActor
-		return Grant{}, audit
-	}
-	if !endpoint.Enrollment.valid() {
-		audit.Outcome = EndpointDenied
 		return Grant{}, audit
 	}
 	audit.Outcome = InvalidSession
@@ -257,9 +292,10 @@ func (b *Broker) Renew(ctx context.Context, actor StaffID, endpoint Authenticate
 	}
 	b.mu.Lock()
 	current := b.sessions[id]
+	var challenge DeviceChallenge
 	switch {
 	case current == nil:
-	case current.grant.Binding.StaffID != actor || current.grant.Binding.Enrollment != endpoint.Enrollment:
+	case current.grant.Binding.StaffID != actor:
 		audit.Outcome = BindingMismatch
 	case !b.now().Before(current.grant.ExpiresAt):
 		delete(b.sessions, id)
@@ -267,8 +303,35 @@ func (b *Broker) Renew(ctx context.Context, actor StaffID, endpoint Authenticate
 	case current.renewing:
 		audit.Outcome = InProgress
 	default:
-		current.renewing = true
+		challenge = current.grant.RenewalChallenge
 		audit.Outcome = Allowed
+	}
+	if current != nil && current.grant.Binding.StaffID == actor {
+		audit.Destination = current.grant.Binding.Destination
+		audit.Generation = current.grant.Binding.Generation
+	}
+	b.mu.Unlock()
+	if audit.Outcome != Allowed {
+		return Grant{}, audit
+	}
+	if !proof.verifies(challenge) {
+		audit.Outcome = InvalidDeviceProof
+		return Grant{}, audit
+	}
+
+	b.mu.Lock()
+	switch {
+	case b.sessions[id] != current:
+		audit.Outcome = InvalidSession
+	case !b.now().Before(current.grant.ExpiresAt):
+		delete(b.sessions, id)
+		audit.Outcome = Expired
+	case current.grant.RenewalChallenge != challenge:
+		audit.Outcome = InvalidDeviceProof
+	case current.renewing:
+		audit.Outcome = InProgress
+	default:
+		current.renewing = true
 	}
 	b.mu.Unlock()
 	if audit.Outcome != Allowed {
@@ -276,7 +339,7 @@ func (b *Broker) Renew(ctx context.Context, actor StaffID, endpoint Authenticate
 	}
 	audit.SessionID = id
 
-	snapshot := b.currentAccess(ctx, actor, endpoint.Destination)
+	snapshot := b.currentAccess(ctx, actor, audit.Destination)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -285,12 +348,13 @@ func (b *Broker) Renew(ctx context.Context, actor StaffID, endpoint Authenticate
 		return Grant{}, audit
 	}
 	now := b.now()
-	audit.Outcome = recheck(ctx, snapshot, now, actor, endpoint.Enrollment, current.grant.ExpiresAt)
+	audit.Outcome = recheck(ctx, snapshot, now, actor, current.grant.Binding.Enrollment, current.grant.ExpiresAt)
 	if audit.Outcome != Allowed {
 		delete(b.sessions, id)
 		return Grant{}, audit
 	}
 	current.grant.ExpiresAt = grantExpiry(now, current.grant.Binding, snapshot)
+	rand.Read(current.grant.RenewalChallenge.Nonce[:])
 	current.renewing = false
 	return current.grant, audit
 }
