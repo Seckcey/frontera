@@ -20,8 +20,12 @@ const stopReasons = new Map([
   ['viewer_disconnected', 'The technician lost their signaling connection.'],
   ['host_stopped', 'The person at the shared device stopped the session.'],
   ['viewer_stopped', 'The technician stopped the session.'],
+  ['interrupted', 'The connection was interrupted.'],
   ['service_shutdown', 'The local signaling service shut down.'],
 ]);
+
+type StopSource = 'requested' | 'local-failure' | 'peer-loss' | 'signaling';
+const peerLossGraceMs = 150;
 
 async function completeIce(peer: RTCPeerConnection, signal: AbortSignal): Promise<string> {
   if (signal.aborted) throw new Error('The connection closed.');
@@ -69,11 +73,14 @@ export class PeerSession {
   private stopTimer?: number;
   private statsTimer?: number;
   private connectionTimer?: number;
+  private peerLossTimer?: number;
+  private receiptReady = false;
   private requestAt?: number;
   private firstFrameAt?: number;
   private verifiedRoute?: 'Direct' | 'Relay';
   private wireQueue = Promise.resolve();
   private endDetail = 'The session has ended.';
+  private provisionalPeerLoss = false;
 
   constructor(invitation: Invitation, private readonly view: SessionView, private readonly surface?: HostSurface) {
     this.invitation = { id: invitation.id, role: invitation.role };
@@ -88,13 +95,13 @@ export class PeerSession {
     }, { once: true });
     this.socket.addEventListener('close', () => {
       key = '';
-      if (!this.closing) this.halt('The signaling connection closed.', false);
+      if (!this.closing) this.halt('The signaling connection closed.', 'signaling');
       if (!this.ended) this.finish(false);
     }, { once: true });
     this.socket.addEventListener('message', event => this.receive(event.data));
-    window.addEventListener('pagehide', () => this.halt('This page was closed.', true), { once: true });
-    window.addEventListener('offline', () => this.halt('The browser went offline.', true));
-    document.addEventListener('freeze', () => this.halt('The browser suspended this page.', true), { once: true });
+    window.addEventListener('pagehide', () => this.halt('This page was closed.', 'local-failure'), { once: true });
+    window.addEventListener('offline', () => this.halt('The browser went offline.', 'local-failure'));
+    document.addEventListener('freeze', () => this.halt('The browser suspended this page.', 'local-failure'), { once: true });
     if (surface) {
       window.addEventListener('blur', () => surface.input({ type: 'release' }));
       document.addEventListener('visibilitychange', () => { if (document.hidden) surface.input({ type: 'release' }); });
@@ -116,7 +123,7 @@ export class PeerSession {
       if (!this.offerPin) throw new Error('Invalid local offer fingerprint.');
       this.send({ type: 'offer', sdp });
     } catch {
-      if (!this.closing) this.halt('The technician could not prepare a network route.', true);
+      if (!this.closing) this.halt('The technician could not prepare a network route.', 'local-failure');
     }
   }
 
@@ -146,18 +153,18 @@ export class PeerSession {
     } catch (error) {
       if (this.closing) return;
       if (error instanceof DOMException && error.name === 'NotAllowedError') this.decline(true);
-      else this.halt('The shared device could not prepare the connection.', true);
+      else this.halt('The shared device could not prepare the connection.', 'local-failure');
     }
   }
 
   decline(nativeDecline = false): void {
     if (this.closing || !this.offer && !nativeDecline) return;
     this.send({ type: 'decline' });
-    this.halt('The person at the device declined this request.', false);
+    this.halt('The person at the device declined this request.', 'signaling');
   }
 
-  stop(detail = 'You stopped the session.'): void {
-    this.halt(detail, true);
+  stop(detail?: string): void {
+    this.halt(detail ?? 'You stopped the session.', detail === undefined ? 'requested' : 'local-failure');
   }
 
   presentedFrame(): void {
@@ -170,14 +177,14 @@ export class PeerSession {
     const channel = this.channel;
     if (!channel || channel.readyState !== 'open' || !this.active() || !this.verifiedRoute || this.firstFrameAt === undefined) return false;
     if (channel.bufferedAmount > 16_384) {
-      this.halt('The connection could no longer deliver input safely.', true);
+      this.halt('The connection could no longer deliver input safely.', 'local-failure');
       return false;
     }
     try {
       channel.send(JSON.stringify(input));
       return true;
     } catch {
-      this.halt('The controls lost their connection.', true);
+      this.halt('The controls lost their connection.', 'peer-loss');
       return false;
     }
   }
@@ -187,30 +194,39 @@ export class PeerSession {
   }
 
   private receive(payload: unknown): void {
+    if (this.ended) return;
     const receivedAt = performance.now();
     const message = messageFrom(payload);
-    if (!message) { this.halt('The signaling service sent an invalid message.', true); return; }
+    if (!message) { this.halt('The signaling service sent an invalid message.', 'local-failure'); return; }
     const type = message.type;
-    if (type === 'stop') {
+    if (type === 'stop' || type === 'ended') {
       const reason = typeof message.reason === 'string' ? stopReasons.get(message.reason) : undefined;
-      this.halt(reason ?? 'The signaling service ended the session.', false);
-      return;
-    }
-    if (type === 'ended') {
-      this.halt('The signaling service ended the session.', false);
-      this.finish(message.confirmed === true);
+      const peerStop = this.invitation.role === 'host' ? 'viewer_stopped' : 'host_stopped';
+      if (!this.closing) this.halt(reason ?? 'The signaling service ended the session.', 'signaling');
+      else if (this.provisionalPeerLoss && message.reason === peerStop && reason) {
+        // The peer can close media before its stop reaches this browser over signaling.
+        this.endDetail = reason;
+        this.provisionalPeerLoss = false;
+        if (type === 'stop') this.showStopping();
+      }
+      if (type === 'stop' && reason && this.peerLossTimer !== undefined) {
+        window.clearTimeout(this.peerLossTimer);
+        this.peerLossTimer = undefined;
+        this.flushReceipt();
+      }
+      if (type === 'ended') this.finish(message.confirmed === true);
       return;
     }
     if (this.closing) return;
     if (type === 'error') {
       const detail = this.identity ? 'The signaling service rejected the connection.' : 'This invitation is invalid, expired, or already used.';
-      this.halt(detail, false);
+      this.halt(detail, 'signaling');
       this.finish(false);
       return;
     }
     this.wireQueue = this.wireQueue.then(async () => {
       if (!this.closing) await this.handle(message, receivedAt);
-    }).catch(() => { this.halt('Session verification failed and access was stopped.', true); });
+    }).catch(() => { this.halt('Session verification failed and access was stopped.', 'local-failure'); });
   }
 
   private async handle(message: WireMessage, receivedAt: number): Promise<void> {
@@ -244,7 +260,7 @@ export class PeerSession {
       const remaining = this.lease.remaining(now);
       if (!remaining) throw new Error('Expired peer lease');
       window.clearTimeout(this.leaseTimer);
-      this.leaseTimer = window.setTimeout(() => this.halt('The session grant expired.', true), remaining);
+      this.leaseTimer = window.setTimeout(() => this.halt('The session grant expired.', 'local-failure'), remaining);
       this.surface?.grant(this.lease.sequence, remaining);
       if (this.sender && this.hostTrack && !this.sender.track) await this.sender.replaceTrack(this.hostTrack);
       this.refreshAccess();
@@ -264,7 +280,7 @@ export class PeerSession {
     peer.addEventListener('connectionstatechange', () => {
       if (this.closing) return;
       if (['disconnected', 'failed', 'closed'].includes(peer.connectionState)) {
-        this.halt('The peer connection was interrupted.', true);
+        this.halt('The peer connection was interrupted.', 'peer-loss');
       } else {
         this.refreshAccess();
       }
@@ -276,7 +292,7 @@ export class PeerSession {
         return;
       }
       this.stream = new MediaStream([event.track]);
-      event.track.addEventListener('ended', () => this.halt('The shared video track ended.', true), { once: true });
+      event.track.addEventListener('ended', () => this.halt('The shared video track ended.', 'peer-loss'), { once: true });
       this.refreshAccess();
     });
     return peer;
@@ -286,17 +302,17 @@ export class PeerSession {
     if (this.closing || this.channel || channel.label !== 'frontera-input' || !channel.ordered ||
         channel.maxPacketLifeTime !== null || channel.maxRetransmits !== null) {
       channel.close();
-      if (!this.closing) this.halt('The peer opened an unexpected control channel.', true);
+      if (!this.closing) this.halt('The peer opened an unexpected control channel.', 'local-failure');
       return;
     }
     this.channel = channel;
     channel.addEventListener('open', () => this.refreshAccess());
-    channel.addEventListener('close', () => { if (!this.closing) this.halt('The controls lost their connection.', true); });
-    channel.addEventListener('error', () => { if (!this.closing) this.halt('The controls lost their connection.', true); });
+    channel.addEventListener('close', () => this.halt('The controls lost their connection.', 'peer-loss'));
+    channel.addEventListener('error', () => this.halt('The controls lost their connection.', 'peer-loss'));
     channel.addEventListener('message', event => {
       if (!this.active()) return;
       const input = parseInput(event.data);
-      if (!input || !this.surface) { this.halt('The peer sent an invalid control message.', true); return; }
+      if (!input || !this.surface) { this.halt('The peer sent an invalid control message.', 'local-failure'); return; }
       this.surface.input(input);
     });
     this.refreshAccess();
@@ -305,8 +321,8 @@ export class PeerSession {
   private waitForConnection(): void {
     this.view.progress('Connecting', 'Verifying the peer and network route.');
     this.connectionTimer = window.setTimeout(() => {
-      if (!this.active() || !this.verifiedRoute) this.halt('A verified peer connection could not be established.', true);
-      else if (!this.surface && this.firstFrameAt === undefined) this.halt('The shared device did not deliver a picture.', true);
+      if (!this.active() || !this.verifiedRoute) this.halt('A verified peer connection could not be established.', 'local-failure');
+      else if (!this.surface && this.firstFrameAt === undefined) this.halt('The shared device did not deliver a picture.', 'local-failure');
     }, 18_000);
   }
 
@@ -347,7 +363,7 @@ export class PeerSession {
       if (typeof localType === 'string' && typeof remoteType === 'string') {
         const route = localType === 'relay' || remoteType === 'relay' ? 'Relay' : 'Direct';
         if (this.identity?.relay !== (route === 'Relay')) {
-          this.halt('The selected network route did not match the requested test.', true);
+          this.halt('The selected network route did not match the requested test.', 'local-failure');
           return;
         }
         const routeChanged = this.verifiedRoute !== route;
@@ -372,10 +388,28 @@ export class PeerSession {
     if (this.socket.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message));
   }
 
-  private halt(detail: string, notify: boolean): void {
+  private sendShutdown(type: 'stop' | 'interrupt' | 'stopped'): void {
+    try { this.send({ type }); } catch {
+      // Signaling failure cannot block local shutdown.
+    }
+  }
+
+  private showStopping(): void {
+    this.view.stopped('Stopping session', `${this.endDetail} Waiting for the shared device’s receipt.`);
+  }
+
+  private flushReceipt(): void {
+    if (!this.receiptReady || this.peerLossTimer !== undefined || this.ended) return;
+    this.receiptReady = false;
+    this.sendShutdown('stopped');
+  }
+
+  private halt(detail: string, source: StopSource): void {
     if (this.closing) return;
     this.closing = true;
     this.endDetail = detail;
+    this.provisionalPeerLoss = source === 'peer-loss';
+    if (source === 'requested') this.sendShutdown('stop');
     this.abort.abort();
     window.clearTimeout(this.leaseTimer);
     window.clearTimeout(this.connectionTimer);
@@ -395,11 +429,25 @@ export class PeerSession {
     this.offer = undefined;
     this.offerPin = undefined;
     this.answerPin = undefined;
-    if (notify) this.send({ type: 'stop' });
+    if (source === 'local-failure') this.sendShutdown('interrupt');
+    if (source === 'peer-loss') {
+      // Media is already closed. Let a Stop already queued by the peer reach signaling.
+      this.peerLossTimer = window.setTimeout(() => {
+        this.peerLossTimer = undefined;
+        this.sendShutdown('interrupt');
+        this.flushReceipt();
+      }, peerLossGraceMs);
+    }
     const stopped = this.surface?.stop();
-    if (stopped instanceof Promise) void stopped.then(value => { if (value) this.send({ type: 'stopped' }); });
-    else if (stopped) this.send({ type: 'stopped' });
-    this.view.stopped('Stopping session', `${detail} Waiting for the shared device’s receipt.`);
+    if (stopped instanceof Promise) void stopped.then(ready => {
+      this.receiptReady = ready;
+      this.flushReceipt();
+    });
+    else if (stopped) {
+      this.receiptReady = true;
+      this.flushReceipt();
+    }
+    this.showStopping();
     this.stopTimer = window.setTimeout(() => this.finish(false), 6_000);
   }
 
@@ -407,6 +455,7 @@ export class PeerSession {
     if (this.ended) return;
     this.ended = true;
     window.clearTimeout(this.stopTimer);
+    window.clearTimeout(this.peerLossTimer);
     this.socket.close();
     this.view.stopped(confirmed ? 'Session ended · confirmed' : 'Session ended · unconfirmed',
       `${this.endDetail} ${confirmed ? 'The shared device confirmed its shutdown.' : 'A shutdown receipt was unavailable.'}`);

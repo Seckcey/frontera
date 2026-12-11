@@ -83,6 +83,24 @@ async function tracks(page: Page): Promise<string[]> {
   return page.evaluate(() => (Reflect.get(window, 'testTracks') as MediaStreamTrack[]).map(track => track.readyState));
 }
 
+async function trackControlChannel(context: BrowserContext): Promise<void> {
+  await context.addInitScript(() => {
+    const Peer = RTCPeerConnection;
+    window.RTCPeerConnection = class extends Peer {
+      constructor(config?: RTCConfiguration) {
+        super(config);
+        this.addEventListener('datachannel', ({ channel }) => Reflect.set(window, 'testControlChannel', channel));
+      }
+
+      createDataChannel(label: string, options?: RTCDataChannelInit): RTCDataChannel {
+        const channel = super.createDataChannel(label, options);
+        Reflect.set(window, 'testControlChannel', channel);
+        return channel;
+      }
+    };
+  });
+}
+
 async function create(page: Page, relay = false): Promise<void> {
   await page.goto(origin);
   if (relay) await page.getByRole('radio', { name: /Local relay test/ }).check();
@@ -170,10 +188,102 @@ for (const relay of [false, true]) {
     await (relay ? host : viewer).getByRole('button', { name: 'Stop session' }).click();
     await expect(host.locator('#status-label')).toHaveText('Session ended · confirmed');
     await expect(viewer.locator('#status-label')).toHaveText('Session ended · confirmed');
+    await expect(host.locator('#status-detail')).toHaveText(relay
+      ? 'You stopped the session. The shared device confirmed its shutdown.'
+      : 'The technician stopped the session. The shared device confirmed its shutdown.');
+    await expect(viewer.locator('#status-detail')).toHaveText(relay
+      ? 'The person at the shared device stopped the session. The shared device confirmed its shutdown.'
+      : 'You stopped the session. The shared device confirmed its shutdown.');
     await expect(video).toBeHidden();
     expect(await tracks(host)).toEqual(['ended']);
   });
 }
+
+for (const stoppingRole of ['viewer', 'host'] as const) {
+  test(`a peer interruption before the ${stoppingRole} Stop notice retains the participant's actual reason`, async ({ page, context }) => {
+    await trackCanvas(context);
+    await trackControlChannel(context);
+    const receivingRole = stoppingRole === 'viewer' ? 'host' : 'viewer';
+    const endedOnly = stoppingRole === 'host';
+    let holdingTerminal = true;
+    let receiverSocket: WebSocketRoute | undefined;
+    const terminal: Array<{ type: 'stop' | 'ended'; reason: unknown; payload: string }> = [];
+    await context.routeWebSocket('**/ws', route => {
+      const signaling = route.connectToServer();
+      signaling.onMessage(payload => {
+        const text = String(payload);
+        const message = JSON.parse(text);
+        if (message.type === 'joined' && message.role === receivingRole) {
+          receiverSocket = route;
+          // Keep the browser socket open so the real terminal frames can be delivered after the RTC event.
+          signaling.onClose(() => {});
+        }
+        if (route === receiverSocket && (message.type === 'stop' || message.type === 'ended')) {
+          if (holdingTerminal) { terminal.push({ type: message.type, reason: message.reason, payload: text }); return; }
+          if (endedOnly && message.type === 'stop') return;
+        }
+        route.send(payload);
+      });
+    });
+    await create(page);
+    const host = await openRole(page, 'Open test host');
+    const viewer = await openRole(page, 'Open technician view');
+    await request(viewer);
+    await host.getByRole('button', { name: 'Accept access' }).click();
+    await connected(host, viewer, false);
+
+    const initiator = stoppingRole === 'host' ? host : viewer;
+    const receiver = stoppingRole === 'host' ? viewer : host;
+    const peerReason = stoppingRole === 'host' ? 'The person at the shared device stopped the session.' : 'The technician stopped the session.';
+    await initiator.getByRole('button', { name: 'Stop session' }).click();
+    await expect.poll(() => terminal.some(packet => packet.type === 'stop')).toBe(true);
+    const stopPacket = terminal.find(packet => packet.type === 'stop');
+    expect(stopPacket?.reason).toBe(`${stoppingRole}_stopped`);
+    await receiver.evaluate(() => {
+      const channel = Reflect.get(window, 'testControlChannel') as RTCDataChannel;
+      channel.dispatchEvent(new Event('close'));
+    });
+    await expect(receiver.locator('#status-label')).toHaveText('Stopping session');
+    await expect(receiver.locator('#status-detail')).toHaveText(/^(The controls lost their connection\.|The peer connection was interrupted\.|The shared video track ended\.) Waiting for the shared device’s receipt\.$/);
+    await expect(viewer.locator('#remote-video')).toBeHidden();
+    expect(await tracks(host)).toEqual(['ended']);
+    if (!receiverSocket) throw new Error('The receiving browser socket was unavailable.');
+    if (!endedOnly && stopPacket) {
+      receiverSocket.send(stopPacket.payload);
+      await expect(receiver.locator('#status-detail')).toHaveText(`${peerReason} Waiting for the shared device’s receipt.`);
+    }
+    await expect.poll(() => terminal.some(packet => packet.type === 'ended')).toBe(true);
+    const receipt = terminal.find(packet => packet.type === 'ended');
+    expect(receipt?.reason).toBe(`${stoppingRole}_stopped`);
+    if (!receipt) throw new Error('The server did not issue a receipt.');
+    holdingTerminal = false;
+    receiverSocket.send(receipt.payload);
+
+    await expect(initiator.locator('#status-detail')).toHaveText('You stopped the session. The shared device confirmed its shutdown.');
+    await expect(receiver.locator('#status-detail')).toHaveText(`${peerReason} The shared device confirmed its shutdown.`);
+  });
+}
+
+test('a control channel failure retains its local interruption reason', async ({ page, context }) => {
+  await trackCanvas(context);
+  await trackControlChannel(context);
+  await create(page);
+  const host = await openRole(page, 'Open test host');
+  const viewer = await openRole(page, 'Open technician view');
+  await request(viewer);
+  await host.getByRole('button', { name: 'Accept access' }).click();
+  await connected(host, viewer, false);
+  await viewer.evaluate(() => {
+    const channel = Reflect.get(window, 'testControlChannel') as RTCDataChannel;
+    channel.close();
+  });
+  await expect(host.locator('#status-label')).toHaveText('Session ended · confirmed');
+  await expect(viewer.locator('#status-label')).toHaveText('Session ended · confirmed');
+  await expect(host.locator('#status-detail')).toHaveText(/^(The connection was interrupted\.|The controls lost their connection\.|The peer connection was interrupted\.) The shared device confirmed its shutdown\.$/);
+  await expect(viewer.locator('#status-detail')).toHaveText('The controls lost their connection. The shared device confirmed its shutdown.');
+  await expect(viewer.locator('#remote-video')).toBeHidden();
+  expect(await tracks(host)).toEqual(['ended']);
+});
 
 test('local refusal ends without capture and consumed links cannot be used again', async ({ page, context }) => {
   await trackCanvas(context);
@@ -183,7 +293,8 @@ test('local refusal ends without capture and consumed links cannot be used again
   await request(viewer);
   await host.getByRole('button', { name: 'Decline' }).click();
   await expect(viewer.locator('#status-label')).toHaveText('Session ended · confirmed');
-  await expect(viewer.locator('#status-detail')).toContainText('declined');
+  await expect(host.locator('#status-detail')).toHaveText('The person at the device declined this request. The shared device confirmed its shutdown.');
+  await expect(viewer.locator('#status-detail')).toHaveText('The person at the device declined this request. The shared device confirmed its shutdown.');
   expect(await tracks(host)).toEqual([]);
   const replay = await openRole(page, 'Open test host');
   await expect(replay.locator('#status-detail')).toContainText('already used');
@@ -226,6 +337,7 @@ test('a mismatched peer pin ends an approved session without sending a picture',
   await host.getByRole('button', { name: 'Accept access' }).click();
   await expect(host.locator('#status-detail')).toContainText('verification failed');
   await expect(viewer.locator('#status-label')).toHaveText('Session ended · confirmed');
+  await expect(viewer.locator('#status-detail')).toHaveText('The connection was interrupted. The shared device confirmed its shutdown.');
   await expect(viewer.locator('#remote-video')).toBeHidden();
   expect(await tracks(host)).toEqual(['ended']);
 });
@@ -251,6 +363,8 @@ test('loss of active host signaling stops both peers without inventing a receipt
   await hostSocket.close();
   await expect(host.locator('#status-label')).toHaveText('Session ended · unconfirmed');
   await expect(viewer.locator('#status-label')).toHaveText('Session ended · unconfirmed');
+  await expect(host.locator('#status-detail')).toHaveText('The signaling connection closed. A shutdown receipt was unavailable.');
+  await expect(viewer.locator('#status-detail')).toHaveText(/^(The shared device lost its signaling connection\.|The controls lost their connection\.|The peer connection was interrupted\.|The shared video track ended\.) A shutdown receipt was unavailable\.$/);
   await expect(viewer.locator('#remote-video')).toBeHidden();
   expect(await tracks(host)).toEqual(['ended']);
 });
