@@ -55,38 +55,45 @@ test('the viewer waits for capabilities and provides an access retry without ope
   await expect(page.getByRole('button', { name: /Create.*session/ })).toHaveCount(0);
 });
 
-test('the operator shows the correct host and laptop handoff, expires it, and clears it on pagehide', async ({ page, context }, info) => {
+test('the default operator starts the host in place and clears an unused invitation on expiry or pagehide', async ({ page, context }, info) => {
   const creates: unknown[] = [];
+  const hostJoins: unknown[] = [];
   await mount(context, (request, url) => {
     if (url.pathname === '/api/capabilities') return { status: 200, json: operatorCapability };
     if (url.pathname !== '/api/sessions' || request.method() !== 'POST') return { status: 404 };
     creates.push(request.postDataJSON());
     return { status: 201, json: creates.length === 1 ? first : second };
   });
-  await context.routeWebSocket('**/ws', () => {});
+  await context.routeWebSocket('**/ws', socket => {
+    socket.onMessage(payload => {
+      const message = JSON.parse(String(payload));
+      if (message.type === 'join') {
+        hostJoins.push(message);
+        socket.send(JSON.stringify({ type: 'joined', id: message.id, role: 'host', technician: 'Alex Morgan', business: '8 West Lab',
+          device: 'DEMO-PC', relay: true, iceServers: [{ urls: ['turn:100.65.0.2:3478?transport=udp'], username: 'fixture-turn-user', credential: 'fixture-turn-secret' }] }));
+      } else if (message.type === 'interrupt') socket.send(JSON.stringify({ type: 'stop', reason: 'expired' }));
+      else if (message.type === 'stopped') socket.send(JSON.stringify({ type: 'ended', reason: 'expired', confirmed: true }));
+    });
+  });
   await page.clock.install({ time: new Date('2026-12-11T22:00:00Z') });
   await page.setViewportSize({ width: 1366, height: 768 });
   await page.goto(operatorOrigin);
   await page.getByRole('button', { name: 'Create private session' }).click();
-  const host = page.getByRole('link', { name: 'Open test host' });
+  await expect(page.getByRole('heading', { name: 'Share the test document' })).toBeVisible();
+  await expect(page.locator('#status-label')).toHaveText('Desktop connected');
   const code = page.getByLabel('One-time code');
   await expect(code).toHaveValue('01234 56789');
   await expect(code).toBeInViewport({ ratio: 1 });
   await expect(page.getByLabel('Private laptop address')).toHaveValue(viewerOrigin);
   await expect(page.getByRole('timer')).toHaveText(/^(2:00|1:59)$/);
   expect(creates).toEqual([{ relay: true }]);
-  expect(nativeInvitation(await host.getAttribute('href') ?? '')?.origin).toBe(operatorOrigin);
-  await expect(page.getByRole('button', { name: 'Copy Windows host link' })).toBeVisible();
+  expect(hostJoins).toEqual([{ type: 'join', id: first.id, role: 'host', key: first.hostKey }]);
+  expect(context.pages()).toHaveLength(1);
+  expect(page.url()).toBe(`${operatorOrigin}/`);
+  await expect(page.getByRole('link', { name: 'Open test host' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Copy Windows host link' })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Open technician view' })).toHaveCount(0);
   await expect(page.getByRole('radio')).toHaveCount(0);
-  const popup = page.waitForEvent('popup');
-  await host.evaluate((anchor: HTMLAnchorElement) => anchor.click());
-  const hostPage = await popup;
-  await expect(hostPage.getByRole('heading', { name: 'Share the test document' })).toBeVisible();
-  await page.bringToFront();
-  await expect(code).toHaveValue('01234 56789');
-  await expect(code).toBeInViewport({ ratio: 1 });
-  await hostPage.close();
   const desktop = info.outputPath('paired-operator-fixture.png');
   await page.screenshot({ path: desktop, fullPage: true });
   console.log(`Paired operator fixture screenshot: ${desktop}`);
@@ -98,18 +105,50 @@ test('the operator shows the correct host and laptop handoff, expires it, and cl
   await expect(page.getByRole('timer')).toHaveText(/^0:5[4-6]$/);
   await page.clock.setSystemTime(new Date('2026-12-11T22:02:01Z'));
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-  await expect(page.getByRole('heading', { name: 'Invitation expired' })).toBeVisible();
+  await expect(page.locator('#status-detail')).toContainText('invitation expired before the laptop joined');
   await expect(page.locator('#pair-code')).toHaveValue('');
-  expect(await page.locator('#host-link').getAttribute('href')).toBeNull();
+  await expect(page.locator('#laptop-address')).toHaveValue('');
 
-  await page.getByRole('button', { name: 'Create a fresh code' }).click();
+  await page.getByRole('link', { name: 'Start another session' }).click();
+  await page.getByRole('button', { name: 'Create private session' }).click();
   await expect(code).toHaveValue('00987 65432');
-  expect(nativeInvitation(await host.getAttribute('href') ?? '')?.id).toBe(second.id);
+  await expect(page.locator('#status-label')).toHaveText('Desktop connected');
+  expect(hostJoins).toHaveLength(2);
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
   await expect(page.locator('#pair-code')).toHaveValue('');
   await expect(page.locator('#laptop-address')).toHaveValue('');
-  expect(await page.locator('#host-link').getAttribute('href')).toBeNull();
-  await expect(page.getByRole('button', { name: 'Create private session' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Start another session' })).toBeVisible();
+});
+
+test('Windows sharing gets its own code and copy link without opening a browser host', async ({ page, context }) => {
+  let creations = 0;
+  const joins: unknown[] = [];
+  await mount(context, (_request, url) => {
+    if (url.pathname === '/api/capabilities') return { status: 200, json: operatorCapability };
+    if (url.pathname === '/api/sessions') return { status: 201, json: ++creations === 1 ? first : second };
+    return { status: 404 };
+  });
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (value: string) => { Reflect.set(window, 'testCopiedLink', value); } } });
+  });
+  await context.routeWebSocket('**/ws', socket => { socket.onMessage(payload => joins.push(JSON.parse(String(payload)))); });
+  await page.goto(operatorOrigin);
+  await page.getByRole('button', { name: 'Set up Windows sharing' }).click();
+  await expect(page.getByRole('heading', { name: 'Windows sharing setup' })).toBeVisible();
+  await expect(page.getByLabel('One-time code')).toHaveValue('01234 56789');
+  await expect(page.getByRole('link', { name: 'Open test host' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Copy Windows host link' }).click();
+  await expect(page.locator('#copy-status')).toHaveText('Windows host link copied.');
+  const copied = await page.evaluate(() => Reflect.get(window, 'testCopiedLink') as string);
+  expect(nativeInvitation(copied)).toEqual({ id: first.id, key: first.hostKey, role: 'host', origin: operatorOrigin });
+  expect(context.pages()).toHaveLength(1);
+  expect(page.url()).toBe(`${operatorOrigin}/`);
+  expect(joins).toHaveLength(0);
+  await page.getByRole('button', { name: 'Back to session setup' }).click();
+  await expect(page.locator('#pair-code')).toHaveValue('');
+  await page.getByRole('button', { name: 'Create private session' }).click();
+  await expect(page.getByLabel('One-time code')).toHaveValue('00987 65432');
+  await expect.poll(() => joins).toEqual([{ type: 'join', id: second.id, role: 'host', key: second.hostKey }]);
 });
 
 test('the paired operator exposes no invitation when the configured and returned origins differ', async ({ page, context }) => {
@@ -118,7 +157,7 @@ test('the paired operator exposes no invitation when the configured and returned
   await page.goto(operatorOrigin);
   await page.getByRole('button', { name: 'Create private session' }).click();
   await expect(page.getByRole('status')).toContainText('Could not create a private session');
-  expect(await page.locator('#host-link').getAttribute('href')).toBeNull();
+  await expect(page.getByRole('link', { name: 'Open test host' })).toHaveCount(0);
   await expect(page.locator('#pair-code')).toHaveValue('');
 });
 
@@ -128,6 +167,7 @@ test('the laptop claims only a normalized code, keeps approval separate, and han
   let limited = false;
   const claims: unknown[] = [];
   const joins: unknown[] = [];
+  let technicianSocket: WebSocketRoute | undefined;
   await mount(context, (request, url) => {
     if (url.pathname === '/api/capabilities') return { status: 200, json: url.origin === viewerOrigin ? viewerCapability : operatorCapability };
     if (url.pathname === '/api/sessions') return { status: 201, json: first };
@@ -143,9 +183,9 @@ test('the laptop claims only a normalized code, keeps approval separate, and han
       const join = JSON.parse(String(payload));
       joins.push(join);
       if (join.type !== 'join' || join.role !== 'viewer' || join.key !== viewerKey) return;
+      technicianSocket = socket;
       socket.send(JSON.stringify({ type: 'joined', id: first.id, role: 'viewer', technician: 'Alex Morgan', business: '8 West Lab',
         device: 'DEMO-PC', relay: true, iceServers: [{ urls: ['turn:100.65.0.2:3478?transport=udp'], username: 'fixture-turn-user', credential: 'fixture-turn-secret' }] }));
-      socket.send(JSON.stringify({ type: 'ready' }));
     });
   });
   await page.setViewportSize({ width: 1366, height: 768 });
@@ -160,7 +200,12 @@ test('the laptop claims only a normalized code, keeps approval separate, and han
   expect(claims).toEqual([]);
   await enter(page, ' 01234   56789 ');
   await expect(page.getByRole('heading', { name: 'Technician view' })).toBeVisible();
+  await expect(page.locator('#video-placeholder')).toContainText('Waiting for the desktop to connect');
+  await expect(page.getByRole('button', { name: 'Request access' })).toBeDisabled();
+  await expect.poll(() => technicianSocket !== undefined).toBe(true);
+  technicianSocket?.send(JSON.stringify({ type: 'ready' }));
   await expect(page.getByRole('button', { name: 'Request access' })).toBeEnabled();
+  await expect(page.locator('#video-placeholder')).toContainText('Select Request access');
   await expect(page.getByRole('button', { name: 'Stop session' })).toBeInViewport();
   await expect(page.getByRole('button', { name: 'Expand view' })).toBeHidden();
   await expect(page.locator('.video-stage')).toBeInViewport({ ratio: 1 });
@@ -196,6 +241,18 @@ test('the verified paired picture expands, restores on video loss, and keeps con
   });
   await context.addInitScript(() => {
     const send = RTCDataChannel.prototype.send;
+    const capture = HTMLCanvasElement.prototype.captureStream;
+    let captures = 0;
+    Reflect.set(window, 'testCaptureCount', () => captures);
+    HTMLCanvasElement.prototype.captureStream = function(frameRate) {
+      captures++;
+      return capture.call(this, frameRate);
+    };
+    const applyLocal = RTCPeerConnection.prototype.setLocalDescription;
+    RTCPeerConnection.prototype.setLocalDescription = async function(description?: RTCLocalSessionDescriptionInit) {
+      if (description?.type === 'offer') await new Promise<void>(resolve => { Reflect.set(window, 'releaseTestOffer', resolve); });
+      await applyLocal.call(this, description);
+    };
     const types: string[] = [];
     Reflect.set(window, 'testInputTypes', types);
     RTCDataChannel.prototype.send = function(data: string) {
@@ -208,6 +265,7 @@ test('the verified paired picture expands, restores on video loss, and keeps con
   const broadcast = (message: object) => { for (const peer of peers.values()) peer.send(JSON.stringify(message)); };
   let offerFingerprint: string | undefined;
   let reason: string | undefined;
+  let sendLease: (() => void) | undefined;
   await context.routeWebSocket('**/ws', socket => {
     let role: string;
     socket.onMessage(payload => {
@@ -223,7 +281,7 @@ test('the verified paired picture expands, restores on video loss, and keeps con
         peers.get('host')?.send(payload);
       } else if (message.type === 'answer' && role === 'host') {
         peers.get('viewer')?.send(payload);
-        broadcast({ type: 'lease', id: first.id, seq: 1, ttlMs: 60_000, offerFingerprint, answerFingerprint: fingerprint(message.sdp) });
+        sendLease = () => broadcast({ type: 'lease', id: first.id, seq: 1, ttlMs: 60_000, offerFingerprint, answerFingerprint: fingerprint(message.sdp) });
       } else if (message.type === 'stop' && role === 'viewer' && !reason) {
         reason = 'viewer_stopped';
         broadcast({ type: 'stop', reason });
@@ -231,12 +289,14 @@ test('the verified paired picture expands, restores on video loss, and keeps con
     });
   });
 
-  await page.goto(operatorOrigin);
-  await page.getByRole('button', { name: 'Create private session' }).click();
-  const popup = page.waitForEvent('popup');
-  await page.getByRole('link', { name: 'Open test host' }).evaluate((anchor: HTMLAnchorElement) => anchor.click());
-  const host = await popup;
+  const host = page;
+  await host.setViewportSize({ width: 1366, height: 768 });
+  await host.goto(operatorOrigin);
+  await host.getByRole('button', { name: 'Create private session' }).click();
   await expect(host.getByRole('heading', { name: 'Share the test document' })).toBeVisible();
+  await expect(host.locator('#pair-code')).toHaveValue('01234 56789');
+  expect(host.url()).toBe(`${operatorOrigin}/`);
+  expect(context.pages()).toHaveLength(1);
 
   const viewer = await context.newPage();
   await viewer.setViewportSize({ width: 1366, height: 768 });
@@ -245,11 +305,33 @@ test('the verified paired picture expands, restores on video loss, and keeps con
   const video = viewer.locator('#remote-video');
   const expand = viewer.getByRole('button', { name: 'Expand view' });
   const restore = viewer.getByRole('button', { name: 'Restore view' });
+  const accept = host.getByRole('button', { name: 'Accept access' });
+  const captures = () => host.evaluate(() => (Reflect.get(window, 'testCaptureCount') as () => number)());
+  await expect(host.locator('#pair-code')).toHaveValue('');
+  await expect(host.locator('#laptop-address')).toHaveValue('');
+  await expect(accept).toBeHidden();
+  expect(await captures()).toBe(0);
   await expect(expand).toBeHidden();
+  await host.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await viewer.getByRole('button', { name: 'Request access' }).click();
-  await host.getByRole('button', { name: 'Accept access' }).click();
+  await expect(viewer.locator('#video-placeholder')).toHaveText('Preparing the access request…');
+  await expect(accept).toBeHidden();
+  await expect.poll(() => viewer.evaluate(() => typeof Reflect.get(window, 'releaseTestOffer') === 'function')).toBe(true);
+  await viewer.evaluate(() => (Reflect.get(window, 'releaseTestOffer') as () => void)());
+  await expect(viewer.locator('#video-placeholder')).toContainText('Request sent. On the desktop');
+  await expect(accept).toBeInViewport({ ratio: 1 });
+  await expect(host.getByRole('button', { name: 'Decline' })).toBeInViewport({ ratio: 1 });
+  await expect(host.getByRole('button', { name: 'Stop session' })).toBeInViewport({ ratio: 1 });
+  await expect(accept).not.toBeFocused();
+  expect(await captures()).toBe(0);
+  await accept.click();
+  await expect(viewer.locator('#video-placeholder')).toHaveText('The desktop accepted. Waiting for the verified shared view.');
+  await expect.poll(() => sendLease !== undefined).toBe(true);
+  sendLease?.();
   await viewer.bringToFront();
   await expect(expand).toBeVisible();
+  await expect(viewer.locator('#video-placeholder')).toBeHidden();
+  expect(await captures()).toBe(1);
   const normal = await video.boundingBox();
   if (!normal) throw new Error('The verified picture was missing.');
   await expand.click();
@@ -286,6 +368,14 @@ test('the verified paired picture expands, restores on video loss, and keeps con
   await expect(expand).toBeHidden();
   await video.evaluate((element: HTMLVideoElement) => {
     (element.srcObject as MediaStream).getVideoTracks()[0]?.dispatchEvent(new Event('unmute'));
+  });
+  // A static canvas may have no fresh frame until it is painted again.
+  await host.locator('#test-document').evaluate((canvas: HTMLCanvasElement) => {
+    const drawing = canvas.getContext('2d');
+    if (drawing) {
+      drawing.fillStyle = '#e1ede8';
+      drawing.fillRect(0, 0, 2, 2);
+    }
   });
   await expand.click();
   await expect(video).toHaveAttribute('tabindex', '0');

@@ -6,6 +6,7 @@ export type SessionView = {
   joined(identity: Identity): void;
   progress(label: string, detail: string): void;
   ready(): void;
+  requestPhase?(phase: 'sending' | 'sent' | 'connecting'): void;
   consent(): void;
   inputs(enabled: boolean): void;
   video(stream: MediaStream | null): void;
@@ -111,7 +112,8 @@ export class PeerSession {
   async request(): Promise<void> {
     if (!this.ready || this.closing || this.peer || this.invitation.role !== 'viewer') return;
     this.requestAt = performance.now();
-    this.view.progress('Waiting for approval', 'The person at the shared device needs to accept this request.');
+    this.view.progress('Preparing access request', 'Preparing the network route.');
+    this.view.requestPhase?.('sending');
     try {
       const peer = this.createPeer();
       peer.addTransceiver('video', { direction: 'recvonly' });
@@ -121,7 +123,12 @@ export class PeerSession {
       if (this.closing) return;
       this.offerPin = fingerprint(sdp);
       if (!this.offerPin) throw new Error('Invalid local offer fingerprint.');
-      this.send({ type: 'offer', sdp });
+      if (!this.send({ type: 'offer', sdp })) {
+        this.halt('The signaling connection closed before the access request was sent.', 'signaling');
+        return;
+      }
+      this.view.progress('Waiting for approval', 'The person at the shared device needs to accept this request.');
+      this.view.requestPhase?.('sent');
     } catch {
       if (!this.closing) this.halt('The technician could not prepare a network route.', 'local-failure');
     }
@@ -323,6 +330,7 @@ export class PeerSession {
 
   private waitForConnection(): void {
     this.view.progress('Connecting', 'Verifying the peer and network route.');
+    this.view.requestPhase?.('connecting');
     this.connectionTimer = window.setTimeout(() => {
       if (!this.active() || !this.verifiedRoute) this.halt('A verified peer connection could not be established.', 'local-failure');
       else if (!this.surface && this.firstFrameAt === undefined) this.halt('The shared device did not deliver a picture.', 'local-failure');
@@ -387,8 +395,10 @@ export class PeerSession {
     }
   }
 
-  private send(message: WireMessage): void {
-    if (this.socket.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message));
+  private send(message: WireMessage): boolean {
+    if (this.socket.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify(message));
+    return true;
   }
 
   private sendShutdown(type: 'stop' | 'interrupt' | 'stopped'): void {

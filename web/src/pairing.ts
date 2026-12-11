@@ -1,7 +1,87 @@
 import { pairingCode, readPairedClaim, readPairedSession, type Invitation } from './protocol';
-import { bindHostLink, element, hostLinkActions } from './ui';
+import { bindHostLink, element, windowsCopyAction } from './ui';
 
 const invitationLifetimeMs = 120_000;
+
+type InvitationDeadline = { wall: number; monotonic: number };
+
+export type PairingHandoff = { address: string; code: string; deadline: InvitationDeadline };
+
+export const pairingHandoffMarkup = `
+  <section id="pairing-handoff" class="pairing-handoff" aria-labelledby="private-viewer-title" hidden>
+    <h2 id="private-viewer-title">On the laptop</h2>
+    <p>Open this address on the laptop and enter the one-time code.</p>
+    <div class="pairing-transfer">
+      <div>
+        <label class="manual-copy" for="laptop-address">Private laptop address</label>
+        <input id="laptop-address" class="pairing-address" type="text" readonly autocomplete="off" spellcheck="false">
+      </div>
+      <div>
+        <label class="manual-copy" for="pair-code">One-time code</label>
+        <input id="pair-code" class="pairing-code" type="text" readonly autocomplete="off" aria-describedby="pair-expiry">
+      </div>
+    </div>
+    <p class="pairing-time">Invitation time remaining <span id="pair-countdown" role="timer" aria-live="off"></span></p>
+    <p id="pair-expiry">Use once. Request and approve access before the invitation ends. An active session has its own time limit.</p>
+  </section>`;
+
+function invitationRemaining(deadline: InvitationDeadline): number {
+  return Math.min(deadline.wall - Date.now(), deadline.monotonic - performance.now());
+}
+
+export function bindPairingHandoff(onExpired: () => void) {
+  const panel = element('pairing-handoff');
+  const address = element<HTMLInputElement>('laptop-address');
+  const code = element<HTMLInputElement>('pair-code');
+  const countdown = element('pair-countdown');
+  let deadline: InvitationDeadline | undefined;
+  let timer: number | undefined;
+  let listeners: AbortController | undefined;
+
+  function clear(): void {
+    window.clearTimeout(timer);
+    listeners?.abort();
+    deadline = undefined;
+    address.value = '';
+    code.value = '';
+    countdown.textContent = '';
+    panel.hidden = true;
+  }
+
+  function checkExpiry(): void {
+    if (!deadline) return;
+    window.clearTimeout(timer);
+    const remaining = invitationRemaining(deadline);
+    if (remaining <= 0) {
+      clear();
+      onExpired();
+      return;
+    }
+    const seconds = Math.ceil(remaining / 1000);
+    countdown.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    timer = window.setTimeout(checkExpiry, Math.min(1_000, remaining));
+  }
+
+  for (const field of [address, code]) field.addEventListener('focus', () => field.select());
+  return {
+    clear,
+    show(handoff: PairingHandoff): boolean {
+      clear();
+      deadline = handoff.deadline;
+      address.value = handoff.address;
+      code.value = `${handoff.code.slice(0, 5)} ${handoff.code.slice(5)}`;
+      checkExpiry();
+      if (!deadline) return false;
+      listeners = new AbortController();
+      const options = { signal: listeners.signal };
+      document.addEventListener('visibilitychange', checkExpiry, options);
+      window.addEventListener('pageshow', checkExpiry, options);
+      window.addEventListener('pagehide', clear, options);
+      panel.hidden = false;
+      return true;
+    },
+  };
+}
 
 function post(path: '/api/sessions' | '/api/claim', body: { relay: true } | { code: string }, signal: AbortSignal): Promise<Response> {
   return fetch(path, {
@@ -15,11 +95,11 @@ function post(path: '/api/sessions' | '/api/claim', body: { relay: true } | { co
   });
 }
 
-export function pairedOperator(app: HTMLElement, viewerOrigin: string): void {
+export function pairedOperator(app: HTMLElement, viewerOrigin: string, onDocument: (invitation: Invitation, handoff: PairingHandoff) => void): void {
   app.innerHTML = `
     <section class="intro">
       <h1>Start a private session</h1>
-      <p>Connect this computer and the laptop over your private Tailscale connection. The shared device approves access.</p>
+      <p>Connect this desktop and the laptop over Tailscale. Approve the laptop’s request on this desktop.</p>
     </section>
     <div class="work-grid">
       <section class="panel" aria-labelledby="pairing-title">
@@ -28,33 +108,24 @@ export function pairedOperator(app: HTMLElement, viewerOrigin: string): void {
           <button id="refresh-code" class="button secondary" type="button" hidden>Create a fresh code</button>
         </div>
         <form id="create-private-form">
-          <button id="create-private" class="button primary" type="submit">Create private session</button>
+          <p id="test-session-description">Open a test document in this tab and get a code for the laptop.</p>
+          <button id="create-private" class="button primary" type="submit" aria-describedby="test-session-description">Create private session</button>
+          <div class="windows-sharing-choice">
+            <p id="windows-sharing-description">Use the Windows helper to share this desktop’s screen.</p>
+            <button id="setup-windows" class="button secondary" type="button" aria-describedby="windows-sharing-description">Set up Windows sharing</button>
+          </div>
         </form>
         <p id="pairing-status" class="notice" role="status" hidden></p>
         <div id="private-invitation" hidden>
           <section class="invite-row" aria-labelledby="private-host-title">
-            <h3 id="private-host-title">On this computer</h3>
-            <p>Open the test document here, or paste the host link into the Windows helper on this computer.</p>
-            ${hostLinkActions}
+            <h3 id="private-host-title">In the Windows helper</h3>
+            <p>Paste the host link into the Windows helper on this desktop. Approve the laptop’s request in the helper.</p>
+            ${windowsCopyAction}
           </section>
-          <section class="pairing-handoff" aria-labelledby="private-viewer-title">
-            <h3 id="private-viewer-title">On the laptop</h3>
-            <p>Open this address on the laptop and enter the one-time code.</p>
-            <div class="pairing-transfer">
-              <div>
-                <label class="manual-copy" for="laptop-address">Private laptop address</label>
-                <input id="laptop-address" class="pairing-address" type="text" readonly autocomplete="off" spellcheck="false">
-              </div>
-              <div>
-                <label class="manual-copy" for="pair-code">One-time code</label>
-                <input id="pair-code" class="pairing-code" type="text" readonly autocomplete="off" aria-describedby="pair-expiry">
-              </div>
-            </div>
-            <p class="pairing-time">Invitation time remaining <span id="pair-countdown" role="timer" aria-live="off"></span></p>
-            <p id="pair-expiry">Use once. Request and approve access before the invitation ends. An active session has its own time limit.</p>
-          </section>
+          ${pairingHandoffMarkup}
           <p class="notice">A fresh code starts a separate session.</p>
         </div>
+        <button id="back-to-private-setup" class="text-button" type="button" hidden>Back to session setup</button>
       </section>
       <aside class="panel lab-panel" aria-labelledby="pairing-lab-title">
         <h2 id="pairing-lab-title">Test participants</h2>
@@ -70,56 +141,42 @@ export function pairedOperator(app: HTMLElement, viewerOrigin: string): void {
   const title = element('pairing-title');
   const form = element<HTMLFormElement>('create-private-form');
   const create = element<HTMLButtonElement>('create-private');
+  const windows = element<HTMLButtonElement>('setup-windows');
   const refresh = element<HTMLButtonElement>('refresh-code');
+  const back = element<HTMLButtonElement>('back-to-private-setup');
   const status = element('pairing-status');
   const invitation = element('private-invitation');
-  const host = bindHostLink();
-  const address = element<HTMLInputElement>('laptop-address');
-  const code = element<HTMLInputElement>('pair-code');
-  const countdown = element('pair-countdown');
+  const host = bindHostLink(false);
+  const handoff = bindPairingHandoff(showExpired);
   let request: AbortController | undefined;
-  let deadline: { wall: number; monotonic: number } | undefined;
-  let inviteTimer: number | undefined;
 
   const showStatus = (message: string) => {
     status.hidden = !message;
     status.textContent = message;
   };
 
-  const clearInvitation = () => {
-    window.clearTimeout(inviteTimer);
-    deadline = undefined;
+  function clearInvitation(): void {
+    handoff.clear();
     host.clear();
-    address.value = '';
-    code.value = '';
-    countdown.textContent = '';
     invitation.hidden = true;
-  };
+  }
 
-  const showExpired = () => {
+  function showExpired(): void {
     clearInvitation();
     title.textContent = 'Invitation expired';
     form.hidden = true;
     refresh.hidden = false;
-    showStatus('Create a fresh code and open its new host link to continue.');
-  };
+    back.hidden = false;
+    showStatus('Create a fresh code and copy its new Windows host link to continue.');
+  }
 
-  const checkExpiry = () => {
-    if (!deadline) return;
-    window.clearTimeout(inviteTimer);
-    const remaining = Math.min(deadline.wall - Date.now(), deadline.monotonic - performance.now());
-    if (remaining <= 0) { showExpired(); return; }
-    const seconds = Math.ceil(remaining / 1000);
-    countdown.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-    inviteTimer = window.setTimeout(checkExpiry, Math.min(1_000, remaining));
-  };
-
-  const createSession = async () => {
+  const createSession = async (mode: 'document' | 'windows') => {
     if (request) return;
     clearInvitation();
     const controller = new AbortController();
     request = controller;
     create.disabled = true;
+    windows.disabled = true;
     refresh.disabled = true;
     showStatus('Creating a private session…');
     const expires = { wall: Date.now() + invitationLifetimeMs, monotonic: performance.now() + invitationLifetimeMs };
@@ -129,17 +186,24 @@ export function pairedOperator(app: HTMLElement, viewerOrigin: string): void {
       const created = readPairedSession(await response.json(), viewerOrigin);
       if (controller.signal.aborted) return;
       if (!created) throw new Error('Invalid private session response.');
-      if (Date.now() >= expires.wall || performance.now() >= expires.monotonic) { showExpired(); return; }
+      if (invitationRemaining(expires) <= 0) {
+        if (mode === 'windows') showExpired();
+        else showStatus('The invitation expired before the test document connected. Try creating a private session again.');
+        return;
+      }
 
+      const details = { address: viewerOrigin, code: created.pairCode, deadline: expires };
+      if (mode === 'document') {
+        window.removeEventListener('pagehide', reset);
+        onDocument({ id: created.id, key: created.key, origin: location.origin, role: 'host' }, details);
+        return;
+      }
       host.show(new URL(`/#host=${created.id}.${created.key}`, location.origin).href);
-      address.value = viewerOrigin;
-      code.value = `${created.pairCode.slice(0, 5)} ${created.pairCode.slice(5)}`;
-      deadline = expires;
-      checkExpiry();
-      if (!deadline) return;
-      title.textContent = 'Private session ready';
+      if (!handoff.show(details)) return;
+      title.textContent = 'Windows sharing setup';
       form.hidden = true;
       refresh.hidden = false;
+      back.hidden = false;
       invitation.hidden = false;
       showStatus('');
       title.tabIndex = -1;
@@ -149,32 +213,37 @@ export function pairedOperator(app: HTMLElement, viewerOrigin: string): void {
         title.textContent = 'Session setup';
         form.hidden = false;
         refresh.hidden = true;
+        back.hidden = true;
         showStatus('Could not create a private session. Check the local service and try again.');
       }
     } finally {
       if (request === controller) {
         request = undefined;
         create.disabled = false;
+        windows.disabled = false;
         refresh.disabled = false;
       }
     }
   };
 
-  form.addEventListener('submit', event => { event.preventDefault(); void createSession(); });
-  refresh.addEventListener('click', () => { void createSession(); });
-  for (const field of [address, code]) field.addEventListener('focus', () => field.select());
-  document.addEventListener('visibilitychange', checkExpiry);
-  window.addEventListener('pageshow', checkExpiry);
-  window.addEventListener('pagehide', () => {
+  function reset(): void {
     request?.abort();
     request = undefined;
     clearInvitation();
     title.textContent = 'Session setup';
     create.disabled = false;
+    windows.disabled = false;
     form.hidden = false;
     refresh.hidden = true;
+    back.hidden = true;
     showStatus('');
-  });
+  }
+
+  form.addEventListener('submit', event => { event.preventDefault(); void createSession('document'); });
+  windows.addEventListener('click', () => { void createSession('windows'); });
+  refresh.addEventListener('click', () => { void createSession('windows'); });
+  back.addEventListener('click', () => { reset(); create.focus(); });
+  window.addEventListener('pagehide', reset);
 }
 
 function claimError(response: Response): string {
