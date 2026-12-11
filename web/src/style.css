@@ -99,6 +99,20 @@ dd { font-weight: 650; line-height: 1.35; }
 .manual-copy input { width: 100%; min-height: 2.7rem; padding: .6rem .65rem; border: 1px solid #9fb6b2; border-radius: .4rem; color: var(--ink); background: white; }
 #native-origin-note { margin-bottom: .85rem; font-size: .91rem; }
 
+.pairing-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; }
+#create-private-form { margin-top: .9rem; }
+.pairing-handoff { margin-top: .9rem; padding: clamp(.75rem, 3vw, 1.15rem); border: 1px solid #a9cfc6; border-radius: .55rem; background: #f1f8f5; }
+.pairing-handoff h3 + p { margin-top: .35rem; }
+.pairing-handoff p { color: var(--muted); }
+.pairing-code, .pairing-address { display: block; max-width: 100%; border: 1px solid #9fb6b2; border-radius: .4rem; color: var(--ink); background: white; }
+.pairing-address { width: 100%; min-height: 3.15rem; padding: .55rem .65rem; }
+.pairing-code { width: 15ch; min-height: 3.15rem; padding: .45rem .65rem; font-family: ui-monospace, Consolas, monospace; font-size: clamp(1.35rem, 5vw, 1.95rem); font-weight: 700; letter-spacing: .075em; text-align: center; }
+.pairing-code[aria-invalid="true"] { border-color: var(--danger); }
+.pairing-time { display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem .75rem; margin-top: .8rem; font-size: .9rem; }
+.pairing-time span { color: var(--ink); font-weight: 700; font-variant-numeric: tabular-nums; }
+#pair-expiry { margin-top: .25rem; font-size: .87rem; }
+#claim-help { margin: .45rem 0 .85rem; }
+
 .status-toolbar { display: flex; align-items: center; justify-content: space-between; gap: .7rem; position: sticky; z-index: 2; top: 0; padding: .4rem 0; margin: -.4rem 0 .8rem; background: #f6f7f2; }
 .status-toolbar .button { flex: none; }
 .status-strip { display: flex; flex: 1; align-items: baseline; flex-wrap: wrap; gap: .25rem .8rem; border: 1px solid #a9cfc6; border-left: 4px solid #328f82; border-radius: .55rem; padding: .75rem 1rem; background: var(--teal-pale); }
@@ -125,6 +139,16 @@ dd { font-weight: 650; line-height: 1.35; }
 .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-top: .7rem; }
 .stats dd { font-size: .88rem; margin-top: .2rem; overflow-wrap: anywhere; }
 
+@media (min-width: 64rem) {
+  .pairing-transfer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .8rem; }
+}
+@media (max-height: 52rem) and (min-width: 48.01rem) {
+  .paired-view { padding-top: 1.4rem; }
+  .paired-view .intro { margin-bottom: 1rem; }
+  .paired-view h1 { font-size: 2.15rem; }
+  .paired-view .media-heading { padding-bottom: .55rem; }
+  .paired-view .video-stage { max-height: max(14rem, calc(100svh - 20rem)); }
+}
 @media (max-width: 48rem) {
   .work-grid { grid-template-columns: minmax(0, 1fr); }
   .session-grid { grid-template-areas: "facts" "workspace"; }

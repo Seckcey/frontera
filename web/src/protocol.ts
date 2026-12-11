@@ -6,6 +6,62 @@ export type WireMessage = Record<string, unknown> & { type: string };
 
 export type Identity = { technician: string; business: string; device: string; relay: boolean; iceServers: RTCIceServer[] };
 
+export type Capabilities =
+  | { pairing: 'standalone'; relay: boolean }
+  | { pairing: 'operator'; relay: true; viewerOrigin: string }
+  | { pairing: 'viewer'; relay: true };
+
+const dnsLabel = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+const pairedViewerAddress = new RegExp(`^https://${dnsLabel}\\.${dnsLabel}\\.ts\\.net(?::[1-9][0-9]{0,4})?$`);
+
+function canonicalOrigin(value: string): boolean {
+  try { return new URL(value).origin === value; } catch { return false; }
+}
+
+export function pairedViewerOrigin(value: unknown): value is string {
+  return typeof value === 'string' && pairedViewerAddress.test(value) && canonicalOrigin(value);
+}
+
+export function pairedOperatorOrigin(value: unknown): value is string {
+  return typeof value === 'string' && /^http:\/\/127\.0\.0\.1(?::[1-9][0-9]{0,4})?$/.test(value) && canonicalOrigin(value);
+}
+
+export function readCapabilities(value: unknown): Capabilities | undefined {
+  if (!record(value) || typeof value.relay !== 'boolean') return;
+  const fields = Object.keys(value).length;
+  if (fields === 1) return { pairing: 'standalone', relay: value.relay };
+  if (value.relay !== true) return;
+  if (fields === 2 && value.pairing === 'viewer') return { pairing: 'viewer', relay: true };
+  if (fields === 3 && value.pairing === 'operator' && pairedViewerOrigin(value.viewerOrigin)) {
+    return { pairing: 'operator', relay: true, viewerOrigin: value.viewerOrigin };
+  }
+}
+
+export function pairingCode(value: string): string | undefined {
+  const code = value.replace(/\s/g, '');
+  if (/^[0-9]{10}$/.test(code)) return code;
+}
+
+function invitationFields(value: Record<string, unknown>, keyField: 'hostKey' | 'viewerKey'): { id: string; key: string } | undefined {
+  const { id } = value;
+  const key = value[keyField];
+  if (typeof id === 'string' && /^[\w-]{8,128}$/.test(id) && typeof key === 'string' && /^[\w-]{16,128}$/.test(key)) return { id, key };
+}
+
+export function readPairedSession(value: unknown, expectedOrigin: string): { id: string; key: string; pairCode: string } | undefined {
+  if (!record(value) || Object.keys(value).length !== 5 || value.relay !== true ||
+      !pairedViewerOrigin(value.viewerOrigin) || value.viewerOrigin !== expectedOrigin ||
+      typeof value.pairCode !== 'string' || !/^[0-9]{10}$/.test(value.pairCode)) return;
+  const fields = invitationFields(value, 'hostKey');
+  if (fields) return { ...fields, pairCode: value.pairCode };
+}
+
+export function readPairedClaim(value: unknown, origin: string): Invitation | undefined {
+  if (!record(value) || Object.keys(value).length !== 2 || !pairedViewerOrigin(origin)) return;
+  const fields = invitationFields(value, 'viewerKey');
+  if (fields) return { ...fields, role: 'viewer', origin };
+}
+
 export function messageFrom(text: unknown): WireMessage | undefined {
   if (typeof text !== 'string' || text.length > 131072) return;
   try {
@@ -57,10 +113,20 @@ export function readIdentity(message: WireMessage): Identity | undefined {
   if (!record(server)) return;
   const { urls, username, credential } = server;
   if (!Array.isArray(urls) || urls.length !== 1 || typeof urls[0] !== 'string' ||
-      !/^turn:127\.0\.0\.1:[1-9][0-9]{0,4}\?transport=udp$/.test(urls[0]) ||
+      !allowedTurnUrl(urls[0]) ||
       typeof username !== 'string' || !/^[\w-]{16,128}$/.test(username) ||
       typeof credential !== 'string' || !/^[\w-]{16,128}$/.test(credential)) return;
   return { technician, business, device, relay, iceServers: [{ urls: urls[0], username, credential }] };
+}
+
+function allowedTurnUrl(value: string): boolean {
+  const match = /^turn:([0-9]{1,3}(?:\.[0-9]{1,3}){3}):([1-9][0-9]{0,4})\?transport=udp$/.exec(value);
+  const address = match?.[1];
+  if (!address || Number(match[2]) > 65535) return false;
+  const octets = address.split('.').map(Number);
+  const [first, second] = octets;
+  if (octets.join('.') !== address || octets.some(octet => octet > 255)) return false;
+  return address === '127.0.0.1' || first === 100 && second !== undefined && second >= 64 && second <= 127;
 }
 
 const fingerprintPattern = /^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/;

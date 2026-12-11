@@ -1,18 +1,14 @@
 import { bindViewerInput } from './input';
-import { invitationFrom, nativeInvitation, record, type Invitation } from './protocol';
+import { pairedOperator, pairedViewer } from './pairing';
+import { invitationFrom, nativeInvitation, pairedOperatorOrigin, pairedViewerOrigin, readCapabilities, record, type Invitation } from './protocol';
 import { PeerSession, type SessionView } from './session';
 import { NativeSurface, SyntheticSurface, trustedBridge } from './surfaces';
-
-function element<T extends HTMLElement = HTMLElement>(id: string): T {
-  const value = document.getElementById(id);
-  if (!value) throw new Error(`Missing page element: ${id}`);
-  return value as T;
-}
+import { bindHostLink, bindInviteLink, element, hostLinkActions } from './ui';
 
 const app = element('app');
 const bridge = trustedBridge();
 
-function operator(): void {
+function operator(relayAvailable: boolean): void {
   app.innerHTML = `
     <section class="intro">
       <h1>Start an attended session</h1>
@@ -27,8 +23,8 @@ function operator(): void {
             <label class="route-choice"><input type="radio" name="route" value="direct" checked>
               <span><strong>Direct connection</strong><small>The two browsers connect to each other.</small></span>
             </label>
-            <label class="route-choice"><input id="relay-choice" type="radio" name="route" value="relay" disabled>
-              <span><strong>Local relay test</strong><small id="relay-description">Checking relay availability.</small></span>
+            <label class="route-choice"><input type="radio" name="route" value="relay" ${relayAvailable ? '' : 'disabled'}>
+              <span><strong>Local relay test</strong><small>${relayAvailable ? 'Both browsers connect through the local test relay.' : 'The local test relay is unavailable.'}</small></span>
             </label>
           </fieldset>
           <button id="create-button" class="button primary" type="submit">Create session</button>
@@ -39,14 +35,7 @@ function operator(): void {
           <section class="invite-row" aria-labelledby="host-link-title">
             <h3 id="host-link-title">Shared device</h3>
             <p>Choose the browser test document or paste the one-use link into the Windows helper.</p>
-            <div class="actions">
-              <a id="host-link" class="button secondary" target="_blank" rel="noopener noreferrer">Open test host</a>
-              <button id="copy-link" class="button secondary" type="button">Copy Windows host link</button>
-            </div>
-            <label id="manual-copy" class="manual-copy" hidden>One-use Windows host link
-              <input id="manual-link" type="text" readonly autocomplete="off" spellcheck="false">
-            </label>
-            <p id="copy-status" class="notice" role="status" hidden></p>
+            ${hostLinkActions}
           </section>
           <section class="invite-row" aria-labelledby="viewer-link-title">
             <h3 id="viewer-link-title">Technician</h3>
@@ -77,39 +66,19 @@ function operator(): void {
   const form = element<HTMLFormElement>('create-form');
   const create = element<HTMLButtonElement>('create-button');
   const createStatus = element('create-status');
-  const relay = element<HTMLInputElement>('relay-choice');
-  const relayDescription = element('relay-description');
   const links = element('session-links');
-  const host = element<HTMLAnchorElement>('host-link');
-  const viewer = element<HTMLAnchorElement>('viewer-link');
+  const host = bindHostLink();
+  const viewer = bindInviteLink({ link: 'viewer-link', button: 'copy-viewer-link', manual: 'manual-viewer-link',
+    wrapper: 'manual-viewer-copy', status: 'copy-viewer-status', name: 'Technician' });
   const title = element('create-title');
   const instructions = element('invitation-instructions');
-  const clipboardActions = [
-    { link: host, button: 'copy-link', manual: 'manual-link', wrapper: 'manual-copy', status: 'copy-status', name: 'Windows host' },
-    { link: viewer, button: 'copy-viewer-link', manual: 'manual-viewer-link', wrapper: 'manual-viewer-copy', status: 'copy-viewer-status', name: 'Technician' },
-  ];
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
   let inviteTimer: number | undefined;
 
-  void fetch('/api/capabilities', { cache: 'no-store', credentials: 'omit', redirect: 'error' }).then(async response => {
-    if (!response.ok) throw new Error('No capabilities response');
-    const capability: unknown = await response.json();
-    const available = record(capability) && capability.relay === true;
-    relay.disabled = !available;
-    relayDescription.textContent = available ? 'Both browsers connect through the local test relay.' : 'The local test relay is unavailable.';
-  }).catch(() => { relayDescription.textContent = 'The local test relay is unavailable.'; });
-
   const clearLinks = () => {
     window.clearTimeout(inviteTimer);
-    for (const action of clipboardActions) {
-      action.link.removeAttribute('href');
-      element<HTMLButtonElement>(action.button).disabled = true;
-      element<HTMLInputElement>(action.manual).value = '';
-      element(action.wrapper).hidden = true;
-      const status = element(action.status);
-      status.hidden = true;
-      status.textContent = '';
-    }
+    host.clear();
+    viewer.clear();
   };
 
   const reset = () => {
@@ -146,15 +115,14 @@ function operator(): void {
       const hostUrl = new URL(`/#host=${result.id}.${result.hostKey}`, location.origin);
       const viewerUrl = new URL(`/#viewer=${result.id}.${result.viewerKey}`, location.origin);
       if (!invitationFrom(hostUrl) || !invitationFrom(viewerUrl)) throw new Error('Invalid invitation');
-      host.href = hostUrl.href;
-      viewer.href = viewerUrl.href;
+      host.show(hostUrl.href);
+      viewer.show(viewerUrl.href);
       form.hidden = true;
       createStatus.hidden = true;
       title.textContent = wantsRelay ? 'Relay test session ready' : 'Direct session ready';
       const originNote = loopback ? ' These loopback links work only on this computer.' : '';
       instructions.textContent = `Open the host first, then the technician view. Each link can be used once and expires after two minutes.${originNote}`;
       links.hidden = false;
-      for (const action of clipboardActions) element<HTMLButtonElement>(action.button).disabled = false;
       inviteTimer = window.setTimeout(() => {
         clearLinks();
         instructions.textContent = 'The invitation window ended. Start another session to issue fresh links.';
@@ -167,26 +135,6 @@ function operator(): void {
     }
   });
 
-  for (const action of clipboardActions) {
-    element(action.button).addEventListener('click', async () => {
-      const link = action.link.getAttribute('href');
-      if (!link) return;
-      const status = element(action.status);
-      status.hidden = false;
-      try {
-        await navigator.clipboard.writeText(link);
-        if (action.link.getAttribute('href') === link) status.textContent = `${action.name} link copied.`;
-      } catch {
-        if (action.link.getAttribute('href') !== link) return;
-        const manual = element<HTMLInputElement>(action.manual);
-        element(action.wrapper).hidden = false;
-        manual.value = link;
-        manual.focus();
-        manual.select();
-        status.textContent = 'Copy the selected link.';
-      }
-    });
-  }
 }
 
 function nativeStart(): void {
@@ -212,7 +160,7 @@ function nativeStart(): void {
     event.preventDefault();
     const invitation = nativeInvitation(link.value);
     link.value = '';
-    if (invitation) openSession(invitation, true);
+    if (invitation) openSession(invitation, 'native');
     else {
       const error = element('native-error');
       error.textContent = 'Paste a valid one-use Windows host link from the local test service.';
@@ -223,19 +171,23 @@ function nativeStart(): void {
   window.addEventListener('pagehide', () => { link.value = ''; }, { once: true });
 }
 
-function openSession(invitation: Invitation, native = false): void {
+function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paired' = 'browser'): void {
   const host = invitation.role === 'host';
+  const native = mode === 'native';
+  const paired = mode === 'paired';
+  app.classList.toggle('paired-view', paired);
   app.innerHTML = `
     <section class="intro">
-      <h1>${host ? (native ? 'Share this Windows device' : 'Share the test document') : 'Technician view'}</h1>
+      <h1 id="session-title" tabindex="-1">${host ? (native ? 'Share this Windows device' : 'Share the test document') : 'Technician view'}</h1>
       <p id="session-intro-detail">${host ? (native ? 'Approve access here and in the Windows helper to share your primary display.' : 'This browser shares only the simulated document shown below.') : 'Request access and wait for the person at the device to accept.'}</p>
     </section>
     <div class="status-toolbar">
       <div class="status-strip" role="status" aria-atomic="true" id="session-status">
-        <strong id="status-label">Connecting to the local service</strong>
+        <strong id="status-label">${paired ? 'Connecting to the private service' : 'Connecting to the local service'}</strong>
         <span id="status-detail">Checking the one-use invitation.</span>
       </div>
       <button id="stop-session" class="button danger" type="button">Stop session</button>
+      ${paired ? '<a id="new-pairing" class="button secondary" href="/" hidden>Enter a new code</a>' : ''}
     </div>
     <div class="work-grid session-grid">
       <aside class="panel lab-panel session-facts" aria-labelledby="participant-title">
@@ -287,6 +239,7 @@ function openSession(invitation: Invitation, native = false): void {
     </div>`;
 
   element('signal-origin').textContent = invitation.origin;
+  if (paired) element('session-title').focus();
   const stop = element<HTMLButtonElement>('stop-session');
   const status = element('session-status');
   const label = element('status-label');
@@ -350,7 +303,10 @@ function openSession(invitation: Invitation, native = false): void {
       if (request) request.hidden = true;
       if (placeholder) placeholder.textContent = 'The shared view closed.';
       stop.hidden = true;
-      introduction.textContent = title === 'Stopping session' ? 'This connection is closing.' : 'Use a fresh invitation for another session.';
+      const closing = title === 'Stopping session';
+      if (paired) element('new-pairing').hidden = closing;
+      introduction.textContent = closing ? 'This connection is closing.' :
+        paired ? 'Ask for a fresh code to join another session.' : 'Use a fresh invitation for another session.';
       status.classList.add('ended');
       view.progress(title, description);
     },
@@ -393,6 +349,42 @@ function invalidInvitation(): void {
     <a class="button primary" href="/">Open the test workspace</a>`;
 }
 
+function workspaceUnavailable(): void {
+  const laptop = pairedViewerOrigin(location.origin);
+  app.innerHTML = `
+    <section class="intro">
+      <h1>Session access unavailable</h1>
+      <p role="status">${laptop ? 'Connect this laptop to Tailscale and check the private address from the operator.' : 'Check that the local Frontera service is running at this address.'}</p>
+    </section>
+    <button id="retry-workspace" class="button primary" type="button">Retry</button>`;
+  element('retry-workspace').addEventListener('click', () => { void loadWorkspace(); });
+}
+
+async function loadWorkspace(): Promise<void> {
+  app.innerHTML = `
+    <section class="intro">
+      <h1>Connecting to Frontera</h1>
+      <p role="status">Checking session access…</p>
+    </section>`;
+  const controller = new AbortController();
+  const leave = () => { controller.abort(); workspaceUnavailable(); };
+  window.addEventListener('pagehide', leave, { once: true });
+  try {
+    const response = await fetch('/api/capabilities', { cache: 'no-store', credentials: 'omit', redirect: 'error', signal: controller.signal });
+    if (!response.ok) throw new Error('Capabilities request failed.');
+    const capability = readCapabilities(await response.json());
+    if (controller.signal.aborted) return;
+    if (capability?.pairing === 'standalone') operator(capability.relay);
+    else if (capability?.pairing === 'operator' && pairedOperatorOrigin(location.origin)) pairedOperator(app, capability.viewerOrigin);
+    else if (capability?.pairing === 'viewer' && pairedViewerOrigin(location.origin)) pairedViewer(app, invitation => openSession(invitation, 'paired'));
+    else workspaceUnavailable();
+  } catch {
+    if (!controller.signal.aborted) workspaceUnavailable();
+  } finally {
+    window.removeEventListener('pagehide', leave);
+  }
+}
+
 function start(): void {
   const address = new URL(location.href);
   if (address.hash) history.replaceState(null, '', address.pathname);
@@ -402,7 +394,7 @@ function start(): void {
     if (invitation && (address.protocol === 'https:' || address.protocol === 'http:')) openSession(invitation);
     else invalidInvitation();
   } else if (address.origin === 'https://frontera-host.invalid') invalidInvitation();
-  else operator();
+  else void loadWorkspace();
 }
 
 start();
