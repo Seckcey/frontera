@@ -132,12 +132,15 @@ func (s *service) apply(p *peer, cmd command) bool {
 			s.beginStop(session, "declined", now)
 			return true
 		}
-	case "stop":
+	case "interrupt", "stop":
 		if !p.requestedStop {
 			p.requestedStop = true
-			reason := "host_stopped"
-			if p.role == viewer {
-				reason = "viewer_stopped"
+			reason := "interrupted"
+			if cmd.kind == "stop" {
+				reason = "host_stopped"
+				if p.role == viewer {
+					reason = "viewer_stopped"
+				}
 			}
 			s.beginStop(session, reason, now)
 			return true

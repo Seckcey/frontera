@@ -432,6 +432,43 @@ func verifyEnded(t *testing.T, peer *websocket.Conn, confirmed bool, reason stri
 	expectClose(t, peer)
 }
 
+func TestInterruptionKeepsFirstTerminationReason(t *testing.T) {
+	for _, scenario := range []struct {
+		name, first, second, reason string
+		hostFirst                   bool
+	}{
+		{name: "host interruption", first: "interrupt", hostFirst: true, reason: "interrupted"},
+		{name: "viewer interruption then host stop", first: "interrupt", second: "stop", reason: "interrupted"},
+		{name: "viewer stop then host interruption", first: "stop", second: "interrupt", reason: "viewer_stopped"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			h := newLab(t, false, nil, nil)
+			host, viewer := h.pair(t, h.invite(t, `{}`))
+			h.startOffer(t, host, viewer)
+			send(t, host, map[string]string{"type": "answer", "sdp": sdp("cd")})
+			receive(t, viewer, "answer")
+			receive(t, viewer, "lease")
+			receive(t, host, "lease")
+			initiator := viewer
+			if scenario.hostFirst {
+				initiator = host
+			}
+			send(t, initiator, map[string]string{"type": scenario.first})
+			for _, peer := range []*websocket.Conn{host, viewer} {
+				if stop := receive(t, peer, "stop"); stop.Reason != scenario.reason {
+					t.Fatalf("stop reason = %q, want %q", stop.Reason, scenario.reason)
+				}
+			}
+			if scenario.second != "" {
+				send(t, host, map[string]string{"type": scenario.second})
+			}
+			send(t, host, map[string]string{"type": "stopped"})
+			verifyEnded(t, host, true, scenario.reason)
+			verifyEnded(t, viewer, true, scenario.reason)
+		})
+	}
+}
+
 func TestDenialAndMissingHostReceipt(t *testing.T) {
 	t.Run("host declines and acknowledges cleanup", func(t *testing.T) {
 		h := newLab(t, false, nil, nil)
@@ -482,6 +519,18 @@ func TestDenialAndMissingHostReceipt(t *testing.T) {
 }
 
 func TestInvalidSequenceAndExpiry(t *testing.T) {
+	t.Run("a client cannot set an interruption reason", func(t *testing.T) {
+		h := newLab(t, false, nil, nil)
+		host, viewer := h.pair(t, h.invite(t, `{}`))
+		send(t, viewer, map[string]string{"type": "interrupt", "reason": "host_stopped"})
+		receive(t, viewer, "error")
+		expectClose(t, viewer)
+		if stop := receive(t, host, "stop"); stop.Reason != "viewer_disconnected" {
+			t.Fatalf("malformed interruption yielded reason %q", stop.Reason)
+		}
+		send(t, host, map[string]string{"type": "stopped"})
+		verifyEnded(t, host, true, "viewer_disconnected")
+	})
 	t.Run("a viewer cannot answer", func(t *testing.T) {
 		h := newLab(t, false, nil, nil)
 		host, viewer := h.pair(t, h.invite(t, `{}`))

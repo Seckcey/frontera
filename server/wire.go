@@ -127,7 +127,7 @@ func readCommand(payload []byte) (command, error) {
 		if err != nil {
 			return command{}, err
 		}
-	case "decline", "stop", "stopped":
+	case "decline", "interrupt", "stop", "stopped":
 		if len(fields) != 1 {
 			return command{}, invalidMessage
 		}

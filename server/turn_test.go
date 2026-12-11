@@ -61,6 +61,17 @@ func expectNoPacket(t *testing.T, conn net.PacketConn) {
 }
 
 func TestLocalTURNIsolationAndRevocation(t *testing.T) {
+	for _, scenario := range []struct{ command, reason string }{
+		{command: "stop", reason: "viewer_stopped"},
+		{command: "interrupt", reason: "interrupted"},
+	} {
+		t.Run(scenario.command, func(t *testing.T) {
+			testLocalTURNIsolationAndRevocation(t, scenario.command, scenario.reason)
+		})
+	}
+}
+
+func testLocalTURNIsolationAndRevocation(t *testing.T, command, reason string) {
 	relay, err := startTestRelay()
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +142,7 @@ func TestLocalTURNIsolationAndRevocation(t *testing.T) {
 	}
 	expectNoPacket(t, otherPeer)
 
-	send(t, viewer, map[string]string{"type": "stop"})
+	send(t, viewer, map[string]string{"type": command})
 	receive(t, host, "stop")
 	receive(t, viewer, "stop")
 	if _, conn, err := allocateForTest(t, ice); conn != nil || err == nil {
@@ -145,6 +156,6 @@ func TestLocalTURNIsolationAndRevocation(t *testing.T) {
 		t.Fatal("TURN retained a revoked session's relay ports")
 	}
 	send(t, host, map[string]string{"type": "stopped"})
-	verifyEnded(t, host, true, "viewer_stopped")
-	verifyEnded(t, viewer, true, "viewer_stopped")
+	verifyEnded(t, host, true, reason)
+	verifyEnded(t, viewer, true, reason)
 }
