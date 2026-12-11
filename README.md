@@ -6,6 +6,8 @@ Frontera is an early local lab proof of an attended remote session. It is not re
 
 [PAIRED-LAB.md](PAIRED-LAB.md) explains the private two-computer attended lab.
 
+[MILEPOST-ACCESS.md](MILEPOST-ACCESS.md) records the managed endpoint access direction.
+
 ## What is here
 
 The Go service serves the TypeScript web app and provides WebSocket signaling. The two browser peers use WebRTC for video and input. The default local lab supports a direct peer connection and a loopback Pion TURN fixture. The separate paired lab uses a private session-isolated Pion TURN relay on the VM Tailscale interface. See the paired guide for its scope and setup.
