@@ -4,9 +4,11 @@ Frontera is an early local lab proof of an attended remote session. It is not re
 
 [VM-LAB.md](VM-LAB.md) explains the private Ubuntu VM lab.
 
+[PAIRED-LAB.md](PAIRED-LAB.md) explains the private two-computer attended lab.
+
 ## What is here
 
-The Go service serves the TypeScript web app and provides WebSocket signaling. The two browser peers use WebRTC for video and input. Direct mode uses a local peer connection. Relay mode forces traffic through a Pion TURN fixture bound to loopback. The fixture runs only on this computer.
+The Go service serves the TypeScript web app and provides WebSocket signaling. The two browser peers use WebRTC for video and input. The default local lab supports a direct peer connection and a loopback Pion TURN fixture. The separate paired lab uses a private session-isolated Pion TURN relay on the VM Tailscale interface. See the paired guide for its scope and setup.
 
 A separate, unprivileged Windows helper, `Frontera.exe`, uses WebView2 and DXGI for an attended primary-display experiment. It is separate from the browser-only lab package and has not yet received live Windows hardware acceptance. Use it only in a controlled attended lab. It is not an unattended agent.
 
@@ -30,6 +32,16 @@ Set-Location ..
 ```
 
 `npm.cmd test` builds `web/dist` before running the browser tests. The lab executable expects the `web/dist` directory beside it. Run the lab using [LAB.md](LAB.md). These commands describe how to run tests. Check the results for the revision being used. To verify a prebuilt Windows lab package with the browser tests, set `FRONTERA_LAB_BINARY` to the absolute path of its `Frontera-Lab.exe` before running `npm.cmd test`. Keep the matching `web/dist` beside the executable.
+
+The opt-in paired live test is skipped when its two environment variables are unset. To run it separately, configure an isolated test computer where the same browser is intentionally authorized to reach both the operator and viewer origins, then replace both placeholders with the exact running lab origins. A locked-down operator-only browser cannot run both roles. From the `web` folder in PowerShell run the following.
+
+```powershell
+$env:FRONTERA_PAIRED_OPERATOR = '<operator origin>'
+$env:FRONTERA_PAIRED_VIEWER = '<viewer origin>'
+npx.cmd playwright test tests/paired-live.spec.ts
+```
+
+Clear those variables after the test or close the terminal. This test uses the synthetic document.
 
 To build the separate native helper, first build `web/dist` as above. Install Visual Studio 2026 Build Tools with MSVC and a Windows SDK, the Evergreen WebView2 runtime, and Microsoft.Web.WebView2 SDK 1.0.4258.31 in the standard per-user NuGet cache. The script accepts `-VisualStudioPath` for a different Build Tools installation. For the SDK, download [Microsoft.Web.WebView2 1.0.4258.31](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4258.31), extract the package and place its contents in `%USERPROFILE%\.nuget\packages\microsoft.web.webview2\1.0.4258.31` so that `build/native` is directly inside that folder.
 
