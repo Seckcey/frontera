@@ -1,3 +1,4 @@
+import { bindExpandedView } from './expanded-view';
 import { bindViewerInput } from './input';
 import { pairedOperator, pairedViewer } from './pairing';
 import { invitationFrom, nativeInvitation, pairedOperatorOrigin, pairedViewerOrigin, readCapabilities, record, type Invitation } from './protocol';
@@ -185,9 +186,13 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
       <div class="status-strip" role="status" aria-atomic="true" id="session-status">
         <strong id="status-label">${paired ? 'Connecting to the private service' : 'Connecting to the local service'}</strong>
         <span id="status-detail">Checking the one-use invitation.</span>
+        ${paired ? '<span id="expanded-context" hidden></span>' : ''}
       </div>
-      <button id="stop-session" class="button danger" type="button">Stop session</button>
-      ${paired ? '<a id="new-pairing" class="button secondary" href="/" hidden>Enter a new code</a>' : ''}
+      <div class="session-actions">
+        ${paired ? '<button id="expand-view" class="button secondary" type="button" aria-expanded="false" aria-controls="video-stage" hidden>Expand view</button>' : ''}
+        <button id="stop-session" class="button danger" type="button">Stop session</button>
+        ${paired ? '<a id="new-pairing" class="button secondary" href="/" hidden>Enter a new code</a>' : ''}
+      </div>
     </div>
     <div class="work-grid session-grid">
       <aside class="panel lab-panel session-facts" aria-labelledby="participant-title">
@@ -222,7 +227,7 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
         ` : `
           <section class="panel media-panel" aria-labelledby="view-title">
             <div class="media-heading"><h2 id="view-title">Shared view</h2><button id="request" class="button primary" type="button" disabled>Request access</button></div>
-            <div class="video-stage">
+            <div id="video-stage" class="video-stage">
               <div id="video-placeholder" class="empty-video">The shared view appears after approval.</div>
               <video id="remote-video" class="remote-video" autoplay muted playsinline aria-label="Shared view from the device" aria-describedby="session-intro-detail" tabindex="-1" hidden></video>
             </div>
@@ -249,6 +254,8 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
   const request = host ? undefined : element<HTMLButtonElement>('request');
   const video = host ? undefined : element<HTMLVideoElement>('remote-video');
   const placeholder = host ? undefined : element('video-placeholder');
+  const testContext = paired ? element('expanded-context') : undefined;
+  const expanded = video && testContext ? bindExpandedView(app, video, element<HTMLButtonElement>('expand-view'), testContext) : undefined;
 
   let session: PeerSession;
   const view: SessionView = {
@@ -256,6 +263,7 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
       element('technician').textContent = identity.technician;
       element('business').textContent = identity.business;
       element('device').textContent = identity.device;
+      if (testContext) testContext.textContent = `${identity.business} · ${identity.device} · Test names only`;
       element('connection-route').textContent = identity.relay ? 'Relay requested' : 'Direct requested';
       if (host) element('consent-identity').textContent = `${identity.technician} from ${identity.business} is requesting access to ${identity.device}.`;
       view.progress(host ? 'Waiting for the technician' : 'Waiting for the shared device', 'The participant invitation was verified.');
@@ -280,7 +288,8 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
     },
     inputs(enabled) {
       if (!video) return;
-      video.tabIndex = enabled ? 0 : -1;
+      if (expanded) expanded.verify(enabled);
+      else video.tabIndex = enabled ? 0 : -1;
       if (enabled) introduction.textContent = 'Focus the shared view to click, type, or scroll. Press Escape to release controls.';
     },
     video(stream) {
@@ -288,8 +297,9 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
       video.srcObject = stream;
       video.hidden = !stream;
       placeholder.hidden = !!stream;
+      expanded?.watch(stream, () => session.presentedFrame());
       if (stream) {
-        video.requestVideoFrameCallback(() => session.presentedFrame());
+        if (!expanded) video.requestVideoFrameCallback(() => session.presentedFrame());
         void video.play().catch(() => { /* The picture timeout will report a playback failure. */ });
       }
     },
@@ -328,7 +338,10 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
     stop.focus();
     void session.request();
   });
-  if (video) bindViewerInput(video, input => session.sendInput(input));
+  if (video) bindViewerInput(video, input => {
+    if (expanded && input.type !== 'release' && !expanded.canInteract()) return false;
+    return session.sendInput(input);
+  });
   if (consent) {
     element('accept').addEventListener('click', () => {
       consent.hidden = true;

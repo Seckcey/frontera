@@ -1,7 +1,7 @@
-import { expect, test, type BrowserContext, type Page, type Request } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page, type Request, type WebSocketRoute } from '@playwright/test';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { nativeInvitation } from '../src/protocol';
+import { fingerprint, nativeInvitation } from '../src/protocol';
 
 const operatorOrigin = 'http://127.0.0.1:47164';
 const viewerOrigin = 'https://mock-machine.mock-tailnet.ts.net:8443';
@@ -162,6 +162,7 @@ test('the laptop claims only a normalized code, keeps approval separate, and han
   await expect(page.getByRole('heading', { name: 'Technician view' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Request access' })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Stop session' })).toBeInViewport();
+  await expect(page.getByRole('button', { name: 'Expand view' })).toBeHidden();
   await expect(page.locator('.video-stage')).toBeInViewport({ ratio: 1 });
   await expect(page.locator('#remote-video')).toBeHidden();
   await expect(page.getByText('Test names only.')).toBeVisible();
@@ -184,4 +185,142 @@ test('the laptop claims only a normalized code, keeps approval separate, and han
   await expect(other.getByLabel('One-time code')).toHaveValue('');
   expect(joins).toHaveLength(1);
   expect(other.url()).toBe(`${viewerOrigin}/`);
+});
+
+test('the verified paired picture expands, restores on video loss, and keeps controls at 4K', async ({ page, context }) => {
+  await mount(context, (_request, url) => {
+    if (url.pathname === '/api/capabilities') return { status: 200, json: url.origin === viewerOrigin ? viewerCapability : operatorCapability };
+    if (url.pathname === '/api/sessions') return { status: 201, json: first };
+    if (url.pathname === '/api/claim') return { status: 200, json: { id: first.id, viewerKey } };
+    return { status: 404 };
+  });
+  await context.addInitScript(() => {
+    const send = RTCDataChannel.prototype.send;
+    const types: string[] = [];
+    Reflect.set(window, 'testInputTypes', types);
+    RTCDataChannel.prototype.send = function(data: string) {
+      if (this.label === 'frontera-input' && typeof data === 'string') types.push(JSON.parse(data).type);
+      send.call(this, data);
+    };
+  });
+  // Loop SDP through fixture signaling. Chromium still sends real media from the simulated canvas.
+  const peers = new Map<string, WebSocketRoute>();
+  const broadcast = (message: object) => { for (const peer of peers.values()) peer.send(JSON.stringify(message)); };
+  let offerFingerprint: string | undefined;
+  let reason: string | undefined;
+  await context.routeWebSocket('**/ws', socket => {
+    let role: string;
+    socket.onMessage(payload => {
+      const message = JSON.parse(String(payload));
+      if (message.type === 'join' && message.id === first.id &&
+          (message.role === 'host' && message.key === first.hostKey || message.role === 'viewer' && message.key === viewerKey)) {
+        role = message.role;
+        peers.set(role, socket);
+        socket.send(JSON.stringify({ type: 'joined', id: first.id, role, technician: 'Alex Morgan', business: '8 West Lab', device: 'DEMO-PC', relay: false, iceServers: [] }));
+        if (peers.size === 2) broadcast({ type: 'ready' });
+      } else if (message.type === 'offer' && role === 'viewer') {
+        offerFingerprint = fingerprint(message.sdp);
+        peers.get('host')?.send(payload);
+      } else if (message.type === 'answer' && role === 'host') {
+        peers.get('viewer')?.send(payload);
+        broadcast({ type: 'lease', id: first.id, seq: 1, ttlMs: 60_000, offerFingerprint, answerFingerprint: fingerprint(message.sdp) });
+      } else if (message.type === 'stop' && role === 'viewer' && !reason) {
+        reason = 'viewer_stopped';
+        broadcast({ type: 'stop', reason });
+      } else if (message.type === 'stopped' && role === 'host' && reason) broadcast({ type: 'ended', reason, confirmed: true });
+    });
+  });
+
+  await page.goto(operatorOrigin);
+  await page.getByRole('button', { name: 'Create private session' }).click();
+  const popup = page.waitForEvent('popup');
+  await page.getByRole('link', { name: 'Open test host' }).evaluate((anchor: HTMLAnchorElement) => anchor.click());
+  const host = await popup;
+  await expect(host.getByRole('heading', { name: 'Share the test document' })).toBeVisible();
+
+  const viewer = await context.newPage();
+  await viewer.setViewportSize({ width: 1366, height: 768 });
+  await viewer.goto(viewerOrigin);
+  await enter(viewer, first.pairCode);
+  const video = viewer.locator('#remote-video');
+  const expand = viewer.getByRole('button', { name: 'Expand view' });
+  const restore = viewer.getByRole('button', { name: 'Restore view' });
+  await expect(expand).toBeHidden();
+  await viewer.getByRole('button', { name: 'Request access' }).click();
+  await host.getByRole('button', { name: 'Accept access' }).click();
+  await viewer.bringToFront();
+  await expect(expand).toBeVisible();
+  const normal = await video.boundingBox();
+  if (!normal) throw new Error('The verified picture was missing.');
+  await expand.click();
+  await expect(restore).toHaveAttribute('aria-expanded', 'true');
+  const larger = await video.boundingBox();
+  if (!larger || larger.width <= normal.width || larger.height <= normal.height) throw new Error('Expansion did not enlarge the picture.');
+  await expect(viewer.getByRole('button', { name: 'Stop session' })).toBeInViewport({ ratio: 1 });
+  await expect(viewer.getByText('8 West Lab · DEMO-PC · Test names only')).toBeVisible();
+  expect(await viewer.evaluate(() => document.fullscreenElement === null)).toBe(true);
+
+  const inputTypes = () => viewer.evaluate(() => Reflect.get(window, 'testInputTypes') as string[]);
+  await video.focus();
+  await viewer.keyboard.down('Shift');
+  const releases = (await inputTypes()).filter(type => type === 'release').length;
+  await video.evaluate((element: HTMLVideoElement) => {
+    (element.srcObject as MediaStream).getVideoTracks()[0]?.dispatchEvent(new Event('mute'));
+  });
+  await expect.poll(async () => (await inputTypes()).filter(type => type === 'release').length).toBeGreaterThan(releases);
+  await expect(video).toHaveAttribute('tabindex', '-1');
+  await expect(video).not.toBeFocused();
+  expect(await video.evaluate((element: HTMLVideoElement) => element.inert)).toBe(true);
+  const beforeBlockedInput = (await inputTypes()).length;
+  await video.evaluate((element: HTMLVideoElement) => {
+    const event = new KeyboardEvent('keydown', { key: 'a' });
+    Object.defineProperty(event, 'keyCode', { value: 65 });
+    element.dispatchEvent(event);
+    const bounds = element.getBoundingClientRect();
+    element.dispatchEvent(new PointerEvent('pointerdown', { clientX: bounds.left + bounds.width / 2, clientY: bounds.top + bounds.height / 2 }));
+  });
+  expect(await inputTypes()).toHaveLength(beforeBlockedInput);
+  await viewer.keyboard.up('Shift');
+  await expect(viewer.getByRole('heading', { name: 'Technician view' })).toBeVisible();
+  await expect(restore).toBeHidden();
+  await expect(expand).toBeHidden();
+  await video.evaluate((element: HTMLVideoElement) => {
+    (element.srcObject as MediaStream).getVideoTracks()[0]?.dispatchEvent(new Event('unmute'));
+  });
+  await expand.click();
+  await expect(video).toHaveAttribute('tabindex', '0');
+  expect(await video.evaluate((element: HTMLVideoElement) => element.inert)).toBe(false);
+  await viewer.setViewportSize({ width: 3840, height: 2160 });
+  await expect(viewer.getByRole('button', { name: 'Stop session' })).toBeInViewport({ ratio: 1 });
+  await expect(video).toBeInViewport({ ratio: 1 });
+  const picture = await video.evaluate((element: HTMLVideoElement) => {
+    const bounds = element.getBoundingClientRect();
+    const scale = Math.min(bounds.width / element.videoWidth, bounds.height / element.videoHeight);
+    const width = element.videoWidth * scale;
+    const height = element.videoHeight * scale;
+    element.addEventListener('pointerdown', event => { element.dataset.testPointer = String(event.pointerId); });
+    return { x: (bounds.width - width) / 2 + width * .47, y: (bounds.height - height) / 2 + height * .34 };
+  });
+  await video.click({ position: { x: Math.round(picture.x), y: Math.round(picture.y) } });
+  await expect(host.locator('#document-activity')).toHaveText('Editing line 1');
+  await viewer.keyboard.press('a');
+  await expect(host.locator('#document-activity')).toHaveText('Line 1 · 25 characters');
+  await viewer.mouse.down();
+  const pointerCaptured = () => video.evaluate((element: HTMLVideoElement) => element.hasPointerCapture(Number(element.dataset.testPointer)));
+  await expect.poll(pointerCaptured).toBe(true);
+  await viewer.keyboard.press('Escape');
+  await expect(video).not.toBeFocused();
+  await expect.poll(pointerCaptured).toBe(false);
+  await viewer.mouse.up();
+  await expect(restore).toBeVisible();
+  await restore.click();
+  await expect(expand).toHaveAttribute('aria-expanded', 'false');
+  await viewer.setViewportSize({ width: 1366, height: 768 });
+  await expand.click();
+  await viewer.getByRole('button', { name: 'Stop session' }).click();
+  await expect(viewer.locator('#status-label')).toHaveText('Session ended · confirmed');
+  await expect(video).toBeHidden();
+  await expect(expand).toBeHidden();
+  await expect(restore).toBeHidden();
+  await expect(viewer.getByRole('heading', { name: 'Technician view' })).toBeVisible();
 });

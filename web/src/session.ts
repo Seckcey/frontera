@@ -167,10 +167,13 @@ export class PeerSession {
     this.halt(detail ?? 'You stopped the session.', detail === undefined ? 'requested' : 'local-failure');
   }
 
-  presentedFrame(): void {
-    if (!this.active() || !this.shownStream || this.firstFrameAt !== undefined || this.requestAt === undefined) return;
-    this.firstFrameAt = Math.round(performance.now() - this.requestAt);
-    this.refreshAccess();
+  presentedFrame(): boolean {
+    if (!this.active() || !this.shownStream || this.requestAt === undefined) return false;
+    if (this.firstFrameAt === undefined) {
+      this.firstFrameAt = Math.round(performance.now() - this.requestAt);
+      this.refreshAccess();
+    }
+    return this.channel?.readyState === 'open' && this.verifiedRoute !== undefined;
   }
 
   sendInput(input: RemoteInput): boolean {
