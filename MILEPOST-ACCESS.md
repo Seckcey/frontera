@@ -10,6 +10,8 @@ Existing trusted enrolled devices should receive the capability through an authe
 
 Employee work-from-home access has a distinct authorization path. Preserve existing device visibility independently of permission to launch a session. Keep the existing on-demand ad hoc support path available.
 
+The isolated broker in `server/internal/managed` holds tickets and sessions in memory and defines an authority interface for current access checks. A separate Milepost prototype reads eligibility from current staff and enrollment data. These source components are not connected. They have no persistence, live authentication adapter, device key verification, public launch flow or signed endpoint rollout yet.
+
 ## Existing source context
 
 The pinned Milepost remote handoff checks signed-in admin or technician roles and resolves the device within the tenant. It is an existing remote flow, not a Frontera integration. See [remote handoff](https://github.com/Seckcey/8westit_webapp/blob/c6fe0df577595a6f269b4881fcae521c4600453e/portal/public/remote.php#L14-L45).
