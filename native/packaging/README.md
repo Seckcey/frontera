@@ -1,5 +1,7 @@
 # Native attended candidate review
 
+See the private [Windows pilot preparation guide](WINDOWS-PILOT.md) for supervised delivery, acceptance and recovery boundaries.
+
 This utility stages an unsigned attended Windows candidate for review and can verify a separately signed candidate. The staged output is explicitly **not for distribution**. No signing result or release is established by this documentation. Obtain the reviewed source ID and approved hashes from independent trusted review.
 
 The private source also contains a Windows foreground status-only mode. It authenticates signed installed peers, accepts one proof per accepted process and provides visible status with an accessible Stop control. This mode does not share a screen. Source presence and this review utility do not establish a signed installation, live private networking or production release.
