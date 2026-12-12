@@ -142,6 +142,14 @@ env -i PATH=/usr/bin:/bin LANG=C LD_LIBRARY_PATH="$(pwd -P)/tools" ./tools/hapro
 
 This is a local review with no package installation, service, routing, TLS issuance or rollout. A later installation is separate.
 
+After the staged archive is verified, an optional non-root, no-listener rehearsal checks the staged gateway together with the private links. Use Python 3.12, OpenSSL, the independently checked HAProxy binary and its `liblua5.4.so.0` in the same parent directory, and one IPv4 actually assigned to the local Tailscale interface. Supply the separately verified lowercase SHA-256 of the staged `frontera` executable. This is different from the archive hash. Keep `test_gateway_staging.py`, `test_links.py`, `render_links.py` and all three `.cfg.in` templates together.
+
+```sh
+python3 -I -B '<absolute path to test_gateway_staging.py>' '<absolute staged release directory>' '<lowercase gateway executable SHA-256>' '<absolute privately extracted HAProxy binary>' '<local Tailscale IPv4>'
+```
+
+The expected successful output is `FRONTERA-GATEWAY-STAGING-OK`. The rehearsal uses temporary synthetic credentials and does not activate a listener or prove real connectivity.
+
 Each role has a separate gateway listener and certificate. The gateway host needs `admin-server.pem`, `staff-server.pem`, `employee-server.pem` and `portal-ca.pem` in its TLS directory. Milepost needs `admin-client.pem`, `staff-client.pem` and `gateway-ca.pem` in its own TLS directory. Safeharbor needs `employee-client.pem` and `gateway-ca.pem` in its own TLS directory. Each server or client PEM contains that role's certificate and private key. Only the role's owner should hold its protected private key. Both ends validate the appropriate private CA. Use distinct serverAuth leaves with role-specific DNS SANs and separate clientAuth leaves. Do not use wildcard role certificates. The gateway checks the client leaf certificate's DER SHA-256 for each role. Each client checks the role's gateway server identity and CA.
 
 To inspect a public client leaf certificate's pin in Bash, enable pipeline failure reporting and hash its DER encoding. Compare the result with the independently approved client leaf pin.
@@ -166,6 +174,23 @@ The plan has `gateway_ip`, `gateway_tls_dir`, `milepost_tls_dir`, `safeharbor_tl
   }
 }
 ```
+
+For an actual private plan, first run the gateway's no-`-pilot` file check above and proceed only on success. Prepare a blueprint using the example's shape with `gateway_ip` and every role's `go_port` omitted. On non-root Linux, bind the blueprint to the same owner-only pilot file using canonical absolute paths. The binder takes the relay address and admin, staff and employee backend ports from the pilot file. Keep the original pilot file and broker secret local. Protect the blueprint, generated plan and each rendered output separately.
+
+In a dedicated private directory, use `umask 077` and a new output name. The no-clobber setting prevents overwriting an existing plan. Proceed only if the command exits successfully. Inspect and remove only a partial output belonging to this task if it fails.
+
+```sh
+umask 077
+(set -C; python3 -I -B '<absolute path to render_links.py>' bind '<absolute blueprint.json path>' '<absolute pilot.json path>' > '<new private plan.json path>')
+```
+
+Before rendering, recheck the completed plan against that same pilot file. A successful exit confirms the plan's relay address and role-specific backend ports still match. Stop on an error.
+
+```sh
+python3 -I -B '<absolute path to render_links.py>' bind '<absolute plan.json path>' '<absolute pilot.json path>' > /dev/null
+```
+
+The ordinary role renderer below does not perform this binding. Binding checks the file shape and role mapping, and does not replace the gateway's semantic pilot-file validation.
 
 For each of `gateway`, `milepost` and `safeharbor`, render to a new private config file and check it using the role's local certificate files. The placeholders below name the selected role and local files. Run the check on each intended host after the needed certificates are available, without starting a service.
 
