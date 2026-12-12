@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Frontera.Packaging
 {
@@ -13,6 +14,10 @@ namespace Frontera.Packaging
     {
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool CreateDirectory(string path, IntPtr securityAttributes);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
+            uint creation, uint flags, IntPtr template);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint GetFinalPathNameByHandle(
@@ -33,6 +38,20 @@ namespace Frontera.Packaging
             if (length == 0 || length >= path.Capacity || !resolved.StartsWith(prefix, StringComparison.Ordinal)
                 || !string.Equals(resolved.Substring(prefix.Length), expectedPath, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("A payload file resolved outside its inspected path.");
+        }
+
+        public static FileStream OpenPublisherEvidenceFile(string path)
+        {
+            // Read only, share-read only, and open the final reparse point itself if present.
+            var handle = CreateFile(path, 0x80000000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+            try
+            {
+                if (handle.IsInvalid) throw new IOException("Could not open the local signature input.");
+                var stream = new FileStream(handle, FileAccess.Read);
+                try { RequireLocalFileIdentity(stream, path); return stream; }
+                catch { stream.Dispose(); throw; }
+            }
+            catch { handle.Dispose(); throw; }
         }
 
         private struct ImageLayout
@@ -493,6 +512,24 @@ namespace Frontera.Packaging
             }
         }
 
+        public enum PublisherEvidenceOutcome
+        {
+            VerifiedOffline,
+            VerifiedAfterRefresh,
+            MissingRevocationEvidence,
+            SignedPinMismatch,
+            PublisherPinMismatch,
+            SignatureRejected,
+            RefreshFailed
+        }
+
+        private sealed class SignatureInspection
+        {
+            internal SignatureEvidence Evidence;
+            internal DateTime VerificationTime;
+            internal byte[] PublisherToRefresh, TimestampToRefresh;
+        }
+
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct TrustFile
         {
@@ -553,6 +590,76 @@ namespace Frontera.Packaging
 
         public static SignatureEvidence VerifySignatureEvidenceOffline(FileStream stream, string path)
         {
+            return InspectSignatureOffline(stream, path, false).Evidence;
+        }
+
+        public static PublisherEvidenceOutcome UpdatePublisherEvidence(FileStream stream, string path,
+            string expectedSignedSha256, string expectedPublisherLeafDerSha256, bool refresh)
+        {
+            if (!MatchesSignedFilePin(stream, path, expectedSignedSha256))
+                return PublisherEvidenceOutcome.SignedPinMismatch;
+
+            SignatureInspection inspection;
+            try { inspection = InspectSignatureOffline(stream, path, true); }
+            catch (InvalidDataException) { return PublisherEvidenceOutcome.SignatureRejected; }
+            catch (CryptographicException) { return PublisherEvidenceOutcome.SignatureRejected; }
+            catch (ArgumentException) { return PublisherEvidenceOutcome.SignatureRejected; }
+
+            if (!string.Equals(inspection.Evidence.PublisherLeafDerSha256, expectedPublisherLeafDerSha256,
+                StringComparison.OrdinalIgnoreCase))
+                return PublisherEvidenceOutcome.PublisherPinMismatch;
+            if (inspection.PublisherToRefresh == null && inspection.TimestampToRefresh == null)
+                return MatchesSignedFilePin(stream, path, expectedSignedSha256)
+                    ? PublisherEvidenceOutcome.VerifiedOffline : PublisherEvidenceOutcome.SignedPinMismatch;
+            if (!refresh) return PublisherEvidenceOutcome.MissingRevocationEvidence;
+
+            try
+            {
+                if (!RefreshSignerRevocation(inspection.PublisherToRefresh, inspection.VerificationTime) ||
+                    !RefreshSignerRevocation(inspection.TimestampToRefresh, inspection.VerificationTime))
+                    return PublisherEvidenceOutcome.RefreshFailed;
+                var verified = VerifySignatureEvidenceOffline(stream, path);
+                return inspection.Evidence.MatchesLeaf(verified) && MatchesSignedFilePin(stream, path, expectedSignedSha256)
+                    ? PublisherEvidenceOutcome.VerifiedAfterRefresh : PublisherEvidenceOutcome.RefreshFailed;
+            }
+            catch (InvalidDataException) { return PublisherEvidenceOutcome.RefreshFailed; }
+            catch (IOException) { return PublisherEvidenceOutcome.RefreshFailed; }
+            catch (CryptographicException) { return PublisherEvidenceOutcome.RefreshFailed; }
+            catch (ArgumentException) { return PublisherEvidenceOutcome.RefreshFailed; }
+        }
+
+        private static bool MatchesSignedFilePin(FileStream stream, string path, string expected)
+        {
+            RequireLocalFileIdentity(stream, path);
+            using (var sha = SHA256.Create())
+            {
+                stream.Position = 0;
+                try
+                {
+                    string actual = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+                    return string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase);
+                }
+                finally { stream.Position = 0; }
+            }
+        }
+
+        private static bool RefreshSignerRevocation(byte[] leafDer, DateTime verificationTime)
+        {
+            if (leafDer == null) return true;
+            using (var leaf = new X509Certificate2(leafDer))
+            using (var chain = new X509Chain())
+            {
+                chain.ChainPolicy.RevocationMode = X509RevocationMode.Online;
+                chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
+                chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
+                chain.ChainPolicy.VerificationTime = verificationTime;
+                chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(5);
+                return chain.Build(leaf);
+            }
+        }
+
+        private static SignatureInspection InspectSignatureOffline(FileStream stream, string path, bool classifyRevocationGap)
+        {
             var trustFile = new TrustFile
             {
                 Size = (uint)Marshal.SizeOf(typeof(TrustFile)), Path = path,
@@ -574,19 +681,21 @@ namespace Frontera.Packaging
                 IntPtr provider = WTHelperProvDataFromStateData(trust.State);
                 if (provider == IntPtr.Zero) throw new InvalidDataException("No verified Authenticode provider result.");
                 IntPtr primary = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
-                var signer = RequireTrustedSigner(primary, "publisher");
+                bool publisherGap = false, timestampGap = false;
+                var signer = classifyRevocationGap
+                    ? InspectSignerChain(primary, "publisher", true, out publisherGap)
+                    : RequireTrustedSigner(primary, "publisher");
                 if (signer.CounterSignerCount != 1)
                     throw new InvalidDataException("A single trusted Authenticode timestamp is required.");
-                var timestamp = RequireTrustedSigner(WTHelperGetProvSignerFromChain(provider, 0, true, 0), "timestamp");
+                IntPtr counter = WTHelperGetProvSignerFromChain(provider, 0, true, 0);
+                var timestamp = classifyRevocationGap
+                    ? InspectSignerChain(counter, "timestamp", true, out timestampGap)
+                    : RequireTrustedSigner(counter, "timestamp");
                 if ((timestamp.Type & TimestampSigner) == 0)
                     throw new InvalidDataException("The verified counter-signer is not a timestamp signer.");
 
-                IntPtr certificatePointer = WTHelperGetProvCertFromChain(primary, 0);
-                if (certificatePointer == IntPtr.Zero) throw new InvalidDataException("No verified publisher certificate.");
-                var certificate = Marshal.PtrToStructure<ProviderCertificate>(certificatePointer);
-                if (certificate.Context == IntPtr.Zero) throw new InvalidDataException("No verified publisher certificate.");
                 byte[] publisherLeaf;
-                using (var leaf = new X509Certificate2(certificate.Context))
+                using (var leaf = ReadSignerCertificate(primary, "publisher"))
                 {
                     if (!string.Equals(leaf.GetNameInfo(X509NameType.SimpleName, false), "8 West Ventures, LLC", StringComparison.Ordinal))
                         throw new InvalidDataException("The verified publisher is not 8 West Ventures, LLC.");
@@ -598,8 +707,17 @@ namespace Frontera.Packaging
                 var verifiedTime = DateTime.FromFileTimeUtc(fileTime);
                 if (verifiedTime > DateTime.UtcNow)
                     throw new InvalidDataException("The verified Authenticode timestamp is invalid.");
-                return new SignatureEvidence(
-                    verifiedTime.ToString("o", System.Globalization.CultureInfo.InvariantCulture), publisherLeaf);
+                var inspection = new SignatureInspection
+                {
+                    Evidence = new SignatureEvidence(
+                        verifiedTime.ToString("o", System.Globalization.CultureInfo.InvariantCulture), publisherLeaf),
+                    VerificationTime = verifiedTime,
+                    PublisherToRefresh = publisherGap ? publisherLeaf : null
+                };
+                if (timestampGap)
+                    using (var leaf = ReadSignerCertificate(counter, "timestamp"))
+                        inspection.TimestampToRefresh = leaf.RawData;
+                return inspection;
             }
             finally
             {
@@ -612,6 +730,18 @@ namespace Frontera.Packaging
                 Marshal.FreeHGlobal(pointer);
                 GC.KeepAlive(stream);
             }
+        }
+
+        private static X509Certificate2 ReadSignerCertificate(IntPtr signer, string role)
+        {
+            IntPtr pointer = WTHelperGetProvCertFromChain(signer, 0);
+            if (pointer != IntPtr.Zero && Marshal.ReadInt32(pointer) >= Marshal.SizeOf(typeof(ProviderCertificate)))
+            {
+                var certificate = Marshal.PtrToStructure<ProviderCertificate>(pointer);
+                if (certificate.Context != IntPtr.Zero)
+                    return new X509Certificate2(certificate.Context);
+            }
+            throw new InvalidDataException("No verified " + role + " certificate.");
         }
 
         public static void RequireSamePublisherLeaf(SignatureEvidence helper, SignatureEvidence agent)
@@ -629,6 +759,13 @@ namespace Frontera.Packaging
 
         private static Signer RequireTrustedSigner(IntPtr pointer, string role)
         {
+            bool ignored;
+            return InspectSignerChain(pointer, role, false, out ignored);
+        }
+
+        private static Signer InspectSignerChain(IntPtr pointer, string role, bool classifyRevocationGap, out bool revocationGap)
+        {
+            revocationGap = false;
             if (pointer == IntPtr.Zero || Marshal.ReadInt32(pointer) < Marshal.SizeOf(typeof(Signer)))
                 throw new InvalidDataException("No verified Authenticode " + role + " signer.");
             var signer = Marshal.PtrToStructure<Signer>(pointer);
@@ -643,13 +780,20 @@ namespace Frontera.Packaging
                 throw SignerFailure(role, "no verified certificate chain is available", chainError, signer.Error);
             if (signer.Error != 0 || flags != 0)
             {
-                bool signerOnlyLacksEvidence = signer.Error == 0 || signer.Error == NoRevocationCheck || signer.Error == RevocationOffline;
-                string reason = (flags & ~MissingEvidence) == 0 && signerOnlyLacksEvidence
-                    ? "missing offline revocation evidence"
-                    : "certificate chain verification failed";
-                throw SignerFailure(role, reason, chainError, signer.Error);
+                revocationGap = IsOfflineRevocationGap(flags, signer.Error);
+                if (!revocationGap || !classifyRevocationGap)
+                {
+                    string reason = revocationGap ? "missing offline revocation evidence" : "certificate chain verification failed";
+                    throw SignerFailure(role, reason, chainError, signer.Error);
+                }
             }
             return signer;
+        }
+
+        private static bool IsOfflineRevocationGap(uint flags, uint signerError)
+        {
+            return (flags != 0 || signerError != 0) && (flags & ~MissingEvidence) == 0 &&
+                (signerError == 0 || signerError == NoRevocationCheck || signerError == RevocationOffline);
         }
 
         private static InvalidDataException SignerFailure(string role, string reason, uint? chainError, uint signerError)
