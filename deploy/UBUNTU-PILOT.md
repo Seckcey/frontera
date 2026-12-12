@@ -98,6 +98,50 @@ python3 -I -B '<absolute path to test_portal.py>' '<absolute Apache executable>'
 
 `deploy/links/render_links.py` renders three standalone HAProxy 2.8 configurations from one reviewed JSON plan. The additional Ubuntu package is `haproxy`. Avoid starting or enabling its default service during staging. Check Python and `haproxy -v` as the non-root operator. Keep the templates beside the renderer and use an owner-only working directory. The configs are review artifacts. Distinct Tailscale reachability and authentication between the intended hosts, actual runtime exposure and signing remain separate and unverified.
 
+For an unprivileged Ubuntu 24.04 amd64 prerequisite review, open a fresh dedicated Bash session as a non-root user in a new private workspace. Simulate the package transaction first. A fresh staging test identified `haproxy` 2.8.30-0ubuntu0.24.04.2 and `liblua5.4-0` 5.4.6-3build2 as missing. These observations are not permanent version pins. Check the APT SHA-256 shown for each exact proposed version against independent review before downloading or using it. Replace the version placeholders.
+
+```bash
+umask 077
+set -euo pipefail
+set -o noclobber
+apt-get --simulate --no-install-recommends install haproxy
+apt-cache show 'haproxy=<approved version>'
+apt-cache show 'liblua5.4-0=<approved version>'
+```
+
+After independently reviewing both APT SHA-256 values, continue in the same dedicated Bash session.
+
+```bash
+mkdir -m 700 '<new download directory>'
+cd '<new download directory>'
+apt-get download 'haproxy=<approved version>' 'liblua5.4-0=<approved version>'
+sha256sum '<reviewed haproxy deb>' '<reviewed liblua deb>'
+```
+
+Compare the downloaded package hashes with the independently approved APT SHA-256 values. In Bash, use the reviewed amd64 package filenames to extract just these two files into a new empty owner-only `tools` directory. Stop if either pipeline fails.
+
+```bash
+mkdir -m 700 tools
+dpkg-deb --fsys-tarfile '<reviewed haproxy deb>' | tar -xOf - ./usr/sbin/haproxy > tools/haproxy
+dpkg-deb --fsys-tarfile '<reviewed liblua deb>' | tar -xOf - ./usr/lib/x86_64-linux-gnu/liblua5.4.so.0.0.0 > tools/liblua5.4.so.0
+chmod 0700 tools/haproxy
+chmod 0600 tools/liblua5.4.so.0
+```
+
+Check both extracted file hashes against independently approved values before executing the binary.
+
+```sh
+sha256sum tools/haproxy tools/liblua5.4.so.0
+```
+
+Restrict the library path to this child process for the version check.
+
+```sh
+env -i PATH=/usr/bin:/bin LANG=C LD_LIBRARY_PATH="$(pwd -P)/tools" ./tools/haproxy -v
+```
+
+This is a local review with no package installation, service, routing, TLS issuance or rollout. A later installation is separate.
+
 Each role has a separate gateway listener and certificate. The gateway host needs `admin-server.pem`, `staff-server.pem`, `employee-server.pem` and `portal-ca.pem` in its TLS directory. Milepost needs `admin-client.pem`, `staff-client.pem` and `gateway-ca.pem` in its own TLS directory. Safeharbor needs `employee-client.pem` and `gateway-ca.pem` in its own TLS directory. Each server or client PEM contains that role's certificate and private key. Only the role's owner should hold its protected private key. Both ends validate the appropriate private CA. Use distinct serverAuth leaves with role-specific DNS SANs and separate clientAuth leaves. Do not use wildcard role certificates. The gateway checks the client leaf certificate's DER SHA-256 for each role. Each client checks the role's gateway server identity and CA.
 
 To inspect a public client leaf certificate's pin in Bash, enable pipeline failure reporting and hash its DER encoding. Compare the result with the independently approved client leaf pin.
@@ -144,6 +188,18 @@ python3 -I -B /kit/deploy/links/test_links.py '<absolute HAProxy binary>' '<abso
 ```sh
 python3 -I -B /kit/deploy/test_gateway_links.py '<absolute HAProxy binary>' '<prepared release under /tmp>' '<lowercase gateway executable SHA-256>' /kit/portal/lib/frontera_bridge.php
 ```
+
+For the separate portal-chain procedure, compile the server test binary from the Frontera `server` directory and use a disposable non-root Linux environment with only loopback networking. Mount the reviewed fixture under `/kit`, use a private writable `/tmp`, and supply absolute paths to the reviewed HAProxy and Apache executables, Apache modules, compiled test binary and staged web assets. The fixture also supports a source copy under `/kit/<name>/deploy`.
+
+```sh
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -mod=readonly -c -trimpath -buildvcs=false -o '<absolute server.test path>' .
+```
+
+```sh
+python3 -I -B /kit/deploy/test_portal_chain.py '<absolute HAProxy binary>' '<absolute Apache executable>' '<absolute Apache module directory>' '<absolute server.test path>' '<absolute staged web/dist>'
+```
+
+This procedure uses actual Go gateway handlers in the test binary with synthetic credentials and loopback relay through real Apache HTTPS and HAProxy private links for staff and employee. Apache and HAProxy carry browser signaling. UDP TURN media is separate. The procedure does not use the deployed gateway binary, Tailscale, the PHP UI or real hardware. The packaged gateway smoke above remains a separate check.
 
 Both checks passed in a disposable Ubuntu 24.04.4 environment with HAProxy 2.8.30, Apache 2.4.58 and PHP 8.3.6. They use synthetic certificates and do not establish cross-host WebRTC, real client certificates, signing or a production change. For a later authorized supervised pilot, verify the gateway and its protected listeners first, then the gateway link, each portal-side link and finally the reviewed portal routing. Check role isolation, health and Stop at each step. Stop in reverse order, restore the previous reviewed routing and version, and remove only resources created for that task. Keep existing shared HAProxy configuration, services and tunnels untouched.
 
