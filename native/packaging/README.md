@@ -2,6 +2,8 @@
 
 This utility stages an unsigned attended Windows candidate for review and can verify a separately signed candidate. The staged output is explicitly **not for distribution**. No signing result or release is established by this documentation. Obtain the reviewed source ID and approved hashes from independent trusted review.
 
+The private source also contains a Windows foreground status-only mode. It authenticates signed installed peers, accepts one proof per accepted process and provides visible status with an accessible Stop control. This mode does not share a screen. Source presence and this review utility do not establish a signed installation, live private networking or production release.
+
 ## Stage
 
 On Windows with PowerShell 5.1 or newer, supply the full lowercase 40-character reviewed commit ID, an existing native build directory and an existing review parent on a fixed local drive. Use distinct locations, with the review parent outside the build directory. Replace the placeholders with reviewed local paths and the independently established ID.
@@ -34,4 +36,4 @@ Verification checks the external pins, manifest and reviewed payload, exact UI b
 
 ## Synthetic checks
 
-`FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. The reported 28-check synthetic run covers deterministic staging, payload and manifest integrity, path and overwrite protections, executable lineage and malformed or untrusted signature rejection. The harness uses deliberately invalid signature material and cannot establish a real signing result. Check the output for the exact revision and machine under review.
+`FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. The synthetic harness covers deterministic staging, payload and manifest integrity, path and overwrite protections, executable lineage and malformed or untrusted signature rejection. The harness uses deliberately invalid signature material and cannot establish a real signing result. Check the output for the exact revision and machine under review.

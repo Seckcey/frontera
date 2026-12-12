@@ -35,7 +35,7 @@ The lab is for a trusted test computer. It does not authenticate real users or e
 - A separate managed prototype exercises device proof, short-lived authorization and live browser video and input against a synthetic document in an isolated fixture.
 - A separate attended Windows helper has been explored in controlled testing. Native stop, full hardware acceptance and managed Windows desktop control remain unverified.
 
-Frontera is not ready for production or customer use. The managed Windows service integration and visible foreground host are unfinished. There is no employee work-from-home release or production managed pilot.
+Frontera is not ready for production or customer use. Private source includes a relay viewer and a Windows foreground status peer with an accessible Stop control. That status-only mode does not share a screen. The managed Windows path remains incomplete and has not been released. There is no employee work-from-home release or production managed pilot.
 
 ## How it fits together
 
