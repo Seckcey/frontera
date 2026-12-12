@@ -1,6 +1,9 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$BuildDirectory)
+param(
+    [Parameter(Mandatory)][string]$BuildDirectory,
+    [string]$UnsignedAgentExecutable
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -44,13 +47,18 @@ function Write-StructuralTrailer([string]$Original, [string]$Destination, [switc
     # The trailer body is deliberately invalid CMS data. Only structural lineage can pass.
     $before = [IO.File]::ReadAllBytes($Original)
     $pe = [BitConverter]::ToInt32($before, 0x3c)
+    $securityDirectory = switch ([BitConverter]::ToUInt16($before, $pe + 24)) {
+        0x020b { $pe + 24 + 144 }
+        0x010b { $pe + 24 + 128 }
+        default { throw 'Unexpected test image type.' }
+    }
     $pad = (8 - $before.Length % 8) % 8
     $offset = $before.Length + $pad
     $after = New-Object byte[] ($offset + 16)
     $before.CopyTo($after, 0)
     [BitConverter]::GetBytes([uint32]42).CopyTo($after, $pe + 24 + 64)
-    [BitConverter]::GetBytes([uint32]$offset).CopyTo($after, $pe + 24 + 144)
-    [BitConverter]::GetBytes([uint32]16).CopyTo($after, $pe + 24 + 148)
+    [BitConverter]::GetBytes([uint32]$offset).CopyTo($after, $securityDirectory)
+    [BitConverter]::GetBytes([uint32]16).CopyTo($after, $securityDirectory + 4)
     [BitConverter]::GetBytes([uint32]16).CopyTo($after, $offset)
     [BitConverter]::GetBytes([uint16]0x200).CopyTo($after, $offset + 4)
     [BitConverter]::GetBytes([uint16]2).CopyTo($after, $offset + 6)
@@ -62,13 +70,58 @@ function Write-StructuralTrailer([string]$Original, [string]$Destination, [switc
     [IO.File]::WriteAllBytes($Destination, $after)
 }
 
-function Compare-StructuralImages([string]$Before, [string]$After) {
+function Compare-StructuralImages([string]$Before, [string]$After, [switch]$Agent) {
     $a = [IO.File]::OpenRead($Before)
     try {
         $b = [IO.File]::OpenRead($After)
-        try { [Frontera.Packaging.NativeReview]::RequireSigningOnlyChanges($a, $b) }
+        try {
+            if ($Agent) { [Frontera.Packaging.NativeReview]::RequireAgentSigningOnlyChanges($a, $b) }
+            else { [Frontera.Packaging.NativeReview]::RequireSigningOnlyChanges($a, $b) }
+        }
         finally { $b.Dispose() }
     } finally { $a.Dispose() }
+}
+
+function Test-SignatureEvidence {
+    # The private chain guard consumes synthetic provider-sized buffers. No test trust entry or replacement signature is used.
+    $marshal = [Runtime.InteropServices.Marshal]
+    $review = [Frontera.Packaging.NativeReview]
+    $signer = $review.GetNestedType('Signer', [Reflection.BindingFlags]::NonPublic)
+    $guard = $review.GetMethod('RequireTrustedSigner', [Reflection.BindingFlags]'Static,NonPublic')
+    $signerSize = $marshal::SizeOf([type]$signer)
+    $signerBuffer = $marshal::AllocHGlobal($signerSize)
+    $chain = $marshal::AllocHGlobal(12)
+    try {
+        $marshal::Copy((New-Object byte[] $signerSize), 0, $signerBuffer, $signerSize)
+        $marshal::WriteInt32($signerBuffer, $signerSize)
+        $marshal::WriteInt32($signerBuffer, $marshal::OffsetOf($signer, 'CertificateCount').ToInt32(), 1)
+        $marshal::WriteIntPtr($signerBuffer, $marshal::OffsetOf($signer, 'Chain').ToInt32(), $chain)
+        $marshal::WriteInt32($chain, 12)
+        $marshal::WriteInt32($chain, 4, 0x01000040)
+        Refuse 'publisher.+missing offline revocation evidence.+chain error 0x01000040' 'The publisher offline-evidence diagnostic identifies the failed chain.' {
+            $guard.Invoke($null, [object[]]@($signerBuffer, 'publisher'))
+        }
+        Refuse 'timestamp.+missing offline revocation evidence.+chain error 0x01000040' 'The timestamp offline-evidence diagnostic identifies the failed chain.' {
+            $guard.Invoke($null, [object[]]@($signerBuffer, 'timestamp'))
+        }
+        $marshal::WriteInt32($chain, 4, 0x04)
+        Refuse 'publisher.+certificate chain verification failed.+chain error 0x00000004' 'An affirmative revocation bit has a distinct rejection from missing evidence.' {
+            $guard.Invoke($null, [object[]]@($signerBuffer, 'publisher'))
+        }
+    } finally {
+        $marshal::FreeHGlobal($chain)
+        $marshal::FreeHGlobal($signerBuffer)
+    }
+
+    $evidence = $review.GetNestedType('SignatureEvidence')
+    $create = $evidence.GetConstructors([Reflection.BindingFlags]'Instance,NonPublic')[0]
+    $one = $create.Invoke([object[]]@('2026-12-09T22:31:32.364Z', ('1' * 64)))
+    $other = $create.Invoke([object[]]@('2026-12-09T22:31:32.364Z', ('2' * 64)))
+    Refuse 'same verified publisher leaf' 'The pair predicate rejects different verified DER digests.' {
+        [Frontera.Packaging.NativeReview]::RequireSamePublisherLeaf($one, $other)
+    }
+    [Frontera.Packaging.NativeReview]::RequireSamePublisherLeaf($one, $one)
+    Check $true 'The pair predicate accepts an equal verified DER digest.'
 }
 
 try {
@@ -186,6 +239,56 @@ try {
     Write-StructuralTrailer $unaligned $padded -NonzeroPadding
     Refuse 'padding must contain only zero bytes' 'Nonzero signing alignment padding is rejected.' {
         Compare-StructuralImages $unaligned $padded
+    }
+
+    Test-SignatureEvidence
+    if ($UnsignedAgentExecutable) {
+        $agentBefore = (Resolve-Path -LiteralPath $UnsignedAgentExecutable).ProviderPath
+        $agentAfter = Join-Path (New-TestFolder 'agent-trailer') 'EightWestAgent.exe'
+        Write-StructuralTrailer $agentBefore $agentAfter
+        Compare-StructuralImages $agentBefore $agentAfter -Agent
+        Check $true 'The reviewed managed agent accepts only the Authenticode structure changes.'
+        Refuse 'x64 Windows GUI PE' 'The Frontera verifier still refuses a managed console agent.' {
+            Compare-StructuralImages $agentBefore $agentAfter
+        }
+
+        Write-StructuralTrailer $unsignedExe $signedExe
+        Refuse 'PE32 i386 console managed' 'The Milepost verifier refuses the native GUI helper.' {
+            Compare-StructuralImages $unsignedExe $signedExe -Agent
+        }
+        $pair = @{
+            VerifyPair = $true; ReviewDirectory = $first.directory; SignedDirectory = $signed; ReviewedSourceId = $sourceId
+            ExpectedReviewManifestSha256 = $first.review_manifest_sha256; ExpectedSignedExeSha256 = (Hash $signedExe)
+            UnsignedAgentExecutable = $agentBefore; SignedAgentExecutable = $agentAfter
+            ExpectedUnsignedAgentExeSha256 = (Hash $agentBefore); ExpectedSignedAgentExeSha256 = (Hash $agentAfter)
+        }
+        Refuse 'Frontera executable.+Offline Authenticode verification failed' 'Structural trailers cannot qualify an offline pair.' {
+            & $utility @pair
+        }
+        $badPair = $pair.Clone()
+        $badPair.ExpectedReviewManifestSha256 = '0' * 64
+        Refuse 'external manifest pin' 'Pair verification applies the helper manifest pin.' { & $utility @badPair }
+        $badPair = $pair.Clone()
+        $badPair.ExpectedUnsignedAgentExeSha256 = '0' * 64
+        Refuse 'externally approved unsigned bytes' 'Pair verification applies the unsigned Milepost pin.' { & $utility @badPair }
+        $badPair = $pair.Clone()
+        $badPair.ExpectedSignedAgentExeSha256 = '0' * 64
+        Refuse 'signed Milepost executable.+externally approved signed bytes' 'Pair verification applies the signed Milepost pin.' { & $utility @badPair }
+        $badPair = $pair.Clone()
+        $badPair.SignedAgentExecutable = $agentBefore
+        $badPair.ExpectedSignedAgentExeSha256 = Hash $agentBefore
+        Refuse 'PE32 i386 console managed.+embedded signature state' 'A matching pin cannot make an unsigned agent signed.' { & $utility @badPair }
+
+        $agentImage = [IO.File]::ReadAllBytes($agentAfter)
+        $agentPe = [BitConverter]::ToInt32($agentImage, 0x3c)
+        $agentSection = $agentPe + 24 + [BitConverter]::ToUInt16($agentImage, $agentPe + 20)
+        $agentRaw = [BitConverter]::ToInt32($agentImage, $agentSection + 20)
+        $agentImage[$agentRaw] = $agentImage[$agentRaw] -bxor 1
+        [IO.File]::WriteAllBytes($agentAfter, $agentImage)
+        $pair.ExpectedSignedAgentExeSha256 = Hash $agentAfter
+        Refuse 'outside the allowed signing fields' 'A newly pinned signed agent cannot change a reviewed code byte.' {
+            & $utility @pair
+        }
     }
 
     Write-Output "Frontera offline packaging: $passed assertions passed."

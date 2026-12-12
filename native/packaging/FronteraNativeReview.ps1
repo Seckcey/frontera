@@ -5,12 +5,23 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Stage')][string]$BuildDirectory,
     [Parameter(Mandatory, ParameterSetName = 'Stage')][string]$ReviewParent,
     [Parameter(Mandatory, ParameterSetName = 'Verify')][switch]$Verify,
-    [Parameter(Mandatory, ParameterSetName = 'Verify')][string]$ReviewDirectory,
-    [Parameter(Mandatory, ParameterSetName = 'Verify')][string]$SignedDirectory,
-    [Parameter(Mandatory, ParameterSetName = 'Verify')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
+    [Parameter(Mandatory, ParameterSetName = 'VerifyPair')][switch]$VerifyPair,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(Mandatory, ParameterSetName = 'VerifyPair')][string]$ReviewDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(Mandatory, ParameterSetName = 'VerifyPair')][string]$SignedDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(Mandatory, ParameterSetName = 'VerifyPair')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
     [string]$ExpectedReviewManifestSha256,
-    [Parameter(Mandatory, ParameterSetName = 'Verify')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(Mandatory, ParameterSetName = 'VerifyPair')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
     [string]$ExpectedSignedExeSha256,
+    [Parameter(Mandatory, ParameterSetName = 'VerifyPair')][string]$UnsignedAgentExecutable,
+    [Parameter(Mandatory, ParameterSetName = 'VerifyPair')][string]$SignedAgentExecutable,
+    [Parameter(Mandatory, ParameterSetName = 'VerifyPair')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
+    [string]$ExpectedUnsignedAgentExeSha256,
+    [Parameter(Mandatory, ParameterSetName = 'VerifyPair')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
+    [string]$ExpectedSignedAgentExeSha256,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{40}\z')][string]$ReviewedSourceId
 )
 
@@ -80,6 +91,14 @@ function Open-Payload([string]$Root) {
     } catch {
         foreach ($stream in $streams.Values) { $stream.Dispose() }
         throw
+    }
+}
+
+function Get-SignatureEvidence([IO.FileStream]$Executable, [string]$Label) {
+    try {
+        return [Frontera.Packaging.NativeReview]::VerifySignatureEvidenceOffline($Executable, $Executable.Name)
+    } catch {
+        throw ($Label + ' executable. ' + $_.Exception.GetBaseException().Message)
     }
 }
 
@@ -170,6 +189,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Stage') {
 
 $review = Get-LocalPath $ReviewDirectory $true
 $signed = Get-LocalPath $SignedDirectory $true
+$reviewPair = $PSCmdlet.ParameterSetName -eq 'VerifyPair'
 Require-Entries $review @('Frontera.exe', 'ui', $manifestName)
 Require-Entries $signed @('Frontera.exe', 'ui')
 $unsignedPayload = Open-Payload $review
@@ -185,6 +205,7 @@ try {
     } finally { $manifestFile.Dispose() }
 
     $signedPayload = Open-Payload $signed
+    $agentPayload = [ordered]@{}
     try {
         $signedRecords = Get-PayloadRecords $signedPayload
         $signedHash = $signedRecords['Frontera.exe'].sha256
@@ -200,8 +221,26 @@ try {
         }
         $executable = $signedPayload['Frontera.exe']
         [Frontera.Packaging.NativeReview]::RequireSigningOnlyChanges($unsignedPayload['Frontera.exe'], $executable)
-        $verifiedTime = [Frontera.Packaging.NativeReview]::VerifySignatureOffline($executable, (Join-Path $signed 'Frontera.exe'))
-        return [pscustomobject]@{
+        if ($reviewPair) {
+            $agentPayload['unsigned'] = Open-LockedFile $UnsignedAgentExecutable
+            $agentPayload['signed'] = Open-LockedFile $SignedAgentExecutable
+            foreach ($stream in $agentPayload.Values) {
+                if ([IO.Path]::GetFileName($stream.Name) -cne 'EightWestAgent.exe') {
+                    throw 'The Milepost inputs must be named EightWestAgent.exe.'
+                }
+            }
+            $unsignedAgentHash = Get-StreamHash $agentPayload['unsigned']
+            $signedAgentHash = Get-StreamHash $agentPayload['signed']
+            if ($unsignedAgentHash -cne $ExpectedUnsignedAgentExeSha256.ToLowerInvariant()) {
+                throw 'The reviewed Milepost executable does not match the externally approved unsigned bytes.'
+            }
+            if ($signedAgentHash -cne $ExpectedSignedAgentExeSha256.ToLowerInvariant()) {
+                throw 'The signed Milepost executable does not match the externally approved signed bytes.'
+            }
+            [Frontera.Packaging.NativeReview]::RequireAgentSigningOnlyChanges($agentPayload['unsigned'], $agentPayload['signed'])
+        }
+
+        $result = [ordered]@{
             status = 'signed-candidate-verified-offline'
             reviewed_source_id = $ReviewedSourceId
             review_manifest_sha256 = $manifestPin
@@ -209,9 +248,24 @@ try {
             signed_exe_sha256 = $signedHash
             executable_matches_reviewed_image = $true
             publisher = '8 West Ventures, LLC'
-            authenticode_verification_time_utc = $verifiedTime
         }
+        if ($reviewPair) {
+            $fronteraEvidence = Get-SignatureEvidence $executable 'Frontera'
+            $agentEvidence = Get-SignatureEvidence $agentPayload['signed'] 'Milepost'
+            [Frontera.Packaging.NativeReview]::RequireSamePublisherLeaf($fronteraEvidence, $agentEvidence)
+            $result.status = 'signed-executable-pair-verified-offline'
+            $result['authenticode_verification_time_utc'] = $fronteraEvidence.TimestampUtc
+            $result['milepost_authenticode_verification_time_utc'] = $agentEvidence.TimestampUtc
+            $result['milepost_unsigned_exe_sha256'] = $unsignedAgentHash
+            $result['milepost_signed_exe_sha256'] = $signedAgentHash
+            $result['publisher_leaf_der_sha256'] = $fronteraEvidence.PublisherLeafDerSha256
+        } else {
+            $result['authenticode_verification_time_utc'] = [Frontera.Packaging.NativeReview]::VerifySignatureOffline(
+                $executable, (Join-Path $signed 'Frontera.exe'))
+        }
+        return [pscustomobject]$result
     } finally {
+        foreach ($stream in $agentPayload.Values) { $stream.Dispose() }
         foreach ($stream in $signedPayload.Values) { $stream.Dispose() }
     }
 } finally {

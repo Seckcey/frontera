@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
@@ -37,56 +38,69 @@ namespace Frontera.Packaging
             internal long Checksum, SecurityDirectory, Certificate;
         }
 
-        public static void RequireImage(FileStream stream, bool signed)
+        private enum ImageKind { Frontera, MilepostAgent }
+
+        private struct Section
         {
-            ReadImage(stream, signed);
+            internal long VirtualAddress, VirtualSize, RawOffset, RawSize;
         }
 
-        private static ImageLayout ReadImage(FileStream stream, bool signed)
+        public static void RequireImage(FileStream stream, bool signed)
         {
+            ReadImage(stream, signed, ImageKind.Frontera);
+        }
+
+        private static ImageLayout ReadImage(FileStream stream, bool signed, ImageKind image)
+        {
+            bool agent = image == ImageKind.MilepostAgent;
+            int directories = agent ? 96 : 112;
+            int requiredDirectories = agent ? 15 : 5;
             try
             {
                 using (var reader = new BinaryReader(stream, Encoding.UTF8, true))
                 {
                     long length = stream.Length;
-                    Require(length >= 64 && reader.ReadUInt16() == 0x5a4d);
+                    Require(length >= 64 && reader.ReadUInt16() == 0x5a4d, image);
                     stream.Position = 0x3c;
                     long header = reader.ReadUInt32();
-                    Require(header >= 64 && header <= length - 24);
+                    Require(header >= 64 && header <= length - 24, image);
                     stream.Position = header;
-                    Require(reader.ReadUInt32() == 0x00004550 && reader.ReadUInt16() == 0x8664);
+                    Require(reader.ReadUInt32() == 0x00004550 && reader.ReadUInt16() == (agent ? 0x014c : 0x8664), image);
                     int sections = reader.ReadUInt16();
-                    Require(sections >= 1 && sections <= 96);
+                    Require(sections >= 1 && sections <= 96, image);
                     stream.Position = header + 20;
                     int optionalLength = reader.ReadUInt16();
                     int characteristics = reader.ReadUInt16();
                     long optional = header + 24;
                     long sectionTable = optional + optionalLength;
-                    Require((characteristics & 0x2002) == 0x0002 && optionalLength >= 152
-                        && sectionTable + 40L * sections <= length && reader.ReadUInt16() == 0x020b);
+                    Require((characteristics & 0x2002) == 0x0002 && optionalLength >= directories + 8 * requiredDirectories
+                        && sectionTable + 40L * sections <= length && reader.ReadUInt16() == (agent ? 0x010b : 0x020b), image);
 
                     stream.Position = optional + 16;
                     long entry = reader.ReadUInt32();
                     stream.Position = optional + 60;
                     long headers = reader.ReadUInt32();
                     stream.Position = optional + 68;
-                    Require(entry != 0 && headers >= sectionTable + 40L * sections && headers <= length && reader.ReadUInt16() == 2);
-                    stream.Position = optional + 108;
-                    Require(reader.ReadUInt32() >= 5);
-                    stream.Position = optional + 144; // PE32+ directory 4 carries a file offset, not an RVA.
+                    Require(entry != 0 && headers >= sectionTable + 40L * sections && headers <= length
+                        && reader.ReadUInt16() == (agent ? 3 : 2), image);
+                    stream.Position = optional + directories - 4;
+                    Require(reader.ReadUInt32() >= requiredDirectories, image);
+                    long securityDirectory = optional + directories + 4 * 8;
+                    stream.Position = securityDirectory; // Directory 4 carries a file offset in both image formats.
                     long certificate = reader.ReadUInt32();
                     long certificateLength = reader.ReadUInt32();
                     if (signed)
                     {
                         Require(certificate >= headers && certificate % 8 == 0 && certificateLength >= 8
-                            && certificate + certificateLength == length);
+                            && certificate + certificateLength == length, image);
                         stream.Position = certificate;
                         long recordLength = reader.ReadUInt32();
                         Require(recordLength >= 8 && ((recordLength + 7) & ~7L) == certificateLength
-                            && reader.ReadUInt16() == 0x0200 && reader.ReadUInt16() == 0x0002);
+                            && reader.ReadUInt16() == 0x0200 && reader.ReadUInt16() == 0x0002, image);
                     }
-                    else Require(certificate == 0 && certificateLength == 0);
+                    else Require(certificate == 0 && certificateLength == 0, image);
 
+                    var mappedSections = agent ? new Section[sections] : null;
                     bool executableEntry = false;
                     for (int index = 0; index < sections; index++)
                     {
@@ -98,16 +112,28 @@ namespace Frontera.Packaging
                         stream.Position = sectionTable + 40L * index + 36;
                         uint flags = reader.ReadUInt32();
                         if (rawSize != 0)
-                            Require(raw >= headers && raw + rawSize <= (signed ? certificate : length));
+                            Require(raw >= headers && raw + rawSize <= (signed ? certificate : length), image);
+                        if (agent)
+                            mappedSections[index] = new Section
+                            {
+                                VirtualAddress = address, VirtualSize = virtualSize, RawOffset = raw, RawSize = rawSize,
+                            };
                         if ((flags & 0x20000000) != 0 && entry >= address && entry - address < rawSize
                             && (virtualSize == 0 || entry - address < virtualSize))
                             executableEntry = true;
                     }
-                    Require(executableEntry);
+                    Require(executableEntry, image);
+                    if (agent)
+                    {
+                        stream.Position = optional + directories + 14 * 8;
+                        long clrRva = reader.ReadUInt32();
+                        long clrSize = reader.ReadUInt32();
+                        RequireManagedImage(reader, mappedSections, clrRva, clrSize);
+                    }
                     return new ImageLayout
                     {
                         Checksum = optional + 64,
-                        SecurityDirectory = optional + 144,
+                        SecurityDirectory = securityDirectory,
                         Certificate = certificate,
                     };
                 }
@@ -115,16 +141,63 @@ namespace Frontera.Packaging
             finally { stream.Position = 0; }
         }
 
-        private static void Require(bool condition)
+        private static long ResolveRva(Section[] sections, long rva, long size)
+        {
+            long position = -1;
+            foreach (var section in sections)
+            {
+                long offset = rva - section.VirtualAddress;
+                if (offset < 0 || size > section.RawSize - offset
+                    || (section.VirtualSize != 0 && size > section.VirtualSize - offset))
+                    continue;
+                Require(position == -1, ImageKind.MilepostAgent);
+                position = section.RawOffset + offset;
+            }
+            Require(position != -1, ImageKind.MilepostAgent);
+            return position;
+        }
+
+        private static void RequireManagedImage(BinaryReader reader, Section[] sections, long clrRva, long clrSize)
+        {
+            var kind = ImageKind.MilepostAgent;
+            Require(clrRva != 0 && clrSize >= 72, kind);
+            var stream = reader.BaseStream;
+            stream.Position = ResolveRva(sections, clrRva, clrSize);
+            long headerSize = reader.ReadUInt32();
+            Require(headerSize >= 72 && headerSize <= clrSize, kind);
+            stream.Position += 4; // CLR major and minor version.
+            long metadataRva = reader.ReadUInt32();
+            long metadataSize = reader.ReadUInt32();
+            uint flags = reader.ReadUInt32();
+            uint managedEntry = reader.ReadUInt32();
+            Require((flags & 0x11) == 0x01 && (managedEntry & 0xff000000) == 0x06000000
+                && (managedEntry & 0xffffff) != 0 && metadataRva != 0 && metadataSize >= 16, kind);
+            stream.Position = ResolveRva(sections, metadataRva, metadataSize);
+            Require(reader.ReadUInt32() == 0x424a5342, kind); // Managed metadata signature "BSJB".
+        }
+
+        private static void Require(bool condition, ImageKind image)
         {
             if (!condition)
-                throw new InvalidDataException("Expected a valid x64 Windows GUI PE image with the required embedded signature state.");
+                throw new InvalidDataException(image == ImageKind.MilepostAgent
+                    ? "Expected a valid PE32 i386 console managed Milepost agent with the required embedded signature state."
+                    : "Expected a valid x64 Windows GUI PE image with the required embedded signature state.");
         }
 
         public static void RequireSigningOnlyChanges(FileStream reviewed, FileStream signed)
         {
-            var before = ReadImage(reviewed, false);
-            var after = ReadImage(signed, true);
+            RequireSigningOnlyChanges(reviewed, signed, ImageKind.Frontera);
+        }
+
+        public static void RequireAgentSigningOnlyChanges(FileStream reviewed, FileStream signed)
+        {
+            RequireSigningOnlyChanges(reviewed, signed, ImageKind.MilepostAgent);
+        }
+
+        private static void RequireSigningOnlyChanges(FileStream reviewed, FileStream signed, ImageKind image)
+        {
+            var before = ReadImage(reviewed, false, image);
+            var after = ReadImage(signed, true, image);
             long alignedLength = (reviewed.Length + 7) & ~7L;
             if (after.Checksum != before.Checksum || after.SecurityDirectory != before.SecurityDirectory
                 || after.Certificate != alignedLength)
@@ -182,6 +255,19 @@ namespace Frontera.Packaging
         private const uint Verify = 1, Close = 2;
         private const uint RevocationExcludeRoot = 0x80, CacheOnly = 0x1000, DisableWeakHashes = 0x2000;
         private const uint TimestampSigner = 0x10;
+        private const uint RevocationStatusUnknown = 0x00000040, OfflineRevocation = 0x01000000;
+
+        public sealed class SignatureEvidence
+        {
+            internal SignatureEvidence(string timestampUtc, string publisherLeafDerSha256)
+            {
+                TimestampUtc = timestampUtc;
+                PublisherLeafDerSha256 = publisherLeafDerSha256;
+            }
+
+            public string TimestampUtc { get; private set; }
+            public string PublisherLeafDerSha256 { get; private set; }
+        }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct TrustFile
@@ -238,6 +324,11 @@ namespace Frontera.Packaging
 
         public static string VerifySignatureOffline(FileStream stream, string path)
         {
+            return VerifySignatureEvidenceOffline(stream, path).TimestampUtc;
+        }
+
+        public static SignatureEvidence VerifySignatureEvidenceOffline(FileStream stream, string path)
+        {
             var trustFile = new TrustFile
             {
                 Size = (uint)Marshal.SizeOf(typeof(TrustFile)), Path = path,
@@ -259,10 +350,10 @@ namespace Frontera.Packaging
                 IntPtr provider = WTHelperProvDataFromStateData(trust.State);
                 if (provider == IntPtr.Zero) throw new InvalidDataException("No verified Authenticode provider result.");
                 IntPtr primary = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
-                var signer = RequireTrustedSigner(primary);
+                var signer = RequireTrustedSigner(primary, "publisher");
                 if (signer.CounterSignerCount != 1)
                     throw new InvalidDataException("A single trusted Authenticode timestamp is required.");
-                var timestamp = RequireTrustedSigner(WTHelperGetProvSignerFromChain(provider, 0, true, 0));
+                var timestamp = RequireTrustedSigner(WTHelperGetProvSignerFromChain(provider, 0, true, 0), "timestamp");
                 if ((timestamp.Type & TimestampSigner) == 0)
                     throw new InvalidDataException("The verified counter-signer is not a timestamp signer.");
 
@@ -270,17 +361,22 @@ namespace Frontera.Packaging
                 if (certificatePointer == IntPtr.Zero) throw new InvalidDataException("No verified publisher certificate.");
                 var certificate = Marshal.PtrToStructure<ProviderCertificate>(certificatePointer);
                 if (certificate.Context == IntPtr.Zero) throw new InvalidDataException("No verified publisher certificate.");
+                string publisherLeaf;
                 using (var leaf = new X509Certificate2(certificate.Context))
+                using (var sha = SHA256.Create())
                 {
                     if (!string.Equals(leaf.GetNameInfo(X509NameType.SimpleName, false), "8 West Ventures, LLC", StringComparison.Ordinal))
                         throw new InvalidDataException("The verified publisher is not 8 West Ventures, LLC.");
+                    publisherLeaf = BitConverter.ToString(sha.ComputeHash(leaf.RawData)).Replace("-", "").ToLowerInvariant();
                 }
 
                 long fileTime = (long)((ulong)signer.TimeHigh << 32 | signer.TimeLow);
+                if (fileTime <= 0) throw new InvalidDataException("The verified Authenticode timestamp is invalid.");
                 var verifiedTime = DateTime.FromFileTimeUtc(fileTime);
-                if (fileTime <= 0 || verifiedTime > DateTime.UtcNow)
+                if (verifiedTime > DateTime.UtcNow)
                     throw new InvalidDataException("The verified Authenticode timestamp is invalid.");
-                return verifiedTime.ToString("o", System.Globalization.CultureInfo.InvariantCulture);
+                return new SignatureEvidence(
+                    verifiedTime.ToString("o", System.Globalization.CultureInfo.InvariantCulture), publisherLeaf);
             }
             finally
             {
@@ -295,13 +391,31 @@ namespace Frontera.Packaging
             }
         }
 
-        private static Signer RequireTrustedSigner(IntPtr pointer)
+        public static void RequireSamePublisherLeaf(SignatureEvidence helper, SignatureEvidence agent)
         {
-            if (pointer == IntPtr.Zero) throw new InvalidDataException("No verified Authenticode signer or timestamp.");
+            if (helper == null || agent == null
+                || !string.Equals(helper.PublisherLeafDerSha256, agent.PublisherLeafDerSha256, StringComparison.Ordinal))
+                throw new InvalidDataException("The executable pair must have the same verified publisher leaf certificate.");
+        }
+
+        private static Signer RequireTrustedSigner(IntPtr pointer, string role)
+        {
+            if (pointer == IntPtr.Zero || Marshal.ReadInt32(pointer) < Marshal.SizeOf(typeof(Signer)))
+                throw new InvalidDataException("No verified Authenticode " + role + " signer.");
             var signer = Marshal.PtrToStructure<Signer>(pointer);
             // CERT_CHAIN_CONTEXT starts with cbSize followed by the CERT_TRUST_STATUS error DWORD.
-            if (signer.Error != 0 || signer.CertificateCount == 0 || signer.Chain == IntPtr.Zero || Marshal.ReadInt32(signer.Chain, 4) != 0)
-                throw new InvalidDataException("The publisher or timestamp trust chain could not be verified offline.");
+            if (signer.CertificateCount == 0 || signer.Chain == IntPtr.Zero || Marshal.ReadInt32(signer.Chain) < 12)
+                throw new InvalidDataException("No verified Authenticode " + role + " certificate chain (signer error 0x"
+                    + signer.Error.ToString("X8") + ").");
+            uint chainError = unchecked((uint)Marshal.ReadInt32(signer.Chain, 4));
+            if (signer.Error != 0 || chainError != 0)
+            {
+                string reason = (chainError & (RevocationStatusUnknown | OfflineRevocation)) != 0
+                    ? "missing offline revocation evidence"
+                    : "certificate chain verification failed";
+                throw new InvalidDataException("The Authenticode " + role + " failed offline verification: " + reason
+                    + " (chain error 0x" + chainError.ToString("X8") + ", signer error 0x" + signer.Error.ToString("X8") + ").");
+            }
             return signer;
         }
     }
