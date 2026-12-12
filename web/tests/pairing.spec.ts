@@ -239,6 +239,41 @@ function sentInputs(viewer: Page): Promise<RemoteInput[]> {
   return viewer.evaluate(() => Reflect.get(window, 'testSentInputs') as RemoteInput[]);
 }
 
+async function requestFreshTestFrames(host: Page, viewer: Page): Promise<void> {
+  const canvas = host.locator('#test-document');
+  await expect.poll(() => canvas.evaluate((element: HTMLCanvasElement) => {
+    const track = Reflect.get(element, 'testCanvasCaptureTrack') as CanvasCaptureMediaStreamTrack | undefined;
+    return track?.readyState === 'live' && track.enabled;
+  })).toBe(true);
+
+  const video = viewer.locator('#remote-video');
+  await video.evaluate((element: HTMLVideoElement) => {
+    delete element.dataset.testFreshFrame;
+    element.requestVideoFrameCallback(() => { element.dataset.testFreshFrame = 'received'; });
+  });
+  // A manually captured canvas needs a changed picture and an explicit frame request.
+  await host.bringToFront();
+  await canvas.evaluate(async (element: HTMLCanvasElement) => {
+    const track = Reflect.get(element, 'testCanvasCaptureTrack') as CanvasCaptureMediaStreamTrack | undefined;
+    const drawing = element.getContext('2d');
+    if (!drawing || !track || track.readyState !== 'live' || !track.enabled) throw new Error('The test canvas is not sharing.');
+    const left = element.width - 40;
+    const original = drawing.getImageData(left, 8, 32, 32);
+    for (const color of ['#101010', '#ff00cc', '#101058', '#ffff00', '#002400', '#00ffff']) {
+      await new Promise<void>(resolve => requestAnimationFrame(() => {
+        track.requestFrame();
+        drawing.fillStyle = color;
+        drawing.fillRect(left, 8, 32, 32);
+        resolve();
+      }));
+    }
+    track.requestFrame();
+    drawing.putImageData(original, left, 8);
+  });
+  await viewer.bringToFront();
+  await expect(video).toHaveAttribute('data-test-fresh-frame', 'received');
+}
+
 async function openVerifiedPairedPicture(host: Page, context: BrowserContext, widescreen = false): Promise<Page> {
   await mount(context, (_request, url) => {
     if (url.pathname === '/api/capabilities') return { status: 200, json: url.origin === viewerOrigin ? viewerCapability : operatorCapability };
@@ -254,7 +289,9 @@ async function openVerifiedPairedPicture(host: Page, context: BrowserContext, wi
     HTMLCanvasElement.prototype.captureStream = function(frameRate) {
       captures++;
       if (wide) this.height = 540;
-      return capture.call(this, frameRate);
+      const stream = capture.call(this, frameRate);
+      Reflect.set(this, 'testCanvasCaptureTrack', stream.getVideoTracks()[0]);
+      return stream;
     };
     const applyLocal = RTCPeerConnection.prototype.setLocalDescription;
     RTCPeerConnection.prototype.setLocalDescription = async function(description?: RTCLocalSessionDescriptionInit) {
@@ -335,7 +372,7 @@ async function openVerifiedPairedPicture(host: Page, context: BrowserContext, wi
   await expect(viewer.locator(pictureControls)).toHaveCount(0);
   await expect.poll(() => sendLease !== undefined).toBe(true);
   sendLease?.();
-  await viewer.bringToFront();
+  await requestFreshTestFrames(host, viewer);
   await expect(expand).toBeVisible();
   await expect(viewer.locator('#video-placeholder')).toBeHidden();
   expect(await captures()).toBe(1);
@@ -384,14 +421,8 @@ test('the verified paired picture expands, restores on video loss, and keeps con
   await video.evaluate((element: HTMLVideoElement) => {
     (element.srcObject as MediaStream).getVideoTracks()[0]?.dispatchEvent(new Event('unmute'));
   });
-  // A static canvas may have no fresh frame until it is painted again.
-  await host.locator('#test-document').evaluate((canvas: HTMLCanvasElement) => {
-    const drawing = canvas.getContext('2d');
-    if (drawing) {
-      drawing.fillStyle = '#e1ede8';
-      drawing.fillRect(0, 0, 2, 2);
-    }
-  });
+  await requestFreshTestFrames(host, viewer);
+  await expect(expand).toBeVisible();
   await expand.click();
   await expect(video).toHaveAttribute('tabindex', '0');
   expect(await video.evaluate((element: HTMLVideoElement) => element.inert)).toBe(false);
