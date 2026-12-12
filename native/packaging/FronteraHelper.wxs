@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<?ifdef FronteraReview ?>
+  <?define FronteraProductName = "8 West Frontera Helper (Noninstallable Review)" ?>
+  <?define FronteraVersion = "0.0.1" ?>
+  <?define FronteraUpgradeCode = "642AD181-A62F-443A-9854-6A9A1B9ECF13" ?>
+  <?define FronteraHostGuid = "94357487-D099-467E-BE96-EA12227C4663" ?>
+  <?define FronteraIndexGuid = "B7961FC3-2222-44F9-9DF8-982235C908C7" ?>
+  <?define FronteraMainGuid = "80CA1E6A-3B82-47AF-BF89-A6A8C6BCD9DE" ?>
+  <?define FronteraStyleGuid = "F744BD8D-3768-4FA0-8482-0A76BC050D11" ?>
+<?else ?>
+  <?define FronteraProductName = "8 West Frontera Helper" ?>
+  <?define FronteraUpgradeCode = "F53D597C-7D26-49FF-ABFE-8F630B069BDB" ?>
+  <?define FronteraHostGuid = "B2CC9718-0C8A-4655-B344-8DEF65C5A6F1" ?>
+  <?define FronteraIndexGuid = "C1E602A4-2590-4C33-A8CB-E34A8BE65D2C" ?>
+  <?define FronteraMainGuid = "C5013022-3762-491C-9BBB-1EAAE5A21A3E" ?>
+  <?define FronteraStyleGuid = "F9BF5009-94BB-4AD0-87D9-A5C3BD1885B2" ?>
+<?endif ?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="$(var.FronteraProductName)" Manufacturer="8 West Ventures, LLC"
+           Version="$(var.FronteraVersion)" UpgradeCode="$(var.FronteraUpgradeCode)"
+           Scope="perMachine" InstallerVersion="500" Compressed="yes">
+    <Media Id="1" Cabinet="frontera.cab" EmbedCab="yes" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <?ifdef FronteraReview ?>
+    <Launch Condition="0" Message="This Frontera review package cannot be installed." />
+    <AdminUISequence>
+      <ExecuteAction Suppress="yes" />
+    </AdminUISequence>
+    <AdminExecuteSequence>
+      <InstallInitialize Suppress="yes" />
+      <InstallAdminPackage Suppress="yes" />
+      <InstallFiles Suppress="yes" />
+      <InstallFinalize Suppress="yes" />
+    </AdminExecuteSequence>
+    <AdvertiseExecuteSequence>
+      <InstallInitialize Suppress="yes" />
+      <PublishFeatures Suppress="yes" />
+      <PublishProduct Suppress="yes" />
+      <InstallFinalize Suppress="yes" />
+    </AdvertiseExecuteSequence>
+    <?endif ?>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="FronteraCompanyDir" Name="8 West IT">
+        <Directory Id="FronteraAgentDir" Name="Agent">
+          <Directory Id="FronteraInstallDir" Name="Frontera">
+            <Component Id="FronteraHostComponent" Guid="$(var.FronteraHostGuid)" Bitness="always64">
+              <File Id="FronteraExe" Name="Frontera.exe" Source="!(bindpath.Payload)\Frontera.exe" KeyPath="yes" />
+            </Component>
+            <Directory Id="FronteraUiDir" Name="ui">
+              <Component Id="FronteraIndexComponent" Guid="$(var.FronteraIndexGuid)" Bitness="always64">
+                <File Id="FronteraIndex" Name="index.html" Source="!(bindpath.Payload)\ui\index.html" KeyPath="yes" />
+              </Component>
+              <Component Id="FronteraMainComponent" Guid="$(var.FronteraMainGuid)" Bitness="always64">
+                <File Id="FronteraMain" Name="main.js" Source="!(bindpath.Payload)\ui\main.js" KeyPath="yes" />
+              </Component>
+              <Component Id="FronteraStyleComponent" Guid="$(var.FronteraStyleGuid)" Bitness="always64">
+                <File Id="FronteraStyle" Name="style.css" Source="!(bindpath.Payload)\ui\style.css" KeyPath="yes" />
+              </Component>
+            </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="FronteraFeature" Title="Frontera Helper" Level="1" AllowAdvertise="no">
+      <ComponentRef Id="FronteraHostComponent" />
+      <ComponentRef Id="FronteraIndexComponent" />
+      <ComponentRef Id="FronteraMainComponent" />
+      <ComponentRef Id="FronteraStyleComponent" />
+    </Feature>
+  </Package>
+</Wix>

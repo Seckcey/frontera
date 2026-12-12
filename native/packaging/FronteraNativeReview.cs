@@ -63,6 +63,11 @@ namespace Frontera.Packaging
             ReadImage(executable, false, ImageKind.Frontera, new[] { index, script, style }, true);
         }
 
+        public static void RequireSignedConfiguredEmbeddedUi(FileStream executable, FileStream index, FileStream script, FileStream style)
+        {
+            ReadImage(executable, true, ImageKind.Frontera, new[] { index, script, style }, true);
+        }
+
         private static ImageLayout ReadImage(FileStream stream, bool signed, ImageKind image,
             FileStream[] ui = null, bool requireAvailability = false)
         {

@@ -7,15 +7,18 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Verify')][switch]$Verify,
     [Parameter(Mandatory, ParameterSetName = 'VerifyPair')][switch]$VerifyPair,
     [Parameter(Mandatory, ParameterSetName = 'VerifySet')][switch]$VerifySet,
+    [Parameter(Mandatory, ParameterSetName = 'InspectReview')][switch]$InspectReview,
     [Parameter(Mandatory, ParameterSetName = 'Verify')]
     [Parameter(Mandatory, ParameterSetName = 'VerifyPair')]
-    [Parameter(Mandatory, ParameterSetName = 'VerifySet')][string]$ReviewDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'VerifySet')]
+    [Parameter(Mandatory, ParameterSetName = 'InspectReview')][string]$ReviewDirectory,
     [Parameter(Mandatory, ParameterSetName = 'Verify')]
     [Parameter(Mandatory, ParameterSetName = 'VerifyPair')]
     [Parameter(Mandatory, ParameterSetName = 'VerifySet')][string]$SignedDirectory,
     [Parameter(Mandatory, ParameterSetName = 'Verify')]
     [Parameter(Mandatory, ParameterSetName = 'VerifyPair')]
-    [Parameter(Mandatory, ParameterSetName = 'VerifySet')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
+    [Parameter(Mandatory, ParameterSetName = 'VerifySet')]
+    [Parameter(Mandatory, ParameterSetName = 'InspectReview')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
     [string]$ExpectedReviewManifestSha256,
     [Parameter(Mandatory, ParameterSetName = 'Verify')]
     [Parameter(Mandatory, ParameterSetName = 'VerifyPair')]
@@ -37,11 +40,16 @@ param(
     [string]$ExpectedUnsignedCompanionExeSha256,
     [Parameter(Mandatory, ParameterSetName = 'VerifySet')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
     [string]$ExpectedSignedCompanionExeSha256,
+    [Parameter(ParameterSetName = 'InspectReview')]
+    [Parameter(ParameterSetName = 'VerifySet')][scriptblock]$WithLockedPayload,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{40}\z')][string]$ReviewedSourceId
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($PSCmdlet.ParameterSetName -eq 'InspectReview' -and !$InspectReview) {
+    throw 'Use -InspectReview with the switch enabled.'
+}
 if ($ReviewedSourceId -cnotmatch '\A[0-9a-f]{40}\z') {
     throw 'Use the complete lowercase reviewed Git commit ID.'
 }
@@ -222,22 +230,37 @@ if ($PSCmdlet.ParameterSetName -eq 'Stage') {
 }
 
 $review = Get-LocalPath $ReviewDirectory $true
-$signed = Get-LocalPath $SignedDirectory $true
+$reviewOnly = $PSCmdlet.ParameterSetName -eq 'InspectReview'
 $reviewSet = $PSCmdlet.ParameterSetName -eq 'VerifySet'
 $reviewAgent = $reviewSet -or $PSCmdlet.ParameterSetName -eq 'VerifyPair'
 Require-Entries $review @('Frontera.exe', 'ui', $manifestName)
-Require-Entries $signed @('Frontera.exe', 'ui')
+if (!$reviewOnly) {
+    $signed = Get-LocalPath $SignedDirectory $true
+    Require-Entries $signed @('Frontera.exe', 'ui')
+}
 $unsignedPayload = Open-Payload $review
+$manifestFile = $null
 try {
-    Require-EmbeddedUi $unsignedPayload $reviewSet
+    Require-EmbeddedUi $unsignedPayload ($reviewSet -or $reviewOnly)
     $reviewedRecords = Get-PayloadRecords $unsignedPayload
     $manifestFile = Open-LockedFile (Join-Path $review $manifestName)
-    try {
-        $manifestPin = $ExpectedReviewManifestSha256.ToLowerInvariant()
-        if ((Get-StreamHash $manifestFile) -cne $manifestPin -or (Get-BytesHash (Get-Manifest $reviewedRecords)) -cne $manifestPin) {
-            throw 'The review manifest, reviewed source ID and payload must match the external manifest pin.'
+    $manifestPin = $ExpectedReviewManifestSha256.ToLowerInvariant()
+    if ((Get-StreamHash $manifestFile) -cne $manifestPin -or (Get-BytesHash (Get-Manifest $reviewedRecords)) -cne $manifestPin) {
+        throw 'The review manifest, reviewed source ID and payload must match the external manifest pin.'
+    }
+    if ($reviewOnly) {
+        $inspection = [pscustomobject]@{
+            status = 'configured-unsigned-review-inspected-offline'
+            directory = $review
+            reviewed_source_id = $ReviewedSourceId
+            review_manifest_sha256 = $manifestPin
+            unsigned_exe_sha256 = $reviewedRecords['Frontera.exe'].sha256
+            frontera_availability_marker_verified = $true
+            not_for_distribution = $true
         }
-    } finally { $manifestFile.Dispose() }
+        if ($null -ne $WithLockedPayload) { return (& $WithLockedPayload $inspection $review $unsignedPayload) }
+        return $inspection
+    }
 
     $signedPayload = Open-Payload $signed
     $additionalExecutables = [ordered]@{}
@@ -318,11 +341,14 @@ try {
             $result['authenticode_verification_time_utc'] = [Frontera.Packaging.NativeReview]::VerifySignatureOffline(
                 $executable, (Join-Path $signed 'Frontera.exe'))
         }
-        return [pscustomobject]$result
+        $verification = [pscustomobject]$result
+        if ($null -ne $WithLockedPayload) { return (& $WithLockedPayload $verification $signed $signedPayload) }
+        return $verification
     } finally {
         foreach ($stream in $additionalExecutables.Values) { $stream.Dispose() }
         foreach ($stream in $signedPayload.Values) { $stream.Dispose() }
     }
 } finally {
+    if ($null -ne $manifestFile) { $manifestFile.Dispose() }
     foreach ($stream in $unsignedPayload.Values) { $stream.Dispose() }
 }
