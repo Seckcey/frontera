@@ -76,6 +76,13 @@ export function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+export function canonicalBase64Url(value: unknown, bytes: number): value is string {
+  if (typeof value !== 'string' || value.length !== Math.ceil(bytes * 8 / 6) || !/^[A-Za-z0-9_-]+$/.test(value)) return false;
+  const decoded = atob(value.replace(/-/g, '+').replace(/_/g, '/'));
+  return decoded.length === bytes && [...decoded].some(byte => byte !== '\0') &&
+    btoa(decoded).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') === value;
+}
+
 export function invitationFrom(url: URL): Invitation | undefined {
   const parts = /^#(host|viewer)=([\w-]{8,128})\.([\w-]{16,128})$/.exec(url.hash);
   if (!parts || url.username || url.password || url.search || !['/', '/index.html'].includes(url.pathname)) return;
@@ -124,6 +131,23 @@ export function readManagedTestIdentity(message: WireMessage): Identity | undefi
   if (technician !== 'Test technician' || business !== 'Example client' || device !== 'Front desk' ||
       relay !== false || !Array.isArray(iceServers) || iceServers.length !== 0) return;
   return { technician, business, device, relay, iceServers: [] };
+}
+
+export function isManagedRelayIPv4(address: string): boolean {
+  return allowedTurnUrl(`turn:${address}:3478?transport=udp`);
+}
+
+export function readManagedRelayIdentity(message: WireMessage, trustedIPv4: string): Identity | undefined {
+  const { technician, business, device, relay, iceServers } = message;
+  if (technician !== 'Test technician' || business !== 'Example client' || device !== 'Front desk' ||
+      relay !== true || !Array.isArray(iceServers) || iceServers.length !== 1 || !isManagedRelayIPv4(trustedIPv4)) return;
+  const server: unknown = iceServers[0];
+  if (!record(server) || Object.keys(server).length !== 3) return;
+  const { urls, username, credential } = server;
+  if (!Array.isArray(urls) || urls.length !== 1 || typeof urls[0] !== 'string' ||
+      !urls[0].startsWith(`turn:${trustedIPv4}:`) || !allowedTurnUrl(urls[0]) ||
+      !canonicalBase64Url(username, 18) || !canonicalBase64Url(credential, 32)) return;
+  return { technician, business, device, relay, iceServers: [{ urls: urls[0], username, credential }] };
 }
 
 function allowedTurnUrl(value: string): boolean {

@@ -1,11 +1,4 @@
-import { record, type Identity, type Invitation, type Role } from './protocol';
-
-function credential(value: unknown, bytes: number): value is string {
-  if (typeof value !== 'string' || value.length !== Math.ceil(bytes * 8 / 6) || !/^[A-Za-z0-9_-]+$/.test(value)) return false;
-  const decoded = atob(value.replace(/-/g, '+').replace(/_/g, '/'));
-  return decoded.length === bytes && [...decoded].some(byte => byte !== '\0') &&
-    btoa(decoded).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') === value;
-}
+import { canonicalBase64Url, record, type Identity, type Invitation, type Role } from './protocol';
 
 export function managedInvitation(value: unknown, role: Role): Invitation {
   const keyField = role === 'host' ? 'host_key' : 'viewer_key';
@@ -15,7 +8,7 @@ export function managedInvitation(value: unknown, role: Role): Invitation {
   }
   const id = value.session;
   const key = value[keyField];
-  if (!credential(id, 16) || !credential(key, 32)) throw new Error('Invalid managed session credentials.');
+  if (!canonicalBase64Url(id, 16) || !canonicalBase64Url(key, 32)) throw new Error('Invalid managed session credentials.');
   const { origin, protocol, hostname } = location;
   const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(hostname);
   if (protocol !== 'https:' && !(protocol === 'http:' && loopback)) {

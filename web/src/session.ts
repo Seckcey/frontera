@@ -1,5 +1,6 @@
 import { parseInput, type RemoteInput } from './input';
-import { fingerprint, messageFrom, PeerLease, readIdentity, readManagedTestIdentity, type Identity, type Invitation, type WireMessage } from './protocol';
+import { fingerprint, isManagedRelayIPv4, messageFrom, PeerLease, readIdentity, readManagedRelayIdentity, readManagedTestIdentity,
+  type Identity, type Invitation, type WireMessage } from './protocol';
 import type { HostSurface } from './surfaces';
 
 export type SessionView = {
@@ -27,6 +28,7 @@ const stopReasons = new Map([
 ]);
 
 type StopSource = 'requested' | 'local-failure' | 'peer-loss' | 'signaling';
+export type ManagedSessionMode = 'managed-test' | { kind: 'managed-relay'; trustedIPv4: string };
 const peerLossGraceMs = 150;
 
 async function completeIce(peer: RTCPeerConnection, signal: AbortSignal): Promise<string> {
@@ -57,6 +59,7 @@ export class PeerSession {
   private readonly socket: WebSocket;
   private readonly lease: PeerLease;
   private readonly verifyIdentity: typeof readIdentity;
+  private readonly requireBothRelayed: boolean;
   private readonly abort = new AbortController();
   private readonly invitation: Pick<Invitation, 'id' | 'role'>;
   private identity?: Identity;
@@ -89,11 +92,18 @@ export class PeerSession {
     invitation: Invitation,
     private readonly view: SessionView,
     private readonly surface?: HostSurface,
-    mode: 'attended' | 'managed-test' = 'attended',
+    mode: 'attended' | ManagedSessionMode = 'attended',
   ) {
     this.invitation = { id: invitation.id, role: invitation.role };
     this.lease = new PeerLease(invitation.id);
-    this.verifyIdentity = mode === 'managed-test' ? readManagedTestIdentity : readIdentity;
+    this.requireBothRelayed = typeof mode === 'object';
+    if (typeof mode === 'object') {
+      const { trustedIPv4 } = mode;
+      if (mode.kind !== 'managed-relay' || !isManagedRelayIPv4(trustedIPv4)) throw new Error('Invalid managed relay configuration.');
+      this.verifyIdentity = message => readManagedRelayIdentity(message, trustedIPv4);
+    } else {
+      this.verifyIdentity = mode === 'managed-test' ? readManagedTestIdentity : readIdentity;
+    }
     const url = new URL('/ws', invitation.origin);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     this.socket = new WebSocket(url);
@@ -382,7 +392,8 @@ export class PeerSession {
       const remoteType = remote?.candidateType;
       if (typeof localType === 'string' && typeof remoteType === 'string') {
         const route = localType === 'relay' || remoteType === 'relay' ? 'Relay' : 'Direct';
-        if (this.identity?.relay !== (route === 'Relay')) {
+        if (this.identity?.relay !== (route === 'Relay') ||
+            (this.requireBothRelayed && (localType !== 'relay' || remoteType !== 'relay'))) {
           this.halt('The selected network route did not match the requested test.', 'local-failure');
           return;
         }
