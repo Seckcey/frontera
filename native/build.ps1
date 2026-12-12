@@ -110,6 +110,7 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
         $fronteraPinReader.Dispose()
     }
     $fronteraHeaders = Join-Path $fronteraWebView 'include'
+    $fronteraAvailability = if ($fronteraOrigin -and $fronteraRelay) { 'present' } else { 'absent' }
     if (!$CompileOnly) {
         New-Item -ItemType Directory -Path $fronteraUi -Force | Out-Null
         $fronteraInfo = Get-Item -LiteralPath $fronteraUi
@@ -129,7 +130,9 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
         }
         # Run rc beside the staged sidecars so its relative resource paths are stable.
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ui_bundle.rc') -Destination '.\ui_bundle.rc' -Force
-        & rc.exe /nologo /fo ui_bundle.res ui_bundle.rc
+        $fronteraResourceFlags = @()
+        if ($fronteraAvailability -eq 'present') { $fronteraResourceFlags = @('/d', 'FRONTERA_MANAGED_AVAILABILITY') }
+        & rc.exe /nologo @fronteraResourceFlags /fo ui_bundle.res ui_bundle.rc
         if ($LASTEXITCODE -ne 0) { throw 'Frontera UI resource compilation failed.' }
         $fronteraEmbeddedAssets = @('.\ui_bundle.res')
     }
@@ -175,6 +178,8 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
             }
         }
         if ($LASTEXITCODE -ne 0) { throw 'Frontera UI bundle tests failed.' }
+        & '.\ui_bundle_tests.exe' --availability (Join-Path $fronteraBuild $fronteraOutput) $fronteraAvailability
+        if ($LASTEXITCODE -ne 0) { throw 'Frontera helper availability resource test failed.' }
     }
 
     if ($Smoke -or $SmokeLoopback) {

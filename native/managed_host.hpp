@@ -58,6 +58,35 @@ private:
     bool stopped_ = false;
 };
 
+class WindowLifetime {
+public:
+    constexpr WindowLifetime(Opening opening, std::uint64_t opened_at) : opening_(opening), opened_at_(opened_at) {}
+    constexpr Opening opening() const { return opening_; }
+
+    constexpr bool begin_expired(bool begun, std::uint64_t now) const {
+        return opening_ == Opening::request && !begun && elapsed(opened_at_, now, 15'000);
+    }
+
+    constexpr bool complete_stop(std::uint64_t now, bool capture_finished, bool input_released) {
+        if (completed_at_ || !capture_finished || !input_released) return false;
+        completed_at_ = now;
+        return true;
+    }
+
+    constexpr bool close_due(std::uint64_t now) const {
+        return completed_at_ && elapsed(*completed_at_, now, 8'000);
+    }
+
+private:
+    static constexpr bool elapsed(std::uint64_t start, std::uint64_t now, std::uint64_t duration) {
+        return now >= start && now - start >= duration;
+    }
+
+    const Opening opening_;
+    const std::uint64_t opened_at_;
+    std::optional<std::uint64_t> completed_at_;
+};
+
 inline std::wstring begin_message(Role role, std::string_view session, std::string_view key, const RoutePins& route) {
     if (!route.configured() || !canonical_token(session, 16) || !canonical_token(key, 32)) return {};
     if (role != Role::staff && role != Role::assigned) return {};

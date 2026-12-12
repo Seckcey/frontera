@@ -56,6 +56,8 @@ bool enter(Lease& lease, std::string_view role, std::uint64_t begun_at) {
 }
 
 void syntax_tests() {
+    expect(opening_frame(Opening::manual) == "FRONTERA-SESSION-1\n" && opening_frame(Opening::request) == "FRONTERA-REQUEST-1\n",
+        "manual and on-demand links have distinct fixed opening frames");
     expect(canonical_token(session, 16) && canonical_token(key, 32)
         && !canonical_token(session, 32) && !canonical_token(key, 16), "fixed token widths");
     auto alias = std::string(key);
@@ -210,13 +212,13 @@ bool emit(std::string_view text) {
     return static_cast<bool>(std::cout.write(text.data(), static_cast<std::streamsize>(text.size())).flush());
 }
 
-int fixture_stdio(bool stop_on_check) {
+int fixture_stdio(Opening opening, bool stop_on_check) {
     // Only synthetic stdin/stdout. This executable has no pipe client, capture, or device imports.
     if (_setmode(_fileno(stdin), _O_BINARY) < 0 || _setmode(_fileno(stdout), _O_BINARY) < 0) return 1;
     Lease lease(clock_ms());
     FixtureDeadline watchdog(lease.deadline());
     const auto visible = clock_ms();
-    if (!emit(hello) || !lease.greeted(clock_ms(), visible)) return 1;
+    if (!emit(opening_frame(opening)) || !lease.greeted(clock_ms(), visible)) return 1;
     watchdog.reset(lease.deadline());
     bool renewed = false;
     while (lease.current(clock_ms())) {
@@ -248,9 +250,11 @@ int fixture_stdio(bool stop_on_check) {
 
 int main(int argc, char** argv) {
     if (argc != 1) {
-        if (std::string_view(argv[1]) != "--synthetic-session-stdio") return 2;
-        if (argc == 2) return fixture_stdio(false);
-        if (argc == 3 && std::string_view(argv[2]) == "--stop-on-post-renew-check") return fixture_stdio(true);
+        const std::string_view option(argv[1]);
+        if (option != "--synthetic-session-stdio" && option != "--synthetic-request-stdio") return 2;
+        const auto opening = option == "--synthetic-request-stdio" ? Opening::request : Opening::manual;
+        if (argc == 2) return fixture_stdio(opening, false);
+        if (argc == 3 && std::string_view(argv[2]) == "--stop-on-post-renew-check") return fixture_stdio(opening, true);
         return 2;
     }
     syntax_tests();

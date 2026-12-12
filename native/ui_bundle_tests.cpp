@@ -42,6 +42,45 @@ void request_names() {
     }
 }
 
+struct ResourceLanguages {
+    unsigned count = 0;
+    WORD language = 0;
+};
+
+BOOL CALLBACK count_language(HMODULE, LPCWSTR, LPCWSTR, WORD language, LONG_PTR context) {
+    auto& result = *reinterpret_cast<ResourceLanguages*>(context);
+    ++result.count;
+    result.language = language;
+    return TRUE;
+}
+
+void test_availability(const fs::path& helper, bool expected) {
+    // Map the built image as data without starting the helper or resolving its imports.
+    require(helper.is_absolute(), "test the actual helper at its absolute build path");
+    const auto image = LoadLibraryExW(helper.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    require(image != nullptr, "map helper for resource inspection");
+    constexpr std::string_view marker = "FRONTERA-AVAILABLE-1";
+    const auto name = MAKEINTRESOURCEW(204);
+    ResourceLanguages languages;
+    const bool found = EnumResourceLanguagesW(image, RT_RCDATA, name, count_language, reinterpret_cast<LONG_PTR>(&languages)) != FALSE;
+    const auto enumeration_error = found ? ERROR_SUCCESS : GetLastError();
+    const auto resource = FindResourceW(image, name, RT_RCDATA);
+    bool exact = false;
+    if (resource && SizeofResource(image, resource) == marker.size()) {
+        const auto bytes = static_cast<const char*>(LockResource(LoadResource(image, resource)));
+        exact = bytes && std::string_view(bytes, marker.size()) == marker;
+    }
+    FreeLibrary(image);
+    if (expected) {
+        require(found && languages.count == 1 && languages.language == 0, "availability has one language-neutral RCDATA entry");
+        require(exact, "availability is exactly 20 ASCII bytes without a terminator");
+    } else {
+        require(!found && !resource && languages.count == 0 &&
+                (enumeration_error == ERROR_RESOURCE_TYPE_NOT_FOUND || enumeration_error == ERROR_RESOURCE_NAME_NOT_FOUND ||
+                 enumeration_error == ERROR_RESOURCE_DATA_NOT_FOUND), "helper without managed pins has no availability resource");
+    }
+}
+
 class Workspace {
 public:
     explicit Workspace(fs::path path) : path_(std::move(path)) {
@@ -115,7 +154,11 @@ void test_sidecars(const fs::path& ui, const fs::path& scratch) {
 int wmain(int count, wchar_t** args) {
     try {
         request_names();
-        if ((count == 2 || count == 3) && std::wstring_view(args[1]) == L"--unbound") {
+        if (count == 4 && std::wstring_view(args[1]) == L"--availability") {
+            const std::wstring_view expected(args[3]);
+            require(expected == L"present" || expected == L"absent", "expected availability is explicit");
+            test_availability(args[2], expected == L"present");
+        } else if ((count == 2 || count == 3) && std::wstring_view(args[1]) == L"--unbound") {
             for (const auto* uri : {index, script, stylesheet}) {
                 require(embedded_ui_asset(*ui_asset_for_request(uri, L"GET")).empty(), "compile-only executable has no bundled UI");
             }

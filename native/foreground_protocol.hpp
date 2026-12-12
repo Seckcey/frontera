@@ -16,14 +16,14 @@ constexpr std::uint64_t startup_ms = 5000;
 constexpr std::uint64_t freshness_ms = 2000;
 
 enum class Receipt { waiting, verified };
-enum class Launch { attended, support, managed, refused };
+enum class Launch { attended, support, managed, request, refused };
 
-inline bool resembles_managed_option(std::wstring_view item) {
+inline bool resembles_managed_option(std::wstring_view item, std::wstring_view name) {
     const auto separator = [](wchar_t c) {
         return c == L'-' || c == L'_' || c == L'/' || c == L' ' || c == L'\t' ||
                (c >= L'\u2010' && c <= L'\u2015') || c == L'\u2212';
     };
-    for (const auto intended : std::wstring_view(L"supportsession")) {
+    for (const auto intended : name) {
         while (!item.empty() && separator(item.front())) item.remove_prefix(1);
         if (item.empty()) return false;
         const auto character = item.front();
@@ -39,8 +39,11 @@ inline Launch select_launch(int count, const wchar_t* const* arguments) {
         if (item == L"--support-status" || item.starts_with(L"--support-status=")) {
             return count == 2 && item == L"--support-status" ? Launch::support : Launch::refused;
         }
-        if (resembles_managed_option(item)) {
+        if (resembles_managed_option(item, L"supportsession")) {
             return count == 2 && item == L"--support-session" ? Launch::managed : Launch::refused;
+        }
+        if (resembles_managed_option(item, L"supportrequest")) {
+            return count == 2 && item == L"--support-request" ? Launch::request : Launch::refused;
         }
     }
     return Launch::attended;

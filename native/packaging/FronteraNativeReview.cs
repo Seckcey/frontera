@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -39,7 +40,7 @@ namespace Frontera.Packaging
             internal long Checksum, SecurityDirectory, Certificate;
         }
 
-        private enum ImageKind { Frontera, MilepostAgent }
+        private enum ImageKind { Frontera, MilepostAgent, WestyDesktop }
 
         private struct Section
         {
@@ -54,19 +55,27 @@ namespace Frontera.Packaging
 
         public static void RequireEmbeddedUi(FileStream executable, FileStream index, FileStream script, FileStream style)
         {
-            executable.Position = 0;
             ReadImage(executable, false, ImageKind.Frontera, new[] { index, script, style });
         }
 
-        private static ImageLayout ReadImage(FileStream stream, bool signed, ImageKind image, FileStream[] ui = null)
+        public static void RequireConfiguredEmbeddedUi(FileStream executable, FileStream index, FileStream script, FileStream style)
+        {
+            ReadImage(executable, false, ImageKind.Frontera, new[] { index, script, style }, true);
+        }
+
+        private static ImageLayout ReadImage(FileStream stream, bool signed, ImageKind image,
+            FileStream[] ui = null, bool requireAvailability = false)
         {
             bool agent = image == ImageKind.MilepostAgent;
+            bool companion = image == ImageKind.WestyDesktop;
+            bool managed = agent || companion;
             int directories = agent ? 96 : 112;
-            int requiredDirectories = agent ? 15 : 5;
+            int requiredDirectories = managed ? 15 : 5;
             try
             {
                 using (var reader = new BinaryReader(stream, Encoding.UTF8, true))
                 {
+                    stream.Position = 0;
                     long length = stream.Length;
                     Require(length >= 64 && reader.ReadUInt16() == 0x5a4d, image);
                     stream.Position = 0x3c;
@@ -89,10 +98,11 @@ namespace Frontera.Packaging
                     stream.Position = optional + 60;
                     long headers = reader.ReadUInt32();
                     stream.Position = optional + 68;
-                    Require(entry != 0 && headers >= sectionTable + 40L * sections && headers <= length
+                    Require((entry != 0 || companion) && headers >= sectionTable + 40L * sections && headers <= length
                         && reader.ReadUInt16() == (agent ? 3 : 2), image);
                     stream.Position = optional + directories - 4;
-                    Require(reader.ReadUInt32() >= requiredDirectories, image);
+                    uint directoryCount = reader.ReadUInt32();
+                    Require(directoryCount >= requiredDirectories, image);
                     long securityDirectory = optional + directories + 4 * 8;
                     stream.Position = securityDirectory; // Directory 4 carries a file offset in both image formats.
                     long certificate = reader.ReadUInt32();
@@ -108,7 +118,7 @@ namespace Frontera.Packaging
                     }
                     else Require(certificate == 0 && certificateLength == 0, image);
 
-                    var mappedSections = agent || ui != null ? new Section[sections] : null;
+                    var mappedSections = managed || ui != null ? new Section[sections] : null;
                     bool executableEntry = false;
                     for (int index = 0; index < sections; index++)
                     {
@@ -131,13 +141,16 @@ namespace Frontera.Packaging
                             && (virtualSize == 0 || entry - address < virtualSize))
                             executableEntry = true;
                     }
-                    Require(executableEntry, image);
-                    if (agent)
+                    // The x64 IL-only Companion can have no native entry point.
+                    Require(executableEntry || (companion && entry == 0), image);
+                    if (directoryCount >= 15)
                     {
+                        Require(optionalLength >= directories + 15 * 8, image);
                         stream.Position = optional + directories + 14 * 8;
                         long clrRva = reader.ReadUInt32();
                         long clrSize = reader.ReadUInt32();
-                        RequireManagedImage(reader, mappedSections, clrRva, clrSize);
+                        if (managed) RequireManagedImage(reader, mappedSections, clrRva, clrSize, image);
+                        else Require(clrRva == 0 && clrSize == 0, image);
                     }
                     if (ui != null)
                     {
@@ -149,7 +162,7 @@ namespace Frontera.Packaging
                         long resourceRva = reader.ReadUInt32();
                         long resourceSize = reader.ReadUInt32();
                         long resourceFile = ResolveResourceRegion(mappedSections, resourceRva, resourceSize, alignment, imageSize, headers);
-                        new UiResourceTable(reader, resourceFile, resourceRva, resourceSize).RequireMatch(ui);
+                        new UiResourceTable(reader, resourceFile, resourceRva, resourceSize).RequireMatch(ui, requireAvailability);
                     }
                     return new ImageLayout
                     {
@@ -267,37 +280,52 @@ namespace Frontera.Packaging
                 return found;
             }
 
-            internal void RequireMatch(FileStream[] ui)
+            internal void RequireMatch(FileStream[] ui, bool requireAvailability)
             {
                 uint rcdata = Directory(0, true, 10)[0];
-                uint[] entries = Directory(rcdata, true, 201, 202, 203);
+                uint[] entries = requireAvailability
+                    ? Directory(rcdata, true, 201, 202, 203, 204)
+                    : Directory(rcdata, true, 201, 202, 203);
                 var embedded = new byte[32768];
                 var sidecar = new byte[32768];
-                for (int index = 0; index < entries.Length; index++)
+                for (int index = 0; index < ui.Length; index++)
                 {
-                    uint dataEntry = Directory(entries[index], false, 0)[0];
-                    Claim(dataEntry, 16);
-                    reader.BaseStream.Position = file + dataEntry;
-                    long data = reader.ReadUInt32() - rva;
-                    int length = reader.ReadInt32();
-                    reader.BaseStream.Position += 4; // Resource code page does not change the bytes.
-                    RequireResource(reader.ReadUInt32() == 0 && length > 0 && length <= AssetLimit);
-                    Claim(data, length);
+                    int length = SeekPayload(entries[index]);
                     if (ui[index].Length != length)
                         throw new InvalidDataException("The embedded Frontera UI differs from its locked sidecar.");
                     try
                     {
-                        reader.BaseStream.Position = file + data;
                         ui[index].Position = 0;
                         if (!EqualBytes((FileStream)reader.BaseStream, ui[index], length, embedded, sidecar))
                             throw new InvalidDataException("The embedded Frontera UI differs from its locked sidecar.");
                     }
                     finally { ui[index].Position = 0; }
                 }
+                if (requireAvailability)
+                {
+                    var marker = Encoding.ASCII.GetBytes("FRONTERA-AVAILABLE-1");
+                    int length = SeekPayload(entries[3]);
+                    if (length != marker.Length || !marker.SequenceEqual(reader.ReadBytes(length)))
+                        throw new InvalidDataException("The embedded Frontera availability marker differs from FRONTERA-AVAILABLE-1.");
+                }
+            }
+
+            private int SeekPayload(uint entry)
+            {
+                uint dataEntry = Directory(entry, false, 0)[0];
+                Claim(dataEntry, 16);
+                reader.BaseStream.Position = file + dataEntry;
+                long data = reader.ReadUInt32() - rva;
+                int length = reader.ReadInt32();
+                reader.BaseStream.Position += 4; // Resource code page does not change the bytes.
+                RequireResource(reader.ReadUInt32() == 0 && length > 0 && length <= AssetLimit);
+                Claim(data, length);
+                reader.BaseStream.Position = file + data;
+                return length;
             }
         }
 
-        private static long ResolveRva(Section[] sections, long rva, long size)
+        private static long ResolveRva(Section[] sections, long rva, long size, ImageKind kind)
         {
             long position = -1;
             foreach (var section in sections)
@@ -306,19 +334,18 @@ namespace Frontera.Packaging
                 if (offset < 0 || size > section.RawSize - offset
                     || (section.VirtualSize != 0 && size > section.VirtualSize - offset))
                     continue;
-                Require(position == -1, ImageKind.MilepostAgent);
+                Require(position == -1, kind);
                 position = section.RawOffset + offset;
             }
-            Require(position != -1, ImageKind.MilepostAgent);
+            Require(position != -1, kind);
             return position;
         }
 
-        private static void RequireManagedImage(BinaryReader reader, Section[] sections, long clrRva, long clrSize)
+        private static void RequireManagedImage(BinaryReader reader, Section[] sections, long clrRva, long clrSize, ImageKind kind)
         {
-            var kind = ImageKind.MilepostAgent;
             Require(clrRva != 0 && clrSize >= 72, kind);
             var stream = reader.BaseStream;
-            stream.Position = ResolveRva(sections, clrRva, clrSize);
+            stream.Position = ResolveRva(sections, clrRva, clrSize, kind);
             long headerSize = reader.ReadUInt32();
             Require(headerSize >= 72 && headerSize <= clrSize, kind);
             stream.Position += 4; // CLR major and minor version.
@@ -328,7 +355,8 @@ namespace Frontera.Packaging
             uint managedEntry = reader.ReadUInt32();
             Require((flags & 0x11) == 0x01 && (managedEntry & 0xff000000) == 0x06000000
                 && (managedEntry & 0xffffff) != 0 && metadataRva != 0 && metadataSize >= 16, kind);
-            stream.Position = ResolveRva(sections, metadataRva, metadataSize);
+            if (kind == ImageKind.WestyDesktop) Require((flags & 0x20002) == 0, kind);
+            stream.Position = ResolveRva(sections, metadataRva, metadataSize, kind);
             Require(reader.ReadUInt32() == 0x424a5342, kind); // Managed metadata signature "BSJB".
         }
 
@@ -337,7 +365,9 @@ namespace Frontera.Packaging
             if (!condition)
                 throw new InvalidDataException(image == ImageKind.MilepostAgent
                     ? "Expected a valid PE32 i386 console managed Milepost agent with the required embedded signature state."
-                    : "Expected a valid x64 Windows GUI PE image with the required embedded signature state.");
+                    : image == ImageKind.WestyDesktop
+                        ? "Expected a valid PE32+ x64 Windows GUI managed WestyDesktop with the required embedded signature state."
+                        : "Expected a valid x64 Windows GUI PE image for the native Frontera helper with the required embedded signature state.");
         }
 
         public static void RequireSigningOnlyChanges(FileStream reviewed, FileStream signed)
@@ -348,6 +378,11 @@ namespace Frontera.Packaging
         public static void RequireAgentSigningOnlyChanges(FileStream reviewed, FileStream signed)
         {
             RequireSigningOnlyChanges(reviewed, signed, ImageKind.MilepostAgent);
+        }
+
+        public static void RequireCompanionSigningOnlyChanges(FileStream reviewed, FileStream signed)
+        {
+            RequireSigningOnlyChanges(reviewed, signed, ImageKind.WestyDesktop);
         }
 
         private static void RequireSigningOnlyChanges(FileStream reviewed, FileStream signed, ImageKind image)
@@ -424,14 +459,23 @@ namespace Frontera.Packaging
 
         public sealed class SignatureEvidence
         {
-            internal SignatureEvidence(string timestampUtc, string publisherLeafDerSha256)
+            private readonly byte[] publisherLeafDer;
+
+            internal SignatureEvidence(string timestampUtc, byte[] publisherLeafDer)
             {
                 TimestampUtc = timestampUtc;
-                PublisherLeafDerSha256 = publisherLeafDerSha256;
+                this.publisherLeafDer = (byte[])publisherLeafDer.Clone();
+                using (var sha = SHA256.Create())
+                    PublisherLeafDerSha256 = BitConverter.ToString(sha.ComputeHash(this.publisherLeafDer)).Replace("-", "").ToLowerInvariant();
             }
 
             public string TimestampUtc { get; private set; }
             public string PublisherLeafDerSha256 { get; private set; }
+
+            internal bool MatchesLeaf(SignatureEvidence other)
+            {
+                return other != null && publisherLeafDer.SequenceEqual(other.publisherLeafDer);
+            }
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -526,13 +570,12 @@ namespace Frontera.Packaging
                 if (certificatePointer == IntPtr.Zero) throw new InvalidDataException("No verified publisher certificate.");
                 var certificate = Marshal.PtrToStructure<ProviderCertificate>(certificatePointer);
                 if (certificate.Context == IntPtr.Zero) throw new InvalidDataException("No verified publisher certificate.");
-                string publisherLeaf;
+                byte[] publisherLeaf;
                 using (var leaf = new X509Certificate2(certificate.Context))
-                using (var sha = SHA256.Create())
                 {
                     if (!string.Equals(leaf.GetNameInfo(X509NameType.SimpleName, false), "8 West Ventures, LLC", StringComparison.Ordinal))
                         throw new InvalidDataException("The verified publisher is not 8 West Ventures, LLC.");
-                    publisherLeaf = BitConverter.ToString(sha.ComputeHash(leaf.RawData)).Replace("-", "").ToLowerInvariant();
+                    publisherLeaf = leaf.RawData;
                 }
 
                 long fileTime = (long)((ulong)signer.TimeHigh << 32 | signer.TimeLow);
@@ -558,9 +601,15 @@ namespace Frontera.Packaging
 
         public static void RequireSamePublisherLeaf(SignatureEvidence helper, SignatureEvidence agent)
         {
-            if (helper == null || agent == null
-                || !string.Equals(helper.PublisherLeafDerSha256, agent.PublisherLeafDerSha256, StringComparison.Ordinal))
+            if (helper == null || !helper.MatchesLeaf(agent))
                 throw new InvalidDataException("The executable pair must have the same verified publisher leaf certificate.");
+        }
+
+        public static void RequireSamePublisherLeaf(SignatureEvidence helper, SignatureEvidence agent, SignatureEvidence companion)
+        {
+            RequireSamePublisherLeaf(helper, agent);
+            if (!helper.MatchesLeaf(companion))
+                throw new InvalidDataException("WestyDesktop must have the same verified publisher leaf certificate as Frontera and Milepost.");
         }
 
         private static Signer RequireTrustedSigner(IntPtr pointer, string role)

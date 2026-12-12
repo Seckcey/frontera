@@ -12,6 +12,7 @@ namespace frontera::managed {
 
 enum class Role { staff, assigned };
 enum class Kind { check, begin, renew };
+enum class Opening { manual, request };
 
 struct Command {
     Kind kind = Kind::check;
@@ -21,6 +22,9 @@ struct Command {
 };
 
 inline constexpr std::string_view hello = "FRONTERA-SESSION-1\n";
+inline constexpr std::string_view opening_frame(Opening opening) {
+    return opening == Opening::request ? "FRONTERA-REQUEST-1\n" : hello;
+}
 inline constexpr std::string_view stop_frame = "STOP\n";
 inline constexpr std::size_t max_frame = 128;
 inline constexpr std::size_t max_nonces = 4096;

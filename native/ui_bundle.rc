@@ -2,3 +2,10 @@ LANGUAGE 0, 0
 201 RCDATA "ui\\index.html"
 202 RCDATA "ui\\main.js"
 203 RCDATA "ui\\style.css"
+
+#ifdef FRONTERA_MANAGED_AVAILABILITY
+204 RCDATA
+BEGIN
+    "FRONTERA-AVAILABLE-1"
+END
+#endif

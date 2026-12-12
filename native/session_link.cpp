@@ -104,8 +104,8 @@ private:
 } // namespace
 
 struct SessionLink::State {
-    State(HWND window, UINT pending, UINT ended)
-        : window_(window), pending_message_(pending), ended_message_(ended), owner_(GetCurrentThreadId()) {}
+    State(HWND window, UINT pending, UINT ended, Opening opening)
+        : window_(window), pending_message_(pending), ended_message_(ended), owner_(GetCurrentThreadId()), opening_(opening) {}
 
     bool initialized() const { return canceled_ && approved_; }
     bool current() const { return ending_.load() == Ending::open && remaining(deadline_.load()); }
@@ -219,7 +219,7 @@ private:
         bool sent_hello = false;
         try {
             const auto approved = ask_ui(nullptr, lease.deadline());
-            sent_hello = approved && send(hello, *approved);
+            sent_hello = approved && send(opening_frame(opening_), *approved);
             if (sent_hello && lease.greeted(GetTickCount64(), *approved)) {
                 deadline_.store(lease.deadline());
                 while (current()) {
@@ -258,6 +258,7 @@ private:
     HWND window_;
     const UINT pending_message_, ended_message_;
     const DWORD owner_;
+    const Opening opening_;
     const Handle canceled_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     const Handle approved_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     const std::uint64_t started_{GetTickCount64()};
@@ -274,13 +275,13 @@ SessionLink::~SessionLink() {
     if (auto state = state_.load()) state->detach();
 }
 
-bool SessionLink::start(HWND window, UINT pending_message, UINT ended_message) {
+bool SessionLink::start(HWND window, UINT pending_message, UINT ended_message, Opening opening) {
     DWORD process = 0;
     if (started_ || !window || pending_message < WM_APP || ended_message < WM_APP || pending_message == ended_message
         || GetWindowThreadProcessId(window, &process) != GetCurrentThreadId() || process != GetCurrentProcessId()) return false;
     started_ = true;
     try {
-        auto state = std::make_shared<State>(window, pending_message, ended_message);
+        auto state = std::make_shared<State>(window, pending_message, ended_message, opening);
         if (!state->initialized()) return false;
         state_.store(state);
         std::thread([state] { state->run(); }).detach();

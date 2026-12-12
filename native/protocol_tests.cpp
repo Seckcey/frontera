@@ -204,6 +204,27 @@ void managed_host_boundary() {
            begin_message(Role::assigned, session, key, unconfigured).empty(), "invalid credentials and unconfigured route cannot cross bridge");
 }
 
+void managed_window_lifetime() {
+    using namespace frontera::managed;
+    constexpr WindowLifetime request(Opening::request, 3'000);
+    constexpr WindowLifetime manual(Opening::manual, 3'000);
+    expect(!request.begin_expired(false, 2'999) && !request.begin_expired(false, 17'999) &&
+           request.begin_expired(false, 18'000) && request.begin_expired(false, 22'000),
+           "request mode has one nonrenewable opening deadline at fifteen seconds");
+    expect(!request.begin_expired(true, 80'000) && !manual.begin_expired(false, 80'000),
+           "a delivered request and manual waiting keep their existing session lifecycles");
+    for (const auto opening : {Opening::manual, Opening::request}) {
+        WindowLifetime window(opening, 3'000);
+        expect(!window.close_due(20'000) && !window.complete_stop(20'000, false, true) &&
+               !window.complete_stop(21'000, true, false) && !window.close_due(40'000),
+               "capture and held input must both be settled before the receipt or close countdown");
+        expect(window.complete_stop(41'000, true, true) && !window.complete_stop(45'000, true, true),
+               "only cleanup completion produces a receipt, including Stop before capture or after a failure");
+        expect(!window.close_due(40'999) && !window.close_due(48'999) && window.close_due(49'000) &&
+               window.close_due(80'000), "the window closes eight seconds after cleanup and receipt, regardless of later events");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -212,5 +233,6 @@ int main() {
     coordinates();
     indicator_geometry();
     managed_host_boundary();
+    managed_window_lifetime();
     std::cout << "Frontera protocol, lease, coordinate, indicator, and managed host boundary tests passed.\n";
 }

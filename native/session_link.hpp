@@ -16,7 +16,7 @@ public:
     SessionLink(const SessionLink&) = delete;
     SessionLink& operator=(const SessionLink&) = delete;
 
-    bool start(HWND window, UINT pending_message, UINT ended_message);
+    bool start(HWND window, UINT pending_message, UINT ended_message, Opening opening);
     bool dispatch(const std::function<bool(const Command&)>& accept);
     bool current() const;
     void stop();

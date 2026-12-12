@@ -126,6 +126,16 @@ int main(int argc, char** argv) {
         const wchar_t* arguments[] = {L"Frontera.exe", option};
         expect(select_launch(2, arguments) == Launch::refused, "malformed managed option cannot start an attended host");
     }
+    const wchar_t* request[] = {L"Frontera.exe", L"--support-request"};
+    const wchar_t* request_extra[] = {L"Frontera.exe", L"--support-request", L"--support-session"};
+    const wchar_t* request_second[] = {L"Frontera.exe", L"--other", L"--support-request"};
+    expect(select_launch(2, request) == Launch::request && select_launch(3, request_extra) == Launch::refused
+        && select_launch(3, request_second) == Launch::refused, "on-demand launch accepts only its exact lone argument");
+    for (const auto* option : {L"--support-request=token", L"--Support-Request", L"-support_request",
+                              L"/support-request", L" --support-request ", L"\u2013\u2013support-request"}) {
+        const wchar_t* arguments[] = {L"Frontera.exe", option};
+        expect(select_launch(2, arguments) == Launch::refused, "malformed on-demand option cannot start an attended host");
+    }
 
     constexpr std::string_view waiting = "CHECK 0123456789abcdef0123456789abcdef WAITING\n";
     constexpr std::string_view verified = "CHECK 0123456789abcdef0123456789abcdef VERIFIED\n";

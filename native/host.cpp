@@ -109,7 +109,8 @@ bool unelevated() {
 
 class Host {
 public:
-    explicit Host(HINSTANCE instance, std::optional<managed::RoutePins> route) : instance_(instance), route_(route) {}
+    Host(HINSTANCE instance, std::optional<managed::RoutePins> route, managed::Opening opening)
+        : instance_(instance), route_(route), managed_window_(opening, GetTickCount64()) {}
     ~Host() { if (banner_font_) DeleteObject(banner_font_); }
 
     int start(int show) {
@@ -399,8 +400,14 @@ private:
         return false;
     }
 
+    bool require_request_wait() {
+        if (!managed_window_.begin_expired(handoff_.has_ticket(), GetTickCount64())) return true;
+        stop(L"The managed request timed out while waiting for authorization.", L"managed");
+        return false;
+    }
+
     void web_ready() {
-        if (stopping_) return;
+        if (stopping_ || !require_request_wait()) return;
         ready_ = true;
         if (!route_) {
             set_status(L"Ready. No screen is shared.");
@@ -408,20 +415,21 @@ private:
             return;
         }
         if (!web_->current() || !managed_visible()) {
-            stop(L"Managed support needs a visible Stop on the unlocked local desktop. No screen is shared.", L"managed");
+            stop(L"Managed support needs a visible Stop on the unlocked local desktop.", L"managed");
             return;
         }
         try {
             link_.emplace();
-            if (link_->start(window_, session_pending, session_ended)) return;
+            if (link_->start(window_, session_pending, session_ended, managed_window_.opening())) return;
         } catch (...) {
             // A failed local link cannot grant capture or input.
         }
-        stop(L"Managed authorization is unavailable. No screen is shared.", L"managed");
+        stop(L"Managed authorization is unavailable.", L"managed");
     }
 
     bool handle_managed_command(const managed::Command& command) {
         if (stopping_ || !managed_current() || (screen_ && !screen_unchanged(*screen_))) return false;
+        if (!require_request_wait()) return false;
         switch (command.kind) {
         case managed::Kind::check:
             return handoff_.permits_pulse(command.role);
@@ -462,7 +470,7 @@ private:
     void receive(const Packet& packet) {
         if (stopping_) return;
         if (packet.type == PacketType::stop) {
-            stop(route_ && !worker_ ? L"Stopped locally. No screen is shared." : L"Session stopped.");
+            stop(route_ && !worker_ ? L"Connection cancelled locally." : L"Session stopped.");
             return;
         }
         if (!ready_) return;
@@ -585,7 +593,10 @@ private:
         if (link_) link_->stop();
         if (route_ && web_) web_->end_managed();
         frame_pending_ = false;
-        set_status(status);
+        if (route_) {
+            managed_stop_status_ = status;
+            set_status(L"Ending the managed connection.");
+        } else set_status(status);
         show_prompt(false);
         if (IsWindowVisible(banner_)) SetWindowTextW(banner_label_, L"Frontera | Ending the session");
         EnableWindow(stop_button_, FALSE);
@@ -604,16 +615,22 @@ private:
             ShowWindow(banner_, SW_HIDE);
         }
         const bool released = input_.empty() || (desktop_available(console_session_) && input_.release());
+        const auto now = GetTickCount64();
+        const bool managed_completed = route_ && managed_window_.complete_stop(now, !worker_, released);
         if (worker_) return;
         if (!released) {
             set_status(L"Sharing stopped. To release held inputs, return to the shared desktop and focus a regular window.");
-            if (!closing_ || GetTickCount64() < closing_deadline_) return;
+            if (!closing_ || now < closing_deadline_) return;
         }
-        if (released && !receipt_sent_) {
+        if (route_ ? managed_completed : released && !receipt_sent_) {
             receipt_sent_ = true;
+            if (route_) {
+                const auto outcome = std::wstring(managed_stop_status_) + L"\nNo screen is shared.";
+                set_status(outcome.c_str());
+            }
             if (web_) web_->send(L"stopped");
         }
-        if (closing_) DestroyWindow(window_);
+        if (closing_ || (route_ && managed_window_.close_due(now))) DestroyWindow(window_);
     }
 
     void watchdog() {
@@ -623,10 +640,11 @@ private:
         }
         const auto phase = session_.phase();
         if (route_ && phase != Phase::active) {
+            if (!require_request_wait()) return;
             if (link_) {
                 if (!require_managed()) return;
             } else if (!managed_visible()) {
-                stop(L"Managed support needs a visible Stop on the unlocked local desktop. No screen is shared.", L"managed");
+                stop(L"Managed support needs a visible Stop on the unlocked local desktop.", L"managed");
                 return;
             }
         }
@@ -728,6 +746,7 @@ private:
 
     HINSTANCE instance_;
     const std::optional<managed::RoutePins> route_;
+    managed::WindowLifetime managed_window_;
     std::optional<managed::SessionLink> link_;
     managed::Handoff handoff_;
     HWND window_ = nullptr;
@@ -744,6 +763,7 @@ private:
     HWND accept_ = nullptr;
     HWND decline_ = nullptr;
     HWND stop_button_ = nullptr;
+    const wchar_t* managed_stop_status_ = nullptr;
     DWORD console_session_ = MAXDWORD;
     bool notifications_ = false;
     bool ready_ = false;
@@ -772,13 +792,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     std::optional<frontera::managed::RoutePins> route;
+    auto opening = frontera::managed::Opening::manual;
     int arguments = 0;
     if (const auto argv = CommandLineToArgvW(GetCommandLineW(), &arguments)) {
         const auto launch = frontera::foreground::select_launch(arguments, argv);
         LocalFree(argv);
         if (launch == frontera::foreground::Launch::support) return frontera::run_support_status(instance);
         if (launch == frontera::foreground::Launch::refused) return 19;
-        if (launch == frontera::foreground::Launch::managed) {
+        if (launch == frontera::foreground::Launch::managed || launch == frontera::foreground::Launch::request) {
             constexpr frontera::managed::RoutePins compiled{frontera::managed::compiled_origin, frontera::managed::compiled_relay};
             if (!compiled.configured()) {
                 MessageBoxW(nullptr, L"Managed sessions are unavailable in this Frontera package. No screen is shared.",
@@ -786,6 +807,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                 return 20;
             }
             route = compiled;
+            if (launch == frontera::foreground::Launch::request) opening = frontera::managed::Opening::request;
         }
     } else {
         return 19;
@@ -794,7 +816,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
 
     int code = 0;
     {
-        frontera::Host host(instance, route);
+        frontera::Host host(instance, route, opening);
         code = host.start(show);
         if (code == 0) {
             MSG message{};

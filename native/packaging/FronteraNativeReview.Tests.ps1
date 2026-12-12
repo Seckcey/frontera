@@ -3,11 +3,15 @@
 param(
     [Parameter(Mandatory)][string]$BuildDirectory,
     [string]$UnsignedAgentExecutable,
+    [string]$UnsignedCompanionExecutable,
     [string]$LegacyUnsignedExecutable
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($UnsignedCompanionExecutable -and !$UnsignedAgentExecutable) {
+    throw 'Set tests require both unsigned companion and agent executables and a configured helper build.'
+}
 $utility = Join-Path $PSScriptRoot 'FronteraNativeReview.ps1'
 $sourceId = '1111111111111111111111111111111111111111'
 $tempParent = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath.TrimEnd('\')
@@ -82,12 +86,21 @@ function Get-UiResourceLayout([byte[]]$Image) {
     $indexLanguage = Get-NumericResources $Image ($base + $names[201].Child)
     $scriptLanguage = Get-NumericResources $Image ($base + $names[202].Child)
     $entry = $base + $indexLanguage[0].Child
-    return @{
+    $layout = @{
         Directory = $resource; Rva = $rva; Section = $owner; Neighbor = $neighbor; Root = $base
         IndexId = $names[201].Entry; ScriptId = $names[202].Entry; IndexLanguage = $indexLanguage[0].Entry
         IndexEntry = $entry; ScriptEntry = $base + $scriptLanguage[0].Child
         IndexBytes = $base + [BitConverter]::ToInt32($Image, $entry) - $rva
     }
+    if ($names.ContainsKey(204)) {
+        $language = (Get-NumericResources $Image ($base + $names[204].Child))[0]
+        $marker = $base + $language.Child
+        $layout.MarkerId = $names[204].Entry
+        $layout.MarkerLanguage = $language.Entry
+        $layout.MarkerEntry = $marker
+        $layout.MarkerBytes = $base + [BitConverter]::ToInt32($Image, $marker) - $rva
+    }
+    return $layout
 }
 
 function Test-EmbeddedUi([string]$Source, [string]$Legacy) {
@@ -219,12 +232,13 @@ function Write-StructuralTrailer([string]$Original, [string]$Destination, [switc
     [IO.File]::WriteAllBytes($Destination, $after)
 }
 
-function Compare-StructuralImages([string]$Before, [string]$After, [switch]$Agent) {
+function Compare-StructuralImages([string]$Before, [string]$After, [switch]$Agent, [switch]$Companion) {
     $a = [IO.File]::OpenRead($Before)
     try {
         $b = [IO.File]::OpenRead($After)
         try {
             if ($Agent) { [Frontera.Packaging.NativeReview]::RequireAgentSigningOnlyChanges($a, $b) }
+            elseif ($Companion) { [Frontera.Packaging.NativeReview]::RequireCompanionSigningOnlyChanges($a, $b) }
             else { [Frontera.Packaging.NativeReview]::RequireSigningOnlyChanges($a, $b) }
         }
         finally { $b.Dispose() }
@@ -279,13 +293,125 @@ function Test-SignatureEvidence {
 
     $evidence = $review.GetNestedType('SignatureEvidence')
     $create = $evidence.GetConstructors([Reflection.BindingFlags]'Instance,NonPublic')[0]
-    $one = $create.Invoke([object[]]@('2026-12-09T22:31:32.364Z', ('1' * 64)))
-    $other = $create.Invoke([object[]]@('2026-12-09T22:31:32.364Z', ('2' * 64)))
-    Refuse 'same verified publisher leaf' 'The pair predicate rejects different verified DER digests.' {
+    $one = $create.Invoke([object[]]@('2026-12-09T22:31:32.364Z', ([byte[]]@(0x30, 1, 1))))
+    $same = $create.Invoke([object[]]@('2026-12-09T22:31:33.364Z', ([byte[]]@(0x30, 1, 1))))
+    $other = $create.Invoke([object[]]@('2026-12-09T22:31:32.364Z', ([byte[]]@(0x30, 1, 2))))
+    Refuse 'same verified publisher leaf' 'The pair predicate rejects different verified DER bytes.' {
         [Frontera.Packaging.NativeReview]::RequireSamePublisherLeaf($one, $other)
     }
-    [Frontera.Packaging.NativeReview]::RequireSamePublisherLeaf($one, $one)
-    Check $true 'The pair predicate accepts an equal verified DER digest.'
+    [Frontera.Packaging.NativeReview]::RequireSamePublisherLeaf($one, $same)
+    Check ($one.PublisherLeafDerSha256 -ceq $same.PublisherLeafDerSha256) 'The pair accepts matching verified certificate bytes.'
+    [Frontera.Packaging.NativeReview]::RequireSamePublisherLeaf($one, $same, $same)
+    Check $true 'The set accepts matching verified certificate bytes even when timestamps differ.'
+    Refuse 'WestyDesktop.+same verified publisher leaf' 'The companion must have the exact verified certificate bytes.' {
+        [Frontera.Packaging.NativeReview]::RequireSamePublisherLeaf($one, $same, $other)
+    }
+    Refuse 'same verified publisher leaf' 'Adding the companion never bypasses the existing pair comparison.' {
+        [Frontera.Packaging.NativeReview]::RequireSamePublisherLeaf($one, $other, $same)
+    }
+    Refuse 'WestyDesktop.+same verified publisher leaf' 'The set cannot succeed without third signature evidence.' {
+        [Frontera.Packaging.NativeReview]::RequireSamePublisherLeaf($one, $same, $null)
+    }
+}
+
+function Test-ExecutableSet($Pair, [string]$UnsignedHelper, [string]$SignedHelper) {
+    $companionBefore = (Resolve-Path -LiteralPath $UnsignedCompanionExecutable).ProviderPath
+    $companionAfter = Join-Path (New-TestFolder 'companion-trailer') 'WestyDesktop.exe'
+    Write-StructuralTrailer $companionBefore $companionAfter
+    Compare-StructuralImages $companionBefore $companionAfter -Companion
+    Check $true 'The actual x64 GUI managed companion accepts signing-only structural lineage.'
+    Refuse 'x64 Windows GUI PE' 'Native Frontera verification rejects the managed GUI companion.' {
+        Compare-StructuralImages $companionBefore $companionAfter
+    }
+    Refuse 'PE32 i386 console managed' 'The companion cannot satisfy the agent image type.' {
+        Compare-StructuralImages $companionBefore $companionAfter -Agent
+    }
+    Refuse 'x64 Windows GUI managed WestyDesktop' 'The PE32 console agent cannot satisfy the companion image type.' {
+        Compare-StructuralImages $Pair.UnsignedAgentExecutable $Pair.SignedAgentExecutable -Companion
+    }
+    Refuse 'x64 Windows GUI managed WestyDesktop' 'The native x64 helper cannot satisfy the managed companion image type.' {
+        Compare-StructuralImages $UnsignedHelper $SignedHelper -Companion
+    }
+
+    $set = $Pair.Clone()
+    $set.Remove('VerifyPair')
+    $set.VerifySet = $true
+    $set.UnsignedCompanionExecutable = $companionBefore
+    $set.SignedCompanionExecutable = $companionAfter
+    $set.ExpectedUnsignedCompanionExeSha256 = Hash $companionBefore
+    $set.ExpectedSignedCompanionExeSha256 = Hash $companionAfter
+    Refuse 'Frontera executable.+Offline Authenticode verification failed' 'A well-formed set of structural trailers cannot pass real signature verification.' {
+        & $utility @set
+    }
+    $bad = $set.Clone()
+    $bad.ExpectedUnsignedCompanionExeSha256 = '0' * 64
+    Refuse 'reviewed WestyDesktop executable.+externally approved unsigned bytes' 'Set requires the independent reviewed companion pin.' { & $utility @bad }
+    $bad = $set.Clone()
+    $bad.ExpectedSignedCompanionExeSha256 = '0' * 64
+    Refuse 'signed WestyDesktop executable.+externally approved signed bytes' 'Set requires the independent signed companion pin.' { & $utility @bad }
+    $bad = $set.Clone()
+    $bad.SignedCompanionExecutable = $companionBefore
+    $bad.ExpectedSignedCompanionExeSha256 = Hash $companionBefore
+    Refuse 'x64 Windows GUI managed WestyDesktop.+embedded signature state' 'A pin cannot turn an unsigned companion into a signed companion.' { & $utility @bad }
+
+    $badPath = Join-Path (New-TestFolder 'wrong-companion-name') 'Another.exe'
+    Copy-Item -LiteralPath $companionAfter -Destination $badPath
+    $bad = $set.Clone()
+    $bad.SignedCompanionExecutable = $badPath
+    Refuse 'must be named WestyDesktop.exe' 'Matching signed bytes cannot substitute for the required file name.' { & $utility @bad }
+    $bad = $set.Clone()
+    $bad.UnsignedCompanionExecutable = $badPath
+    $bad.ExpectedUnsignedCompanionExeSha256 = Hash $badPath
+    Refuse 'must be named WestyDesktop.exe' 'The reviewed companion must also have the required file name.' { & $utility @bad }
+
+    $image = [IO.File]::ReadAllBytes($companionAfter)
+    $optional = [BitConverter]::ToInt32($image, 0x3c) + 24
+    $lastReviewedByte = (Get-Item -LiteralPath $companionBefore).Length - 1
+    $image[$lastReviewedByte] = $image[$lastReviewedByte] -bxor 1
+    [IO.File]::WriteAllBytes($companionAfter, $image)
+    $bad = $set.Clone()
+    $bad.ExpectedSignedCompanionExeSha256 = Hash $companionAfter
+    Refuse 'outside the allowed signing fields' 'A new signed pin cannot authorize a modified companion image.' { & $utility @bad }
+    [BitConverter]::GetBytes([uint32]0).CopyTo($image, $optional + 112 + 14 * 8)
+    [IO.File]::WriteAllBytes($companionAfter, $image)
+    Refuse 'x64 Windows GUI managed WestyDesktop' 'A PE32+ GUI header cannot substitute for its locked CLR metadata.' {
+        Compare-StructuralImages $companionBefore $companionAfter -Companion
+    }
+    Write-StructuralTrailer $companionBefore $companionAfter
+
+    $helper = [IO.File]::ReadAllBytes($UnsignedHelper)
+    $layout = Get-UiResourceLayout $helper
+    Check ($layout.ContainsKey('MarkerEntry')) 'The configured test build has the neutral availability slot.'
+    $mutations = @(
+        @{ Name = 'missing'; Pattern = 'unambiguous read-only embedded Frontera UI'; Edit = {
+            param($image) [BitConverter]::GetBytes([uint32]205).CopyTo($image, $layout.MarkerId)
+        } }
+        @{ Name = 'nonneutral'; Pattern = 'unambiguous read-only embedded Frontera UI'; Edit = {
+            param($image) [BitConverter]::GetBytes([uint32]1033).CopyTo($image, $layout.MarkerLanguage)
+        } }
+        @{ Name = 'different'; Pattern = 'availability marker differs'; Edit = {
+            param($image) $image[$layout.MarkerBytes] = $image[$layout.MarkerBytes] -bxor 1
+        } }
+        @{ Name = 'too-short'; Pattern = 'availability marker differs'; Edit = {
+            param($image) [BitConverter]::GetBytes([uint32]19).CopyTo($image, $layout.MarkerEntry + 4)
+        } }
+        @{ Name = 'aliased'; Pattern = 'unambiguous read-only embedded Frontera UI'; Edit = {
+            param($image) [Array]::Copy($image, $layout.IndexEntry, $image, $layout.MarkerEntry, 16)
+        } }
+    )
+    foreach ($mutation in $mutations) {
+        $build = New-TestFolder ('set-build-' + $mutation.Name)
+        Copy-Inputs $set.ReviewDirectory $build
+        $image = [byte[]]$helper.Clone()
+        & $mutation.Edit $image
+        [IO.File]::WriteAllBytes((Join-Path $build 'Frontera.exe'), $image)
+        $review = & $utility -Stage -BuildDirectory $build -ReviewParent (New-TestFolder ('set-review-' + $mutation.Name)) -ReviewedSourceId $sourceId
+        Check ($review.status -ceq 'unsigned-review') 'Stage still permits a helper with a matching UI triplet.'
+        $bad = $set.Clone()
+        $bad.ReviewDirectory = $review.directory
+        $bad.ExpectedReviewManifestSha256 = $review.review_manifest_sha256
+        Refuse $mutation.Pattern ('Set refuses the ' + $mutation.Name + ' marker even with a pinned review.') { & $utility @bad }
+    }
 }
 
 try {
@@ -465,6 +591,8 @@ try {
         $badPair.SignedAgentExecutable = $agentBefore
         $badPair.ExpectedSignedAgentExeSha256 = Hash $agentBefore
         Refuse 'PE32 i386 console managed.+embedded signature state' 'A matching pin cannot make an unsigned agent signed.' { & $utility @badPair }
+
+        if ($UnsignedCompanionExecutable) { Test-ExecutableSet $pair $unsignedExe $signedExe }
 
         $agentImage = [IO.File]::ReadAllBytes($agentAfter)
         $agentPe = [BitConverter]::ToInt32($agentImage, 0x3c)
