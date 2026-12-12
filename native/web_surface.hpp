@@ -23,6 +23,7 @@ public:
         std::function<void()> ready;
         std::function<void()> failed;
         std::function<void(bool)> smoke_done;
+        std::function<bool()> smoke_before_navigation{};
     };
 
     WebSurface(HWND window, std::filesystem::path ui, Events events, bool smoke = false, unsigned smoke_port = 0);

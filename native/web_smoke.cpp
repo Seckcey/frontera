@@ -1,6 +1,7 @@
 #include "web_surface.hpp"
 
 #include <cstdio>
+#include <fstream>
 
 namespace {
 
@@ -14,7 +15,24 @@ LRESULT CALLBACK probe_window(HWND window, UINT message, WPARAM wparam, LPARAM l
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
-int check(const std::filesystem::path& ui, unsigned port) {
+bool replace_sidecars(const std::filesystem::path& ui) {
+    if (!ui.is_absolute() || !ui.filename().native().starts_with(L"frontera-swap-")) return false;
+    for (const auto* name : {L"index.html", L"main.js", L"style.css"}) {
+        const auto path = ui / name;
+        auto before = path;
+        before += L".before";
+        std::error_code error;
+        std::filesystem::rename(path, before, error);
+        if (error) return false;
+        std::ofstream replacement(path, std::ios::binary);
+        replacement << "synthetic sidecar replacement";
+        replacement.close();
+        if (!replacement) return false;
+    }
+    return true;
+}
+
+int check(const std::filesystem::path& ui, unsigned port, bool swap) {
     const auto instance = GetModuleHandleW(nullptr);
     WNDCLASSW window_class{};
     window_class.lpfnWndProc = probe_window;
@@ -27,7 +45,7 @@ int check(const std::filesystem::path& ui, unsigned port) {
 
     frontera::WebSurface view(window, ui, {{}, {}, {}, [window](bool passed) {
         PostMessageW(window, completed, passed, 0);
-    }}, true, port);
+    }, [&] { return !swap || replace_sidecars(ui); }}, true, port);
     view.layout({0, 0, 720, 720}, false);
     int code = 12;
     if (SetTimer(window, 1, 15000, nullptr) && view.start()) {
@@ -49,14 +67,16 @@ int check(const std::filesystem::path& ui, unsigned port) {
 
 int wmain(int count, wchar_t** args) {
     if (count != 2 && count != 3) return 14;
-    const auto port = count == 3 ? frontera::decimal(args[2]) : std::optional<std::uint32_t>{0};
+    const bool swap = count == 3 && std::wstring_view(args[2]) == L"--swap-after-check";
+    const auto port = count == 3 && !swap ? frontera::decimal(args[2]) : std::optional<std::uint32_t>{0};
     if (!port || *port > 65535) return 14;
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return 15;
-    const auto result = check(args[1], *port);
+    const auto result = check(args[1], *port, swap);
     CoUninitialize();
     if (result == 0) {
-        puts(*port ? "Packaged UI, synthetic shared buffer, loopback WebSocket and profile cleanup passed."
-                   : "Packaged UI, synthetic shared buffer and profile cleanup passed.");
+        if (swap) puts("Embedded UI still loaded after all three staged sidecars were replaced.");
+        else if (*port) puts("Packaged UI, synthetic shared buffer, loopback WebSocket and profile cleanup passed.");
+        else puts("Packaged UI, synthetic shared buffer and profile cleanup passed.");
     }
     return result;
 }

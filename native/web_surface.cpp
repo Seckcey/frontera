@@ -1,6 +1,8 @@
 #include "web_surface.hpp"
+#include "ui_bundle.hpp"
 
 #include <WebView2EnvironmentOptions.h>
+#include <Shlwapi.h>
 #include <wrl.h>
 
 #include <cwchar>
@@ -13,9 +15,6 @@ namespace {
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::Make;
-
-constexpr auto host = L"frontera-host.invalid";
-constexpr auto start_page = L"https://frontera-host.invalid/index.html";
 
 struct OutString {
     wchar_t* value = nullptr;
@@ -62,11 +61,6 @@ bool remove_profile_tree(const std::filesystem::path& path) {
     return RemoveDirectoryW(path.c_str());
 }
 
-bool local_asset(std::wstring_view uri) {
-    return uri == start_page || uri == L"https://frontera-host.invalid/main.js" ||
-           uri == L"https://frontera-host.invalid/style.css" || uri == L"https://frontera-host.invalid/favicon.ico";
-}
-
 bool signaling_socket(std::wstring_view uri) {
     return uri.starts_with(L"wss://") || uri.starts_with(L"ws://127.0.0.1:") ||
            uri.starts_with(L"ws://localhost:") || uri.starts_with(L"ws://[::1]:");
@@ -83,11 +77,7 @@ WebSurface::~WebSurface() {
 }
 
 bool WebSurface::start() {
-    if (ui_.empty()) return false;
-    for (const auto* name : {L"index.html", L"main.js", L"style.css"}) {
-        std::error_code error;
-        if (!std::filesystem::is_regular_file(ui_ / name, error)) return false;
-    }
+    if (closed_ || !profile_.empty() || !bundled_ui_matches(ui_)) return false;
     profile_ = make_profile();
     if (profile_.empty()) return false;
 
@@ -152,9 +142,6 @@ bool WebSurface::configure() {
     if (FAILED(controller_->get_CoreWebView2(&core)) || FAILED(core.As(&web_))) return false;
     if (FAILED(web_->get_BrowserProcessId(&browser_pid_))) return false;
     if (!secure_settings() || !lock_navigation() || !lock_resources() || !lock_features()) return false;
-    if (FAILED(web_->SetVirtualHostNameToFolderMapping(host, ui_.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY))) {
-        return false;
-    }
 
     EventRegistrationToken token{};
     if (FAILED(web_->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
@@ -164,7 +151,8 @@ bool WebSurface::configure() {
             }).Get(), &token))) return false;
 
     layout(bounds_, visible_);
-    return SUCCEEDED(web_->Navigate(start_page));
+    if (smoke_ && events_.smoke_before_navigation && !events_.smoke_before_navigation()) return false;
+    return SUCCEEDED(web_->Navigate(ui_start_page));
 }
 
 bool WebSurface::secure_settings() {
@@ -187,7 +175,7 @@ bool WebSurface::lock_navigation() {
     if (FAILED(web_->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
             [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
                 OutString uri;
-                if (!navigating_ && SUCCEEDED(args->get_Uri(&uri.value)) && uri.get() == start_page) {
+                if (!navigating_ && SUCCEEDED(args->get_Uri(&uri.value)) && uri.get() == ui_start_page) {
                     navigating_ = true;
                     return S_OK;
                 }
@@ -211,14 +199,24 @@ bool WebSurface::lock_navigation() {
                     loaded_ = true;
                     if (smoke_) {
                         const std::wstring check = LR"JS((() => {
-                            if (!document.title.startsWith('Frontera') || !document.querySelector('#app > *')) return false;
-                            chrome.webview.addEventListener('sharedbufferreceived', event => {
+                            if (!isSecureContext || location.href !== 'https://frontera-host.invalid/index.html' ||
+                                !document.title.startsWith('Frontera') || !document.querySelector('#app > *') ||
+                                ![...document.styleSheets].some(sheet =>
+                                    sheet.href === 'https://frontera-host.invalid/style.css' && sheet.cssRules.length > 0)) return false;
+                            chrome.webview.addEventListener('sharedbufferreceived', async event => {
                                 const buffer = event.getBuffer();
                                 const pixels = new Uint8Array(buffer);
                                 const valid = pixels.length === 4 && pixels[0] === 16 && pixels[1] === 32 &&
                                               pixels[2] === 48 && pixels[3] === 255;
                                 chrome.webview.releaseBuffer(buffer);
-                                chrome.webview.postMessage(valid ? 'smoke pixels ok' : 'smoke failed');
+                                try {
+                                    const query = await fetch('/main.js?probe=1');
+                                    const post = await fetch('/main.js', {method: 'POST'});
+                                    chrome.webview.postMessage(valid && query.status === 403 && post.status === 403
+                                        ? 'smoke pixels ok' : 'smoke failed');
+                                } catch {
+                                    chrome.webview.postMessage('smoke failed');
+                                }
                             }, { once: true });
                             return true;
                         })())JS";
@@ -243,26 +241,46 @@ bool WebSurface::lock_navigation() {
 }
 
 bool WebSurface::lock_resources() {
+    ComPtr<ICoreWebView2WebResourceResponse> blocked;
+    if (FAILED(environment_->CreateWebResourceResponse(nullptr, 403, L"Blocked", L"Cache-Control: no-store", &blocked)) ||
+        !blocked) {
+        return false;
+    }
     EventRegistrationToken token{};
     return SUCCEEDED(web_->AddWebResourceRequestedFilterWithRequestSourceKinds(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                                                                                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL)) &&
            SUCCEEDED(web_->add_WebResourceRequested(Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-               [this](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+               [this, blocked](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
                    ComPtr<ICoreWebView2WebResourceRequest> request;
                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT context{};
                    OutString uri;
+                   OutString method;
                    if (SUCCEEDED(args->get_ResourceContext(&context)) && SUCCEEDED(args->get_Request(&request)) &&
-                       SUCCEEDED(request->get_Uri(&uri.value))) {
-                       if (local_asset(uri.get())) return S_OK;
+                       request && SUCCEEDED(request->get_Uri(&uri.value))) {
                        if (context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET) {
                            if (!smoke_ && signaling_socket(uri.get())) return S_OK;
                            if (smoke_port_ && uri.get() == L"ws://127.0.0.1:" + std::to_wstring(smoke_port_) + L"/probe") return S_OK;
+                       } else if (SUCCEEDED(request->get_Method(&method.value))) {
+                           if (const auto* asset = ui_asset_for_request(uri.get(), method.get())) {
+                               const auto bytes = embedded_ui_asset(*asset);
+                               ComPtr<IStream> stream;
+                               if (!bytes.empty()) stream.Attach(SHCreateMemStream(bytes.data(), static_cast<UINT>(bytes.size())));
+                               ComPtr<ICoreWebView2WebResourceResponse> response;
+                               if (stream && SUCCEEDED(environment_->CreateWebResourceResponse(stream.Get(), 200, L"OK",
+                                                                                              asset->headers, &response)) && response &&
+                                   SUCCEEDED(args->put_Response(response.Get()))) return S_OK;
+                               // A resource failure must not fall through to the network.
+                               args->put_Response(blocked.Get());
+                               if (web_) web_->Stop();
+                               fail();
+                               return S_OK;
+                           }
                        }
                    }
-
-                   ComPtr<ICoreWebView2WebResourceResponse> response;
-                   const auto result = environment_->CreateWebResourceResponse(nullptr, 403, L"Blocked", L"", &response);
-                   if (FAILED(result) || FAILED(args->put_Response(response.Get()))) fail();
+                   if (FAILED(args->put_Response(blocked.Get()))) {
+                       if (web_) web_->Stop();
+                       fail();
+                   }
                    return S_OK;
                }).Get(), &token));
 }
@@ -312,7 +330,7 @@ void WebSurface::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
     if (failed_ || !loaded_ || !trusted()) return;
     OutString source;
     OutString json;
-    if (FAILED(args->get_Source(&source.value)) || source.get() != start_page ||
+    if (FAILED(args->get_Source(&source.value)) || source.get() != ui_start_page ||
         FAILED(args->get_WebMessageAsJson(&json.value)) || !json.value) return;
     const auto length = wcsnlen_s(json.value, max_packet_size + 3);
     if (length < 3 || length > max_packet_size + 2 || json.value[0] != L'"' || json.value[length - 1] != L'"') return;
@@ -340,7 +358,7 @@ void WebSurface::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
 
 bool WebSurface::trusted() const {
     OutString source;
-    return web_ && SUCCEEDED(web_->get_Source(&source.value)) && source.get() == start_page;
+    return web_ && SUCCEEDED(web_->get_Source(&source.value)) && source.get() == ui_start_page;
 }
 
 void WebSurface::layout(RECT bounds, bool visible) {
