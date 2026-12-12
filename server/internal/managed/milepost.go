@@ -59,13 +59,15 @@ type milepostAttempt struct {
 	mediaID         string
 	mediaChallenge  DeviceChallenge
 	stopReceipt     <-chan bool
+	assignment      *milepostAssignment
 }
 
 type milepostRegistration struct {
-	enrollment Enrollment
-	expiresAt  time.Time
-	superseded bool
-	attempt    milepostAttempt
+	enrollment         Enrollment
+	expiresAt          time.Time
+	assignmentKeyUntil time.Time
+	superseded         bool
+	attempt            milepostAttempt
 }
 
 type milepostHandler struct {
@@ -74,6 +76,7 @@ type milepostHandler struct {
 	broker        *Broker
 	media         MilepostMedia
 	scope         MilepostScope
+	assignments   bool
 
 	mu     sync.Mutex
 	online map[Destination]*milepostRegistration
@@ -109,13 +112,28 @@ type MilepostScope struct {
 }
 
 func NewMilepostMediaHandler(secret string, media MilepostMedia, scopes ...MilepostScope) (http.Handler, error) {
+	return newMilepostMediaHandler(secret, media, time.Now, scopes)
+}
+
+// NewMilepostMediaHandlerWithAssignments additionally permits assignment
+// attestations for exactly the pinned destination. Staff retain their own pin.
+func NewMilepostMediaHandlerWithAssignments(secret string, media MilepostMedia, scope MilepostScope) (http.Handler, error) {
+	handler, err := newMilepostMediaHandler(secret, media, time.Now, []MilepostScope{scope})
+	if err != nil {
+		return nil, err
+	}
+	handler.assignments = true
+	return handler, nil
+}
+
+func newMilepostMediaHandler(secret string, media MilepostMedia, clock func() time.Time, scopes []MilepostScope) (*milepostHandler, error) {
 	if media == nil {
 		return nil, errors.New("Milepost media transport is required")
 	}
 	if len(scopes) > 1 || (len(scopes) == 1 && (!scopes[0].Destination.valid() || scopes[0].StaffID <= 0)) {
 		return nil, errors.New("invalid Milepost media scope")
 	}
-	handler, err := newMilepostHandler(secret, time.Now)
+	handler, err := newMilepostHandler(secret, clock)
 	if err != nil {
 		return nil, err
 	}
@@ -160,11 +178,13 @@ func (h *milepostHandler) applyLocked(ctx context.Context, request milepostReque
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	unavailable := milepostResponse{State: "unavailable"}
-	if request.op != "stop" && ctx.Err() != nil {
+	if request.op != "stop" && request.op != "wfh_stop" && ctx.Err() != nil {
 		return unavailable, nil
 	}
 	dest := request.enrollment.Destination
-	if h.scope.StaffID != 0 && (dest != h.scope.Destination || (request.op != "poll" && request.actor != h.scope.StaffID)) {
+	assignment := request.assignmentOperation()
+	if (assignment && !h.assignments) || (h.scope.StaffID != 0 &&
+		(dest != h.scope.Destination || (!assignment && request.op != "poll" && request.actor != h.scope.StaffID))) {
 		return unavailable, nil
 	}
 	now := h.now()
@@ -174,10 +194,14 @@ func (h *milepostHandler) applyLocked(ctx context.Context, request milepostReque
 		switch {
 		case request.op == "status":
 			return milepostResponse{State: "waiting"}, nil
-		case request.op == "poll" && len(h.online) < milepostMaxOnline:
-			h.online[dest] = &milepostRegistration{
+		case (request.op == "poll" || request.op == "wfh_poll") && len(h.online) < milepostMaxOnline:
+			registered := &milepostRegistration{
 				enrollment: request.enrollment, expiresAt: now.Add(milepostOnlineLifetime),
 			}
+			if assignment {
+				registered.assignmentKeyUntil = registered.expiresAt
+			}
+			h.online[dest] = registered
 			return milepostResponse{State: "registered"}, nil
 		default:
 			return unavailable, nil
@@ -196,6 +220,9 @@ func (h *milepostHandler) applyLocked(ctx context.Context, request milepostReque
 	if request.op == "status" {
 		return milepostResponse{State: "ready", Binding: hex.EncodeToString(online.enrollment.DeviceKeyHash[:])}, nil
 	}
+	if assignment {
+		return h.applyAssignment(ctx, online, request, now)
+	}
 	if request.enrollment != online.enrollment {
 		return unavailable, nil
 	}
@@ -212,7 +239,7 @@ func (h *milepostHandler) applyLocked(ctx context.Context, request milepostReque
 			Challenge: hex.EncodeToString(attempt.ticket.Challenge.SigningBytes()),
 		}, nil
 	case "connect":
-		if attempt.actor != 0 {
+		if attempt.actor != 0 || attempt.assignment != nil {
 			return unavailable, nil
 		}
 		var id [milepostAttemptBytes]byte
@@ -347,7 +374,8 @@ func (h *milepostHandler) expire(now time.Time) {
 			continue
 		}
 		attempt := online.attempt
-		if (attempt.ticket.Token != "" && !now.Before(attempt.ticket.ExpiresAt)) ||
+		if (attempt.assignment != nil && !now.Before(assignmentDeadline(online))) ||
+			(attempt.ticket.Token != "" && !now.Before(attempt.ticket.ExpiresAt)) ||
 			(!attempt.authorizedUntil.IsZero() && !now.Before(attempt.authorizedUntil)) {
 			h.stop(online)
 		}
@@ -355,11 +383,15 @@ func (h *milepostHandler) expire(now time.Time) {
 }
 
 func (h *milepostHandler) stop(online *milepostRegistration) {
-	if online.attempt.actor != 0 {
-		if id := online.attempt.mediaID; id != "" {
-			h.media.StopManagedMedia(id)
-		}
-		h.broker.Stop(online.enrollment.Destination)
-		online.attempt = milepostAttempt{}
+	attempt := &online.attempt
+	if id := attempt.mediaID; id != "" {
+		h.media.StopManagedMedia(id)
 	}
+	if attempt.actor != 0 {
+		h.broker.Stop(online.enrollment.Destination)
+	}
+	if attempt.assignment != nil && attempt.assignment.timer != nil {
+		attempt.assignment.timer.Stop()
+	}
+	*attempt = milepostAttempt{}
 }

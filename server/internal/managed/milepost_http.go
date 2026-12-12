@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -29,6 +30,12 @@ type milepostRequest struct {
 	signature [deviceSigBytes]byte
 	attempt   [milepostAttemptBytes]byte
 	session   string
+	authority [sha256.Size]byte
+	expiresAt int64
+}
+
+func (r milepostRequest) assignmentOperation() bool {
+	return strings.HasPrefix(r.op, "wfh_")
 }
 
 type milepostResponse struct {
@@ -36,6 +43,7 @@ type milepostResponse struct {
 	Binding   string  `json:"binding,omitempty"`
 	Attempt   string  `json:"attempt,omitempty"`
 	StaffID   StaffID `json:"user_id,omitempty"`
+	Authority string  `json:"authority,omitempty"`
 	Challenge string  `json:"challenge,omitempty"`
 	Session   string  `json:"session,omitempty"`
 	HostKey   string  `json:"host_key,omitempty"`
@@ -81,7 +89,7 @@ func (h *milepostHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeMilepostResponse(w, status, unavailable)
 		return
 	}
-	request, ok := parseMilepostRequest(body, h.media != nil)
+	request, ok := parseMilepostRequest(body, h.media != nil, h.assignments)
 	if !ok {
 		writeMilepostResponse(w, http.StatusBadRequest, unavailable)
 		return
@@ -94,7 +102,7 @@ func writeMilepostResponse(w http.ResponseWriter, status int, response milepostR
 	_ = json.NewEncoder(w).Encode(response)
 }
 
-func parseMilepostRequest(body []byte, mediaEnabled bool) (milepostRequest, bool) {
+func parseMilepostRequest(body []byte, mediaEnabled, assignments bool) (milepostRequest, bool) {
 	if !utf8.Valid(body) {
 		return milepostRequest{}, false
 	}
@@ -144,6 +152,12 @@ func parseMilepostRequest(body []byte, mediaEnabled bool) (milepostRequest, bool
 	if !request.enrollment.Destination.valid() || request.enrollment.Generation == 0 {
 		return milepostRequest{}, false
 	}
+	if request.assignmentOperation() {
+		if !assignments || !request.parseAssignmentFields(fields) {
+			return milepostRequest{}, false
+		}
+		return request, true
+	}
 
 	fieldCount := 5
 	if request.op != "poll" {
@@ -182,18 +196,25 @@ func parseMilepostRequest(body []byte, mediaEnabled bool) (milepostRequest, bool
 			}
 			fieldCount++
 		}
-		if !unmarshalMilepostHex(fields["public_key"], request.publicKey[:]) {
+		if !request.parsePublicKey(fields["public_key"]) {
 			return milepostRequest{}, false
 		}
-		if _, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), request.publicKey[:]); err != nil {
-			return milepostRequest{}, false
-		}
-		request.enrollment.DeviceKeyHash = sha256.Sum256(request.publicKey[:])
 		fieldCount++
 	default:
 		return milepostRequest{}, false
 	}
 	return request, len(fields) == fieldCount
+}
+
+func (r *milepostRequest) parsePublicKey(raw json.RawMessage) bool {
+	if !unmarshalMilepostHex(raw, r.publicKey[:]) {
+		return false
+	}
+	if _, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), r.publicKey[:]); err != nil {
+		return false
+	}
+	r.enrollment.DeviceKeyHash = sha256.Sum256(r.publicKey[:])
+	return true
 }
 
 func validMilepostSession(id string) bool {

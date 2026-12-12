@@ -53,6 +53,9 @@ func TestManagedMediaLoopbackFixture(t *testing.T) {
 		t.Fatal("managed fixture and its PHP upstream need separate ports")
 	}
 	secret := os.Getenv("FRONTERA_MILEPOST_FIXTURE_SECRET")
+	pin := managed.MilepostScope{
+		Destination: managed.Destination{TenantID: 11, ClientID: 23, AgentID: 31}, StaffID: 42,
+	}
 	var relay *testRelay
 	var relayAssets map[string][]byte
 	var scope []managed.MilepostScope
@@ -67,15 +70,18 @@ func TestManagedMediaLoopbackFixture(t *testing.T) {
 			t.Fatal("relay browser fixture could not start its loopback TURN server")
 		}
 		defer relay.close()
-		scope = []managed.MilepostScope{{
-			Destination: managed.Destination{TenantID: 11, ClientID: 23, AgentID: 31}, StaffID: 42,
-		}}
+		scope = []managed.MilepostScope{pin}
 	}
 	app := newService(origin, netip.MustParseAddr("127.0.0.1"), web, relay)
 	transport := managedMediaTransport{
 		app: app, identity: managedIdentity{device: "Front desk", business: "Example client", technician: "Test technician"},
 	}
-	broker, err := managed.NewMilepostMediaHandler(secret, transport, scope...)
+	var broker http.Handler
+	if os.Getenv("MP_FRONTERA_TEST_WFH") == "1" {
+		broker, err = managed.NewMilepostMediaHandlerWithAssignments(secret, transport, pin)
+	} else {
+		broker, err = managed.NewMilepostMediaHandler(secret, transport, scope...)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

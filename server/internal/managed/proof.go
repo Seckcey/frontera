@@ -60,19 +60,23 @@ type DeviceProof struct {
 }
 
 func (p DeviceProof) verifies(challenge DeviceChallenge) bool {
+	return p.verifiesTranscript(challenge.Enrollment.DeviceKeyHash, challenge.SigningBytes())
+}
+
+func (p DeviceProof) verifiesTranscript(keyHash [sha256.Size]byte, transcript []byte) bool {
 	if len(p.PublicKey) != deviceKeyBytes || len(p.Signature) != deviceSigBytes {
 		return false
 	}
 	var publicKey [deviceKeyBytes]byte
 	copy(publicKey[:], p.PublicKey)
-	if sha256.Sum256(publicKey[:]) != challenge.Enrollment.DeviceKeyHash {
+	if sha256.Sum256(publicKey[:]) != keyHash {
 		return false
 	}
 	key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), publicKey[:])
 	if err != nil {
 		return false
 	}
-	digest := sha256.Sum256(challenge.SigningBytes())
+	digest := sha256.Sum256(transcript)
 	r := new(big.Int).SetBytes(p.Signature[:deviceScalarBytes])
 	s := new(big.Int).SetBytes(p.Signature[deviceScalarBytes:])
 	return ecdsa.Verify(key, digest[:], r, s)
