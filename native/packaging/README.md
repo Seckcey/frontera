@@ -22,6 +22,14 @@ The native build `-Test` checks the UI bundle and sidecar handling. `-Smoke` exe
 
 `-CompileOnly` produces a separate compile-only executable without the bundled UI. It cannot run the packaged UI smoke checks and is not a usable packaged candidate. Unsigned staging records the reviewed candidate files and their hashes. It does not establish signing, runtime acceptance or distribution approval.
 
+For a reproducibility comparison, use two distinct clean source trees and build the web bundle fresh from its lock file in each. Use the same native SDK, Visual Studio Build Tools, package versions and private route pins for both packaged builds. `.gitattributes` pins `web/index.html` to LF. The native build uses MSVC `/d1trimfile` and linker `/Brepro /INCREMENTAL:NO`. These switches are toolchain-specific. They were tested with MSVC 19.51.36248. Check build warnings and compare the four output files from the two distinct build directories.
+
+```powershell
+.\native\packaging\FronteraReproducibleBuild.Tests.ps1 -FirstBuildDirectory '<absolute first build directory>' -SecondBuildDirectory '<absolute second build directory>'
+```
+
+Matching hashes cover `Frontera.exe` and the three UI files. They do not establish source provenance or signing.
+
 ## Stage
 
 On Windows with PowerShell 5.1 or newer, supply the full lowercase 40-character reviewed commit ID, an existing native build directory and an existing review parent on a fixed local drive. Use distinct locations, with the review parent outside the build directory. Replace the placeholders with reviewed local paths and the independently established ID.
@@ -105,6 +113,16 @@ The source and synthetic checks do not establish a validated signed success case
 ```
 
 This check can catch a repeated version or mismatched build. It cannot authenticate source provenance by itself, approve or sign a build, inspect installed endpoints or authorize distribution.
+
+## Stage private unsigned signing inputs
+
+`New-FronteraSigningInputs.ps1` repeats the offline input inspection and copies the three verified unsigned executables into a new local handoff directory. Use an existing restricted private output parent on a fixed local drive. It must not be any source executable folder or a folder beneath one. A common parent of separate input folders is allowed. The configured helper contains private route details. Protect the handoff and keep the original inputs unchanged. The tool creates a directory named for both reviewed source IDs, with the three executables under `payload` and a separate `unsigned-inputs.json`. It refuses to reuse an existing directory. A failed attempt may leave a partial directory for inspection.
+
+```powershell
+.\native\packaging\New-FronteraSigningInputs.ps1 -ReviewDirectory '<absolute unsigned helper review directory>' -ReviewedSourceId '<40-character reviewed Frontera source ID>' -ExpectedReviewManifestSha256 '<approved helper manifest SHA-256>' -UnsignedAgentExecutable '<absolute unsigned agent path>' -UnsignedCompanionExecutable '<absolute unsigned Companion path>' -ExpectedUnsignedAgentExeSha256 '<approved unsigned agent SHA-256>' -ExpectedUnsignedCompanionExeSha256 '<approved unsigned Companion SHA-256>' -MilepostSourceId '<40-character reviewed Milepost source ID>' -AgentVersion '<agent x.y.z>' -CompanionVersion '<Companion x.y.z>' -PreviousAgentVersion '<previous agent x.y.z>' -PreviousCompanionVersion '<previous Companion x.y.z>' -OutputParent '<absolute private output parent>'
+```
+
+The returned receipt identifies the staged directory, `unsigned_inputs_manifest_sha256` and status `frontera-unsigned-signing-inputs-staged-offline`. It marks the inputs unsigned, not for distribution and not authorized for signing. Independently verify the returned manifest pin and the executable pins. This is local staging only. Before any separately authorized packaging, verify each signed executable against the approved unsigned input and signing-only changes. Building and signing the core and helper MSIs are later, separate steps.
 
 ## Offline Windows pilot host check
 
