@@ -27,6 +27,10 @@
   overflow: hidden;
   background: var(--fm-stage);
 }
+#frontera-managed[data-private-viewer][data-live] {
+  grid-template-rows: auto minmax(6rem, 1fr);
+  overflow-y: auto;
+}
 #frontera-managed:fullscreen { width: 100%; height: 100%; }
 #frontera-managed:fullscreen::backdrop { background: var(--fm-stage); }
 
@@ -53,6 +57,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#frontera-managed[data-private-viewer] #managed-title { white-space: normal; }
+#frontera-managed #managed-device {
+  margin-top: .125rem;
+  overflow: hidden;
+  color: var(--fm-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 #frontera-managed .fm-test {
   flex: none;
   padding: .2rem .4rem;
@@ -74,6 +86,7 @@
 #frontera-managed #status-label { color: var(--fm-ink); font-weight: 650; }
 #frontera-managed .fm-actions, #frontera-managed .fm-zoom { display: flex; align-items: center; gap: .375rem; }
 #frontera-managed .fm-actions { flex-wrap: wrap; justify-content: flex-end; }
+#frontera-managed[data-private-viewer] .fm-zoom { min-width: 0; flex-wrap: wrap; }
 #frontera-managed button {
   display: inline-flex;
   flex: none;
@@ -173,4 +186,7 @@
   #frontera-managed:not([data-live]) .fm-toolbar { grid-template-columns: minmax(0, 1fr); }
   #frontera-managed[data-live] .fm-status { grid-area: auto; }
   #frontera-managed .fm-actions { justify-content: flex-start; }
+  #frontera-managed[data-private-viewer] .fm-zoom { gap: .25rem; }
+  #frontera-managed[data-private-viewer] .fm-zoom button { padding-inline: min(.625rem, 2.5vw); }
+  #frontera-managed[data-private-viewer] :is(#zoom-out, #zoom-in) { min-width: min(2.25rem, 14vw); }
 }

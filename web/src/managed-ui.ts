@@ -26,7 +26,7 @@ function managedStylesheet(): void {
   document.head.append(link);
 }
 
-export function mountManaged(computer: string, controls: string, workspace: string) {
+export function mountManaged(computer: string, controls: string, workspace: string, privateTitle?: 'Remote support' | 'Work from home') {
   const previous = document.getElementById('frontera-managed');
   if (previous?.hasAttribute('data-live')) throw new Error('A managed session is already open.');
   previous?.remove();
@@ -37,19 +37,23 @@ export function mountManaged(computer: string, controls: string, workspace: stri
   root.setAttribute('role', 'dialog');
   root.setAttribute('aria-modal', 'true');
   root.setAttribute('aria-labelledby', 'managed-title');
+  if (privateTitle) {
+    root.setAttribute('data-private-viewer', '');
+    root.setAttribute('aria-describedby', 'managed-device');
+  }
   // Both fragments are fixed markup owned by the entry points. Participant data is text only.
   root.innerHTML = `
     <header class="fm-toolbar">
       <div class="fm-context">
         <div class="fm-device">
           <h1 id="managed-title" tabindex="-1"></h1>
-          <span class="fm-test">Test document</span>
+          ${privateTitle ? '' : '<span class="fm-test">Test document</span>'}
         </div>
-        <p id="managed-identity" hidden></p>
+        ${privateTitle ? '<p id="managed-device" dir="auto"></p>' : '<p id="managed-identity" hidden></p>'}
       </div>
       <div class="fm-status" role="status" aria-atomic="true">
         <strong id="status-label" tabindex="-1">Connecting</strong>
-        <p id="status-detail">Waiting for the managed test session.</p>
+        <p id="status-detail">${privateTitle ? 'Starting the viewer.' : 'Waiting for the managed test session.'}</p>
       </div>
       <div class="fm-actions">
         ${controls}
@@ -64,9 +68,10 @@ export function mountManaged(computer: string, controls: string, workspace: stri
   const title = element('managed-title');
   const label = element('status-label');
   const detail = element('status-detail');
-  const identity = element('managed-identity');
+  const identity = privateTitle ? undefined : element('managed-identity');
   const stop = element<HTMLButtonElement>('stop-session');
-  title.textContent = computer;
+  title.textContent = privateTitle ?? computer;
+  if (privateTitle) element('managed-device').textContent = computer;
   const priorFocus = document.activeElement;
   const background = new Map<HTMLElement, { hidden: string | null; inert: boolean }>();
   function suspend() {
@@ -116,6 +121,7 @@ export function mountManaged(computer: string, controls: string, workspace: stri
   return {
     root, element, stop, signal,
     joined(session: Identity) {
+      if (!identity) return;
       identity.textContent = `${session.technician} · ${session.business} · ${session.device}`;
       identity.hidden = false;
     },

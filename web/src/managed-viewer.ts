@@ -1,7 +1,7 @@
 import { bindViewerDisplay } from './expanded-view';
 import { bindViewerInput } from './input';
 import { mountManaged } from './managed-ui';
-import type { Invitation } from './protocol';
+import { isManagedRelayIPv4, type Invitation } from './protocol';
 import { PeerSession, type ManagedSessionMode, type SessionView } from './session';
 
 const viewerActions = `
@@ -13,16 +13,20 @@ const viewerActions = `
   </div>
   <button id="fullscreen-view" type="button" hidden>Full screen</button>`;
 
-const viewerWorkspace = `
-  <div id="video-stage" class="fm-stage" role="region" aria-label="Managed test picture">
-    <p id="video-placeholder">Waiting for the verified test picture.</p>
-    <video id="remote-video" autoplay muted playsinline tabindex="-1" aria-label="Shared test document" hidden></video>
+const viewerWorkspace = (privateRelay: boolean) => `
+  <div id="video-stage" class="fm-stage" role="region" aria-label="${privateRelay ? 'Remote screen' : 'Managed test picture'}">
+    <p id="video-placeholder">${privateRelay ? 'Waiting for the computer’s screen.' : 'Waiting for the verified test picture.'}</p>
+    <video id="remote-video" autoplay muted playsinline tabindex="-1" aria-label="${privateRelay ? 'Shared computer screen' : 'Shared test document'}" hidden></video>
   </div>
   <p id="fullscreen-notice" class="fm-notice" role="status" hidden></p>`;
 
 export function showManagedViewer(invitation: Invitation, computerName: string, onStop: () => void, mode: ManagedSessionMode): { stop(): void } {
   if (typeof onStop !== 'function') throw new Error('The managed session needs a stop handler.');
-  const ui = mountManaged(computerName.trim() || 'Computer', viewerActions, viewerWorkspace);
+  const privateTitle = typeof mode === 'object' && mode.trustedIPv4 !== undefined &&
+      mode.trustedIPv4 !== '127.0.0.1' && isManagedRelayIPv4(mode.trustedIPv4)
+    ? (mode.kind === 'assigned' ? 'Work from home' : 'Remote support')
+    : undefined;
+  const ui = mountManaged(computerName.trim() || 'Computer', viewerActions, viewerWorkspace(!!privateTitle), privateTitle);
   const { element } = ui;
   const video = element<HTMLVideoElement>('remote-video');
   const placeholder = element('video-placeholder');
@@ -32,10 +36,15 @@ export function showManagedViewer(invitation: Invitation, computerName: string, 
   let stopNotified = false;
 
   const view: SessionView = {
-    joined: ui.joined,
+    joined(identity) {
+      ui.joined(identity);
+      if (privateTitle) ui.progress('Connecting', 'Waiting for the selected computer.');
+    },
     progress(label, detail) {
       if (label === 'Preparing access request' || label === 'Waiting for approval') {
-        ui.progress('Connecting', 'Opening the test document.');
+        ui.progress('Connecting', privateTitle ? 'Opening the connection to the selected computer.' : 'Opening the test document.');
+      } else if (privateTitle && label === 'Connected to the shared device') {
+        ui.progress('Connected', '');
       } else ui.progress(label, detail);
     },
     ready() { void session?.request(); },
@@ -53,6 +62,14 @@ export function showManagedViewer(invitation: Invitation, computerName: string, 
     },
     stats() {},
     stopped(label, detail) {
+      if (privateTitle) {
+        detail = detail.replace(/^The selected network route did not match the requested test\./, 'The connection did not use the configured relay.')
+          .replace(/^The person at the device declined this request\./, 'The shared device declined the connection.')
+          .replace(/^The technician /, 'The viewer ')
+          .replace(/Waiting for the shared device’s receipt\.$/, 'Waiting for the computer to confirm the session ended.')
+          .replace(/The shared device confirmed its shutdown\.$/, 'The computer confirmed the session ended.')
+          .replace(/A shutdown receipt was unavailable\.$/, 'The computer did not confirm the session ended.');
+      }
       ui.progress(label, detail);
       if (!stopNotified) {
         stopNotified = true;
@@ -81,7 +98,7 @@ export function showManagedViewer(invitation: Invitation, computerName: string, 
     session = new PeerSession(invitation, view, undefined, mode);
     ui.stop.addEventListener('click', () => session?.stop(), { signal: ui.signal });
   } catch {
-    view.stopped('Session unavailable', 'This browser could not open the managed test session.');
+    view.stopped('Session unavailable', privateTitle ? 'This browser could not open the session.' : 'This browser could not open the managed test session.');
   }
 
   const closedByPortal = typeof mode === 'object' && mode.kind === 'assigned' ? 'The portal closed this session.' : 'Milepost closed this session.';
