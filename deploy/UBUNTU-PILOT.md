@@ -259,4 +259,28 @@ Review and test the Apache change separately from gateway staging and real activ
 
 Use the exact canonical private HTTPS origins for the reviewed route. A default HTTPS origin omits an explicit `:443`.
 
-For later consideration, Tailscale Serve with TLS-terminated TCP to the host listener and no PROXY protocol is a candidate, subject to separate review and live verification. Do not point Serve at admin, enable Funnel or change network policy as part of this guide. Tailscale notes that HTTPS certificate issuance records the DNS name in public certificate transparency logs. See the official [Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve) and [HTTPS certificate guidance](https://tailscale.com/docs/how-to/set-up-https-certificates).
+## Plan the host TLS route
+
+Run the trusted staged gateway's no-`-pilot` profile check above first. Use that fully validated owner-only pilot file and keep it local. Privately confirm the host origin and both peer addresses against their intended device roles separately. Keep trusted copies of `check_host_route.py` and `render_links.py` together. On a dedicated VM with no existing Serve configuration, run the planner as a non-root user with Python 3.12 or newer. The command takes the profile path and puts no secret value on the command line.
+
+```sh
+python3 -I -B '<absolute path to check_host_route.py>' plan '<absolute pilot file path>'
+```
+
+Plan is read-only. It checks local Tailscale identity and online peers and requires empty Serve configuration. Its `argv` describes a foreground TLS-terminated TCP route to the profile's `host_signal_listen` only. It does not use a background option or PROXY protocol. Review the result privately. Do not execute JSON or unchecked output directly.
+
+Start the reviewed foreground route only after supervised authorization and after confirming the dedicated host listener is healthy. Include the potential public certificate transparency disclosure in that review. Tailscale publishes the certificate DNS name in a public ledger. Do not route the admin listener, use HTTP Serve or Funnel, or change policy or services. Keep the Serve terminal open.
+
+From a second shell, check the foreground configuration with the same profile. The result is redacted and describes configuration only. It does not prove credentials, network reachability or a session.
+
+```sh
+python3 -I -B '<absolute path to check_host_route.py>' check '<absolute pilot file path>'
+```
+
+Stop the task's foreground Serve with Ctrl+C before stopping the gateway. Recheck that Serve is empty and no unrelated state changed. Do not use a global reset. Follow the health and rollback checklist above. This procedure does not establish an activated route. See the official [Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve) and [HTTPS certificate guidance](https://tailscale.com/docs/how-to/set-up-https-certificates).
+
+From the source root, the synthetic unit tests use process doubles and do not establish a real route.
+
+```sh
+python3 -I -B deploy/links/test_host_route.py
+```
