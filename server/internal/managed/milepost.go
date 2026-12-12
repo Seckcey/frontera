@@ -52,8 +52,10 @@ func (a milepostAuthority) CurrentAccess(ctx context.Context, actor StaffID, des
 type milepostAttempt struct {
 	id              [milepostAttemptBytes]byte
 	actor           StaffID
+	role            Role
 	ticket          LaunchTicket
 	authorizedUntil time.Time
+	mediaID         string
 }
 
 type milepostRegistration struct {
@@ -67,6 +69,7 @@ type milepostHandler struct {
 	authorization []byte
 	now           func() time.Time
 	broker        *Broker
+	media         MilepostMedia
 
 	mu     sync.Mutex
 	online map[Destination]*milepostRegistration
@@ -80,6 +83,27 @@ func NewMilepostHandler(secret string) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	return handler, nil
+}
+
+// MilepostMedia connects an opted-in adapter to an in-process signaling service.
+// Methods run under the handler lock and must never call back into the handler.
+type MilepostMedia interface {
+	StartManagedMedia(deadline time.Time) (id, hostKey string, ok bool)
+	ClaimManagedViewer(id string) (key string, ok bool)
+	RefreshManagedMedia(id string) bool
+	StopManagedMedia(id string)
+}
+
+func NewMilepostMediaHandler(secret string, media MilepostMedia) (http.Handler, error) {
+	if media == nil {
+		return nil, errors.New("Milepost media transport is required")
+	}
+	handler, err := newMilepostHandler(secret, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	handler.media = media
 	return handler, nil
 }
 
@@ -162,10 +186,11 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 		if audit.Outcome != Allowed {
 			return unavailable
 		}
-		*attempt = milepostAttempt{id: id, actor: request.actor, ticket: ticket}
+		*attempt = milepostAttempt{id: id, actor: request.actor, role: request.role, ticket: ticket}
 		return milepostResponse{State: "pending", Attempt: hex.EncodeToString(id[:])}
-	case "prove":
-		if attempt.ticket.Token == "" || attempt.actor != request.actor {
+	case "prove", "prove_media":
+		media := request.op == "prove_media"
+		if attempt.ticket.Token == "" || attempt.actor != request.actor || (media && attempt.role != request.role) {
 			return unavailable
 		}
 		ctx = context.WithValue(ctx, milepostAccessKey{}, request.milepostAccess)
@@ -176,6 +201,17 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 		case Allowed:
 			attempt.ticket = LaunchTicket{}
 			attempt.authorizedUntil = grant.ExpiresAt
+			if media {
+				deadline := earlier(online.expiresAt, grant.ExpiresAt)
+				id, key, ok := h.media.StartManagedMedia(deadline)
+				if !ok {
+					h.stop(online)
+					return unavailable
+				}
+				attempt.authorizedUntil = deadline
+				attempt.mediaID = id
+				return milepostResponse{State: "authorized", Session: id, HostKey: key}
+			}
 			return milepostResponse{State: "authorized"}
 		case InvalidDeviceProof:
 			return unavailable
@@ -183,7 +219,7 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 			h.stop(online)
 			return unavailable
 		}
-	case "progress", "stop":
+	case "progress", "stop", "viewer":
 		if attempt.actor != request.actor || attempt.id != request.attempt {
 			return unavailable
 		}
@@ -191,8 +227,27 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 			h.stop(online)
 			return milepostResponse{State: "stopped"}
 		}
+		if request.op == "viewer" {
+			if attempt.mediaID == "" || attempt.role != request.role {
+				return unavailable
+			}
+			key, ok := h.media.ClaimManagedViewer(attempt.mediaID)
+			if !ok {
+				return unavailable
+			}
+			return milepostResponse{State: "authorized", Session: attempt.mediaID, ViewerKey: key}
+		}
 		if attempt.ticket.Token != "" {
 			return milepostResponse{State: "pending"}
+		}
+		if attempt.mediaID != "" {
+			if attempt.role != request.role {
+				return unavailable
+			}
+			if !h.media.RefreshManagedMedia(attempt.mediaID) {
+				h.stop(online)
+				return unavailable
+			}
 		}
 		return milepostResponse{State: "authorized"}
 	default:
@@ -217,6 +272,9 @@ func (h *milepostHandler) expire(now time.Time) {
 
 func (h *milepostHandler) stop(online *milepostRegistration) {
 	if online.attempt.actor != 0 {
+		if id := online.attempt.mediaID; id != "" {
+			h.media.StopManagedMedia(id)
+		}
 		h.broker.Stop(online.enrollment.Destination)
 		online.attempt = milepostAttempt{}
 	}

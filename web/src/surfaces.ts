@@ -38,12 +38,21 @@ const sampleLines = [
   'End of test document.',
 ];
 
+const managedSampleLines = sampleLines.map((line, index) => {
+  if (index === 2) return 'This is a synthetic document for managed session testing.';
+  if (index === 6) return 'Verify the participant and the test document.';
+  if (index === 13) return 'Device    Front desk';
+  if (index === 14) return 'Business  Example client';
+  if (index === 15) return 'Owner     Synthetic test host';
+  return line;
+});
+
 export class SyntheticSurface implements HostSurface {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: CanvasRenderingContext2D;
-  private readonly lines = [...sampleLines];
+  private readonly lines: string[];
   private line = 0;
-  private column = this.lines[0]?.length ?? 0;
+  private column: number;
   private top = 0;
   private x = 0;
   private y = 0;
@@ -53,8 +62,10 @@ export class SyntheticSurface implements HostSurface {
   private heartbeat?: number;
   private leaseDeadline = 0;
 
-  constructor(canvas: HTMLCanvasElement, private readonly activity: HTMLElement) {
+  constructor(canvas: HTMLCanvasElement, private readonly activity: HTMLElement, private readonly managedTest = false) {
     this.canvas = canvas;
+    this.lines = [...(managedTest ? managedSampleLines : sampleLines)];
+    this.column = this.lines[0]?.length ?? 0;
     canvas.width = 960;
     canvas.height = 600;
     const context = canvas.getContext('2d', { alpha: false });
@@ -111,7 +122,7 @@ export class SyntheticSurface implements HostSurface {
     this.track?.stop();
     this.track = undefined;
     this.activity.textContent = 'Test document sharing ended.';
-    this.lines.splice(0, this.lines.length, ...sampleLines);
+    this.lines.splice(0, this.lines.length, ...(this.managedTest ? managedSampleLines : sampleLines));
     this.top = 0;
     this.paint();
     return true;
@@ -166,7 +177,7 @@ export class SyntheticSurface implements HostSurface {
     ctx.strokeRect(64.5, 84.5, 831, 462);
     ctx.fillStyle = '#142831';
     ctx.font = '600 32px "Segoe UI", sans-serif';
-    ctx.fillText('Attended session check', 90, 137);
+    ctx.fillText(this.managedTest ? 'Managed session check' : 'Attended session check', 90, 137);
     ctx.fillStyle = '#53676e';
     ctx.font = '16px "Segoe UI", sans-serif';
     ctx.fillText('Simulated document · 8 West Lab', 90, 164);

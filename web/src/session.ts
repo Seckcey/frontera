@@ -1,5 +1,5 @@
 import { parseInput, type RemoteInput } from './input';
-import { fingerprint, messageFrom, PeerLease, readIdentity, type Identity, type Invitation, type WireMessage } from './protocol';
+import { fingerprint, messageFrom, PeerLease, readIdentity, readManagedTestIdentity, type Identity, type Invitation, type WireMessage } from './protocol';
 import type { HostSurface } from './surfaces';
 
 export type SessionView = {
@@ -15,6 +15,7 @@ export type SessionView = {
 };
 
 const stopReasons = new Map([
+  ['authorization_ended', 'Access to this session ended in Milepost.'],
   ['declined', 'The person at the device declined this request.'],
   ['expired', 'The session grant expired.'],
   ['host_disconnected', 'The shared device lost its signaling connection.'],
@@ -55,6 +56,7 @@ async function completeIce(peer: RTCPeerConnection, signal: AbortSignal): Promis
 export class PeerSession {
   private readonly socket: WebSocket;
   private readonly lease: PeerLease;
+  private readonly verifyIdentity: typeof readIdentity;
   private readonly abort = new AbortController();
   private readonly invitation: Pick<Invitation, 'id' | 'role'>;
   private identity?: Identity;
@@ -83,9 +85,15 @@ export class PeerSession {
   private endDetail = 'The session has ended.';
   private provisionalPeerLoss = false;
 
-  constructor(invitation: Invitation, private readonly view: SessionView, private readonly surface?: HostSurface) {
+  constructor(
+    invitation: Invitation,
+    private readonly view: SessionView,
+    private readonly surface?: HostSurface,
+    mode: 'attended' | 'managed-test' = 'attended',
+  ) {
     this.invitation = { id: invitation.id, role: invitation.role };
     this.lease = new PeerLease(invitation.id);
+    this.verifyIdentity = mode === 'managed-test' ? readManagedTestIdentity : readIdentity;
     const url = new URL('/ws', invitation.origin);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     this.socket = new WebSocket(url);
@@ -100,12 +108,13 @@ export class PeerSession {
       if (!this.ended) this.finish(false);
     }, { once: true });
     this.socket.addEventListener('message', event => this.receive(event.data));
-    window.addEventListener('pagehide', () => this.halt('This page was closed.', 'local-failure'), { once: true });
-    window.addEventListener('offline', () => this.halt('The browser went offline.', 'local-failure'));
-    document.addEventListener('freeze', () => this.halt('The browser suspended this page.', 'local-failure'), { once: true });
+    const pageEvents = { signal: this.abort.signal };
+    window.addEventListener('pagehide', () => this.halt('This page was closed.', 'local-failure'), { ...pageEvents, once: true });
+    window.addEventListener('offline', () => this.halt('The browser went offline.', 'local-failure'), pageEvents);
+    document.addEventListener('freeze', () => this.halt('The browser suspended this page.', 'local-failure'), { ...pageEvents, once: true });
     if (surface) {
-      window.addEventListener('blur', () => surface.input({ type: 'release' }));
-      document.addEventListener('visibilitychange', () => { if (document.hidden) surface.input({ type: 'release' }); });
+      window.addEventListener('blur', () => surface.input({ type: 'release' }), pageEvents);
+      document.addEventListener('visibilitychange', () => { if (document.hidden) surface.input({ type: 'release' }); }, pageEvents);
     }
   }
 
@@ -213,7 +222,7 @@ export class PeerSession {
       const reason = typeof message.reason === 'string' ? stopReasons.get(message.reason) : undefined;
       const peerStop = this.invitation.role === 'host' ? 'viewer_stopped' : 'host_stopped';
       if (!this.closing) this.halt(reason ?? 'The signaling service ended the session.', 'signaling');
-      else if (this.provisionalPeerLoss && message.reason === peerStop && reason) {
+      else if (this.provisionalPeerLoss && (message.reason === peerStop || message.reason === 'authorization_ended') && reason) {
         // The peer can close media before its stop reaches this browser over signaling.
         this.endDetail = reason;
         this.provisionalPeerLoss = false;
@@ -242,7 +251,7 @@ export class PeerSession {
   private async handle(message: WireMessage, receivedAt: number): Promise<void> {
     const { type, id, role, sdp } = message;
     if (type === 'joined' && !this.identity && id === this.invitation.id && role === this.invitation.role) {
-      const identity = readIdentity(message);
+      const identity = this.verifyIdentity(message);
       if (!identity) throw new Error('Invalid joined identity');
       this.identity = identity;
       this.view.joined(identity);

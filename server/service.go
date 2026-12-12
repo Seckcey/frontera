@@ -324,6 +324,7 @@ const (
 	labSocket socketScope = iota
 	hostSocket
 	viewerSocket
+	managedSocket
 )
 
 func (p *peer) send(message any) {

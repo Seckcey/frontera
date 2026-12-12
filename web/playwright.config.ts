@@ -17,6 +17,8 @@ export default defineConfig({
   use: {
     browserName: 'chromium',
     headless: true,
+    launchOptions: process.env.FRONTERA_TEST_LOOPBACK === '1'
+      ? { args: ['--allow-loopback-in-peer-connection'] } : undefined,
     viewport: { width: 1320, height: 980 },
     actionTimeout: 10_000,
     navigationTimeout: 10_000,

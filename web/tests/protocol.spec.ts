@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { nativeCommand, parseInput } from '../src/input';
 import { fingerprint, nativeInvitation, pairedOperatorOrigin, pairedViewerOrigin, pairingCode, PeerLease, readCapabilities,
-  readIdentity, readPairedClaim, readPairedSession } from '../src/protocol';
+  readIdentity, readManagedTestIdentity, readPairedClaim, readPairedSession } from '../src/protocol';
 
 const pin = Array(32).fill('AB').join(':');
 const otherPin = Array(32).fill('CD').join(':');
@@ -20,6 +20,33 @@ test('monotonic lease checks reject mismatched pins, wrong session, staleness an
   expect(lease.remaining(80_101)).toBe(0);
   expect(lease.accept({ ...grant, seq: 3 }, pin, otherPin, 80_102, 80_102)).toBe(false);
   expect(new PeerLease(grant.id).accept(grant, pin, otherPin, 100, 60_100)).toBe(false);
+});
+
+test('managed lease uses the eight-second deadline and cannot be renewed after expiry', () => {
+  const lease = new PeerLease(grant.id);
+  const shortGrant = { ...grant, ttlMs: 8_000 };
+  expect(lease.accept(shortGrant, pin, otherPin, 100, 250)).toBe(true);
+  expect(lease.remaining(250)).toBe(7_850);
+  expect(lease.accept({ ...shortGrant, seq: 2 }, pin, otherPin, 2_100, 2_150)).toBe(true);
+  expect(lease.remaining(10_099)).toBe(1);
+  expect(lease.remaining(10_100)).toBe(0);
+  expect(lease.accept({ ...shortGrant, seq: 3 }, pin, otherPin, 10_100, 10_100)).toBe(false);
+});
+
+test('managed and attended identities are distinct and managed signaling is direct only', () => {
+  const attended = { type: 'joined', technician: 'Alex Morgan', business: '8 West Lab', device: 'DEMO-PC', relay: false, iceServers: [] };
+  const managed = { ...attended, technician: 'Test technician', business: 'Example client', device: 'Front desk' };
+  expect(readIdentity(attended)).toBeDefined();
+  expect(readIdentity({ ...managed, mode: 'managed-test' })).toBeUndefined();
+  expect(readManagedTestIdentity(managed)).toBeDefined();
+  expect(readManagedTestIdentity({ ...attended, mode: 'attended' })).toBeUndefined();
+  for (const field of ['technician', 'business', 'device']) {
+    expect(readManagedTestIdentity({ ...managed, [field]: 'Other' })).toBeUndefined();
+  }
+  const iceServers = [{ urls: ['turn:127.0.0.1:3478?transport=udp'], username: 'fixture-turn-user', credential: 'fixture-turn-secret' }];
+  expect(readManagedTestIdentity({ ...managed, relay: true, iceServers })).toBeUndefined();
+  expect(readManagedTestIdentity({ ...managed, iceServers })).toBeUndefined();
+  expect(readManagedTestIdentity({ ...managed, iceServers: undefined })).toBeUndefined();
 });
 
 test('strict fixture, SDP and command parsing gates the native boundary', () => {

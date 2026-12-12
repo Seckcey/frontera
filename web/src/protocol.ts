@@ -119,6 +119,13 @@ export function readIdentity(message: WireMessage): Identity | undefined {
   return { technician, business, device, relay, iceServers: [{ urls: urls[0], username, credential }] };
 }
 
+export function readManagedTestIdentity(message: WireMessage): Identity | undefined {
+  const { technician, business, device, relay, iceServers } = message;
+  if (technician !== 'Test technician' || business !== 'Example client' || device !== 'Front desk' ||
+      relay !== false || !Array.isArray(iceServers) || iceServers.length !== 0) return;
+  return { technician, business, device, relay, iceServers: [] };
+}
+
 function allowedTurnUrl(value: string): boolean {
   const match = /^turn:([0-9]{1,3}(?:\.[0-9]{1,3}){3}):([1-9][0-9]{0,4})\?transport=udp$/.exec(value);
   const address = match?.[1];

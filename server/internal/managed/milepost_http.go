@@ -35,6 +35,9 @@ type milepostResponse struct {
 	Attempt   string  `json:"attempt,omitempty"`
 	StaffID   StaffID `json:"user_id,omitempty"`
 	Challenge string  `json:"challenge,omitempty"`
+	Session   string  `json:"session,omitempty"`
+	HostKey   string  `json:"host_key,omitempty"`
+	ViewerKey string  `json:"viewer_key,omitempty"`
 }
 
 func (h *milepostHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +80,7 @@ func (h *milepostHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request, ok := parseMilepostRequest(body)
-	if !ok {
+	if !ok || (h.media == nil && (request.op == "prove_media" || request.op == "viewer")) {
 		writeMilepostResponse(w, http.StatusBadRequest, unavailable)
 		return
 	}
@@ -145,7 +148,7 @@ func parseMilepostRequest(body []byte) (milepostRequest, bool) {
 	}
 	switch request.op {
 	case "status":
-	case "progress", "stop":
+	case "progress", "stop", "viewer":
 		if !unmarshalMilepostHex(fields["attempt"], request.attempt[:]) ||
 			request.attempt == [milepostAttemptBytes]byte{} {
 			return milepostRequest{}, false
@@ -158,7 +161,7 @@ func parseMilepostRequest(body []byte) (milepostRequest, bool) {
 			return milepostRequest{}, false
 		}
 		fieldCount++
-	case "prove":
+	case "prove", "prove_media":
 		if !unmarshalMilepostHex(fields["signature"], request.signature[:]) {
 			return milepostRequest{}, false
 		}

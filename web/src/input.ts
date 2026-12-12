@@ -39,7 +39,7 @@ export function nativeCommand(input: RemoteInput): string {
   }
 }
 
-export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInput) => boolean): () => void {
+export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInput) => boolean, signal?: AbortSignal): () => void {
   const keys = new Map<number, string>();
   const buttons = new Set<number>();
   const pointers = new Set<number>();
@@ -133,7 +133,7 @@ export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInp
     event.preventDefault();
   });
   video.addEventListener('blur', release);
-  window.addEventListener('blur', release);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
+  window.addEventListener('blur', release, { signal });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) release(); }, { signal });
   return releaseFocus;
 }

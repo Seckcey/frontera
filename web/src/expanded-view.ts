@@ -1,7 +1,7 @@
 type DisplayControls = {
-  expand: HTMLButtonElement;
+  expand?: HTMLButtonElement;
   fullscreen: HTMLButtonElement;
-  context: HTMLElement;
+  context?: HTMLElement;
   notice: HTMLElement;
   zoomControls: HTMLElement;
   zoomOut: HTMLButtonElement;
@@ -25,6 +25,8 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
   let exiting = false;
   let exitForLoss = false;
   let zoom = fitZoom;
+  const listeners = new AbortController();
+  const events = { signal: listeners.signal };
 
   function canInteract(): boolean {
     return verified && picture && !exitForLoss;
@@ -59,14 +61,16 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
     const zoomed = interactive && zoom > fitZoom;
     video.tabIndex = interactive ? 0 : -1;
     video.inert = !interactive;
-    controls.expand.hidden = !interactive || fullscreen;
-    controls.expand.disabled = entering !== undefined;
-    controls.expand.textContent = expanded ? 'Restore view' : 'Expand view';
-    controls.expand.setAttribute('aria-expanded', String(expanded));
+    if (controls.expand) {
+      controls.expand.hidden = !interactive || fullscreen;
+      controls.expand.disabled = entering !== undefined;
+      controls.expand.textContent = expanded ? 'Restore view' : 'Expand view';
+      controls.expand.setAttribute('aria-expanded', String(expanded));
+    }
     controls.fullscreen.hidden = !interactive;
     controls.fullscreen.textContent = fullscreen ? 'Exit full screen' : 'Full screen';
     controls.fullscreen.setAttribute('aria-disabled', String(exiting || !fullscreen && entering !== undefined));
-    controls.context.hidden = !expanded && !fullscreen;
+    if (controls.context) controls.context.hidden = !expanded && !fullscreen;
     controls.zoomControls.hidden = !interactive;
     controls.zoomOut.disabled = zoom === minZoom;
     controls.zoomIn.disabled = zoom === maxZoom;
@@ -129,8 +133,10 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
       await app.requestFullscreen();
     } catch {
       if (!attempt.cancelled && canInteract() && document.fullscreenElement !== app) {
-        app.classList.add('view-expanded');
-        showNotice('Full screen is unavailable. The shared view is expanded in this tab.');
+        if (controls.expand) {
+          app.classList.add('view-expanded');
+          showNotice('Full screen is unavailable. The shared view is expanded in this tab.');
+        } else showNotice('Full screen is unavailable in this browser.');
       }
     } finally {
       entering = undefined;
@@ -162,30 +168,38 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
     render();
   }
 
-  controls.expand.addEventListener('click', () => {
+  controls.expand?.addEventListener('click', () => {
     if (!canInteract() || fullscreen || entering) return;
     releaseInput();
     showNotice();
     app.classList.toggle('view-expanded');
     render();
-  });
+  }, events);
   controls.fullscreen.addEventListener('click', () => {
     if (!canInteract()) return;
     if (document.fullscreenElement === app) void leaveFullscreen();
     else void enterFullscreen();
-  });
-  controls.zoomOut.addEventListener('click', () => setZoom(zoom - zoomStep));
-  controls.fit.addEventListener('click', () => setZoom(fitZoom));
-  controls.zoomIn.addEventListener('click', () => setZoom(zoom + zoomStep));
-  stage.addEventListener('scroll', releaseInput);
-  document.addEventListener('fullscreenchange', () => reconcileFullscreen());
-  new ResizeObserver(sizePicture).observe(stage, { box: 'border-box' });
-  video.addEventListener('resize', sizePicture);
-  video.addEventListener('ended', losePicture);
-  video.addEventListener('error', losePicture);
+  }, events);
+  controls.zoomOut.addEventListener('click', () => setZoom(zoom - zoomStep), events);
+  controls.fit.addEventListener('click', () => setZoom(fitZoom), events);
+  controls.zoomIn.addEventListener('click', () => setZoom(zoom + zoomStep), events);
+  stage.addEventListener('scroll', releaseInput, events);
+  document.addEventListener('fullscreenchange', () => reconcileFullscreen(), events);
+  const resize = new ResizeObserver(sizePicture);
+  resize.observe(stage, { box: 'border-box' });
+  video.addEventListener('resize', sizePicture, events);
+  video.addEventListener('ended', losePicture, events);
+  video.addEventListener('error', losePicture, events);
   updateAccess();
 
   return {
+    dispose() {
+      listeners.abort();
+      resize.disconnect();
+      trackListeners?.abort();
+      verified = false;
+      losePicture();
+    },
     canInteract,
     verify(enabled: boolean) {
       verified = enabled;

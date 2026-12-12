@@ -50,6 +50,7 @@ type session struct {
 	lifetime     time.Time
 	iceServers   []iceServer
 	pairCodeHash [sha256.Size]byte
+	managed      *managedSession
 
 	offerPin      string
 	answerPin     string
@@ -192,6 +193,13 @@ func (s *service) join(p *peer, cmd command, now time.Time) bool {
 	if s.closing || session == nil || session.phase != joining || !now.Before(session.joinDeadline) {
 		return false
 	}
+	if (p.scope == managedSocket) != (session.managed != nil) {
+		return false
+	}
+	if session.managed != nil && !now.Before(session.managed.staffDeadline) {
+		s.beginStop(session, "expired", now)
+		return false
+	}
 	seat := &session.seats[role]
 	hash := sha256.Sum256([]byte(cmd.key))
 	if !seat.issued || seat.consumed || subtle.ConstantTimeCompare(hash[:], seat.keyHash[:]) != 1 {
@@ -202,9 +210,13 @@ func (s *service) join(p *peer, cmd command, now time.Time) bool {
 	seat.peer = p
 	p.session = session
 	p.role = role
+	technician, business, device := "Alex Morgan", "8 West Lab", "DEMO-PC"
+	if managed := session.managed; managed != nil {
+		technician, business, device = managed.identity.technician, managed.identity.business, managed.identity.device
+	}
 	p.send(joinedMessage{
 		Type: "joined", ID: session.id, Role: cmd.role,
-		Technician: "Alex Morgan", Business: "8 West Lab", Device: "DEMO-PC",
+		Technician: technician, Business: business, Device: device,
 		Relay: len(session.iceServers) != 0, ICEServers: session.iceServers,
 	})
 	if session.seats[host].peer != nil && session.seats[viewer].peer != nil {
@@ -221,8 +233,12 @@ func (session *session) broadcast(message any) {
 }
 
 func (s *service) sendLease(session *session, now time.Time) {
-	ttl := min(s.timing.lease, session.lifetime.Sub(now)).Truncate(time.Millisecond)
-	if ttl == 0 {
+	ttl := min(s.timing.lease, session.lifetime.Sub(now))
+	if managed := session.managed; managed != nil {
+		ttl = min(ttl, managed.staffDeadline.Sub(now))
+	}
+	ttl = ttl.Truncate(time.Millisecond)
+	if ttl <= 0 {
 		s.beginStop(session, "expired", now)
 		return
 	}
@@ -245,6 +261,12 @@ func (s *service) beginStop(session *session, reason string, now time.Time) {
 	session.phase = stopping
 	session.stopReason = reason
 	session.stopDeadline = now.Add(s.timing.receipt)
+	if session.managed != nil {
+		for i := range session.seats {
+			session.seats[i].issued = false
+			session.seats[i].keyHash = [sha256.Size]byte{}
+		}
+	}
 	if s.pairing != nil {
 		s.pairing.revokeCode(session)
 	}
@@ -310,6 +332,10 @@ func (s *service) disconnectLocked(p *peer, now time.Time) {
 }
 
 func (s *service) checkExpiry(session *session, now time.Time) {
+	if session.managed != nil && session.phase < stopping && !now.Before(session.managed.staffDeadline) {
+		s.beginStop(session, "expired", now)
+		return
+	}
 	switch session.phase {
 	case joining, awaitingOffer, awaitingAnswer:
 		if !now.Before(session.joinDeadline) || !now.Before(session.lifetime) {
@@ -338,7 +364,7 @@ func (s *service) maintain(ctx context.Context) {
 			now := time.Now()
 			for _, session := range s.sessions {
 				s.checkExpiry(session, now)
-				if session.phase == active && !now.Before(session.nextRenewal) {
+				if session.phase == active && session.managed == nil && !now.Before(session.nextRenewal) {
 					s.sendLease(session, now)
 				}
 			}
