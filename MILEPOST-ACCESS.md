@@ -32,6 +32,8 @@ The opt-in paired employee listener is source work. No employee listener is pres
 
 Private relay source also supports the optional pair `-pilot-host-signal-listen` and `-pilot-host-origin` for a distinct host signaling route. It accepts the native host on `/ws` through a separate loopback listener and a distinct pinned HTTPS origin, leaving the staff and assigned browser origins separate. The Windows helper's managed signaling origin and relay address are pinned together at build time. When the host route is omitted, the native host uses the staff-side listener. This is source and fixture work and does not activate a service or certificate.
 
+The private [Ubuntu gateway review guide](deploy/UBUNTU-PILOT.md) covers staged review and a separate future pilot checklist.
+
 Private viewers show the portal-selected computer under **Remote support** or **Work from home**. Protocol test labels remain validated without being displayed in those viewers. The viewer offers full screen and Stop, with session-specific confirmation when a valid receipt is available. The loopback lab continues to use its synthetic test document. These displays do not establish real participant identity or rollout.
 
 The Frontera `web/tests/managed-relay.spec.ts` fixture exercises separate staff and employee browser origins with a synthetic native-origin host and real loopback TURN WebRTC. It checks wrong-page and wrong-role refusal without consuming valid keys, input, receipt-based Stop and replay refusal. With Playwright Chromium and Go available, run `npm ci`, `npm run build` and `npx playwright test tests/managed-relay.spec.ts` from the Frontera `web` directory. On Windows PowerShell use `npm.cmd` and `npx.cmd`.

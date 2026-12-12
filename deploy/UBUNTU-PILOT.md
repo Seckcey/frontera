@@ -1,0 +1,83 @@
+# Private Ubuntu gateway review
+
+This guide stages a reviewed gateway kit for inspection. It does not activate a service, sign files or establish a pilot. Keep the existing RustDesk service on AWS running unchanged. The separate disposable Linux test `deploy/test_gateway_milepost.php` makes loopback-only HTTP connections to the actual package inside an isolated network namespace.
+
+## Before staging
+
+Use an ordinary non-root account on Ubuntu 24.04 x86_64 with Python 3.12 and its standard library. Check the OS, architecture, Python and installed Tailscale version with the existing system tools. Tailscale connectivity and the intended private network are needed for a later pilot, not for staging.
+
+Obtain the four-file review kit and the independently reviewed archive SHA-256 and source revision through the agreed private review channel. The archive name has the form `frontera-gateway-linux-amd64-review-<lowercase 40-character revision>.tar.gz`. Review the supplied hashes independently. A hash does not authenticate its own source. Keep the archive and preparation tool in trusted local locations. Choose an existing owner-only parent directory owned by the non-root operator and a new absolute version directory beneath it. Keep any previous reviewed version separately so it remains available for rollback.
+
+The archive contains `frontera` with mode `0700`, plus `web/dist/managed.js`, `web/dist/managed-relay.js` and `web/dist/managed.css` with mode `0600`.
+
+The approved Linux kit uses a single GNU `gzip -n -9` stream containing deterministic numeric-owner USTAR records with uid, gid and mtime all zero. The preparation receipt's `source_label` comes from the filename and does not prove a commit. Independently verify source provenance. Check the preparation script's SHA-256 against the independently provided release copy with Git LF line endings.
+
+```sh
+sha256sum '<absolute archive path>' '<absolute path to prepare_gateway.py>'
+```
+
+```sh
+cat /etc/os-release
+uname -m
+python3 --version
+tailscale version
+```
+
+## Stage and verify
+
+Replace the placeholders with the absolute path to the trusted preparation tool, the supplied archive, its independently checked lowercase SHA-256 and the version directory. Run each command as the same non-root owner. Stage requires a destination that does not yet exist. Verify uses that exact existing destination. Stop if either command reports an error.
+
+```sh
+python3 -I '<absolute path to prepare_gateway.py>' stage --archive '<absolute archive path>' --sha256 '<lowercase archive SHA-256>' --destination '<absolute new version directory>'
+```
+
+```sh
+python3 -I '<absolute path to prepare_gateway.py>' verify --archive '<absolute archive path>' --sha256 '<lowercase archive SHA-256>' --destination '<absolute version directory>'
+```
+
+Record the reviewed revision, archive hash and verification result privately. Staging a new version does not replace a previous version or start anything. Recheck the prepared files before later use. A verification result is not evidence of a live route or endpoint acceptance.
+
+## Focused disposable tests
+
+From the release copy, run the Python test as a non-root Linux user. Its staging checks require Linux and a non-root owner. Review the output for skipped checks as well as failures.
+
+```sh
+python3 -I -B '<absolute path to test_prepare_gateway.py>'
+```
+
+For the separate integration check, use a disposable non-root Linux container with networking set to none, a writable and executable `/tmp`, and the reviewed test and real Milepost bridge source mounted read-only under `/kit`. Create a new owner-only `0700` staging parent under `/tmp`, then prepare a temporary release beneath it with the stage and verify steps above. `/tmp` itself is not an owner-only staging parent. Supply the release's independently checked gateway executable SHA-256. The test requires 64-bit PHP 8.3 or newer with cURL, OpenSSL and `proc_open` available.
+
+```sh
+php /kit/deploy/test_gateway_milepost.php '<absolute prepared release under /tmp>' '<lowercase gateway executable SHA-256>' /kit/portal/lib/frontera_bridge.php
+```
+
+The integration check calls the real bridge with synthetic clients using loopback HTTP in the isolated namespace. It does not test WebRTC or a connected computer. These checks do not establish a private route or live acceptance.
+
+## Later supervised pilot checklist
+
+The following is a review checklist for a separately authorized private pilot. It is not an activation command or a complete reverse-proxy configuration.
+
+1. Confirm the reviewed kit, protected non-root service identity, current configuration, rollback owner and independent hashes. Review the secret separately. The Linux secret file must be a regular file owned by the running user, readable only by that user. Keep its value out of notes and command history.
+2. Verify four distinct `127.0.0.1` loopback listener ports and the protected routes below. Existing options do not configure production reverse proxies or connect an off-box portal to the gateway. An off-box admin connection needs a separately reviewed private transport that terminates locally with the expected admin Host and adds no forwarding headers. Review and test that integration separately before use.
+3. For Milepost, review `managed_preview` and the matching `session_pilot` nomination. The legacy `managed_pilot` key takes precedence and suppresses session offers. Employee access separately needs `wfh_sessions` and current assignments. A nomination is discovery and scope, not session authorization.
+4. Review the intended private Tailscale network, exact portal origins, Windows helper pins and two authorized device IPv4 addresses. The built-in TURN relay binds to the gateway's Tailscale IPv4 and restricts clients to the named viewer and host IPv4 addresses. No coturn or Cloudflare change is needed for this pilot.
+5. Confirm health and both participants' visible Stop controls with synthetic data first. A matching host receipt is needed for confirmed termination. Record an unconfirmed outcome honestly. Real endpoint acceptance is a separate supervised check.
+6. If anything is unexpected, send SIGTERM to the identified supervised foreground process and recheck readiness and that its listeners and relay are closed. Restore the previously reviewed version and configuration through the separately reviewed procedure. On a first installation with no previous version, leave the gateway stopped and remove only the pilot's own separately identified routing through the reviewed rollback procedure. Preserve prior files and leave unrelated services alone.
+
+| Argument | Purpose for later review |
+| --- | --- |
+| `-pilot` | Select the private pilot mode. |
+| `-pilot-admin-listen` | Private loopback admin listener for protected PHP requests to `/v1/milepost`. Never expose it through Serve. |
+| `-pilot-signal-listen`, `-pilot-viewer-origin` | Staff loopback listener and exact HTTPS portal origin. |
+| `-pilot-employee-signal-listen`, `-pilot-employee-origin` | Separate employee loopback listener and exact HTTPS portal origin. |
+| `-pilot-host-signal-listen`, `-pilot-host-origin` | Separate loopback host listener and exact HTTPS origin pinned into the Windows helper. |
+| `-pilot-secret-file`, `-pilot-scope` | Owner-only secret file and the exact scope fields `tenant_id`, `client_id`, `agent_id` and `staff_user_id`. |
+| `-web` | The staged `web/dist` directory. |
+| `-pilot-relay`, `-pilot-relay-ip` | Explicit `private` built-in TURN mode and the gateway's local Tailscale IPv4. |
+| `-pilot-viewer-ip`, `-pilot-host-ip` | The two permitted client Tailscale IPv4 addresses. |
+
+The staff and employee portal origins must each serve their own same-origin control pages and only the limited gateway assets `/frontera/managed.js`, `/frontera/managed-relay.js`, `/frontera/managed.css` and `/ws` route intended for that origin. Staff `GET /ready` reports `ready` true while healthy. The employee listener does not expose `/ready`. The host listener accepts only native-origin `/ws`. Routing must preserve the expected Host and Origin and add no proxy identity or forwarding headers. The four listeners are distinct, and the admin listener stays private.
+
+Use the exact canonical private HTTPS origins for the reviewed route. A default HTTPS origin omits an explicit `:443`.
+
+For later consideration, Tailscale Serve with TLS-terminated TCP to the host listener and no PROXY protocol is a candidate, subject to separate review and live verification. Do not point Serve at admin, enable Funnel or change network policy as part of this guide. Tailscale notes that HTTPS certificate issuance records the DNS name in public certificate transparency logs. See the official [Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve) and [HTTPS certificate guidance](https://tailscale.com/docs/how-to/set-up-https-certificates).
