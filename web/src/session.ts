@@ -117,7 +117,13 @@ export class PeerSession {
       this.verifyIdentity = mode === 'managed-test' ? readManagedTestIdentity : readIdentity;
     }
     const url = new URL('/ws', invitation.origin);
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    if (url.username || url.password) throw new Error('Invalid signaling origin.');
+    const secure = url.protocol === 'https:';
+    if (secure && invitation.role === 'viewer' && typeof mode === 'object' &&
+        mode.trustedIPv4 !== undefined && mode.trustedIPv4 !== '127.0.0.1') {
+      url.pathname = '/frontera/ws';
+    }
+    url.protocol = secure ? 'wss:' : 'ws:';
     this.socket = new WebSocket(url);
     let key = invitation.key;
     this.socket.addEventListener('open', () => {

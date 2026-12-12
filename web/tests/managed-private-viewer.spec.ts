@@ -2,7 +2,6 @@ import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 
 const origin = 'https://private-viewer-fixture.invalid';
-const socketURL = 'wss://private-viewer-fixture.invalid/ws';
 const relay = '100.64.41.2';
 const session = Buffer.alloc(16, 1).toString('base64url');
 const viewerKey = Buffer.alloc(32, 2).toString('base64url');
@@ -31,12 +30,13 @@ function iceServers(address: string) {
   }];
 }
 
-async function fixture(page: Page, profile: Profile, remoteCandidate = 'relay') {
+async function fixture(page: Page, profile: Profile, remoteCandidate = 'relay', portalOrigin = origin) {
+  const socketURL = 'wss://' + new URL(portalOrigin).host + '/frontera/ws';
   const unexpected: string[] = [];
   const context = page.context();
   await context.route(/.*/, async route => {
     const url = new URL(route.request().url());
-    if (url.origin === origin && route.request().method() === 'GET') {
+    if (url.origin === portalOrigin && route.request().method() === 'GET') {
       if (Object.values(profiles).some(value => value.path === url.pathname)) {
         await route.fulfill({ contentType: 'text/html; charset=utf-8',
           body: '<!doctype html><meta charset=utf-8><link rel=icon href="data:,"><a href="/computer">Back to computer</a>' });
@@ -140,8 +140,8 @@ async function fixture(page: Page, profile: Profile, remoteCandidate = 'relay') 
   }
   return {
     overlay, back, status, detail, placeholder, messages, send,
-    async start({ path = profiles[profile].path, binding = origin, trustedIPv4 = relay } = {}) {
-      await page.goto(origin + path);
+    async start({ path = profiles[profile].path, binding = portalOrigin, trustedIPv4 = relay } = {}) {
+      await page.goto(portalOrigin + path);
       await back.focus();
       return await page.evaluate(async ({ profile, binding, trustedIPv4, session, viewerKey, device }) => {
         const viewer = await import('/frontera/managed-relay.js');
@@ -245,10 +245,18 @@ for (const profile of ['staff', 'assigned'] as const) {
     const f = await fixture(page, profile);
     const other = profile === 'staff' ? 'assigned' : 'staff';
     expect(await f.start({ trustedIPv4: '100.064.41.2' })).toBe('Invalid managed relay viewer binding.');
+    expect(await f.start({ binding: origin + '/ws?join=fixture' })).toBe('Invalid managed relay viewer binding.');
     expect(await f.start({ path: profiles[other].path })).toBe('The managed viewer requires its configured portal page.');
     expect(await f.start({ binding: 'https://wrong-viewer-fixture.invalid' })).toBe('The managed viewer requires its configured portal page.');
     await expect(f.overlay).toHaveCount(0);
     expect(f.messages).toEqual([]);
+    f.noUnexpectedNetwork();
+  });
+
+  test(title + ' uses the same-origin socket on a non-default HTTPS port', async ({ page }) => {
+    const f = await fixture(page, profile, 'relay', origin + ':8443');
+    expect(await f.start()).toBe('started');
+    await expect.poll(() => f.messages).toEqual(['join']);
     f.noUnexpectedNetwork();
   });
 

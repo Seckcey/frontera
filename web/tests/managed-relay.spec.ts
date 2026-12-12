@@ -388,6 +388,17 @@ pilotTest.describe('exact TLS pilot viewer', () => {
     }));
     await page.goto(gateway.signal + viewerPath);
     expect(await page.evaluate(() => isSecureContext && location.protocol === 'https:')).toBe(true);
+    const deniedRoutes = await page.evaluate(async () => {
+      const probes = [
+        { path: '/ws', method: 'GET' },
+        { path: '/frontera/%77s', method: 'GET' },
+        { path: '/frontera/ws?probe=1', method: 'GET' },
+        { path: '/frontera/ws', method: 'POST' },
+      ];
+      return await Promise.all(probes.map(async ({ path, method }) =>
+        (await fetch(path, { method, credentials: 'omit', redirect: 'error' })).status));
+    });
+    expect(deniedRoutes).toEqual([404, 404, 404, 404]);
 
     const socketURLs: string[] = [];
     const commands: string[] = [];
@@ -423,7 +434,7 @@ pilotTest.describe('exact TLS pilot viewer', () => {
     await expect(page.locator('#status-detail')).toContainText('Session verification failed and access was stopped.');
     await expect(page.locator('#status-label')).toHaveText('Session ended · unconfirmed');
     await expect(page.locator('#remote-video')).toBeHidden();
-    expect(socketURLs).toEqual([gateway.signal.replace(/^https:/, 'wss:') + '/ws']);
+    expect(socketURLs).toEqual([gateway.signal.replace(/^https:/, 'wss:') + '/frontera/ws']);
     expect(commands).toEqual(['join', 'interrupt']);
     expect((await broker.post('progress', invitation.staff)).state).toBe('unavailable');
   });

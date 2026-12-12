@@ -174,6 +174,9 @@ func newPilotTLSViewerFixture(signal string) (func(), *url.URL) {
 		Rewrite: func(request *httputil.ProxyRequest) {
 			request.SetURL(upstream)
 			request.Out.Host = origin.Host
+			if request.In.Method == http.MethodGet && request.In.RequestURI == "/frontera/ws" {
+				request.Out.URL.Path = "/ws"
+			}
 		},
 		Transport: transport,
 		ErrorLog:  log.New(io.Discard, "", 0),
@@ -182,6 +185,11 @@ func newPilotTLSViewerFixture(signal string) (func(), *url.URL) {
 	frontend.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != origin.Host || r.TLS == nil || r.URL.IsAbs() {
 			http.Error(w, "invalid test TLS origin", http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == "/ws" ||
+			(r.URL.Path == "/frontera/ws" && (r.Method != http.MethodGet || r.RequestURI != "/frontera/ws")) {
+			http.NotFound(w, r)
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.EscapedPath() == "/frontera.php" && r.URL.RawQuery == "" && !r.URL.ForceQuery {
