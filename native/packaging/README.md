@@ -8,9 +8,11 @@ The private source also contains a Windows foreground status-only mode. It authe
 
 The packaged native build embeds the three UI assets and also requires matching `ui/index.html`, `ui/main.js` and `ui/style.css` sidecars at startup. The WebView serves the embedded bytes for the allowed requests without mapping a folder into the page. The sidecars must be ordinary matching files. Packaged WebView startup fails when the required files do not match. The status-only mode does not present the WebView.
 
-The managed session source uses the exact `--support-session` argument on a voluntarily started visible helper in a normal-user, unlocked console session. It is separate from manual attended sharing and `--support-status`. It requires the current server offer, an authorized operator or assignment, and signed, protected installed service and helper identities with the same verified publisher leaf certificate. One process accepts one role. The local grant lasts 30 seconds and the agent renews every 20 seconds. Current grant and visibility checks and a usable Stop control govern sharing. There is no silent or automatic helper launch in this source.
+The private on-demand source uses the existing Westy Companion tray in an unlocked ordinary Windows console. A healthy tray and an exact scoped heartbeat permit readiness checks. Readiness grants no access and shares no screen. For a pending authorized request, the installed tray opens the visible helper with exact `--support-request` using a distinct protocol. The attempt is bound to the process and Windows session, and the challenge is checked again before proof. The protected signed agent, Companion and configured helper must share the same verified publisher leaf certificate. The helper must remain visible with a usable native Stop throughout sharing. Companion offers **Pause new Frontera sessions** and **Resume Frontera** for new requests. Each helper process accepts one role, technician or assigned employee, in both managed modes. Manual `--support-session`, `--support-status` and attended sharing remain separate.
 
-The build accepts `-ManagedSignalOrigin` and `-ManagedRelayIPv4` together or neither. The default build has no active managed route. For a configured synthetic build, `-Smoke` adds a hidden WebView check for the managed waiting page and its actual Stop control. The native session protocol fixture accepts the guarded `--synthetic-session-stdio` switch and the optional `--stop-on-post-renew-check` argument. These are offline synthetic checks and do not establish a signed installation, live pilot or real desktop session.
+The service has up to 12 seconds to match the presented window. A request-started helper has 15 seconds to receive BEGIN. These are startup limits and do not set the full session length. The local grant lasts 30 seconds and renews every 20 seconds. The helper closes eight seconds after capture and input cleanup. Local Stop ends its work. An endpoint result without the required receipt remains unconfirmed.
+
+The build accepts `-ManagedSignalOrigin` and `-ManagedRelayIPv4` together or neither. The default build has no active managed route. The configured helper carries the neutral RCDATA 204 availability marker. For a configured synthetic build, `-Smoke` adds a hidden WebView check for the managed waiting page and its actual Stop control. The native session protocol fixture accepts the guarded `--synthetic-session-stdio` and `--synthetic-request-stdio` switches and the optional `--stop-on-post-renew-check` argument. These are offline synthetic checks and do not establish a signed installation, live pilot or real desktop session.
 
 The attended helper requires a visible primary-monitor sharing notice and usable Stop control before sharing starts and while it continues. If the notice or control is missing, obscured or otherwise unusable, the helper prevents sharing or stops the session. The geometry checks are synthetic. Actual hardware and desktop acceptance and endpoint Stop receipts remain separate.
 
@@ -69,14 +71,38 @@ Each signed executable must pass offline Authenticode verification for the requi
 
 If cached offline revocation evidence is missing, verification rejects the candidate because it cannot establish the required certificate status. Missing evidence alone does not mean the certificate is revoked. Other trust errors, including affirmative revocation, remain separate failures. The check does not fetch revocation evidence online.
 
+## Verify the three-executable set
+
+`-VerifySet` repeats the helper and agent checks, adds separately pinned unsigned and signed `WestyDesktop.exe` inputs, and requires the configured neutral RCDATA 204 marker in the reviewed helper. It checks signing-only changes for the Companion and requires all three signed executables to have the same verified publisher leaf certificate DER. Each signed executable requires offline trust and a trusted timestamp. `-Stage`, `-Verify` and `-VerifyPair` remain available for their narrower reviews.
+
+```powershell
+.\native\packaging\FronteraNativeReview.ps1 -VerifySet `
+  -ReviewDirectory '<absolute unsigned helper review directory>' `
+  -SignedDirectory '<absolute signed helper candidate directory>' `
+  -ReviewedSourceId '<40-character reviewed helper source ID>' `
+  -ExpectedReviewManifestSha256 '<approved helper manifest SHA-256>' `
+  -ExpectedSignedExeSha256 '<approved signed helper SHA-256>' `
+  -UnsignedAgentExecutable '<absolute unsigned EightWestAgent.exe path>' `
+  -SignedAgentExecutable '<absolute signed EightWestAgent.exe path>' `
+  -ExpectedUnsignedAgentExeSha256 '<approved unsigned agent SHA-256>' `
+  -ExpectedSignedAgentExeSha256 '<approved signed agent SHA-256>' `
+  -UnsignedCompanionExecutable '<absolute unsigned WestyDesktop.exe path>' `
+  -SignedCompanionExecutable '<absolute signed WestyDesktop.exe path>' `
+  -ExpectedUnsignedCompanionExeSha256 '<approved unsigned Companion SHA-256>' `
+  -ExpectedSignedCompanionExeSha256 '<approved signed Companion SHA-256>'
+```
+
+The source and synthetic checks do not establish a validated signed success case, installation or release.
+
 ## Synthetic checks
 
-`FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. Include `-UnsignedAgentExecutable` to exercise the additional agent and pair checks with a suitable unsigned agent build. Optionally add `-LegacyUnsignedExecutable` with a genuine older pre-embedding unsigned helper to exercise its rejection during Stage.
+`FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. Include `-UnsignedAgentExecutable` to exercise the additional agent and pair checks. Include `-UnsignedCompanionExecutable` as well to exercise set checks with a configured helper build. Optionally add `-LegacyUnsignedExecutable` with a genuine older pre-embedding unsigned helper to exercise its rejection during Stage.
 
 ```powershell
 .\native\packaging\FronteraNativeReview.Tests.ps1 `
   -BuildDirectory '<absolute unsigned native build directory>' `
   -UnsignedAgentExecutable '<absolute unsigned EightWestAgent.exe path>' `
+  -UnsignedCompanionExecutable '<absolute unsigned WestyDesktop.exe path>' `
   -LegacyUnsignedExecutable '<absolute older unsigned helper path>'
 ```
 
