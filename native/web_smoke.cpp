@@ -32,7 +32,7 @@ bool replace_sidecars(const std::filesystem::path& ui) {
     return true;
 }
 
-int check(const std::filesystem::path& ui, unsigned port, bool swap) {
+int check(const std::filesystem::path& ui, unsigned port, bool swap, std::optional<frontera::managed::RoutePins> route) {
     const auto instance = GetModuleHandleW(nullptr);
     WNDCLASSW window_class{};
     window_class.lpfnWndProc = probe_window;
@@ -45,7 +45,7 @@ int check(const std::filesystem::path& ui, unsigned port, bool swap) {
 
     frontera::WebSurface view(window, ui, {{}, {}, {}, [window](bool passed) {
         PostMessageW(window, completed, passed, 0);
-    }, [&] { return !swap || replace_sidecars(ui); }}, true, port);
+    }, [&] { return !swap || replace_sidecars(ui); }}, true, port, route);
     view.layout({0, 0, 720, 720}, false);
     int code = 12;
     if (SetTimer(window, 1, 15000, nullptr) && view.start()) {
@@ -68,13 +68,17 @@ int check(const std::filesystem::path& ui, unsigned port, bool swap) {
 int wmain(int count, wchar_t** args) {
     if (count != 2 && count != 3) return 14;
     const bool swap = count == 3 && std::wstring_view(args[2]) == L"--swap-after-check";
-    const auto port = count == 3 && !swap ? frontera::decimal(args[2]) : std::optional<std::uint32_t>{0};
+    const bool managed = count == 3 && std::wstring_view(args[2]) == L"--managed-waiting";
+    constexpr frontera::managed::RoutePins pins{frontera::managed::compiled_origin, frontera::managed::compiled_relay};
+    if (managed && !pins.configured()) return 14;
+    const auto port = count == 3 && !swap && !managed ? frontera::decimal(args[2]) : std::optional<std::uint32_t>{0};
     if (!port || *port > 65535) return 14;
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return 15;
-    const auto result = check(args[1], *port, swap);
+    const auto result = check(args[1], *port, swap, managed ? std::optional(pins) : std::nullopt);
     CoUninitialize();
     if (result == 0) {
         if (swap) puts("Embedded UI still loaded after all three staged sidecars were replaced.");
+        else if (managed) puts("Embedded managed waiting page and local Stop passed without a ticket.");
         else if (*port) puts("Packaged UI, synthetic shared buffer, loopback WebSocket and profile cleanup passed.");
         else puts("Packaged UI, synthetic shared buffer and profile cleanup passed.");
     }

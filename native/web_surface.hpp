@@ -13,6 +13,7 @@
 #include <span>
 
 #include "protocol.hpp"
+#include "managed_host.hpp"
 
 namespace frontera {
 
@@ -26,7 +27,8 @@ public:
         std::function<bool()> smoke_before_navigation{};
     };
 
-    WebSurface(HWND window, std::filesystem::path ui, Events events, bool smoke = false, unsigned smoke_port = 0);
+    WebSurface(HWND window, std::filesystem::path ui, Events events, bool smoke = false, unsigned smoke_port = 0,
+               std::optional<managed::RoutePins> route = std::nullopt);
     ~WebSurface();
     WebSurface(const WebSurface&) = delete;
     WebSurface& operator=(const WebSurface&) = delete;
@@ -34,6 +36,9 @@ public:
     bool start();
     void layout(RECT bounds, bool visible);
     bool send(const wchar_t* packet);
+    bool send_managed_begin(const wchar_t* packet);
+    void end_managed();
+    bool current() const;
     bool send_frame(std::span<const std::uint8_t> pixels);
     void close();
     bool remove_profile();
@@ -44,6 +49,8 @@ private:
     bool lock_navigation();
     bool lock_resources();
     bool lock_features();
+    void page_loaded();
+    void smoke_page();
     void receive(ICoreWebView2WebMessageReceivedEventArgs* args);
     bool trusted() const;
     void fail();
@@ -54,6 +61,10 @@ private:
     Events events_;
     bool smoke_;
     unsigned smoke_port_;
+    const bool managed_;
+    const std::wstring managed_socket_;
+    managed::Page managed_page_ = managed::Page::loading;
+    bool smoke_stop_armed_ = false;
     UINT32 browser_pid_ = 0;
     bool watching_browser_ = false;
     bool browser_requested_ = false;

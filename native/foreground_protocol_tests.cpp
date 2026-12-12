@@ -116,6 +116,16 @@ int main(int argc, char** argv) {
     expect(select_launch(1, normal) == Launch::attended && select_launch(2, status) == Launch::support
         && select_launch(3, extra) == Launch::refused && select_launch(3, reordered) == Launch::refused
         && select_launch(2, value) == Launch::refused, "only the exact lone argument starts the support surface");
+    const wchar_t* managed[] = {L"Frontera.exe", L"--support-session"};
+    const wchar_t* managed_extra[] = {L"Frontera.exe", L"--support-session", L""};
+    const wchar_t* managed_second[] = {L"Frontera.exe", L"--other", L"--support-session"};
+    expect(select_launch(2, managed) == Launch::managed && select_launch(3, managed_extra) == Launch::refused
+        && select_launch(3, managed_second) == Launch::refused, "managed launch accepts only its exact lone argument");
+    for (const auto* option : {L"--support-session=token", L"--Support-Session", L"-support_session",
+                              L"/support-session", L" --support-session ", L"\u2013\u2013support-session"}) {
+        const wchar_t* arguments[] = {L"Frontera.exe", option};
+        expect(select_launch(2, arguments) == Launch::refused, "malformed managed option cannot start an attended host");
+    }
 
     constexpr std::string_view waiting = "CHECK 0123456789abcdef0123456789abcdef WAITING\n";
     constexpr std::string_view verified = "CHECK 0123456789abcdef0123456789abcdef VERIFIED\n";

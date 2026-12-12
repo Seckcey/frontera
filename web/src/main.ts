@@ -1,9 +1,10 @@
 import { bindViewerDisplay } from './expanded-view';
 import { bindViewerInput } from './input';
+import { managedNativeUnavailable, reservedManagedPage, startManagedNative } from './managed-native';
 import { bindPairingHandoff, pairedOperator, pairedViewer, pairingHandoffMarkup, type PairingHandoff } from './pairing';
 import { invitationFrom, nativeInvitation, pairedOperatorOrigin, pairedViewerOrigin, readCapabilities, record, type Invitation } from './protocol';
 import { PeerSession, type SessionView } from './session';
-import { NativeSurface, SyntheticSurface, trustedBridge } from './surfaces';
+import { managedNativePage, NativeSurface, SyntheticSurface, trustedBridge } from './surfaces';
 import { bindHostLink, bindInviteLink, element, hostLinkActions } from './ui';
 
 const app = element('app');
@@ -455,6 +456,15 @@ async function loadWorkspace(): Promise<void> {
 
 function start(): void {
   const address = new URL(location.href);
+  if (address.href === managedNativePage) {
+    if (bridge) startManagedNative(app, bridge);
+    else managedNativeUnavailable(app);
+    return;
+  }
+  if (reservedManagedPage(address)) {
+    managedNativeUnavailable(app);
+    return;
+  }
   if (address.hash) history.replaceState(null, '', address.pathname);
   if (bridge) nativeStart();
   else if (address.hash) {

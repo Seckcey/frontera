@@ -2,6 +2,8 @@
 #include "foreground.hpp"
 #include "foreground_protocol.hpp"
 #include "indicator.hpp"
+#include "managed_host.hpp"
+#include "session_link.hpp"
 #include "web_surface.hpp"
 
 #include <dwmapi.h>
@@ -20,6 +22,8 @@ constexpr auto host_class = L"Frontera.AttendedHost";
 constexpr auto banner_class = L"Frontera.SharingStatus";
 constexpr UINT capture_event = WM_APP + 1;
 constexpr UINT close_faulted_view = WM_APP + 2;
+constexpr UINT session_pending = WM_APP + 3;
+constexpr UINT session_ended = WM_APP + 4;
 constexpr UINT_PTR watchdog_timer = 1;
 constexpr int accept_id = 100;
 constexpr int decline_id = 101;
@@ -69,7 +73,7 @@ indicator::Rect indicator_rect(const RECT& rect) {
     return {rect.left, rect.top, rect.right, rect.bottom};
 }
 
-bool controls_unobscured(HWND banner, const indicator::Rect& label, const indicator::Rect& stop) {
+bool controls_unobscured(HWND banner, const indicator::Rect& stop, const indicator::Rect& label = {}) {
     // WindowFromPoint skips disabled overlays. Check higher windows only when
     // they intersect the label or Stop, using the visible DWM frame if available.
     auto above = banner;
@@ -105,7 +109,7 @@ bool unelevated() {
 
 class Host {
 public:
-    explicit Host(HINSTANCE instance) : instance_(instance) {}
+    explicit Host(HINSTANCE instance, std::optional<managed::RoutePins> route) : instance_(instance), route_(route) {}
     ~Host() { if (banner_font_) DeleteObject(banner_font_); }
 
     int start(int show) {
@@ -117,7 +121,8 @@ public:
         main_class.lpszClassName = host_class;
         if (!RegisterClassW(&main_class)) return 10;
 
-        window_ = CreateWindowExW(0, host_class, L"Frontera | 8 West IT 365", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        window_ = CreateWindowExW(0, host_class, route_ ? L"Frontera | Managed session" : L"Frontera | 8 West IT 365",
+                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                   CW_USEDEFAULT, CW_USEDEFAULT, 760, 720, nullptr, nullptr, instance_, this);
         if (!window_) return 11;
 
@@ -130,17 +135,13 @@ public:
 
         web_ = std::make_unique<WebSurface>(window_, bundled_ui(), WebSurface::Events{
             [this](Packet packet) { receive(packet); },
-            [this] {
-                ready_ = true;
-                if (!stopping_) set_status(L"Ready. No screen is shared.");
-                EnableWindow(stop_button_, !stopping_);
-            },
+            [this] { web_ready(); },
             [this] {
                 stop(L"The Frontera web view closed or became unavailable.");
                 PostMessageW(window_, close_faulted_view, 0, 0);
             },
             {}
-        });
+        }, false, 0, route_);
 
         layout();
         if (!web_->start()) {
@@ -150,6 +151,7 @@ public:
     }
 
     bool cleanup() {
+        if (link_) link_->stop();
         if (notifications_ && IsWindow(window_)) WTSUnRegisterSessionNotification(window_);
         if (web_) web_->close();
         if (IsWindow(window_)) DestroyWindow(window_);
@@ -194,14 +196,18 @@ private:
 
     bool make_controls() {
         title_ = control(window_, L"STATIC", L"Frontera  |  8 West IT 365", WS_VISIBLE);
-        status_ = control(window_, L"STATIC", L"Starting. No screen is shared.", WS_VISIBLE);
-        question_ = control(window_, L"STATIC",
-            L"Alex Morgan (8 West Lab) is an unverified test technician. Allow them to see your actual "
-            L"primary monitor and use your keyboard and mouse? You can stop the session at any time.", 0);
-        accept_ = control(window_, L"BUTTON", L"Allow screen and control", WS_TABSTOP, accept_id);
-        decline_ = control(window_, L"BUTTON", L"Decline", WS_TABSTOP, decline_id);
-        stop_button_ = control(window_, L"BUTTON", L"Stop", WS_VISIBLE | WS_TABSTOP | WS_DISABLED, stop_id);
-        return title_ && status_ && question_ && accept_ && decline_ && stop_button_;
+        status_ = control(window_, L"STATIC", route_ ? L"Waiting for managed authorization.\nNo screen is shared."
+                                                    : L"Starting. No screen is shared.", WS_VISIBLE);
+        if (!route_) {
+            question_ = control(window_, L"STATIC",
+                L"Alex Morgan (8 West Lab) is an unverified test technician. Allow them to see your actual "
+                L"primary monitor and use your keyboard and mouse? You can stop the session at any time.", 0);
+            accept_ = control(window_, L"BUTTON", L"Allow screen and control", WS_TABSTOP, accept_id);
+            decline_ = control(window_, L"BUTTON", L"Decline", WS_TABSTOP, decline_id);
+        }
+        const DWORD stop_style = WS_VISIBLE | WS_TABSTOP | (route_ ? 0 : WS_DISABLED);
+        stop_button_ = control(window_, L"BUTTON", stop_label, stop_style, stop_id);
+        return title_ && status_ && stop_button_ && (route_ || (question_ && accept_ && decline_));
     }
 
     bool make_banner() {
@@ -228,9 +234,18 @@ private:
         return !IsRectEmpty(&work);
     }
 
+    const wchar_t* sharing_label() const {
+        if (handoff_.role() == managed::Role::staff)
+            return L"Frontera managed support\nSharing your primary monitor and allowing control";
+        if (handoff_.role() == managed::Role::assigned)
+            return L"Frontera assigned computer\nSharing your primary monitor and allowing control";
+        return active_label;
+    }
+
     bool show_banner() {
         RECT work{};
-        if (banner_font_ || !banner_work_area(work) ||
+        const auto caption = sharing_label();
+        if (banner_font_ || !banner_work_area(work) || !SetWindowTextW(banner_label_, caption) ||
             // Set the hidden popup on the captured primary monitor before querying its DPI.
             !SetWindowPos(banner_, HWND_TOPMOST, work.left, work.top, 1, 1, SWP_NOACTIVATE)) return false;
         const auto dpi = GetDpiForWindow(banner_);
@@ -247,7 +262,7 @@ private:
         const auto previous = SelectObject(dc, banner_font_);
         RECT text{};
         const int measured = previous && previous != HGDI_ERROR
-            ? DrawTextW(dc, active_label, -1, &text, DT_CALCRECT | DT_NOPREFIX) : 0;
+            ? DrawTextW(dc, caption, -1, &text, DT_CALCRECT | DT_NOPREFIX) : 0;
         if (previous && previous != HGDI_ERROR) SelectObject(dc, previous);
         ReleaseDC(banner_, dc);
         if (!measured || IsRectEmpty(&text)) return false;
@@ -296,16 +311,39 @@ private:
                            GetWindowLongPtrW(banner_, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(this) &&
                            (style & banner_style) == banner_style && !(style & (WS_CHILD | WS_DISABLED)) &&
                            (extended & banner_ex_style) == banner_ex_style && !(extended & blocked_ex_styles);
-        const bool label_ready = owned && indicator_control(banner_label_, banner_, banner_label_id, L"Static", active_label, banner_font_);
+        const bool label_ready = owned && indicator_control(banner_label_, banner_, banner_label_id, L"Static", sharing_label(), banner_font_);
         const bool stop_ready = label_ready && indicator_control(banner_stop_, banner_, stop_id, L"Button", stop_label, banner_font_);
         const auto middle = indicator::center(area.stop);
         const bool hit = stop_ready && WindowFromPoint({static_cast<LONG>(middle.x), static_cast<LONG>(middle.y)}) == banner_stop_;
         return indicator::usable(area, {
-            true, owned, label_ready, stop_ready, hit, hit && controls_unobscured(banner_, area.label, area.stop),
+            true, owned, label_ready, stop_ready, hit, hit && controls_unobscured(banner_, area.stop, area.label),
         });
     }
 
-    void layout() const {
+    bool main_stop_usable() const {
+        const auto font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        if (!main_stop_positioned_ || !local_window(window_, host_class) || !IsWindowEnabled(window_) ||
+            (GetWindowLongPtrW(window_, GWL_EXSTYLE) & blocked_ex_styles) ||
+            !indicator_control(stop_button_, window_, stop_id, L"Button", stop_label, font)) return false;
+        RECT button{}, client{};
+        if (!GetWindowRect(stop_button_, &button) || !GetClientRect(window_, &client)) return false;
+        POINT origin{client.left, client.top};
+        POINT end{client.right, client.bottom};
+        if (!ClientToScreen(window_, &origin) || !ClientToScreen(window_, &end)) return false;
+
+        MONITORINFO monitor{sizeof(monitor)};
+        const auto dpi = GetDpiForWindow(window_);
+        const auto bounds = indicator_rect(button);
+        if (!dpi || !GetMonitorInfoW(MonitorFromRect(&button, MONITOR_DEFAULTTONULL), &monitor) ||
+            !indicator::contains(indicator_rect(monitor.rcWork), bounds) ||
+            !indicator::contains({origin.x, origin.y, end.x, end.y}, bounds) ||
+            bounds.width() < indicator::scale(68, dpi) || bounds.height() < indicator::scale(28, dpi)) return false;
+        const auto middle = indicator::center(bounds);
+        return WindowFromPoint({static_cast<LONG>(middle.x), static_cast<LONG>(middle.y)}) == stop_button_ &&
+               controls_unobscured(window_, bounds);
+    }
+
+    void layout() {
         RECT client{};
         GetClientRect(window_, &client);
         const int dpi = static_cast<int>(GetDpiForWindow(window_));
@@ -314,8 +352,10 @@ private:
         if (title_) {
             MoveWindow(title_, scale(14), scale(10), width, scale(22), TRUE);
             MoveWindow(status_, scale(14), scale(32), std::max(0, width - scale(94)), scale(40), TRUE);
-            MoveWindow(stop_button_, std::max(scale(14), static_cast<int>(client.right) - scale(88)),
-                       scale(26), scale(74), scale(30), TRUE);
+            main_stop_positioned_ = MoveWindow(stop_button_, std::max(scale(14), static_cast<int>(client.right) - scale(88)),
+                                                scale(26), scale(74), scale(30), TRUE) != FALSE;
+        }
+        if (question_) {
             MoveWindow(question_, scale(14), scale(76), width, scale(48), TRUE);
             MoveWindow(accept_, scale(14), scale(128), scale(188), scale(34), TRUE);
             MoveWindow(decline_, scale(214), scale(128), scale(88), scale(34), TRUE);
@@ -327,19 +367,78 @@ private:
         }
     }
 
-    void show_prompt(bool visible) const {
+    void show_prompt(bool visible) {
         const int command = visible ? SW_SHOW : SW_HIDE;
-        ShowWindow(question_, command);
-        ShowWindow(accept_, command);
-        ShowWindow(decline_, command);
+        if (question_) {
+            ShowWindow(question_, command);
+            ShowWindow(accept_, command);
+            ShowWindow(decline_, command);
+        }
         layout();
-        if (visible) SetFocus(decline_);
+        if (visible && decline_) SetFocus(decline_);
     }
 
     void set_status(const wchar_t* status) const { SetWindowTextW(status_, status); }
 
     bool local_desktop() const {
         return visible_window(window_) && desktop_available(console_session_);
+    }
+
+    bool managed_visible() const {
+        return local_desktop() && (banner_dpi_ ? banner_usable() : main_stop_usable());
+    }
+
+    bool managed_current() const {
+        return link_ && link_->current() && managed_visible() && web_ && web_->current() && link_->current();
+    }
+
+    bool require_managed() {
+        if (stopping_) return false;
+        if (managed_current()) return !stopping_;
+        stop(L"The managed session ended. Local authorization or Stop became unavailable.", L"managed");
+        return false;
+    }
+
+    void web_ready() {
+        if (stopping_) return;
+        ready_ = true;
+        if (!route_) {
+            set_status(L"Ready. No screen is shared.");
+            EnableWindow(stop_button_, TRUE);
+            return;
+        }
+        if (!web_->current() || !managed_visible()) {
+            stop(L"Managed support needs a visible Stop on the unlocked local desktop. No screen is shared.", L"managed");
+            return;
+        }
+        try {
+            link_.emplace();
+            if (link_->start(window_, session_pending, session_ended)) return;
+        } catch (...) {
+            // A failed local link cannot grant capture or input.
+        }
+        stop(L"Managed authorization is unavailable. No screen is shared.", L"managed");
+    }
+
+    bool handle_managed_command(const managed::Command& command) {
+        if (stopping_ || !managed_current() || (screen_ && !screen_unchanged(*screen_))) return false;
+        switch (command.kind) {
+        case managed::Kind::check:
+            return handoff_.permits_pulse(command.role);
+        case managed::Kind::renew:
+            return handoff_.has_ticket() && handoff_.permits_pulse(command.role);
+        case managed::Kind::begin: {
+            if (!command.role || session_.phase() != Phase::waiting || !handoff_.begin(*command.role)) return false;
+            auto packet = managed::begin_message(*command.role, command.session, command.host_key, *route_);
+            if (packet.empty()) return false;
+            set_status(*command.role == managed::Role::staff ? L"Connecting for managed support.\nNo screen is shared."
+                                                            : L"Connecting to your assigned computer.\nNo screen is shared.");
+            const bool sent = web_->send_managed_begin(packet.c_str());
+            SecureZeroMemory(packet.data(), packet.size() * sizeof(wchar_t));
+            return sent && !stopping_;
+        }
+        }
+        return false;
     }
 
     bool require_banner() {
@@ -352,19 +451,21 @@ private:
     bool active() {
         if (stopping_ || session_.phase() != Phase::active || !worker_) return false;
         const auto now = GetTickCount64();
-        if (!session_.active(now) || !worker_->permitted(now) || !screen_ || !screen_unchanged(*screen_) || !local_desktop()) {
+        if (!session_.active(now) || !worker_->permitted(now) || !screen_ || !screen_unchanged(*screen_) ||
+            (!route_ && !local_desktop())) {
             stop(L"Session stopped. The lease or local screen became unavailable.", L"session-ended");
             return false;
         }
-        return require_banner();
+        return route_ ? require_managed() : require_banner();
     }
 
     void receive(const Packet& packet) {
-        if (stopping_ || !ready_) return;
+        if (stopping_) return;
         if (packet.type == PacketType::stop) {
-            stop(L"Session stopped.");
+            stop(route_ && !worker_ ? L"Stopped locally. No screen is shared." : L"Session stopped.");
             return;
         }
+        if (!ready_) return;
         if (packet.type == PacketType::release) {
             if (!input_.empty() && active() && !input_.release()) {
                 stop(L"Windows blocked release of a remote input.", L"input");
@@ -372,7 +473,10 @@ private:
             return;
         }
         if (packet.type == PacketType::consent) {
-            if (!local_desktop()) stop(L"An unlocked local Windows desktop is required.", L"desktop");
+            if (route_) {
+                // Here consent is the verified peer offer reported by the embedded view.
+                if (handoff_.has_ticket() && require_managed() && session_.request(GetTickCount64())) approve();
+            } else if (!local_desktop()) stop(L"An unlocked local Windows desktop is required.", L"desktop");
             else if (session_.request(GetTickCount64())) {
                 set_status(L"Screen sharing and control requested. Review the request below.");
                 show_prompt(true);
@@ -403,13 +507,16 @@ private:
 
     void approve() {
         if (stopping_ || session_.phase() != Phase::asking) return;
+        if (route_ && (!handoff_.has_ticket() || !require_managed())) return;
         screen_ = primary_screen();
         if (!screen_ || !local_desktop() || !session_.approve(GetTickCount64())) {
             stop(L"The primary monitor or local desktop is unavailable.", L"desktop");
             return;
         }
         show_prompt(false);
-        set_status(L"You allowed screen sharing and control. Connecting to Alex Morgan, an unverified 8 West Lab test name.");
+        if (!route_) {
+            set_status(L"You allowed screen sharing and control. Connecting to Alex Morgan, an unverified 8 West Lab test name.");
+        }
         wchar_t accepted[56];
         swprintf_s(accepted, L"accepted %u %u", screen_->width(), screen_->height());
         if (!web_->send(accepted)) stop(L"Lost the connection to the Frontera web view.");
@@ -422,7 +529,9 @@ private:
             stop(L"The primary monitor or local desktop changed.", L"desktop");
             return;
         }
-        if (worker_ && !require_banner()) return;
+        if (route_) {
+            if (!handoff_.has_ticket() || !require_managed()) return;
+        } else if (worker_ && !require_banner()) return;
         const auto now = GetTickCount64();
         if (session_.expired(now)) {
             stop(L"The remote session lease ended.", L"lease");
@@ -437,10 +546,10 @@ private:
             stop(L"The sharing indicator could not be displayed.", L"indicator");
             return;
         }
-        if (!require_banner()) return;
+        if (route_ ? !require_managed() : !require_banner()) return;
         try {
             worker_ = std::make_unique<CaptureWorker>(window_, capture_event, *screen_, console_session_, session_.deadline());
-            set_status(L"Sharing your primary monitor and allowing keyboard and mouse control.");
+            set_status(route_ ? sharing_label() : L"Sharing your primary monitor and allowing keyboard and mouse control.");
         } catch (...) {
             stop(L"The primary monitor capture could not start.", L"capture");
         }
@@ -472,6 +581,9 @@ private:
         stopping_ = true;
         session_.stop();
         if (worker_) worker_->stop();
+        handoff_.stop();
+        if (link_) link_->stop();
+        if (route_ && web_) web_->end_managed();
         frame_pending_ = false;
         set_status(status);
         show_prompt(false);
@@ -510,6 +622,14 @@ private:
             return;
         }
         const auto phase = session_.phase();
+        if (route_ && phase != Phase::active) {
+            if (link_) {
+                if (!require_managed()) return;
+            } else if (!managed_visible()) {
+                stop(L"Managed support needs a visible Stop on the unlocked local desktop. No screen is shared.", L"managed");
+                return;
+            }
+        }
         if (phase == Phase::waiting) return;
         if (session_.expired(GetTickCount64())) {
             stop(L"The Frontera session timed out.", L"lease");
@@ -525,8 +645,9 @@ private:
         case WM_COMMAND:
             if (HIWORD(wparam) != BN_CLICKED) break;
             if (LOWORD(wparam) == stop_id && reinterpret_cast<HWND>(lparam) == stop_button_) stop(L"Stopped locally.");
-            if (LOWORD(wparam) == accept_id && reinterpret_cast<HWND>(lparam) == accept_) approve();
-            if (LOWORD(wparam) == decline_id && reinterpret_cast<HWND>(lparam) == decline_ && session_.phase() == Phase::asking) {
+            if (!route_ && LOWORD(wparam) == accept_id && reinterpret_cast<HWND>(lparam) == accept_) approve();
+            if (!route_ && LOWORD(wparam) == decline_id && reinterpret_cast<HWND>(lparam) == decline_ &&
+                session_.phase() == Phase::asking) {
                 web_->send(L"declined");
                 stop(L"The local person declined the session.");
             }
@@ -536,6 +657,14 @@ private:
             return 0;
         case capture_event:
             handle_capture();
+            return 0;
+        case session_pending:
+            if (link_ && !stopping_ && !link_->dispatch([this](const managed::Command& command) {
+                return handle_managed_command(command);
+            })) stop(L"The managed session authorization ended.", L"managed");
+            return 0;
+        case session_ended:
+            if (link_) stop(L"The managed session authorization ended.", L"managed");
             return 0;
         case close_faulted_view:
             if (web_) web_->close();
@@ -547,15 +676,15 @@ private:
             return 0;
         }
         case WM_SIZE:
-            if (wparam == SIZE_MINIMIZED && session_.phase() != Phase::waiting) stop(L"Frontera was minimized.", L"indicator");
+            if (wparam == SIZE_MINIMIZED && (route_ || session_.phase() != Phase::waiting)) stop(L"Frontera was minimized.", L"indicator");
             if (web_) layout();
             return 0;
         case WM_SHOWWINDOW:
-            if (!wparam && session_.phase() != Phase::waiting) stop(L"Frontera was hidden.", L"indicator");
+            if (!wparam && (route_ || session_.phase() != Phase::waiting)) stop(L"Frontera was hidden.", L"indicator");
             if (web_) layout();
             return 0;
         case WM_DPICHANGED: {
-            if (session_.phase() != Phase::waiting) stop(L"The display configuration changed.", L"desktop");
+            if (route_ || session_.phase() != Phase::waiting) stop(L"The display configuration changed.", L"desktop");
             const auto& bounds = *reinterpret_cast<RECT*>(lparam);
             SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
                          bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -566,17 +695,17 @@ private:
             if (web_) layout();
             return 0;
         case WM_DISPLAYCHANGE:
-            if (session_.phase() != Phase::waiting) stop(L"The display configuration changed.", L"desktop");
+            if (route_ || session_.phase() != Phase::waiting) stop(L"The display configuration changed.", L"desktop");
             return 0;
         case WM_WTSSESSION_CHANGE:
-            if (session_.phase() != Phase::waiting &&
+            if ((route_ || session_.phase() != Phase::waiting) &&
                 (wparam == WTS_SESSION_LOCK || wparam == WTS_CONSOLE_DISCONNECT || wparam == WTS_REMOTE_CONNECT ||
                  wparam == WTS_REMOTE_DISCONNECT || wparam == WTS_SESSION_LOGOFF)) {
                 stop(L"The local Windows session locked or changed.", L"desktop");
             }
             return 0;
         case WM_POWERBROADCAST:
-            if (wparam == PBT_APMSUSPEND && session_.phase() != Phase::waiting) stop(L"Windows is suspending.", L"desktop");
+            if (wparam == PBT_APMSUSPEND && (route_ || session_.phase() != Phase::waiting)) stop(L"Windows is suspending.", L"desktop");
             return TRUE;
         case WM_QUERYENDSESSION:
             stop(L"Windows is closing the session.");
@@ -598,6 +727,9 @@ private:
     }
 
     HINSTANCE instance_;
+    const std::optional<managed::RoutePins> route_;
+    std::optional<managed::SessionLink> link_;
+    managed::Handoff handoff_;
     HWND window_ = nullptr;
     HWND banner_ = nullptr;
     HWND banner_label_ = nullptr;
@@ -620,6 +752,7 @@ private:
     bool receipt_sent_ = false;
     bool closing_ = false;
     bool frame_pending_ = false;
+    bool main_stop_positioned_ = false;
     std::uint64_t closing_deadline_ = 0;
     std::uint64_t next_frame_ = 0;
     Session session_;
@@ -638,12 +771,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return 16;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    std::optional<frontera::managed::RoutePins> route;
     int arguments = 0;
     if (const auto argv = CommandLineToArgvW(GetCommandLineW(), &arguments)) {
         const auto launch = frontera::foreground::select_launch(arguments, argv);
         LocalFree(argv);
         if (launch == frontera::foreground::Launch::support) return frontera::run_support_status(instance);
         if (launch == frontera::foreground::Launch::refused) return 19;
+        if (launch == frontera::foreground::Launch::managed) {
+            constexpr frontera::managed::RoutePins compiled{frontera::managed::compiled_origin, frontera::managed::compiled_relay};
+            if (!compiled.configured()) {
+                MessageBoxW(nullptr, L"Managed sessions are unavailable in this Frontera package. No screen is shared.",
+                            L"Frontera", MB_OK | MB_ICONERROR);
+                return 20;
+            }
+            route = compiled;
+        }
     } else {
         return 19;
     }
@@ -651,7 +794,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
 
     int code = 0;
     {
-        frontera::Host host(instance);
+        frontera::Host host(instance, route);
         code = host.start(show);
         if (code == 0) {
             MSG message{};

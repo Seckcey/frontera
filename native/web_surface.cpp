@@ -68,8 +68,10 @@ bool signaling_socket(std::wstring_view uri) {
 
 } // namespace
 
-WebSurface::WebSurface(HWND window, std::filesystem::path ui, Events events, bool smoke, unsigned smoke_port)
-    : window_(window), ui_(std::move(ui)), events_(std::move(events)), smoke_(smoke), smoke_port_(smoke_port) {}
+WebSurface::WebSurface(HWND window, std::filesystem::path ui, Events events, bool smoke, unsigned smoke_port,
+                       std::optional<managed::RoutePins> route)
+    : window_(window), ui_(std::move(ui)), events_(std::move(events)), smoke_(smoke), smoke_port_(smoke_port),
+      managed_(route.has_value()), managed_socket_(route ? managed::signal_socket(*route) : std::wstring{}) {}
 
 WebSurface::~WebSurface() {
     close();
@@ -77,7 +79,8 @@ WebSurface::~WebSurface() {
 }
 
 bool WebSurface::start() {
-    if (closed_ || !profile_.empty() || !bundled_ui_matches(ui_)) return false;
+    if (closed_ || !profile_.empty() || (managed_ && (managed_socket_.empty() || smoke_port_)) ||
+        !bundled_ui_matches(ui_)) return false;
     profile_ = make_profile();
     if (profile_.empty()) return false;
 
@@ -152,7 +155,7 @@ bool WebSurface::configure() {
 
     layout(bounds_, visible_);
     if (smoke_ && events_.smoke_before_navigation && !events_.smoke_before_navigation()) return false;
-    return SUCCEEDED(web_->Navigate(ui_start_page));
+    return SUCCEEDED(web_->Navigate(managed::top_page(managed_)));
 }
 
 bool WebSurface::secure_settings() {
@@ -175,7 +178,7 @@ bool WebSurface::lock_navigation() {
     if (FAILED(web_->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
             [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
                 OutString uri;
-                if (!navigating_ && SUCCEEDED(args->get_Uri(&uri.value)) && uri.get() == ui_start_page) {
+                if (!navigating_ && SUCCEEDED(args->get_Uri(&uri.value)) && uri.get() == managed::top_page(managed_)) {
                     navigating_ = true;
                     return S_OK;
                 }
@@ -195,42 +198,7 @@ bool WebSurface::lock_navigation() {
                 BOOL loaded = FALSE;
                 if (failed_ || FAILED(args->get_IsSuccess(&loaded)) || !loaded || !trusted()) {
                     fail();
-                } else {
-                    loaded_ = true;
-                    if (smoke_) {
-                        const std::wstring check = LR"JS((() => {
-                            if (!isSecureContext || location.href !== 'https://frontera-host.invalid/index.html' ||
-                                !document.title.startsWith('Frontera') || !document.querySelector('#app > *') ||
-                                ![...document.styleSheets].some(sheet =>
-                                    sheet.href === 'https://frontera-host.invalid/style.css' && sheet.cssRules.length > 0)) return false;
-                            chrome.webview.addEventListener('sharedbufferreceived', async event => {
-                                const buffer = event.getBuffer();
-                                const pixels = new Uint8Array(buffer);
-                                const valid = pixels.length === 4 && pixels[0] === 16 && pixels[1] === 32 &&
-                                              pixels[2] === 48 && pixels[3] === 255;
-                                chrome.webview.releaseBuffer(buffer);
-                                try {
-                                    const query = await fetch('/main.js?probe=1');
-                                    const post = await fetch('/main.js', {method: 'POST'});
-                                    chrome.webview.postMessage(valid && query.status === 403 && post.status === 403
-                                        ? 'smoke pixels ok' : 'smoke failed');
-                                } catch {
-                                    chrome.webview.postMessage('smoke failed');
-                                }
-                            }, { once: true });
-                            return true;
-                        })())JS";
-                        if (FAILED(web_->ExecuteScript(check.c_str(),
-                            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-                                [this](HRESULT result, const wchar_t* json) -> HRESULT {
-                                    constexpr std::array<std::uint8_t, 4> pixel = {16, 32, 48, 255};
-                                    if (FAILED(result) || !json || wcscmp(json, L"true") || !send_frame(pixel)) fail();
-                                    return S_OK;
-                                }).Get()))) fail();
-                    } else {
-                        events_.ready();
-                    }
-                }
+                } else if (!loaded_) page_loaded();
                 return S_OK;
             }).Get(), &token))) return false;
 
@@ -238,6 +206,72 @@ bool WebSurface::lock_navigation() {
         [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
             return args->put_Cancel(TRUE);
         }).Get(), &token));
+}
+
+void WebSurface::page_loaded() {
+    loaded_ = true;
+    if (!managed_) {
+        if (smoke_) smoke_page();
+        else events_.ready();
+        return;
+    }
+    if (managed_page_ != managed::Page::loading) return;
+    constexpr auto check = LR"JS((() => {
+        const status = document.querySelector('#app #managed-waiting');
+        const button = document.querySelector('#app #stop-session');
+        if (!isSecureContext || !status || !(button instanceof HTMLButtonElement) || button.disabled ||
+            button.closest('[inert]') || button.tabIndex < 0 ||
+            document.querySelector('#native-link, #native-connect, #app form')) return false;
+        const style = getComputedStyle(button);
+        const bounds = button.getBoundingClientRect();
+        return style.visibility === 'visible' && style.display !== 'none' && style.pointerEvents !== 'none' &&
+            bounds.width > 0 && bounds.height > 0;
+    })())JS";
+    if (FAILED(web_->ExecuteScript(check, Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+        [this](HRESULT result, const wchar_t* json) -> HRESULT {
+            if (closed_ || failed_ || managed_page_ != managed::Page::loading) return S_OK;
+            if (FAILED(result) || !json || wcscmp(json, L"true") || !trusted()) {
+                fail();
+                return S_OK;
+            }
+            managed_page_ = managed::Page::waiting;
+            if (smoke_) smoke_page();
+            else events_.ready();
+            return S_OK;
+        }).Get()))) fail();
+}
+
+void WebSurface::smoke_page() {
+    const auto check = std::wstring(LR"JS(((managed) => {
+        const page = managed ? '/managed.html' : '/index.html';
+        if (!isSecureContext || location.href !== 'https://frontera-host.invalid' + page ||
+            !document.title.startsWith('Frontera') || !document.querySelector('#app > *') ||
+            ![...document.styleSheets].some(sheet =>
+                sheet.href === 'https://frontera-host.invalid/style.css' && sheet.cssRules.length > 0)) return false;
+        chrome.webview.addEventListener('sharedbufferreceived', async event => {
+            const buffer = event.getBuffer();
+            const pixels = new Uint8Array(buffer);
+            const valid = pixels.length === 4 && pixels[0] === 16 && pixels[1] === 32 &&
+                          pixels[2] === 48 && pixels[3] === 255;
+            chrome.webview.releaseBuffer(buffer);
+            try {
+                const query = await fetch('/main.js?probe=1');
+                const post = await fetch('/main.js', {method: 'POST'});
+                const alternate = await fetch(managed ? '/index.html' : '/managed.html');
+                chrome.webview.postMessage(valid && query.status === 403 && post.status === 403 && alternate.status === 403
+                    ? 'smoke pixels ok' : 'smoke failed');
+            } catch {
+                chrome.webview.postMessage('smoke failed');
+            }
+        }, { once: true });
+        return true;
+    })()JS") + (managed_ ? L"true)" : L"false)");
+    if (FAILED(web_->ExecuteScript(check.c_str(), Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+        [this](HRESULT result, const wchar_t* json) -> HRESULT {
+            constexpr std::array<std::uint8_t, 4> pixel = {16, 32, 48, 255};
+            if (FAILED(result) || !json || wcscmp(json, L"true") || !send_frame(pixel)) fail();
+            return S_OK;
+        }).Get()))) fail();
 }
 
 bool WebSurface::lock_resources() {
@@ -258,10 +292,16 @@ bool WebSurface::lock_resources() {
                    if (SUCCEEDED(args->get_ResourceContext(&context)) && SUCCEEDED(args->get_Request(&request)) &&
                        request && SUCCEEDED(request->get_Uri(&uri.value))) {
                        if (context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET) {
-                           if (!smoke_ && signaling_socket(uri.get())) return S_OK;
-                           if (smoke_port_ && uri.get() == L"ws://127.0.0.1:" + std::to_wstring(smoke_port_) + L"/probe") return S_OK;
+                           if (managed_) {
+                               if (!smoke_ && managed::permits_signal(uri.get(), managed_socket_,
+                                   managed_page_ == managed::Page::delivered) &&
+                                   SUCCEEDED(request->get_Method(&method.value)) && method.get() == L"GET") return S_OK;
+                           } else {
+                               if (!smoke_ && signaling_socket(uri.get())) return S_OK;
+                               if (smoke_port_ && uri.get() == L"ws://127.0.0.1:" + std::to_wstring(smoke_port_) + L"/probe") return S_OK;
+                           }
                        } else if (SUCCEEDED(request->get_Method(&method.value))) {
-                           if (const auto* asset = ui_asset_for_request(uri.get(), method.get())) {
+                           if (const auto* asset = ui_asset_for_request(managed::bundled_url(managed_, uri.get()), method.get())) {
                                const auto bytes = embedded_ui_asset(*asset);
                                ComPtr<IStream> stream;
                                if (!bytes.empty()) stream.Attach(SHCreateMemStream(bytes.data(), static_cast<UINT>(bytes.size())));
@@ -327,10 +367,10 @@ bool WebSurface::lock_features() {
 }
 
 void WebSurface::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
-    if (failed_ || !loaded_ || !trusted()) return;
+    if (closed_ || failed_ || !navigating_ || (!managed_ && !loaded_) || !trusted()) return;
     OutString source;
     OutString json;
-    if (FAILED(args->get_Source(&source.value)) || source.get() != ui_start_page ||
+    if (FAILED(args->get_Source(&source.value)) || source.get() != managed::top_page(managed_) ||
         FAILED(args->get_WebMessageAsJson(&json.value)) || !json.value) return;
     const auto length = wcsnlen_s(json.value, max_packet_size + 3);
     if (length < 3 || length > max_packet_size + 2 || json.value[0] != L'"' || json.value[length - 1] != L'"') return;
@@ -345,7 +385,14 @@ void WebSurface::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
                     };
                 })())JS";
             if (FAILED(web_->ExecuteScript(script.c_str(), nullptr))) fail();
-        } else if (json.get() == L"\"smoke socket ok\"" || (json.get() == L"\"smoke pixels ok\"" && !smoke_port_)) {
+        } else if (managed_ && json.get() == L"\"smoke pixels ok\"" && managed_page_ == managed::Page::waiting) {
+            smoke_stop_armed_ = true;
+            if (FAILED(web_->ExecuteScript(L"document.querySelector('#app #stop-session').click()", nullptr))) fail();
+        } else if (managed_ && smoke_stop_armed_ && json.get() == L"\"stop\"" &&
+                   managed::permits_packet(managed_page_, PacketType::stop)) {
+            end_managed();
+            events_.smoke_done(true);
+        } else if (!managed_ && (json.get() == L"\"smoke socket ok\"" || json.get() == L"\"smoke pixels ok\"")) {
             events_.smoke_done(true);
         } else if (json.get() == L"\"smoke failed\"") {
             fail();
@@ -353,12 +400,19 @@ void WebSurface::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
         return;
     }
     const auto packet = parse_packet({json.value + 1, length - 2});
-    if (packet) events_.packet(*packet);
+    if (!packet || (managed_ && !managed::permits_packet(managed_page_, packet->type))) return;
+    if (managed_ && packet->type == PacketType::stop) end_managed();
+    events_.packet(*packet);
 }
 
 bool WebSurface::trusted() const {
     OutString source;
-    return web_ && SUCCEEDED(web_->get_Source(&source.value)) && source.get() == ui_start_page;
+    return web_ && SUCCEEDED(web_->get_Source(&source.value)) && source.get() == managed::top_page(managed_);
+}
+
+bool WebSurface::current() const {
+    return !failed_ && loaded_ && (!managed_ || managed_page_ == managed::Page::waiting ||
+           managed_page_ == managed::Page::delivered) && trusted();
 }
 
 void WebSurface::layout(RECT bounds, bool visible) {
@@ -375,8 +429,19 @@ bool WebSurface::send(const wchar_t* packet) {
     return !failed_ && loaded_ && trusted() && SUCCEEDED(web_->PostWebMessageAsString(packet));
 }
 
+bool WebSurface::send_managed_begin(const wchar_t* packet) {
+    if (!managed_ || smoke_ || managed_page_ != managed::Page::waiting || !current()) return false;
+    managed_page_ = managed::Page::delivered;
+    if (SUCCEEDED(web_->PostWebMessageAsString(packet))) return true;
+    end_managed();
+    return false;
+}
+
+void WebSurface::end_managed() { managed_page_ = managed::Page::ended; }
+
 bool WebSurface::send_frame(std::span<const std::uint8_t> pixels) {
-    if (failed_ || !loaded_ || !trusted() || pixels.empty() || pixels.size() > max_frame_bytes) return false;
+    if (!current() || (managed_ && !smoke_ && managed_page_ != managed::Page::delivered) ||
+        pixels.empty() || pixels.size() > max_frame_bytes) return false;
     ComPtr<ICoreWebView2SharedBuffer> buffer;
     BYTE* memory = nullptr;
     if (FAILED(environment_->CreateSharedBuffer(pixels.size(), &buffer)) || FAILED(buffer->get_Buffer(&memory))) return false;

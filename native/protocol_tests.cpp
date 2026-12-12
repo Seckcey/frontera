@@ -1,5 +1,6 @@
 #include "protocol.hpp"
 #include "indicator.hpp"
+#include "managed_host.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -149,6 +150,60 @@ void indicator_geometry() {
     expect(!usable(bounds, visible), "a button clipped by the banner client must deny sharing");
 }
 
+void managed_host_boundary() {
+    using namespace frontera::managed;
+    constexpr RoutePins unconfigured{};
+    constexpr RoutePins pins{L"https://fixture-device.fixture-tailnet.ts.net:8443", L"100.64.0.11"};
+    expect(!unconfigured.configured() && signal_socket(unconfigured).empty(), "no configured route permits managed signaling");
+    const auto socket = signal_socket(pins);
+    expect(socket == L"wss://fixture-device.fixture-tailnet.ts.net:8443/ws" &&
+           permits_signal(socket, socket, true) && !permits_signal(socket, socket, false), "managed socket needs the exact route and handoff");
+    for (const auto* other : {L"ws://fixture-device.fixture-tailnet.ts.net:8443/ws",
+                             L"wss://fixture-device.fixture-tailnet.ts.net/ws",
+                             L"wss://fixture-device.fixture-tailnet.ts.net:8443/ws/",
+                             L"wss://fixture-device.fixture-tailnet.ts.net:8443/ws?query",
+                             L"wss://fixture-device.fixture-tailnet.ts.net:8443/WS",
+                             L"wss://different.fixture-tailnet.ts.net:8443/ws"}) {
+        expect(!permits_signal(other, socket, true), "alternate managed socket must be denied");
+    }
+    expect(std::wstring_view(top_page(true)) == waiting_page && std::wstring_view(top_page(false)) == ui_start_page,
+           "managed and attended top pages are separate");
+    expect(bundled_url(true, waiting_page) == ui_start_page && bundled_url(true, ui_start_page).empty() &&
+           bundled_url(false, waiting_page) == waiting_page, "only the exact managed page maps to the embedded HTML in managed mode");
+
+    for (const auto phase : {Page::loading, Page::waiting, Page::ended}) {
+        expect(permits_packet(phase, PacketType::stop) == (phase != Page::ended), "early local Stop is accepted once");
+        for (const auto action : {PacketType::consent, PacketType::lease, PacketType::frame, PacketType::move, PacketType::release}) {
+            expect(!permits_packet(phase, action), "no authorization or media before ticket or after Stop");
+        }
+    }
+    expect(permits_packet(Page::delivered, PacketType::consent) && permits_packet(Page::delivered, PacketType::stop),
+           "ticket opens the existing WebView packet contract");
+    Handoff stopped_early;
+    stopped_early.stop();
+    expect(!stopped_early.begin(Role::staff) && !stopped_early.permits_pulse(std::nullopt), "Stop before readiness cannot later admit");
+    for (const auto role : {Role::staff, Role::assigned}) {
+        Handoff gate;
+        expect(!gate.has_ticket() && gate.permits_pulse(std::nullopt) && !gate.permits_pulse(role), "waiting allows only a ready check");
+        const auto other = role == Role::staff ? Role::assigned : Role::staff;
+        expect(gate.begin(role) && gate.has_ticket() && gate.permits_pulse(role) && !gate.permits_pulse(other) &&
+               !gate.permits_pulse(std::nullopt) && !gate.begin(role), "one Begin and the original role bind the pulses");
+        gate.stop();
+        expect(!gate.has_ticket() && !gate.permits_pulse(role) && !gate.begin(other), "stopped handoff cannot be renewed");
+    }
+
+    std::string session(22, 'A'), key(43, 'A');
+    session[1] = key[1] = 'Q';
+    const auto tail = std::wstring(session.begin(), session.end()).append(L" ").append(key.begin(), key.end())
+        .append(L" https://fixture-device.fixture-tailnet.ts.net:8443 100.64.0.11");
+    expect(begin_message(Role::staff, session, key, pins) == L"MANAGED STAFF " + tail &&
+           begin_message(Role::assigned, session, key, pins) == L"MANAGED ASSIGNED " + tail,
+           "managed handoff has exactly the bound role, media credential and compiled destination");
+    key[0] = '\n';
+    expect(begin_message(Role::staff, session, key, pins).empty() &&
+           begin_message(Role::assigned, session, key, unconfigured).empty(), "invalid credentials and unconfigured route cannot cross bridge");
+}
+
 } // namespace
 
 int main() {
@@ -156,5 +211,6 @@ int main() {
     lifecycle();
     coordinates();
     indicator_geometry();
-    std::cout << "Frontera protocol, lease, coordinate, and attended indicator tests passed.\n";
+    managed_host_boundary();
+    std::cout << "Frontera protocol, lease, coordinate, indicator, and managed host boundary tests passed.\n";
 }

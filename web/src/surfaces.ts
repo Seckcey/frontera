@@ -219,15 +219,20 @@ export class SyntheticSurface implements HostSurface {
   }
 }
 
-type Bridge = {
+export type Bridge = {
   postMessage(value: string): void;
   addEventListener(type: 'message' | 'sharedbufferreceived', callback: (event: MessageEvent) => void): void;
   releaseBuffer(buffer: ArrayBuffer): void;
 };
 
+export const managedNativePage = 'https://frontera-host.invalid/managed.html';
+
 export function trustedBridge(): Bridge | undefined {
-  if (location.origin !== 'https://frontera-host.invalid' || location.pathname !== '/index.html') return;
-  return (window as Window & { chrome?: { webview?: Bridge } }).chrome?.webview;
+  const managed = location.href === managedNativePage;
+  if (!managed && (location.origin !== 'https://frontera-host.invalid' || location.pathname !== '/index.html')) return;
+  const bridge = (window as Window & { chrome?: { webview?: Bridge } }).chrome?.webview;
+  if (!managed || (typeof bridge?.postMessage === 'function' && typeof bridge.addEventListener === 'function' &&
+      typeof bridge.releaseBuffer === 'function')) return bridge;
 }
 
 export class NativeSurface implements HostSurface {
@@ -243,32 +248,47 @@ export class NativeSurface implements HostSurface {
   private prepareResult?: { resolve: (track: MediaStreamTrack) => void; reject: (error: Error) => void };
   private stopResult?: (confirmed: boolean) => void;
 
-  constructor(private readonly bridge: Bridge, private readonly onStopped: (message?: string) => void) {
+  constructor(private readonly bridge: Bridge, private readonly onStopped: (message?: string) => void,
+              private readonly managed = false) {
     bridge.addEventListener('message', event => this.receive(event.data));
     bridge.addEventListener('sharedbufferreceived', event => {
       this.buffer(event as MessageEvent & { getBuffer(): ArrayBuffer });
     });
   }
 
+  private post(command: string): boolean {
+    if (this.managed && command !== 'stop' && location.href !== managedNativePage) return false;
+    try { this.bridge.postMessage(command); return true; } catch { return false; }
+  }
+
   prepare(): Promise<MediaStreamTrack> {
+    if (this.closing || this.ended || this.requested) return Promise.reject(new Error('The local session is unavailable.'));
     this.requested = true;
     return new Promise((resolve, reject) => {
       this.prepareResult = { resolve, reject };
-      this.bridge.postMessage('consent');
+      if (!this.post('consent')) {
+        this.prepareResult = undefined;
+        reject(new Error('The Windows helper is unavailable.'));
+      }
     });
   }
 
   grant(sequence: number, ttlMs: number): void {
     if (this.closing || !this.track) return;
-    this.leaseDeadline = performance.now() + ttlMs;
-    this.bridge.postMessage(`lease ${sequence} ${ttlMs}`);
+    const deadline = performance.now() + ttlMs;
+    if (!this.post(`lease ${sequence} ${ttlMs}`)) {
+      this.onStopped('The Windows helper lost its connection.');
+      return;
+    }
+    if (this.closing || !this.track || deadline <= performance.now()) return;
+    this.leaseDeadline = deadline;
     this.track.enabled = true;
     this.scheduleFrame();
   }
 
   input(event: RemoteInput): void {
     if (this.requested && !this.ended && !this.closing && (event.type === 'release' || this.leaseDeadline > performance.now())) {
-      this.bridge.postMessage(nativeCommand(event));
+      if (!this.post(nativeCommand(event))) this.onStopped('The Windows helper lost its connection.');
     }
   }
 
@@ -293,7 +313,10 @@ export class NativeSurface implements HostSurface {
         window.clearTimeout(timeout);
         resolve(confirmed);
       };
-      this.bridge.postMessage('stop');
+      if (!this.post('stop')) {
+        this.stopResult?.(false);
+        this.stopResult = undefined;
+      }
     });
   }
 
@@ -325,12 +348,16 @@ export class NativeSurface implements HostSurface {
       } finally {
         this.prepareResult = undefined;
       }
+    } else if (size && this.managed && !this.closing) {
+      this.onStopped('The Windows helper responded before access was authorized.');
     } else if (value === 'idle' && this.framePending) {
       this.framePending = false;
       this.scheduleFrame();
     } else if (value === 'declined') {
-      this.prepareResult?.reject(new DOMException('The Windows helper declined access.', 'NotAllowedError'));
+      const pending = this.prepareResult;
+      pending?.reject(new DOMException('The Windows helper declined access.', 'NotAllowedError'));
       this.prepareResult = undefined;
+      if (this.managed && !pending && !this.closing) this.onStopped('The Windows helper declined access.');
     } else if (value === 'stopped') {
       this.ended = true;
       this.stopResult?.(true);
@@ -347,7 +374,7 @@ export class NativeSurface implements HostSurface {
       this.frameTimer = undefined;
       if (this.closing || this.leaseDeadline <= performance.now()) return;
       this.framePending = true;
-      this.bridge.postMessage('frame');
+      if (!this.post('frame')) this.onStopped('The Windows helper lost its connection.');
     }, 67);
   }
 
