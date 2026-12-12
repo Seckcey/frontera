@@ -176,6 +176,22 @@ python3 -I -B '<absolute path to prepare_identity.py>' stage admin-server --requ
 
 Use the same stem and server name as the request. Client staging omits `--server-name`. Stage checks the leaf and matching key, then writes `<stem>.pem` into an existing owner-only `0700` TLS directory without overwriting. It does not install trust roots. The same-side root used for issuance verification is separate from the opposite side's public root required by the runtime templates. Verify that runtime root independently and use the approved client leaf pins in the plan. These private links do not use Azure signing certificates or Tailscale HTTPS certificates. Keep the prior working version until any later change is approved. On failure, leave it in place and remove only this task's identified temporary material.
 
+### Pilot-only issuer alternative
+
+When no private CA is available, the local `frontera-issuer` can issue two separate, short-lived pilot batches from public requests. The gateway batch requires exactly `admin-server.csr`, `staff-server.csr` and `employee-server.csr` in a dedicated directory. Their fixed DNS names are respectively `admin.frontera.internal`, `staff.frontera.internal` and `employee.frontera.internal`. The Milepost batch requires exactly `admin-client.csr` and `staff-client.csr` in a separate directory. Each request must match the tool's fixed role profile. Independently approve the lowercase SHA-256 of each complete CSR PEM file before use. Supply the pins in the fixed order shown.
+
+```sh
+'<absolute issuer executable>' gateway '<absolute gateway request directory>' '<approved admin-server CSR PEM SHA-256>' '<approved staff-server CSR PEM SHA-256>' '<approved employee-server CSR PEM SHA-256>'
+```
+
+```sh
+'<absolute issuer executable>' milepost '<absolute Milepost request directory>' '<approved admin-client CSR PEM SHA-256>' '<approved staff-client CSR PEM SHA-256>'
+```
+
+Each run creates a separate in-memory issuer key for that batch and does not export it. The root and leaves are valid for 72 hours from issuance. Standard output is JSON containing public certificate PEMs and their DER SHA-256 pins. Those certificate pins differ from the input CSR PEM file hashes. Protect and independently verify the output before staging it with `prepare_identity.py`. The gateway and Milepost batches create different trust roots for their respective directions. Do not install either root in system trust. This issuer does not create a third client identity or grant assigned employee access.
+
+Plan renewal and cutover before expiry. A new batch creates a new root, so review the affected peer trust and pins together. Keep the prior working version until an authorized cutover, retain a reviewed backout and clean up only task-owned temporary files. These local steps do not activate a route.
+
 For supplemental checks, use the isolated non-root Linux container with networking set to none and disposable `/tmp`. Mount the reviewed scripts, tests, templates and `deploy/apache/test_portal.py` under `/kit`. These tests do not activate a route.
 
 ```sh
