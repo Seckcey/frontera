@@ -33,6 +33,14 @@ type testAssignmentMedia struct {
 
 // Like the real transport, these methods are called under the adapter lock.
 func (m *testAssignmentMedia) StartManagedMedia(id string, due time.Time) (string, <-chan bool, bool) {
+	return m.start(id, due)
+}
+
+func (m *testAssignmentMedia) StartAssignedMedia(id string, due time.Time) (string, <-chan bool, bool) {
+	return m.start(id, due)
+}
+
+func (m *testAssignmentMedia) start(id string, due time.Time) (string, <-chan bool, bool) {
 	if m.id != "" {
 		return "", nil, false
 	}
@@ -380,6 +388,9 @@ func TestMilepostAssignmentScopeSchemaAndOwnershipRace(t *testing.T) {
 	clock := &testClock{}
 	h, _ := newTestAssignment(t, clock)
 	pin := MilepostScope{Destination: destination(), StaffID: operator}
+	if got, err := NewMilepostMediaHandlerWithAssignments(testMilepostSecret, &deadlineTestMedia{}, pin); got != nil || err == nil {
+		t.Fatal("assignment support accepted a transport without an employee media capability")
+	}
 	plain, _ := NewMilepostHandler(testMilepostSecret)
 	legacy, _ := NewMilepostMediaHandler(testMilepostSecret, &testAssignmentMedia{}, pin)
 	for _, old := range []http.Handler{plain, legacy} {

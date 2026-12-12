@@ -1,5 +1,5 @@
 import { parseInput, type RemoteInput } from './input';
-import { fingerprint, isManagedRelayIPv4, messageFrom, PeerLease, readIdentity, readManagedRelayIdentity, readManagedTestIdentity,
+import { fingerprint, isManagedRelayIPv4, messageFrom, PeerLease, readIdentity, readManagedEmployeeIdentity, readManagedRelayIdentity, readManagedTestIdentity,
   type Identity, type Invitation, type WireMessage } from './protocol';
 import type { HostSurface } from './surfaces';
 
@@ -27,8 +27,15 @@ const stopReasons = new Map([
   ['service_shutdown', 'The local signaling service shut down.'],
 ]);
 
+const assignmentStopReasons = new Map([
+  ['authorization_ended', 'Access to this work-from-home session ended.'],
+  ['viewer_disconnected', 'The viewer lost their signaling connection.'],
+  ['viewer_stopped', 'The viewer stopped the session.'],
+]);
+
 type StopSource = 'requested' | 'local-failure' | 'peer-loss' | 'signaling';
-export type ManagedSessionMode = 'managed-test' | { kind: 'managed-relay'; trustedIPv4: string };
+export type ManagedSessionMode = 'managed-test' | { kind: 'managed-relay'; trustedIPv4: string } |
+  { kind: 'assigned'; trustedIPv4?: string };
 const peerLossGraceMs = 150;
 
 async function completeIce(peer: RTCPeerConnection, signal: AbortSignal): Promise<string> {
@@ -60,6 +67,7 @@ export class PeerSession {
   private readonly lease: PeerLease;
   private readonly verifyIdentity: typeof readIdentity;
   private readonly requireBothRelayed: boolean;
+  private readonly assigned: boolean;
   private readonly abort = new AbortController();
   private readonly invitation: Pick<Invitation, 'id' | 'role'>;
   private identity?: Identity;
@@ -96,11 +104,15 @@ export class PeerSession {
   ) {
     this.invitation = { id: invitation.id, role: invitation.role };
     this.lease = new PeerLease(invitation.id);
-    this.requireBothRelayed = typeof mode === 'object';
+    this.assigned = typeof mode === 'object' && mode.kind === 'assigned';
+    this.requireBothRelayed = typeof mode === 'object' && mode.trustedIPv4 !== undefined;
     if (typeof mode === 'object') {
       const { trustedIPv4 } = mode;
-      if (mode.kind !== 'managed-relay' || !isManagedRelayIPv4(trustedIPv4)) throw new Error('Invalid managed relay configuration.');
-      this.verifyIdentity = message => readManagedRelayIdentity(message, trustedIPv4);
+      if (mode.kind === 'managed-relay' && isManagedRelayIPv4(mode.trustedIPv4)) {
+        this.verifyIdentity = message => readManagedRelayIdentity(message, mode.trustedIPv4);
+      } else if (mode.kind === 'assigned' && (trustedIPv4 === undefined || isManagedRelayIPv4(trustedIPv4))) {
+        this.verifyIdentity = message => readManagedEmployeeIdentity(message, trustedIPv4);
+      } else throw new Error('Invalid managed relay configuration.');
     } else {
       this.verifyIdentity = mode === 'managed-test' ? readManagedTestIdentity : readIdentity;
     }
@@ -149,7 +161,8 @@ export class PeerSession {
       this.view.progress('Waiting for approval', 'The person at the shared device needs to accept this request.');
       this.view.requestPhase?.('sent');
     } catch {
-      if (!this.closing) this.halt('The technician could not prepare a network route.', 'local-failure');
+      if (!this.closing) this.halt(this.assigned ? 'The viewer could not prepare a network route.' :
+        'The technician could not prepare a network route.', 'local-failure');
     }
   }
 
@@ -165,7 +178,7 @@ export class PeerSession {
       await peer.setRemoteDescription({ type: 'offer', sdp: offer });
       if (this.closing) return;
       const video = peer.getTransceivers().find(transceiver => transceiver.receiver.track.kind === 'video');
-      if (!video) throw new Error('The technician did not offer a video receiver.');
+      if (!video) throw new Error(this.assigned ? 'The viewer did not offer a video receiver.' : 'The technician did not offer a video receiver.');
       video.direction = 'sendonly';
       this.sender = video.sender;
       this.hostTrack = track;
@@ -229,7 +242,9 @@ export class PeerSession {
     if (!message) { this.halt('The signaling service sent an invalid message.', 'local-failure'); return; }
     const type = message.type;
     if (type === 'stop' || type === 'ended') {
-      const reason = typeof message.reason === 'string' ? stopReasons.get(message.reason) : undefined;
+      const reason = typeof message.reason === 'string'
+        ? (this.assigned ? assignmentStopReasons.get(message.reason) : undefined) ?? stopReasons.get(message.reason)
+        : undefined;
       const peerStop = this.invitation.role === 'host' ? 'viewer_stopped' : 'host_stopped';
       if (!this.closing) this.halt(reason ?? 'The signaling service ended the session.', 'signaling');
       else if (this.provisionalPeerLoss && (message.reason === peerStop || message.reason === 'authorization_ended') && reason) {

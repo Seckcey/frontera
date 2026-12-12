@@ -32,16 +32,18 @@ const (
 )
 
 type pilotOptions struct {
-	enabled      bool
-	adminListen  string
-	signalListen string
-	viewerOrigin string
-	secretFile   string
-	scope        string
-	relay        string
-	viewerIP     string
-	hostIP       string
-	relayIP      string
+	enabled              bool
+	adminListen          string
+	signalListen         string
+	viewerOrigin         string
+	employeeSignalListen string
+	employeeOrigin       string
+	secretFile           string
+	scope                string
+	relay                string
+	viewerIP             string
+	hostIP               string
+	relayIP              string
 }
 
 func (p *pilotOptions) addFlags(flags *flag.FlagSet) {
@@ -49,6 +51,8 @@ func (p *pilotOptions) addFlags(flags *flag.FlagSet) {
 	flags.StringVar(&p.adminListen, "pilot-admin-listen", "", "exact 127.0.0.1 admin address and port")
 	flags.StringVar(&p.signalListen, "pilot-signal-listen", "", "exact 127.0.0.1 signaling address and port")
 	flags.StringVar(&p.viewerOrigin, "pilot-viewer-origin", "", "exact pilot viewer origin")
+	flags.StringVar(&p.employeeSignalListen, "pilot-employee-signal-listen", "", "distinct exact 127.0.0.1 employee signaling address and port")
+	flags.StringVar(&p.employeeOrigin, "pilot-employee-origin", "", "exact assigned-computer viewer origin")
 	flags.StringVar(&p.secretFile, "pilot-secret-file", "", "owner-only file containing the private broker secret")
 	flags.StringVar(&p.scope, "pilot-scope", "", "JSON object with tenant_id, client_id, agent_id and staff_user_id")
 	flags.StringVar(&p.relay, "pilot-relay", "", "direct, loopback-test or private (default direct)")
@@ -58,15 +62,17 @@ func (p *pilotOptions) addFlags(flags *flag.FlagSet) {
 }
 
 type pilotConfig struct {
-	adminListen  string
-	signalListen string
-	viewerOrigin *url.URL
-	secretFile   string
-	scope        managed.MilepostScope
-	relay        string
-	viewerIP     netip.Addr
-	hostIP       netip.Addr
-	relayIP      netip.Addr
+	adminListen          string
+	signalListen         string
+	viewerOrigin         *url.URL
+	employeeSignalListen string
+	employeeOrigin       *url.URL
+	secretFile           string
+	scope                managed.MilepostScope
+	relay                string
+	viewerIP             netip.Addr
+	hostIP               netip.Addr
+	relayIP              netip.Addr
 }
 
 func validatePilot(opt options) (pilotConfig, error) {
@@ -115,6 +121,22 @@ func validatePilot(opt options) (pilotConfig, error) {
 	default:
 		return pilotConfig{}, errors.New("invalid pilot relay mode")
 	}
+	if p.employeeSignalListen == "" && p.employeeOrigin == "" {
+		return config, nil
+	}
+	port, ok := pairingListenPort(p.employeeSignalListen)
+	if !ok || port == adminPort || port == signalPort || p.employeeOrigin == "" {
+		return pilotConfig{}, errors.New("employee pilot requires its own explicit 127.0.0.1 signaling port and viewer origin")
+	}
+	if config.relay == pilotPrivateTURN {
+		config.employeeOrigin, err = privatePilotViewerOrigin(p.employeeOrigin)
+	} else if p.employeeOrigin == "http://"+p.employeeSignalListen {
+		config.employeeOrigin, err = browserOrigin(p.employeeOrigin, "http", turnLoopback, strconv.FormatUint(port, 10))
+	}
+	if err != nil || config.employeeOrigin == nil || config.employeeOrigin.String() == config.viewerOrigin.String() {
+		return pilotConfig{}, errors.New("employee pilot requires a distinct exact viewer origin for its relay mode")
+	}
+	config.employeeSignalListen = p.employeeSignalListen
 	return config, nil
 }
 
@@ -196,7 +218,14 @@ func readPilotSecret(path string) (pilotSecret, error) {
 }
 
 func readPilotAssets(dir string, secret pilotSecret, config pilotConfig) (map[string][]byte, error) {
-	origin := config.viewerOrigin
+	return readPilotViewerAssets(dir, secret, config, false)
+}
+
+func readPilotViewerAssets(dir string, secret pilotSecret, config pilotConfig, employee bool) (map[string][]byte, error) {
+	origin, listen := config.viewerOrigin, config.signalListen
+	if employee {
+		origin, listen = config.employeeOrigin, config.employeeSignalListen
+	}
 	if origin == nil {
 		return nil, errors.New("pilot viewer assets require an exact viewer origin")
 	}
@@ -204,7 +233,7 @@ func readPilotAssets(dir string, secret pilotSecret, config pilotConfig) (map[st
 	var relayIP string
 	switch config.relay {
 	case pilotDirect, pilotLoopbackTURN:
-		if _, ok := pairingListenPort(config.signalListen); !ok || origin.String() != "http://"+config.signalListen {
+		if _, ok := pairingListenPort(listen); !ok || origin.String() != "http://"+listen {
 			return nil, errors.New("local pilot viewer assets require the exact loopback origin")
 		}
 		if config.relay == pilotLoopbackTURN {
@@ -218,7 +247,7 @@ func readPilotAssets(dir string, secret pilotSecret, config pilotConfig) (map[st
 	default:
 		return nil, errors.New("invalid pilot viewer mode")
 	}
-	if relayIP != "" {
+	if relayIP != "" || employee || config.employeeOrigin != nil {
 		viewer = "managed-relay.js"
 	}
 	root, err := os.OpenRoot(dir)
@@ -234,13 +263,23 @@ func readPilotAssets(dir string, secret pilotSecret, config pilotConfig) (map[st
 		}
 		assets["/frontera/"+name] = data
 	}
-	if relayIP != "" {
-		binding, err := json.Marshal([2]string{origin.String(), relayIP})
+	if viewer == "managed-relay.js" {
+		args := []string{origin.String()}
+		if relayIP != "" {
+			args = append(args, relayIP)
+		}
+		bind := "bindManagedRelayViewer"
+		if employee {
+			bind = "bindManagedEmployeeViewer"
+		} else if relayIP == "" {
+			bind = "bindManagedDirectViewer"
+		}
+		binding, err := json.Marshal(args)
 		if err != nil {
 			return nil, err
 		}
-		assets["/frontera/managed.js"] = []byte("import { bindManagedRelayViewer } from '/frontera/managed-relay.js';\n" +
-			"export const startManagedViewer = bindManagedRelayViewer(..." + string(binding) + ");\n")
+		assets["/frontera/managed.js"] = []byte("import { " + bind + " } from '/frontera/managed-relay.js';\n" +
+			"export const startManagedViewer = " + bind + "(..." + string(binding) + ");\n")
 	}
 	return assets, nil
 }
@@ -285,10 +324,15 @@ func pilotAdminHandler(address string, adapter http.Handler) http.Handler {
 }
 
 func pilotSignalHandler(app *service, origin *url.URL, assets map[string][]byte) http.Handler {
+	return pilotViewerHandler(app, origin, assets, false)
+}
+
+func pilotViewerHandler(app *service, origin *url.URL, assets map[string][]byte, employee bool) http.Handler {
 	viewerOrigin := origin.String()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setResponseHeaders(w, origin)
-		if !pilotLoopbackRequest(r, origin.Host) {
+		if !pilotLoopbackRequest(r, origin.Host) ||
+			(employee && len(r.Header.Values("Origin")) != 0 && !allowsOrigin(r, viewerOrigin)) {
 			http.Error(w, "invalid signaling request", http.StatusForbidden)
 			return
 		}
@@ -296,9 +340,12 @@ func pilotSignalHandler(app *service, origin *url.URL, assets map[string][]byte)
 			return
 		}
 		if r.URL.Path == "/ws" {
-			if allowsOrigin(r, nativeOrigin) {
+			switch {
+			case employee:
+				app.serveSocket(w, r, assignedViewerSocket, viewerOrigin)
+			case allowsOrigin(r, nativeOrigin):
 				app.serveSocket(w, r, managedHostSocket, nativeOrigin)
-			} else {
+			default:
 				app.serveSocket(w, r, managedViewerSocket, viewerOrigin)
 			}
 			return
@@ -309,6 +356,10 @@ func pilotSignalHandler(app *service, origin *url.URL, assets map[string][]byte)
 		}
 		switch r.URL.Path {
 		case "/ready":
+			if employee {
+				http.NotFound(w, r)
+				return
+			}
 			app.mu.Lock()
 			ready := !app.closing
 			app.mu.Unlock()
@@ -338,6 +389,27 @@ func pilotSignalHandler(app *service, origin *url.URL, assets map[string][]byte)
 	})
 }
 
+func bindPilotListeners(config pilotConfig) ([]net.Listener, error) {
+	targets := []struct{ name, address string }{
+		{"admin", config.adminListen}, {"signaling", config.signalListen},
+	}
+	if config.employeeOrigin != nil {
+		targets = append(targets, struct{ name, address string }{"employee signaling", config.employeeSignalListen})
+	}
+	listeners := make([]net.Listener, 0, len(targets))
+	for _, target := range targets {
+		listener, err := net.Listen("tcp4", target.address)
+		if err != nil {
+			for _, bound := range listeners {
+				_ = bound.Close()
+			}
+			return nil, errors.New("cannot bind pilot " + target.name + " listener")
+		}
+		listeners = append(listeners, listener)
+	}
+	return listeners, nil
+}
+
 func runManagedPilot(ctx context.Context, opt options) error {
 	config, err := validatePilot(opt)
 	if err != nil {
@@ -351,16 +423,20 @@ func runManagedPilot(ctx context.Context, opt options) error {
 	if err != nil {
 		return err
 	}
-	admin, err := net.Listen("tcp4", config.adminListen)
-	if err != nil {
-		return errors.New("cannot bind pilot admin listener")
+	var employeeAssets map[string][]byte
+	if config.employeeOrigin != nil {
+		employeeAssets, err = readPilotViewerAssets(webDirectory(opt.web), secret, config, true)
+		if err != nil {
+			return err
+		}
 	}
-	defer admin.Close()
-	signal, err := net.Listen("tcp4", config.signalListen)
+	listeners, err := bindPilotListeners(config)
 	if err != nil {
-		return errors.New("cannot bind pilot signaling listener")
+		return err
 	}
-	defer signal.Close()
+	for _, listener := range listeners {
+		defer listener.Close()
+	}
 
 	var relay *testRelay
 	switch config.relay {
@@ -379,20 +455,30 @@ func runManagedPilot(ctx context.Context, opt options) error {
 	transport := managedMediaTransport{
 		app: app, identity: managedIdentity{device: "Front desk", business: "Example client", technician: "Test technician"},
 	}
-	adapter, err := managed.NewMilepostMediaHandler(secret.value, transport, config.scope)
+	var adapter http.Handler
+	if config.employeeOrigin != nil {
+		adapter, err = managed.NewMilepostMediaHandlerWithAssignments(secret.value, transport, config.scope)
+	} else {
+		adapter, err = managed.NewMilepostMediaHandler(secret.value, transport, config.scope)
+	}
 	if err != nil {
 		return err
 	}
-	adminServer := newHTTPServer(pilotAdminHandler(config.adminListen, adapter))
-	signalServer := newHTTPServer(pilotSignalHandler(app, config.viewerOrigin, assets))
-	adminServer.ErrorLog = log.New(io.Discard, "", 0)
-	signalServer.ErrorLog = adminServer.ErrorLog
+	servers := []*http.Server{
+		newHTTPServer(pilotAdminHandler(config.adminListen, adapter)),
+		newHTTPServer(pilotSignalHandler(app, config.viewerOrigin, assets)),
+	}
+	if config.employeeOrigin != nil {
+		servers = append(servers, newHTTPServer(pilotViewerHandler(app, config.employeeOrigin, employeeAssets, true)))
+	}
 	maintenance, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go app.maintain(maintenance)
-	served := make(chan error, 2)
-	go func() { served <- adminServer.Serve(admin) }()
-	go func() { served <- signalServer.Serve(signal) }()
+	served := make(chan error, len(servers))
+	for i, server := range servers {
+		server.ErrorLog = log.New(io.Discard, "", 0)
+		go func() { served <- server.Serve(listeners[i]) }()
+	}
 
 	var runErr error
 	select {
@@ -405,7 +491,7 @@ func runManagedPilot(ctx context.Context, opt options) error {
 	app.shutdown()
 	deadline, stop := context.WithTimeout(context.Background(), 7*time.Second)
 	defer stop()
-	for _, server := range []*http.Server{adminServer, signalServer} {
+	for _, server := range servers {
 		if err := server.Shutdown(deadline); err != nil {
 			_ = server.Close()
 		}

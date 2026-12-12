@@ -19,6 +19,7 @@ type managedIdentity struct {
 
 type managedSession struct {
 	identity      managedIdentity
+	assigned      bool
 	staffDeadline time.Time
 	stopReceipt   chan bool
 }
@@ -31,6 +32,15 @@ type managedMediaTransport struct {
 }
 
 func (transport managedMediaTransport) StartManagedMedia(id string, deadline time.Time) (string, <-chan bool, bool) {
+	return transport.startMedia(id, deadline, transport.identity, false)
+}
+
+func (transport managedMediaTransport) StartAssignedMedia(id string, deadline time.Time) (string, <-chan bool, bool) {
+	identity := managedIdentity{technician: "Employee", business: "Work from home", device: "Assigned computer"}
+	return transport.startMedia(id, deadline, identity, true)
+}
+
+func (transport managedMediaTransport) startMedia(id string, deadline time.Time, identity managedIdentity, assigned bool) (string, <-chan bool, bool) {
 	s := transport.app
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -44,7 +54,7 @@ func (transport managedMediaTransport) StartManagedMedia(id string, deadline tim
 	}
 	current := &session{
 		id: id, joinDeadline: joinDeadline, lifetime: deadline, iceServers: []iceServer{},
-		managed: &managedSession{identity: transport.identity, staffDeadline: joinDeadline, stopReceipt: make(chan bool, 1)},
+		managed: &managedSession{identity: identity, assigned: assigned, staffDeadline: joinDeadline, stopReceipt: make(chan bool, 1)},
 	}
 	if s.relay != nil {
 		current.iceServers = []iceServer{s.relay.issue(joinDeadline)}

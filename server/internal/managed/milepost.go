@@ -76,7 +76,7 @@ type milepostHandler struct {
 	broker        *Broker
 	media         MilepostMedia
 	scope         MilepostScope
-	assignments   bool
+	assignments   assignmentMedia
 
 	mu     sync.Mutex
 	online map[Destination]*milepostRegistration
@@ -105,6 +105,12 @@ type MilepostMedia interface {
 	StopManagedMedia(id string)
 }
 
+// An assignment-capable transport must mark the media as employee-owned before
+// issuing either credential. Other lifecycle methods stay common.
+type assignmentMedia interface {
+	StartAssignedMedia(id string, deadline time.Time) (hostKey string, stopReceipt <-chan bool, ok bool)
+}
+
 // MilepostScope limits a private media pilot to one destination and staff user.
 type MilepostScope struct {
 	Destination Destination
@@ -118,11 +124,15 @@ func NewMilepostMediaHandler(secret string, media MilepostMedia, scopes ...Milep
 // NewMilepostMediaHandlerWithAssignments additionally permits assignment
 // attestations for exactly the pinned destination. Staff retain their own pin.
 func NewMilepostMediaHandlerWithAssignments(secret string, media MilepostMedia, scope MilepostScope) (http.Handler, error) {
+	assignments, ok := media.(assignmentMedia)
+	if !ok {
+		return nil, errors.New("Milepost assignment media transport is required")
+	}
 	handler, err := newMilepostMediaHandler(secret, media, time.Now, []MilepostScope{scope})
 	if err != nil {
 		return nil, err
 	}
-	handler.assignments = true
+	handler.assignments = assignments
 	return handler, nil
 }
 
@@ -183,7 +193,7 @@ func (h *milepostHandler) applyLocked(ctx context.Context, request milepostReque
 	}
 	dest := request.enrollment.Destination
 	assignment := request.assignmentOperation()
-	if (assignment && !h.assignments) || (h.scope.StaffID != 0 &&
+	if (assignment && h.assignments == nil) || (h.scope.StaffID != 0 &&
 		(dest != h.scope.Destination || (!assignment && request.op != "poll" && request.actor != h.scope.StaffID))) {
 		return unavailable, nil
 	}

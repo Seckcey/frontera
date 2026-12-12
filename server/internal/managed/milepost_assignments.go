@@ -277,7 +277,7 @@ func (h *milepostHandler) applyAssignmentProof(ctx context.Context, online *mile
 		}
 		session := base64.RawURLEncoding.EncodeToString(next.session[:])
 		deadline := earlier(earlier(online.expiresAt, online.assignmentKeyUntil), grantCap)
-		key, receipt, ok := h.media.StartManagedMedia(session, deadline)
+		key, receipt, ok := h.assignments.StartAssignedMedia(session, deadline)
 		if !ok {
 			h.stop(online)
 			return unavailable

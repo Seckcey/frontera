@@ -127,10 +127,7 @@ export function readIdentity(message: WireMessage): Identity | undefined {
 }
 
 export function readManagedTestIdentity(message: WireMessage): Identity | undefined {
-  const { technician, business, device, relay, iceServers } = message;
-  if (technician !== 'Test technician' || business !== 'Example client' || device !== 'Front desk' ||
-      relay !== false || !Array.isArray(iceServers) || iceServers.length !== 0) return;
-  return { technician, business, device, relay, iceServers: [] };
+  return readManagedIdentity(message, ['Test technician', 'Example client', 'Front desk']);
 }
 
 export function isManagedRelayIPv4(address: string): boolean {
@@ -138,9 +135,23 @@ export function isManagedRelayIPv4(address: string): boolean {
 }
 
 export function readManagedRelayIdentity(message: WireMessage, trustedIPv4: string): Identity | undefined {
+  if (!isManagedRelayIPv4(trustedIPv4)) return;
+  return readManagedIdentity(message, ['Test technician', 'Example client', 'Front desk'], trustedIPv4);
+}
+
+export function readManagedEmployeeIdentity(message: WireMessage, trustedIPv4?: string): Identity | undefined {
+  if (trustedIPv4 !== undefined && !isManagedRelayIPv4(trustedIPv4)) return;
+  return readManagedIdentity(message, ['Employee', 'Work from home', 'Assigned computer'], trustedIPv4);
+}
+
+function readManagedIdentity(message: WireMessage, labels: readonly [string, string, string], trustedIPv4?: string): Identity | undefined {
   const { technician, business, device, relay, iceServers } = message;
-  if (technician !== 'Test technician' || business !== 'Example client' || device !== 'Front desk' ||
-      relay !== true || !Array.isArray(iceServers) || iceServers.length !== 1 || !isManagedRelayIPv4(trustedIPv4)) return;
+  if (technician !== labels[0] || business !== labels[1] || device !== labels[2] || !Array.isArray(iceServers)) return;
+  if (trustedIPv4 === undefined) {
+    if (relay !== false || iceServers.length !== 0) return;
+    return { technician, business, device, relay, iceServers: [] };
+  }
+  if (relay !== true || iceServers.length !== 1) return;
   const server: unknown = iceServers[0];
   if (!record(server) || Object.keys(server).length !== 3) return;
   const { urls, username, credential } = server;

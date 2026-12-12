@@ -187,20 +187,25 @@ func (s *service) join(p *peer, cmd command, now time.Time) bool {
 		return false
 	}
 	if ((p.scope == hostSocket || p.scope == managedHostSocket) && role != host) ||
-		((p.scope == viewerSocket || p.scope == managedViewerSocket) && role != viewer) {
+		((p.scope == viewerSocket || p.scope == managedViewerSocket || p.scope == assignedViewerSocket) && role != viewer) {
 		return false
 	}
 	session := s.sessions[cmd.id]
 	if s.closing || session == nil || session.phase != joining || !now.Before(session.joinDeadline) {
 		return false
 	}
-	managedScope := p.scope == managedSocket || p.scope == managedHostSocket || p.scope == managedViewerSocket
+	managedScope := p.scope == managedSocket || p.scope == managedHostSocket || p.scope == managedViewerSocket || p.scope == assignedViewerSocket
 	if managedScope != (session.managed != nil) {
 		return false
 	}
-	if session.managed != nil && !now.Before(session.managed.staffDeadline) {
-		s.beginStop(session, "expired", now)
-		return false
+	if managed := session.managed; managed != nil {
+		if (p.scope == managedViewerSocket && managed.assigned) || (p.scope == assignedViewerSocket && !managed.assigned) {
+			return false
+		}
+		if !now.Before(managed.staffDeadline) {
+			s.beginStop(session, "expired", now)
+			return false
+		}
 	}
 	seat := &session.seats[role]
 	hash := sha256.Sum256([]byte(cmd.key))

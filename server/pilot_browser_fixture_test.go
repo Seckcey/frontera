@@ -45,6 +45,14 @@ func TestPilotRelayBrowserFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer signal.Close()
+	var employee net.Listener
+	if os.Getenv("FRONTERA_PILOT_BROWSER_EMPLOYEE_FIXTURE") == "1" {
+		employee, err = net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer employee.Close()
+	}
 	relay, err := startTestRelay()
 	if err != nil {
 		t.Fatal(err)
@@ -54,11 +62,18 @@ func TestPilotRelayBrowserFixture(t *testing.T) {
 	origin := &url.URL{Scheme: "http", Host: signal.Addr().String()}
 	config := pilotConfig{signalListen: origin.Host, viewerOrigin: origin, relay: pilotLoopbackTURN}
 	if os.Getenv("FRONTERA_PILOT_BROWSER_TLS_FIXTURE") == "1" {
+		if employee != nil {
+			t.Fatal("employee relay fixture uses separate loopback origins")
+		}
 		closeFrontend, tlsOrigin := newPilotTLSViewerFixture(signal.Addr().String())
 		defer closeFrontend()
 		origin = tlsOrigin
 		// Deliberately bind a different trusted relay so Chromium must reject the loopback join.
 		config.viewerOrigin, config.relay, config.relayIP = origin, pilotPrivateTURN, netip.MustParseAddr("100.64.10.1")
+	}
+	if employee != nil {
+		config.employeeSignalListen = employee.Addr().String()
+		config.employeeOrigin = &url.URL{Scheme: "http", Host: config.employeeSignalListen}
 	}
 	assets, err := readPilotAssets(web, pilotSecret{value: secret}, config)
 	if err != nil {
@@ -71,24 +86,40 @@ func TestPilotRelayBrowserFixture(t *testing.T) {
 	pin := managed.MilepostScope{
 		Destination: managed.Destination{TenantID: 11, ClientID: 21, AgentID: 31}, StaffID: 42,
 	}
-	adapter, err := managed.NewMilepostMediaHandler(secret, transport, pin)
+	var adapter http.Handler
+	if employee == nil {
+		adapter, err = managed.NewMilepostMediaHandler(secret, transport, pin)
+	} else {
+		adapter, err = managed.NewMilepostMediaHandlerWithAssignments(secret, transport, pin)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	adminServer := newHTTPServer(pilotAdminHandler(admin.Addr().String(), adapter))
 	signalServer := newHTTPServer(pilotSignalHandler(app, origin, assets))
-	adminServer.ErrorLog = log.New(io.Discard, "", 0)
-	signalServer.ErrorLog = adminServer.ErrorLog
+	servers := []*http.Server{adminServer, signalServer}
+	listeners := []net.Listener{admin, signal}
+	if employee != nil {
+		employeeAssets, err := readPilotViewerAssets(web, pilotSecret{value: secret}, config, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		servers = append(servers, newHTTPServer(pilotViewerHandler(app, config.employeeOrigin, employeeAssets, true)))
+		listeners = append(listeners, employee)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go app.maintain(ctx)
-	served := make(chan error, 2)
-	go func() { served <- adminServer.Serve(admin) }()
-	go func() { served <- signalServer.Serve(signal) }()
+	served := make(chan error, len(servers))
+	for i, server := range servers {
+		server.ErrorLog = log.New(io.Discard, "", 0)
+		go func() { served <- server.Serve(listeners[i]) }()
+	}
 	defer func() {
 		app.shutdown()
-		_ = adminServer.Close()
-		_ = signalServer.Close()
+		for _, server := range servers {
+			_ = server.Close()
+		}
 		deadline, stop := context.WithTimeout(context.Background(), 4*time.Second)
 		defer stop()
 		app.waitForSockets(deadline)
@@ -100,10 +131,15 @@ func TestPilotRelayBrowserFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Remove(readyPath)
+	employeeOrigin := ""
+	if config.employeeOrigin != nil {
+		employeeOrigin = config.employeeOrigin.String()
+	}
 	err = json.NewEncoder(ready).Encode(struct {
-		Admin  string `json:"admin"`
-		Signal string `json:"signal"`
-	}{"http://" + admin.Addr().String(), origin.String()})
+		Admin    string `json:"admin"`
+		Signal   string `json:"signal"`
+		Employee string `json:"employee,omitempty"`
+	}{"http://" + admin.Addr().String(), origin.String(), employeeOrigin})
 	if err := errors.Join(err, ready.Close()); err != nil {
 		t.Fatal(err)
 	}

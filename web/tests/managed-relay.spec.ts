@@ -5,10 +5,11 @@ import { mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pairedOperatorOrigin, readIdentity, readManagedRelayIdentity, readManagedTestIdentity } from '../src/protocol';
+import { pairedOperatorOrigin, readIdentity, readManagedEmployeeIdentity, readManagedRelayIdentity, readManagedTestIdentity } from '../src/protocol';
 
 const nativeOrigin = 'https://frontera-host.invalid';
 const viewerPath = '/frontera.php';
+const employeePath = '/portal/frontera.php';
 const hostPath = '/frontera/relay-lab-host';
 const webDir = fileURLToPath(new URL('../dist/', import.meta.url));
 const serverDir = fileURLToPath(new URL('../../server/', import.meta.url));
@@ -30,6 +31,14 @@ test('managed relay identity requires the trusted IPv4 and a single scoped TURN 
   expect(readManagedRelayIdentity(loopback, '100.64.10.1')).toBeUndefined();
   expect(readManagedTestIdentity(loopback)).toBeUndefined();
   expect(readIdentity(loopback)).toBeUndefined();
+  expect(readManagedEmployeeIdentity(loopback, '127.0.0.1')).toBeUndefined();
+
+  const employee = { ...loopback, technician: 'Employee', business: 'Work from home', device: 'Assigned computer' };
+  expect(readManagedEmployeeIdentity(employee, '127.0.0.1')).toBeDefined();
+  expect(readManagedRelayIdentity(employee, '127.0.0.1')).toBeUndefined();
+  expect(readManagedEmployeeIdentity(employee, '100.64.10.1')).toBeUndefined();
+  expect(readManagedEmployeeIdentity(employee)).toBeUndefined();
+  expect(readManagedEmployeeIdentity({ ...employee, relay: false, iceServers: [] })).toBeDefined();
 
   const privateRelay = { ...identity, iceServers: [{ ...server, urls: ['turn:100.64.10.1:4070?transport=udp'] }] };
   expect(readManagedRelayIdentity(privateRelay, '100.64.10.1')).toBeDefined();
@@ -50,7 +59,7 @@ test('managed relay identity requires the trusted IPv4 and a single scoped TURN 
   ]) expect(readManagedRelayIdentity(invalid, '127.0.0.1')).toBeUndefined();
 });
 
-type Gateway = { admin: string; signal: string; secret: string };
+type Gateway = { admin: string; signal: string; employee?: string; secret: string };
 
 function field(response: Record<string, unknown>, name: string): string {
   const value = response[name];
@@ -64,7 +73,7 @@ function pilotOperations(gateway: Gateway) {
   if (!x || !y) throw new Error('The synthetic device public key is unavailable.');
   const publicKey = Buffer.concat([Buffer.from([4]), Buffer.from(x, 'base64url'), Buffer.from(y, 'base64url')]).toString('hex');
 
-  async function post(op: string, extra: Record<string, unknown> = {}, user = op === 'poll' ? undefined : 42) {
+  async function post(op: string, extra: Record<string, unknown> = {}, user = op === 'poll' || op.startsWith('wfh_') ? undefined : 42) {
     const fields = {
       op, tenant_id: 11, client_id: 21, agent_id: 31, generation: 1,
       ...(user !== undefined ? { user_id: user, role: 'tech' } : {}), ...extra,
@@ -106,6 +115,34 @@ function pilotOperations(gateway: Gateway) {
         viewer: { session, viewer_key: field(viewer, 'viewer_key') },
       };
     },
+    async inviteEmployee() {
+      expect((await post('wfh_poll', { public_key: publicKey })).state).toBe('registered');
+      const authority = randomBytes(32).toString('hex');
+      const assignment = { authority, expires_at: Math.floor(Date.now() / 1000) + 60 };
+      const start = await post('wfh_connect', assignment);
+      expect(start.state).toBe('pending');
+      const scope = { ...assignment, attempt: field(start, 'attempt') };
+      const check = await post('wfh_poll', { public_key: publicKey });
+      if (check.state !== 'challenge' || check.authority !== authority) throw new Error('The employee device challenge was unavailable.');
+      const challenge = field(check, 'challenge');
+      const prefix = Buffer.concat([Buffer.from('frontera-employee-device-proof-v1\0\x01'), Buffer.from(authority, 'hex')]).toString('hex');
+      if (!/^[0-9a-f]{358}$/.test(challenge) || !challenge.startsWith(prefix)) {
+        throw new Error('The employee device challenge had an invalid transcript.');
+      }
+      const signature = sign('sha256', Buffer.from(challenge, 'hex'), { key: device.privateKey, dsaEncoding: 'ieee-p1363' }).toString('hex');
+      const proof = { public_key: publicKey, signature, authority };
+      const host = await post('wfh_prove_media', proof);
+      expect(Object.keys(host).sort()).toEqual(['host_key', 'session', 'state']);
+      expect(host.state).toBe('authorized');
+      const viewer = await post('wfh_viewer', scope);
+      expect(Object.keys(viewer).sort()).toEqual(['session', 'state', 'viewer_key']);
+      expect(viewer.state === 'authorized' && viewer.session === host.session).toBe(true);
+      const session = field(host, 'session');
+      return {
+        scope, proof, session, host: { session, host_key: field(host, 'host_key') },
+        viewer: { session, viewer_key: field(viewer, 'viewer_key') },
+      };
+    },
   };
 }
 
@@ -134,15 +171,17 @@ function rejectsCrossedRole(page: Page, signal: string, invitation: { session: s
   }), { signal, invitation });
 }
 
-const pilotTest = test.extend<{ tlsPilot: boolean; gateway: Gateway }>({
+const pilotTest = test.extend<{ tlsPilot: boolean; employeePilot: boolean; gateway: Gateway }>({
   tlsPilot: [false, { option: true }],
-  gateway: async ({ tlsPilot }, use) => {
+  employeePilot: [false, { option: true }],
+  gateway: async ({ tlsPilot, employeePilot }, use) => {
     const scratch = mkdtempSync(join(tmpdir(), 'frontera-relay-browser-'));
     const secret = randomBytes(32).toString('hex');
     const child: ChildProcess = spawn('go', ['test', '.', '-run', '^TestPilotRelayBrowserFixture$', '-count=1', '-timeout=150s'], {
       cwd: serverDir, windowsHide: true, stdio: 'ignore',
       env: { ...process.env, FRONTERA_PILOT_BROWSER_FIXTURE_DIR: scratch, FRONTERA_PILOT_BROWSER_WEB_DIR: webDir,
-        FRONTERA_PILOT_BROWSER_FIXTURE_SECRET: secret, FRONTERA_PILOT_BROWSER_TLS_FIXTURE: tlsPilot ? '1' : '0' },
+        FRONTERA_PILOT_BROWSER_FIXTURE_SECRET: secret, FRONTERA_PILOT_BROWSER_TLS_FIXTURE: tlsPilot ? '1' : '0',
+        FRONTERA_PILOT_BROWSER_EMPLOYEE_FIXTURE: employeePilot ? '1' : '0' },
     });
     let spawnFailed = false;
     child.once('error', () => { spawnFailed = true; });
@@ -151,11 +190,12 @@ const pilotTest = test.extend<{ tlsPilot: boolean; gateway: Gateway }>({
       await expect.poll(() => {
         if (spawnFailed || child.exitCode !== null) throw new Error('The Go relay fixture did not start.');
         try {
-          const { admin, signal } = JSON.parse(readFileSync(join(scratch, 'ready'), 'utf8')) as Record<string, unknown>;
+          const { admin, signal, employee } = JSON.parse(readFileSync(join(scratch, 'ready'), 'utf8')) as Record<string, unknown>;
           if (!pairedOperatorOrigin(admin) || typeof signal !== 'string' || admin === signal) return false;
           if (tlsPilot ? !/^https:\/\/pilot\.example\.test:[1-9][0-9]{0,4}$/.test(signal) || new URL(signal).origin !== signal
             : !pairedOperatorOrigin(signal)) return false;
-          gateway = { admin, signal, secret };
+          if (employeePilot && (!pairedOperatorOrigin(employee) || employee === admin || employee === signal)) return false;
+          gateway = { admin, signal, employee: employeePilot ? String(employee) : undefined, secret };
           return true;
         } catch (error) {
           if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return false;
@@ -183,7 +223,7 @@ const pilotTest = test.extend<{ tlsPilot: boolean; gateway: Gateway }>({
   },
 });
 
-async function checkBoundAssets(page: Page, origin: string, trustedIP: string): Promise<void> {
+async function checkBoundAssets(page: Page, origin: string, trustedIP: string, employee = false): Promise<void> {
   const paths = ['/frontera/managed.js', '/frontera/managed-relay.js'];
   const [bootstrap, runtime] = await Promise.all(paths.map(path => page.waitForResponse(response => response.url() === origin + path)));
   for (const response of [bootstrap, runtime]) {
@@ -195,8 +235,9 @@ async function checkBoundAssets(page: Page, origin: string, trustedIP: string): 
     expect(headers['x-content-type-options']).toBe('nosniff');
     expect(headers['content-security-policy']).toContain(`connect-src 'self' ${origin.replace(/^http/, 'ws')}`);
   }
-  expect(await bootstrap.text() === "import { bindManagedRelayViewer } from '/frontera/managed-relay.js';\n"
-    + `export const startManagedViewer = bindManagedRelayViewer(...${JSON.stringify([origin, trustedIP])});\n`).toBe(true);
+  const binding = employee ? 'bindManagedEmployeeViewer' : 'bindManagedRelayViewer';
+  expect(await bootstrap.text() === `import { ${binding} } from '/frontera/managed-relay.js';\n`
+    + `export const startManagedViewer = ${binding}(...${JSON.stringify([origin, trustedIP])});\n`).toBe(true);
   expect((await runtime.body()).equals(readFileSync(join(webDir, 'managed-relay.js')))).toBe(true);
 }
 
@@ -253,6 +294,84 @@ pilotTest.describe('real loopback pilot relay', () => {
       await expect(page.getByRole('link', { name: 'Back to computer' })).toBeVisible();
       expect(await page.evaluate(() => Reflect.get(window, 'testStopCount'))).toBe(1);
       expect((await broker.post('progress', invitation.staff)).state).toBe('unavailable');
+    } finally {
+      clearInterval(progress);
+    }
+  });
+});
+
+pilotTest.describe('assigned-computer pilot relay', () => {
+  pilotTest.use({ employeePilot: true });
+
+  pilotTest('shows the assigned document only on its pinned employee page and confirms Stop', async ({ context, page, gateway }) => {
+    const employee = gateway.employee;
+    if (!employee) throw new Error('The employee pilot listener is unavailable.');
+    await mountRelayDocuments(context, gateway.signal);
+    await context.grantPermissions(['local-network-access'], { origin: employee });
+
+    const employeeSocket = employee.replace(/^http:/, 'ws:');
+    const headers = { 'Content-Security-Policy': `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ${employeeSocket}; media-src blob:` };
+    const document = '<body><a id="back" href="/portal/devices.php">Back to devices</a></body>';
+    for (const target of [employee + employeePath, employee + viewerPath, gateway.signal + employeePath]) {
+      await context.route(target, route => route.fulfill({ contentType: 'text/html', headers, body: document }));
+    }
+    for (const wrongPage of [employee + viewerPath, gateway.signal + employeePath]) {
+      await page.goto(wrongPage);
+      expect(await page.evaluate(async () => {
+        const { startManagedViewer } = await import('/frontera/managed.js');
+        try { startManagedViewer({}, 'Assigned computer', () => {}); } catch (error) {
+          return error instanceof Error && error.message === 'The managed viewer requires its configured portal page.' &&
+            !window.document.getElementById('frontera-managed');
+        }
+        return false;
+      })).toBe(true);
+    }
+
+    await page.goto(employee + employeePath);
+    const host = await context.newPage();
+    await host.goto(nativeOrigin + hostPath);
+    const staff = await context.newPage();
+    await staff.goto(gateway.signal + viewerPath);
+    const broker = pilotOperations(gateway);
+    const invitation = await broker.inviteEmployee();
+    const progress = setInterval(() => { void broker.post('wfh_progress', invitation.scope).catch(() => {}); }, 2_000);
+    try {
+      expect(await rejectsCrossedRole(staff, gateway.signal, { session: invitation.session, role: 'viewer', key: invitation.viewer.viewer_key })).toBe(true);
+      expect(await rejectsCrossedRole(page, employee, { session: invitation.session, role: 'host', key: invitation.host.host_key })).toBe(true);
+      await host.evaluate(async ({ credentials, signal }) => {
+        if (navigator.mediaDevices) {
+          Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value: () => { throw new Error('Fixture must use a canvas.'); } });
+        }
+        const { startManagedEmployeeRelayTestHost } = await import('/frontera/managed-relay-host.js');
+        startManagedEmployeeRelayTestHost(credentials, signal);
+      }, { credentials: invitation.host, signal: gateway.signal });
+
+      await Promise.all([checkBoundAssets(page, employee, '127.0.0.1', true), page.evaluate(async credentials => {
+        const { startManagedViewer } = await import('/frontera/managed.js');
+        Reflect.set(window, 'testStopCount', 0);
+        startManagedViewer(credentials, 'Assigned computer', () => {
+          Reflect.set(window, 'testStopCount', Number(Reflect.get(window, 'testStopCount')) + 1);
+        });
+      }, invitation.viewer)]);
+      await page.bringToFront();
+      await expect(page.locator('#managed-identity')).toHaveText('Employee · Work from home · Assigned computer');
+      const video = page.locator('#remote-video');
+      await expect(video).toHaveAttribute('tabindex', '0');
+      await expect.poll(() => video.evaluate((picture: HTMLVideoElement) => [picture.videoWidth, picture.videoHeight])).toEqual([960, 600]);
+      expect(await broker.post('wfh_progress', invitation.scope)).toEqual({ state: 'authorized' });
+      await video.focus();
+      await page.keyboard.press('a');
+      await expect(host.locator('#document-activity')).toHaveText('Line 1 · 25 characters');
+
+      await page.getByRole('button', { name: 'Stop session' }).click();
+      await expect(page.locator('#status-label')).toHaveText('Session ended · confirmed');
+      await expect(host.locator('#status-label')).toHaveText('Session ended · confirmed');
+      await expect(host.locator('#status-detail')).toHaveText('The viewer stopped the session. The shared device confirmed its shutdown.');
+      await expect(page.getByRole('link', { name: 'Back to devices' })).toBeVisible();
+      expect(await page.evaluate(() => Reflect.get(window, 'testStopCount'))).toBe(1);
+      expect((await broker.post('wfh_progress', invitation.scope)).state).toBe('unavailable');
+      expect((await broker.post('wfh_prove_media', invitation.proof)).state).toBe('unavailable');
+      expect(await rejectsCrossedRole(page, employee, { session: invitation.session, role: 'viewer', key: invitation.viewer.viewer_key })).toBe(true);
     } finally {
       clearInterval(progress);
     }

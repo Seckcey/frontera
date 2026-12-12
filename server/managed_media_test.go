@@ -85,11 +85,11 @@ func newManagedDeviceFixture(t *testing.T, connected *lab) *managedTestLab {
 
 func (h *managedTestLab) request(ctx context.Context, op string, extras map[string]any) (*http.Request, error) {
 	fields := map[string]any{"op": op, "tenant_id": 11, "client_id": 21, "agent_id": 31, "generation": 1}
-	if op != "poll" {
+	if op != "poll" && !strings.HasPrefix(op, "wfh_") {
 		fields["user_id"], fields["role"] = 42, "tech"
 	}
 	switch op {
-	case "poll", "prove", "prove_media", "challenge_media", "renew_media":
+	case "poll", "prove", "prove_media", "challenge_media", "renew_media", "wfh_poll", "wfh_prove_media":
 		fields["public_key"] = h.publicKey
 	case "connect", "progress", "stop", "viewer":
 		fields["binding"] = h.binding

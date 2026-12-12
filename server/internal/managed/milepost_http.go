@@ -89,7 +89,7 @@ func (h *milepostHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeMilepostResponse(w, status, unavailable)
 		return
 	}
-	request, ok := parseMilepostRequest(body, h.media != nil, h.assignments)
+	request, ok := parseMilepostRequest(body, h.media != nil, h.assignments != nil)
 	if !ok {
 		writeMilepostResponse(w, http.StatusBadRequest, unavailable)
 		return

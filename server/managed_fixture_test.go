@@ -78,7 +78,7 @@ func TestManagedMediaLoopbackFixture(t *testing.T) {
 	}
 	var broker http.Handler
 	if os.Getenv("MP_FRONTERA_TEST_WFH") == "1" {
-		broker, err = managed.NewMilepostMediaHandlerWithAssignments(secret, transport, pin)
+		broker, err = managed.NewMilepostMediaHandlerWithAssignments(secret, fixtureAssignmentMedia{transport}, pin)
 	} else {
 		broker, err = managed.NewMilepostMediaHandler(secret, transport, scope...)
 	}
@@ -147,6 +147,16 @@ func TestManagedMediaLoopbackFixture(t *testing.T) {
 	}
 }
 
+// The original one-origin synthetic fixture uses its existing test identity
+// and bundled host on both proof lanes. The pilot tests use distinct origins.
+type fixtureAssignmentMedia struct {
+	managedMediaTransport
+}
+
+func (transport fixtureAssignmentMedia) StartAssignedMedia(id string, deadline time.Time) (string, <-chan bool, bool) {
+	return transport.startMedia(id, deadline, transport.identity, true)
+}
+
 func managedFixturePortalOrigin(raw string) (*url.URL, error) {
 	portal, err := url.Parse(raw)
 	if err == nil && raw == "http://"+portal.Host {
@@ -173,7 +183,7 @@ func managedFixtureProxy(portal *url.URL) (http.Handler, func()) {
 			request.Out.Host = portal.Host
 			headers := make(http.Header)
 			for _, name := range []string{
-				"Accept", "Accept-Language", "Content-Type", "Cookie", "Origin", "Referer", "User-Agent", "X-Fixture-User",
+				"Accept", "Accept-Language", "Content-Type", "Cookie", "Origin", "Referer", "User-Agent", "X-Fixture-User", "X-Portal-CSRF",
 			} {
 				for _, value := range request.Out.Header.Values(name) {
 					headers.Add(name, value)
@@ -298,6 +308,7 @@ func TestManagedFixtureProxyBoundaries(t *testing.T) {
 	request.Header.Set("X-Forwarded-Host", "outside.invalid")
 	request.Header.Set("X-Forwarded-Proto", "http")
 	request.Header.Set("X-Fixture-User", "viewer")
+	request.Header.Set("X-Portal-CSRF", "synthetic-csrf")
 	request.Header.Set("Cookie", "fixture=synthetic")
 	request.Header.Set("Upgrade", "websocket")
 	request.Header.Set("Connection", "Upgrade")
@@ -309,7 +320,8 @@ func TestManagedFixtureProxyBoundaries(t *testing.T) {
 		if upstream.Host != portal.Host || upstream.URL.RequestURI() != "/frontera.php?demo=1" ||
 			upstream.Header.Get("X-Forwarded-Proto") != "https" || upstream.Header.Get("Authorization") != "" ||
 			upstream.Header.Get("X-Forwarded-Host") != "" || upstream.Header.Get("Upgrade") != "" ||
-			upstream.Header.Get("X-Fixture-User") != "viewer" || upstream.Header.Get("Cookie") != "fixture=synthetic" {
+			upstream.Header.Get("X-Fixture-User") != "viewer" || upstream.Header.Get("Cookie") != "fixture=synthetic" ||
+			upstream.Header.Get("X-Portal-CSRF") != "synthetic-csrf" {
 			t.Fatal("proxy did not preserve the bounded synthetic session and fixed upstream authority")
 		}
 	default:

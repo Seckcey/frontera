@@ -84,5 +84,6 @@ export function showManagedViewer(invitation: Invitation, computerName: string, 
     view.stopped('Session unavailable', 'This browser could not open the managed test session.');
   }
 
-  return { stop: () => session?.stop('Milepost closed this session.') };
+  const closedByPortal = typeof mode === 'object' && mode.kind === 'assigned' ? 'The portal closed this session.' : 'Milepost closed this session.';
+  return { stop: () => session?.stop(closedByPortal) };
 }

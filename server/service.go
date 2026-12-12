@@ -334,6 +334,7 @@ const (
 	managedSocket
 	managedHostSocket
 	managedViewerSocket
+	assignedViewerSocket
 )
 
 func (p *peer) send(message any) {
