@@ -1,7 +1,10 @@
 #include "desktop.hpp"
+#include "foreground.hpp"
+#include "foreground_protocol.hpp"
 #include "web_surface.hpp"
 
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <WtsApi32.h>
 
 #include <algorithm>
@@ -500,6 +503,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return 16;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    int arguments = 0;
+    if (const auto argv = CommandLineToArgvW(GetCommandLineW(), &arguments)) {
+        const auto launch = frontera::foreground::select_launch(arguments, argv);
+        LocalFree(argv);
+        if (launch == frontera::foreground::Launch::support) return frontera::run_support_status(instance);
+        if (launch == frontera::foreground::Launch::refused) return 19;
+    } else {
+        return 19;
+    }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return 17;
 
     int code = 0;

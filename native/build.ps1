@@ -4,6 +4,7 @@ param(
     [switch] $Smoke,
     [switch] $SmokeLoopback,
     [switch] $CompileOnly,
+    [string] $BuildDirectory,
     [string] $VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools'
 )
 
@@ -25,7 +26,7 @@ if (!(Test-Path -LiteralPath $fronteraLoader -PathType Leaf)) {
 }
 
 & $fronteraDevShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-$fronteraBuild = Join-Path $PSScriptRoot 'build'
+$fronteraBuild = if ($BuildDirectory) { [IO.Path]::GetFullPath($BuildDirectory) } else { Join-Path $PSScriptRoot 'build' }
 New-Item -ItemType Directory -Path $fronteraBuild -Force | Out-Null
 
 Push-Location -LiteralPath $fronteraBuild
@@ -35,12 +36,12 @@ try {
         '/DUNICODE', '/D_UNICODE', '/D_WIN32_WINNT=0x0A00', '/DWINVER=0x0A00'
     )
     $fronteraHeaders = Join-Path $fronteraWebView 'include'
-    $fronteraSources = @('host.cpp', 'desktop.cpp', 'web_surface.cpp') | ForEach-Object {
+    $fronteraSources = @('host.cpp', 'foreground.cpp', 'foreground_trust.cpp', 'desktop.cpp', 'web_surface.cpp') | ForEach-Object {
         Join-Path $PSScriptRoot $_
     }
     $fronteraWebLibraries = @($fronteraLoader, 'user32.lib', 'ole32.lib', 'oleaut32.lib', 'shlwapi.lib', 'version.lib', 'advapi32.lib')
     & cl.exe @fronteraFlags "/I$fronteraHeaders" @fronteraSources '/FeFrontera.exe' /link /SUBSYSTEM:WINDOWS `
-        @fronteraWebLibraries d3d11.lib dxgi.lib gdi32.lib wtsapi32.lib dwmapi.lib
+        @fronteraWebLibraries d3d11.lib dxgi.lib gdi32.lib wtsapi32.lib dwmapi.lib shell32.lib wintrust.lib crypt32.lib uuid.lib powrprof.lib
     if ($LASTEXITCODE -ne 0) { throw 'Frontera host compilation failed.' }
 
     if ($Test) {
@@ -49,6 +50,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Frontera test compilation failed.' }
         & '.\protocol_tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Frontera protocol tests failed.' }
+
+        $fronteraForegroundTests = Join-Path $PSScriptRoot 'foreground_protocol_tests.cpp'
+        & cl.exe @fronteraFlags $fronteraForegroundTests '/Feforeground_protocol_tests.exe'
+        if ($LASTEXITCODE -ne 0) { throw 'Frontera foreground test compilation failed.' }
+        & '.\foreground_protocol_tests.exe'
+        if ($LASTEXITCODE -ne 0) { throw 'Frontera foreground protocol tests failed.' }
     }
 
     if (!$CompileOnly) {
