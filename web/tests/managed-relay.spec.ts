@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { pairedOperatorOrigin, readIdentity, readManagedRelayIdentity, readManagedTestIdentity } from '../src/protocol';
 
 const nativeOrigin = 'https://frontera-host.invalid';
-const viewerPath = '/frontera/relay-lab-viewer';
+const viewerPath = '/frontera.php';
 const hostPath = '/frontera/relay-lab-host';
 const webDir = fileURLToPath(new URL('../dist/', import.meta.url));
 const serverDir = fileURLToPath(new URL('../../server/', import.meta.url));
@@ -16,7 +16,7 @@ const viewerDocument = '<body><a id="back" href="/computer">Back to computer</a>
 
 test.use({
   trace: 'off', video: 'off', screenshot: 'off', viewport: { width: 1366, height: 768 },
-  launchOptions: { args: ['--allow-loopback-in-peer-connection'] },
+  launchOptions: { args: ['--allow-loopback-in-peer-connection', '--no-proxy-server', '--host-resolver-rules=MAP pilot.example.test 127.0.0.1'] },
 });
 
 test('managed relay identity requires the trusted IPv4 and a single scoped TURN credential', () => {
@@ -122,7 +122,6 @@ async function mountRelayDocuments(context: BrowserContext, signal: string): Pro
     else await route.abort();
   });
   await context.route(`${signal}${viewerPath}`, route => route.fulfill({ contentType: 'text/html', headers, body: viewerDocument }));
-  await context.route(`${signal}/frontera/managed-relay.js`, route => route.fulfill({ contentType: 'text/javascript', path: join(webDir, 'managed-relay.js') }));
 }
 
 function rejectsCrossedRole(page: Page, signal: string, invitation: { session: string; role: string; key: string }) {
@@ -135,67 +134,77 @@ function rejectsCrossedRole(page: Page, signal: string, invitation: { session: s
   }), { signal, invitation });
 }
 
-test.describe('real loopback pilot relay', () => {
-  let scratch: string;
-  let child: ChildProcess;
-  let gateway: Gateway;
-
-  test.beforeAll(async () => {
-    scratch = mkdtempSync(join(tmpdir(), 'frontera-relay-browser-'));
+const pilotTest = test.extend<{ tlsPilot: boolean; gateway: Gateway }>({
+  tlsPilot: [false, { option: true }],
+  gateway: async ({ tlsPilot }, use) => {
+    const scratch = mkdtempSync(join(tmpdir(), 'frontera-relay-browser-'));
     const secret = randomBytes(32).toString('hex');
-    child = spawn('go', ['test', '.', '-run', '^TestPilotRelayBrowserFixture$', '-count=1', '-timeout=150s'], {
+    const child: ChildProcess = spawn('go', ['test', '.', '-run', '^TestPilotRelayBrowserFixture$', '-count=1', '-timeout=150s'], {
       cwd: serverDir, windowsHide: true, stdio: 'ignore',
-      env: { ...process.env, FRONTERA_PILOT_BROWSER_FIXTURE_DIR: scratch, FRONTERA_PILOT_BROWSER_WEB_DIR: webDir, FRONTERA_PILOT_BROWSER_FIXTURE_SECRET: secret },
+      env: { ...process.env, FRONTERA_PILOT_BROWSER_FIXTURE_DIR: scratch, FRONTERA_PILOT_BROWSER_WEB_DIR: webDir,
+        FRONTERA_PILOT_BROWSER_FIXTURE_SECRET: secret, FRONTERA_PILOT_BROWSER_TLS_FIXTURE: tlsPilot ? '1' : '0' },
     });
     let spawnFailed = false;
     child.once('error', () => { spawnFailed = true; });
-    await expect.poll(() => {
-      if (spawnFailed || child.exitCode !== null) throw new Error('The Go relay fixture did not start.');
-      try {
-        const { admin, signal } = JSON.parse(readFileSync(join(scratch, 'ready'), 'utf8')) as Record<string, unknown>;
-        if (!pairedOperatorOrigin(admin) || !pairedOperatorOrigin(signal) || admin === signal) return false;
-        gateway = { admin, signal, secret };
-        return true;
-      } catch (error) {
-        if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-        throw error;
-      }
-    }, { timeout: 20_000 }).toBe(true);
-  });
-
-  test.afterAll(async () => {
-    if (!scratch) return;
-    const stop = join(scratch, 'stop');
-    writeFileSync(stop, '');
-    if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-      await new Promise<void>((resolve, reject) => {
-        const deadline = setTimeout(() => reject(new Error('The Go relay fixture did not stop.')), 8_000);
-        child.once('exit', code => {
-          clearTimeout(deadline);
-          if (code === 0) resolve();
-          else reject(new Error('The Go relay fixture exited unsuccessfully.'));
+    try {
+      let gateway: Gateway | undefined;
+      await expect.poll(() => {
+        if (spawnFailed || child.exitCode !== null) throw new Error('The Go relay fixture did not start.');
+        try {
+          const { admin, signal } = JSON.parse(readFileSync(join(scratch, 'ready'), 'utf8')) as Record<string, unknown>;
+          if (!pairedOperatorOrigin(admin) || typeof signal !== 'string' || admin === signal) return false;
+          if (tlsPilot ? !/^https:\/\/pilot\.example\.test:[1-9][0-9]{0,4}$/.test(signal) || new URL(signal).origin !== signal
+            : !pairedOperatorOrigin(signal)) return false;
+          gateway = { admin, signal, secret };
+          return true;
+        } catch (error) {
+          if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw error;
+        }
+      }, { timeout: 20_000 }).toBe(true);
+      if (!gateway) throw new Error('The Go relay fixture did not report its origins.');
+      await use(gateway);
+    } finally {
+      const stop = join(scratch, 'stop');
+      writeFileSync(stop, '');
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        await new Promise<void>((resolve, reject) => {
+          const deadline = setTimeout(() => reject(new Error('The Go relay fixture did not stop.')), 8_000);
+          child.once('exit', code => {
+            clearTimeout(deadline);
+            if (code === 0) resolve();
+            else reject(new Error('The Go relay fixture exited unsuccessfully.'));
+          });
         });
-      });
+      }
+      unlinkSync(stop);
+      rmdirSync(scratch);
     }
-    unlinkSync(stop);
-    rmdirSync(scratch);
-  });
+  },
+});
 
-  test('shows and edits the test document over TURN, with role-bound origins and a confirmed Stop', async ({ context, page }) => {
+async function checkBoundAssets(page: Page, origin: string, trustedIP: string): Promise<void> {
+  const paths = ['/frontera/managed.js', '/frontera/managed-relay.js'];
+  const [bootstrap, runtime] = await Promise.all(paths.map(path => page.waitForResponse(response => response.url() === origin + path)));
+  for (const response of [bootstrap, runtime]) {
+    const headers = response.headers();
+    expect(response.status()).toBe(200);
+    expect(headers['cache-control']).toBe('no-store');
+    expect(headers['referrer-policy']).toBe('no-referrer');
+    expect(headers['cross-origin-resource-policy']).toBe('same-origin');
+    expect(headers['x-content-type-options']).toBe('nosniff');
+    expect(headers['content-security-policy']).toContain(`connect-src 'self' ${origin.replace(/^http/, 'ws')}`);
+  }
+  expect(await bootstrap.text() === "import { bindManagedRelayViewer } from '/frontera/managed-relay.js';\n"
+    + `export const startManagedViewer = bindManagedRelayViewer(...${JSON.stringify([origin, trustedIP])});\n`).toBe(true);
+  expect((await runtime.body()).equals(readFileSync(join(webDir, 'managed-relay.js')))).toBe(true);
+}
+
+pilotTest.describe('real loopback pilot relay', () => {
+  pilotTest('shows and edits the test document over TURN, with role-bound origins and a confirmed Stop', async ({ context, page, gateway }) => {
     const broker = pilotOperations(gateway);
-    const hiddenAsset = await fetch(`${gateway.signal}/frontera/managed-relay.js`, { redirect: 'error' });
-    expect(hiddenAsset.status).toBe(404);
     await mountRelayDocuments(context, gateway.signal);
     await page.goto(`${gateway.signal}${viewerPath}`);
-
-    const discarded = await broker.invite();
-    await page.evaluate(async credentials => {
-      const { startManagedViewer } = await import('/frontera/managed.js');
-      startManagedViewer(credentials, 'Front desk', () => {});
-    }, discarded.viewer);
-    await expect(page.locator('#status-detail')).toContainText('Session verification failed and access was stopped.');
-    await expect.poll(async () => (await broker.post('progress', discarded.staff)).state).toBe('unavailable');
-    await page.reload();
 
     const invitation = await broker.invite();
     const host = await context.newPage();
@@ -211,17 +220,17 @@ test.describe('real loopback pilot relay', () => {
         const { startManagedRelayTestHost } = await import('/frontera/managed-relay-host.js');
         startManagedRelayTestHost(credentials, signal);
       }, { credentials: invitation.host, signal: gateway.signal });
-      await page.evaluate(async credentials => {
-        const { startManagedRelayTestViewer } = await import('/frontera/managed-relay.js');
+      await Promise.all([checkBoundAssets(page, gateway.signal, '127.0.0.1'), page.evaluate(async credentials => {
+        const { startManagedViewer } = await import('/frontera/managed.js');
         let mixedRejected = false;
-        try { startManagedRelayTestViewer({ ...credentials, host_key: credentials.viewer_key }, 'Front desk', () => {}); }
+        try { startManagedViewer({ ...credentials, host_key: credentials.viewer_key }, 'Front desk', () => {}); }
         catch { mixedRejected = true; }
         if (!mixedRejected || document.getElementById('frontera-managed')) throw new Error('Mixed credentials were accepted.');
         Reflect.set(window, 'testStopCount', 0);
-        startManagedRelayTestViewer(credentials, 'Front desk', () => {
+        startManagedViewer(credentials, 'Front desk', () => {
           Reflect.set(window, 'testStopCount', Number(Reflect.get(window, 'testStopCount')) + 1);
         });
-      }, invitation.viewer);
+      }, invitation.viewer)]);
       await page.bringToFront();
 
       const video = page.locator('#remote-video');
@@ -247,5 +256,56 @@ test.describe('real loopback pilot relay', () => {
     } finally {
       clearInterval(progress);
     }
+  });
+});
+
+pilotTest.describe('exact TLS pilot viewer', () => {
+  pilotTest.use({ tlsPilot: true, ignoreHTTPSErrors: true });
+
+  pilotTest('refuses HTTPS direct mode, a foreign binding and a mismatched relay from the real Go gateway', async ({ context, page, gateway }) => {
+    await context.grantPermissions(['local-network-access'], { origin: gateway.signal });
+    await context.route(`${gateway.signal}/fixture-direct.js`, route => route.fulfill({
+      contentType: 'text/javascript', path: join(webDir, 'managed.js'),
+    }));
+    await page.goto(gateway.signal + viewerPath);
+    expect(await page.evaluate(() => isSecureContext && location.protocol === 'https:')).toBe(true);
+
+    const socketURLs: string[] = [];
+    const commands: string[] = [];
+    page.on('websocket', socket => {
+      socketURLs.push(socket.url());
+      socket.on('framesent', frame => { commands.push(JSON.parse(String(frame.payload)).type); });
+    });
+    const wrongBindings = await page.evaluate(async () => {
+      const { startManagedViewer } = await import('/fixture-direct.js');
+      const { bindManagedRelayViewer } = await import('/frontera/managed-relay.js');
+      const credentials = { session: btoa('x'.repeat(16)).replace(/=+$/, ''), viewer_key: btoa('y'.repeat(32)).replace(/=+$/, '') };
+      const testModes = [
+        () => startManagedViewer(credentials, 'Front desk', () => {}),
+        () => bindManagedRelayViewer('https://other.example.test', '100.64.10.1')(credentials, 'Front desk', () => {}),
+        () => bindManagedRelayViewer(location.origin, '127.0.0.1')(credentials, 'Front desk', () => {}),
+        () => bindManagedRelayViewer(location.origin + '?pin=synthetic', '100.64.10.1')(credentials, 'Front desk', () => {}),
+      ];
+      return testModes.filter(start => {
+        try { start(); return false; } catch { return true; }
+      }).length;
+    });
+    expect(wrongBindings).toBe(4);
+    await expect(page.locator('#frontera-managed')).toHaveCount(0);
+    expect(socketURLs).toHaveLength(0);
+    await page.reload();
+
+    const broker = pilotOperations(gateway);
+    const invitation = await broker.invite();
+    await Promise.all([checkBoundAssets(page, gateway.signal, '100.64.10.1'), page.evaluate(async credentials => {
+      const { startManagedViewer } = await import('/frontera/managed.js');
+      startManagedViewer(credentials, 'Front desk', () => {});
+    }, invitation.viewer)]);
+    await expect(page.locator('#status-detail')).toContainText('Session verification failed and access was stopped.');
+    await expect(page.locator('#status-label')).toHaveText('Session ended · unconfirmed');
+    await expect(page.locator('#remote-video')).toBeHidden();
+    expect(socketURLs).toEqual([gateway.signal.replace(/^https:/, 'wss:') + '/ws']);
+    expect(commands).toEqual(['join', 'interrupt']);
+    expect((await broker.post('progress', invitation.staff)).state).toBe('unavailable');
   });
 });

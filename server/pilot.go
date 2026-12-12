@@ -195,19 +195,52 @@ func readPilotSecret(path string) (pilotSecret, error) {
 	return pilotSecret{value: value, info: info}, nil
 }
 
-func readPilotAssets(dir string, secret pilotSecret) (map[string][]byte, error) {
+func readPilotAssets(dir string, secret pilotSecret, config pilotConfig) (map[string][]byte, error) {
+	origin := config.viewerOrigin
+	if origin == nil {
+		return nil, errors.New("pilot viewer assets require an exact viewer origin")
+	}
+	viewer := "managed.js"
+	var relayIP string
+	switch config.relay {
+	case pilotDirect, pilotLoopbackTURN:
+		if _, ok := pairingListenPort(config.signalListen); !ok || origin.String() != "http://"+config.signalListen {
+			return nil, errors.New("local pilot viewer assets require the exact loopback origin")
+		}
+		if config.relay == pilotLoopbackTURN {
+			relayIP = turnLoopback.String()
+		}
+	case pilotPrivateTURN:
+		if _, err := privatePilotViewerOrigin(origin.String()); err != nil || !isTailscaleIPv4(config.relayIP) {
+			return nil, errors.New("private pilot viewer assets require the exact HTTPS origin and Tailscale relay IPv4")
+		}
+		relayIP = config.relayIP.String()
+	default:
+		return nil, errors.New("invalid pilot viewer mode")
+	}
+	if relayIP != "" {
+		viewer = "managed-relay.js"
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, errors.New("cannot open pilot viewer assets directory")
 	}
 	defer root.Close()
-	assets := make(map[string][]byte, 2)
-	for _, name := range []string{"managed.js", "managed.css"} {
+	assets := make(map[string][]byte, 3)
+	for _, name := range []string{viewer, "managed.css"} {
 		data, err := readPilotAsset(root, name, secret)
 		if err != nil {
 			return nil, err
 		}
 		assets["/frontera/"+name] = data
+	}
+	if relayIP != "" {
+		binding, err := json.Marshal([2]string{origin.String(), relayIP})
+		if err != nil {
+			return nil, err
+		}
+		assets["/frontera/managed.js"] = []byte("import { bindManagedRelayViewer } from '/frontera/managed-relay.js';\n" +
+			"export const startManagedViewer = bindManagedRelayViewer(..." + string(binding) + ");\n")
 	}
 	return assets, nil
 }
@@ -286,14 +319,19 @@ func pilotSignalHandler(app *service, origin *url.URL, assets map[string][]byte)
 			writeJSON(w, status, struct {
 				Ready bool `json:"ready"`
 			}{ready})
-		case "/frontera/managed.js", "/frontera/managed.css":
+		case "/frontera/managed.js", "/frontera/managed-relay.js", "/frontera/managed.css":
+			asset, available := assets[r.URL.Path]
+			if !available {
+				http.NotFound(w, r)
+				return
+			}
 			name := strings.TrimPrefix(r.URL.Path, "/frontera/")
 			mime := "text/javascript; charset=utf-8"
 			if name == "managed.css" {
 				mime = "text/css; charset=utf-8"
 			}
 			w.Header().Set("Content-Type", mime)
-			http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(assets[r.URL.Path]))
+			http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(asset))
 		default:
 			http.NotFound(w, r)
 		}
@@ -309,7 +347,7 @@ func runManagedPilot(ctx context.Context, opt options) error {
 	if err != nil {
 		return err
 	}
-	assets, err := readPilotAssets(webDirectory(opt.web), secret)
+	assets, err := readPilotAssets(webDirectory(opt.web), secret, config)
 	if err != nil {
 		return err
 	}

@@ -7,9 +7,14 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -30,10 +35,6 @@ func TestPilotRelayBrowserFixture(t *testing.T) {
 		t.Fatal("relay browser fixture requires a fresh temporary directory")
 	}
 	secret := os.Getenv("FRONTERA_PILOT_BROWSER_FIXTURE_SECRET")
-	assets, err := readPilotAssets(web, pilotSecret{value: secret})
-	if err != nil {
-		t.Fatal(err)
-	}
 	admin, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +52,18 @@ func TestPilotRelayBrowserFixture(t *testing.T) {
 	defer relay.close()
 
 	origin := &url.URL{Scheme: "http", Host: signal.Addr().String()}
+	config := pilotConfig{signalListen: origin.Host, viewerOrigin: origin, relay: pilotLoopbackTURN}
+	if os.Getenv("FRONTERA_PILOT_BROWSER_TLS_FIXTURE") == "1" {
+		closeFrontend, tlsOrigin := newPilotTLSViewerFixture(signal.Addr().String())
+		defer closeFrontend()
+		origin = tlsOrigin
+		// Deliberately bind a different trusted relay so Chromium must reject the loopback join.
+		config.viewerOrigin, config.relay, config.relayIP = origin, pilotPrivateTURN, netip.MustParseAddr("100.64.10.1")
+	}
+	assets, err := readPilotAssets(web, pilotSecret{value: secret}, config)
+	if err != nil {
+		t.Fatal(err)
+	}
 	app := newService(origin, turnLoopback, "", relay)
 	transport := managedMediaTransport{
 		app: app, identity: managedIdentity{device: "Front desk", business: "Example client", technician: "Test technician"},
@@ -113,4 +126,39 @@ func TestPilotRelayBrowserFixture(t *testing.T) {
 			}
 		}
 	}
+}
+
+func newPilotTLSViewerFixture(signal string) (func(), *url.URL) {
+	frontend := httptest.NewUnstartedServer(nil)
+	port := strconv.Itoa(frontend.Listener.Addr().(*net.TCPAddr).Port)
+	origin := &url.URL{Scheme: "https", Host: "pilot.example.test:" + port}
+	upstream := &url.URL{Scheme: "http", Host: signal}
+	transport := &http.Transport{}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(request *httputil.ProxyRequest) {
+			request.SetURL(upstream)
+			request.Out.Host = origin.Host
+		},
+		Transport: transport,
+		ErrorLog:  log.New(io.Discard, "", 0),
+	}
+	frontend.Config.ErrorLog = proxy.ErrorLog
+	frontend.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != origin.Host || r.TLS == nil || r.URL.IsAbs() {
+			http.Error(w, "invalid test TLS origin", http.StatusForbidden)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.EscapedPath() == "/frontera.php" && r.URL.RawQuery == "" && !r.URL.ForceQuery {
+			setResponseHeaders(w, origin)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, "<!doctype html><html lang=\"en\"><title>Managed TLS viewer test</title><body></body></html>")
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	})
+	frontend.StartTLS()
+	return func() {
+		frontend.Close()
+		transport.CloseIdleConnections()
+	}, origin
 }

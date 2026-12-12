@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -110,40 +111,132 @@ func TestPilotAssetsExcludeSecretFilesAndAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := pilotSecret{value: managedTestSecret, info: info}
-	for _, kind := range []string{"safe", "copy", "hard link", "symbolic link"} {
-		t.Run(kind, func(t *testing.T) {
-			web := t.TempDir()
-			asset := filepath.Join(web, "managed.js")
-			if err := os.WriteFile(filepath.Join(web, "managed.css"), []byte("body{}"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			var setupErr error
-			switch kind {
-			case "safe":
-				setupErr = os.WriteFile(asset, []byte("export {};"), 0600)
-			case "copy":
-				setupErr = os.WriteFile(asset, []byte("const internal = '"+managedTestSecret+"';"), 0600)
-			case "hard link":
-				if err := os.Link(path, asset); err != nil {
-					t.Skip("hard links are unavailable")
-				}
-			case "symbolic link":
-				if err := os.Symlink(path, asset); err != nil {
-					t.Skip("symbolic links are unavailable")
-				}
-			}
-			if setupErr != nil {
-				t.Fatal(setupErr)
-			}
-			assets, err := readPilotAssets(web, secret)
-			if kind == "safe" {
-				if err != nil || len(assets) != 2 || string(assets["/frontera/managed.js"]) != "export {};" {
-					t.Fatal("pilot did not snapshot its two assets")
-				}
-			} else if err == nil || assets != nil {
-				t.Fatal("pilot exposed a secret asset or alias")
+	for _, mode := range []string{pilotDirect, pilotLoopbackTURN} {
+		t.Run(mode, func(t *testing.T) {
+			for _, kind := range []string{"safe", "copy", "hard link", "symbolic link"} {
+				t.Run(kind, func(t *testing.T) {
+					web := t.TempDir()
+					viewer := "managed.js"
+					if mode != pilotDirect {
+						viewer = "managed-relay.js"
+					}
+					asset := filepath.Join(web, viewer)
+					if err := os.WriteFile(filepath.Join(web, "managed.css"), []byte("body{}"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					var setupErr error
+					switch kind {
+					case "safe":
+						setupErr = os.WriteFile(asset, []byte("export {};"), 0600)
+					case "copy":
+						setupErr = os.WriteFile(asset, []byte("const internal = '"+managedTestSecret+"';"), 0600)
+					case "hard link":
+						if err := os.Link(path, asset); err != nil {
+							t.Skip("hard links are unavailable")
+						}
+					case "symbolic link":
+						if err := os.Symlink(path, asset); err != nil {
+							t.Skip("symbolic links are unavailable")
+						}
+					}
+					if setupErr != nil {
+						t.Fatal(setupErr)
+					}
+					const address = "127.0.0.1:4041"
+					config := pilotConfig{signalListen: address, viewerOrigin: &url.URL{Scheme: "http", Host: address}, relay: mode}
+					assets, err := readPilotAssets(web, secret, config)
+					if kind == "safe" {
+						if err != nil || string(assets["/frontera/"+viewer]) != "export {};" {
+							t.Fatal("pilot did not snapshot its selected viewer asset")
+						}
+					} else if err == nil || assets != nil {
+						t.Fatal("pilot exposed a secret asset or alias")
+					}
+				})
 			}
 		})
+	}
+}
+
+func TestPilotViewerAssetsMatchConfiguredMode(t *testing.T) {
+	const address = "127.0.0.1:4041"
+	local := &url.URL{Scheme: "http", Host: address}
+	private := &url.URL{Scheme: "https", Host: "pilot.example.test:8443"}
+	web := t.TempDir()
+	for name, body := range map[string]string{"managed.js": "direct bundle", "managed-relay.js": "relay bundle", "managed.css": "body{}"} {
+		if err := os.WriteFile(filepath.Join(web, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secret := pilotSecret{value: managedTestSecret}
+	for _, tc := range []struct {
+		name   string
+		mode   string
+		origin *url.URL
+		ip     string
+	}{
+		{name: "direct local", mode: pilotDirect, origin: local},
+		{name: "loopback relay", mode: pilotLoopbackTURN, origin: local, ip: "127.0.0.1"},
+		{name: "private relay", mode: pilotPrivateTURN, origin: private, ip: "100.64.10.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relayIP, _ := netip.ParseAddr(tc.ip)
+			config := pilotConfig{signalListen: address, viewerOrigin: tc.origin, relay: tc.mode, relayIP: relayIP}
+			assets, err := readPilotAssets(web, secret, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app := newService(tc.origin, turnLoopback, "", nil)
+			handler := pilotSignalHandler(app, tc.origin, assets)
+			get := func(path string, expected int) *httptest.ResponseRecorder {
+				t.Helper()
+				request := httptest.NewRequest(http.MethodGet, path, nil)
+				request.Host, request.RemoteAddr = tc.origin.Host, "127.0.0.1:7890"
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, request)
+				if response.Code != expected {
+					t.Fatalf("pilot asset route returned HTTP %d, want %d", response.Code, expected)
+				}
+				return response
+			}
+			bootstrap := get("/frontera/managed.js", http.StatusOK)
+			headers := bootstrap.Header()
+			if headers.Get("Content-Type") != "text/javascript; charset=utf-8" || headers.Get("Cache-Control") != "no-store" ||
+				headers.Get("Referrer-Policy") != "no-referrer" || headers.Get("Cross-Origin-Resource-Policy") != "same-origin" ||
+				headers.Get("X-Content-Type-Options") != "nosniff" || headers.Get("Access-Control-Allow-Origin") != "" {
+				t.Fatal("pilot response lost its private asset policy")
+			}
+			if tc.mode == pilotDirect {
+				if bootstrap.Body.String() != "direct bundle" {
+					t.Fatal("direct pilot did not serve the direct bundle")
+				}
+				get("/frontera/managed-relay.js", http.StatusNotFound)
+			} else {
+				want := "import { bindManagedRelayViewer } from '/frontera/managed-relay.js';\n" +
+					"export const startManagedViewer = bindManagedRelayViewer(...[\"" + tc.origin.String() + "\",\"" + tc.ip + "\"]);\n"
+				if bootstrap.Body.String() != want || get("/frontera/managed-relay.js", http.StatusOK).Body.String() != "relay bundle" {
+					t.Fatal("pilot did not bind the configured origin and IPv4 to its exact relay bundle")
+				}
+			}
+			get("/frontera/managed.js?mode=direct", http.StatusBadRequest)
+			get("/frontera/managed-host.js", http.StatusNotFound)
+		})
+	}
+	for _, invalid := range []pilotConfig{
+		{signalListen: address, viewerOrigin: private, relay: pilotDirect},
+		{signalListen: address, viewerOrigin: private, relay: pilotLoopbackTURN},
+		{signalListen: address, viewerOrigin: private, relay: pilotPrivateTURN, relayIP: turnLoopback},
+		{signalListen: address, viewerOrigin: local, relay: "fallback"},
+	} {
+		if assets, err := readPilotAssets(web, secret, invalid); err == nil || assets != nil {
+			t.Fatal("invalid pilot mode and origin selected a viewer bundle")
+		}
+	}
+	if err := os.Remove(filepath.Join(web, "managed-relay.js")); err != nil {
+		t.Fatal(err)
+	}
+	if assets, err := readPilotAssets(web, secret, pilotConfig{signalListen: address, viewerOrigin: local, relay: pilotLoopbackTURN}); err == nil || assets != nil {
+		t.Fatal("missing relay bundle caused a direct fallback")
 	}
 }
 
