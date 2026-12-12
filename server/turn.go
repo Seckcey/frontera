@@ -179,6 +179,19 @@ func (r *testRelay) authenticate(request *turn.RequestAttributes) (string, []byt
 	return request.Username, credential.key, true
 }
 
+func (r *testRelay) extendManagedCredential(username string, deadline time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	credential := r.creds[username]
+	if !now.Before(credential.expires) || !now.Before(deadline) {
+		return false
+	}
+	credential.expires = deadline
+	r.creds[username] = credential
+	return true
+}
+
 func (r *testRelay) revoke(username string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

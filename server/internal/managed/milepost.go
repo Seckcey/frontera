@@ -71,6 +71,7 @@ type milepostHandler struct {
 	now           func() time.Time
 	broker        *Broker
 	media         MilepostMedia
+	scope         MilepostScope
 
 	mu     sync.Mutex
 	online map[Destination]*milepostRegistration
@@ -98,15 +99,27 @@ type MilepostMedia interface {
 	StopManagedMedia(id string)
 }
 
-func NewMilepostMediaHandler(secret string, media MilepostMedia) (http.Handler, error) {
+// MilepostScope limits a private media pilot to one destination and staff user.
+type MilepostScope struct {
+	Destination Destination
+	StaffID     StaffID
+}
+
+func NewMilepostMediaHandler(secret string, media MilepostMedia, scopes ...MilepostScope) (http.Handler, error) {
 	if media == nil {
 		return nil, errors.New("Milepost media transport is required")
+	}
+	if len(scopes) > 1 || (len(scopes) == 1 && (!scopes[0].Destination.valid() || scopes[0].StaffID <= 0)) {
+		return nil, errors.New("invalid Milepost media scope")
 	}
 	handler, err := newMilepostHandler(secret, time.Now)
 	if err != nil {
 		return nil, err
 	}
 	handler.media = media
+	if len(scopes) == 1 {
+		handler.scope = scopes[0]
+	}
 	return handler, nil
 }
 
@@ -130,9 +143,12 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 	if ctx.Err() != nil {
 		return unavailable
 	}
+	dest := request.enrollment.Destination
+	if h.scope.StaffID != 0 && (dest != h.scope.Destination || (request.op != "poll" && request.actor != h.scope.StaffID)) {
+		return unavailable
+	}
 	now := h.now()
 	h.expire(now)
-	dest := request.enrollment.Destination
 	online := h.online[dest]
 	if online == nil {
 		switch {

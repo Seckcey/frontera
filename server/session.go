@@ -134,14 +134,14 @@ func (s *service) apply(p *peer, cmd command) bool {
 	}
 	switch cmd.kind {
 	case "offer":
-		if p.role == viewer && session.phase == awaitingOffer {
+		if p.role == viewer && session.phase == awaitingOffer && s.allowsManagedSDP(session, cmd.sdp) {
 			session.offerPin = cmd.fingerprint
 			session.phase = awaitingAnswer
 			session.seats[host].peer.send(signalMessage{Type: "offer", SDP: cmd.sdp})
 			return true
 		}
 	case "answer":
-		if p.role == host && session.phase == awaitingAnswer && session.offerPin != cmd.fingerprint {
+		if p.role == host && session.phase == awaitingAnswer && session.offerPin != cmd.fingerprint && s.allowsManagedSDP(session, cmd.sdp) {
 			session.answerPin = cmd.fingerprint
 			session.phase = active
 			session.seats[viewer].peer.send(signalMessage{Type: "answer", SDP: cmd.sdp})
@@ -186,14 +186,16 @@ func (s *service) join(p *peer, cmd command, now time.Time) bool {
 	default:
 		return false
 	}
-	if (p.scope == hostSocket && role != host) || (p.scope == viewerSocket && role != viewer) {
+	if ((p.scope == hostSocket || p.scope == managedHostSocket) && role != host) ||
+		((p.scope == viewerSocket || p.scope == managedViewerSocket) && role != viewer) {
 		return false
 	}
 	session := s.sessions[cmd.id]
 	if s.closing || session == nil || session.phase != joining || !now.Before(session.joinDeadline) {
 		return false
 	}
-	if (p.scope == managedSocket) != (session.managed != nil) {
+	managedScope := p.scope == managedSocket || p.scope == managedHostSocket || p.scope == managedViewerSocket
+	if managedScope != (session.managed != nil) {
 		return false
 	}
 	if session.managed != nil && !now.Before(session.managed.staffDeadline) {

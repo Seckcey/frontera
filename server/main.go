@@ -36,6 +36,7 @@ type options struct {
 	viewerLogin  string
 	hostIP       string
 	relayIP      string
+	pilot        pilotOptions
 }
 
 func main() {
@@ -52,10 +53,23 @@ func main() {
 	flag.StringVar(&opt.viewerIP6, "viewer-ip6", "", "optional authorized viewer Tailscale IPv6 for HTTPS")
 	flag.StringVar(&opt.hostIP, "host-ip", "", "attended host Tailscale IPv4")
 	flag.StringVar(&opt.relayIP, "relay-ip", "", "local Tailscale IPv4 for private TURN")
+	opt.pilot.addFlags(flag.CommandLine)
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "frontera: unexpected positional arguments")
 		os.Exit(1)
+	}
+	if opt.pilot.enabled {
+		mixed := false
+		flag.Visit(func(setting *flag.Flag) {
+			if setting.Name != "pilot" && setting.Name != "web" && !strings.HasPrefix(setting.Name, "pilot-") {
+				mixed = true
+			}
+		})
+		if mixed {
+			fmt.Fprintln(os.Stderr, "frontera: pilot cannot use attended listener or pairing flags")
+			os.Exit(1)
+		}
 	}
 	opt.viewerLogin = os.Getenv(viewerLoginEnv)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -67,6 +81,12 @@ func main() {
 }
 
 func run(ctx context.Context, opt options) error {
+	if opt.pilot.enabled {
+		return runManagedPilot(ctx, opt)
+	}
+	if opt.pilot != (pilotOptions{}) {
+		return errors.New("pilot settings require -pilot")
+	}
 	ip, err := validateListen(opt)
 	if err != nil {
 		return err

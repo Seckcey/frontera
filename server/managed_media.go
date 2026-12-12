@@ -1,6 +1,10 @@
 package main
 
-import "time"
+import (
+	"strconv"
+	"strings"
+	"time"
+)
 
 const (
 	managedJoinWindow = 12 * time.Second
@@ -41,6 +45,9 @@ func (transport managedMediaTransport) StartManagedMedia(id string, deadline tim
 		id: id, joinDeadline: joinDeadline, lifetime: deadline, iceServers: []iceServer{},
 		managed: &managedSession{identity: transport.identity, staffDeadline: joinDeadline},
 	}
+	if s.relay != nil {
+		current.iceServers = []iceServer{s.relay.issue(joinDeadline)}
+	}
 	s.sessions[id] = current
 	return current.seats[host].issueKey(), true
 }
@@ -54,7 +61,9 @@ func (transport managedMediaTransport) ClaimManagedViewer(id string) (string, bo
 	if current == nil || current.phase != joining || current.seats[viewer].issued {
 		return "", false
 	}
-	current.refreshManagedStaff(now)
+	if !s.refreshManagedStaff(current, now) {
+		return "", false
+	}
 	return current.seats[viewer].issueKey(), true
 }
 
@@ -68,7 +77,9 @@ func (transport managedMediaTransport) RefreshManagedMedia(id string) bool {
 		return false
 	}
 	if current.seats[viewer].issued {
-		current.refreshManagedStaff(now)
+		if !s.refreshManagedStaff(current, now) {
+			return false
+		}
 		if current.phase == active {
 			s.sendLease(current, now)
 		}
@@ -120,9 +131,54 @@ func (s *service) availableManagedSession(id string, now time.Time) *session {
 	return current
 }
 
-func (current *session) refreshManagedStaff(now time.Time) {
-	current.managed.staffDeadline = now.Add(managedStaffTTL)
-	if current.lifetime.Before(current.managed.staffDeadline) {
-		current.managed.staffDeadline = current.lifetime
+func (s *service) refreshManagedStaff(current *session, now time.Time) bool {
+	deadline := now.Add(managedStaffTTL)
+	if current.lifetime.Before(deadline) {
+		deadline = current.lifetime
 	}
+	if len(current.iceServers) != 0 && !s.relay.extendManagedCredential(current.iceServers[0].Username, deadline) {
+		s.beginStop(current, "expired", now)
+		return false
+	}
+	current.managed.staffDeadline = deadline
+	return true
+}
+
+func (s *service) allowsManagedSDP(current *session, sdp string) bool {
+	if current.managed == nil || len(current.iceServers) == 0 {
+		return true
+	}
+	relay := s.relay
+	username := current.iceServers[0].Username
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	if !time.Now().Before(relay.creds[username].expires) {
+		return false
+	}
+	found := false
+	for _, line := range strings.Split(sdp, "\n") {
+		attribute, ok := strings.CutPrefix(line, "a=")
+		if !ok {
+			continue
+		}
+		name, value, ok := strings.Cut(attribute, ":")
+		if !strings.EqualFold(strings.TrimSpace(name), "candidate") {
+			continue
+		}
+		if !ok || name != "candidate" {
+			return false
+		}
+		fields := strings.Fields(value)
+		if len(fields) < 8 || !strings.EqualFold(fields[2], "udp") || fields[4] != relay.bindIP.String() ||
+			fields[6] != "typ" || fields[7] != "relay" {
+			return false
+		}
+		port, err := strconv.Atoi(fields[5])
+		allocation := relay.ports[port]
+		if err != nil || allocation == nil || allocation.username != username {
+			return false
+		}
+		found = true
+	}
+	return found
 }

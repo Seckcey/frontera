@@ -126,22 +126,29 @@ func allowRequestPath(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func (s *service) isLocalOperator(r *http.Request) bool {
-	for header := range r.Header {
+func hasForwardingHeaders(headers http.Header, strict bool) bool {
+	for header := range headers {
 		name := strings.ToLower(header)
-		if s.pairing != nil {
+		if strict {
 			name = strings.ReplaceAll(name, "_", "-")
 			if strings.HasPrefix(name, "tailscale-") {
-				return false
+				return true
 			}
 		}
 		if strings.HasPrefix(name, "x-forwarded-") || strings.HasPrefix(name, "cf-connecting-") {
-			return false
+			return true
 		}
 		switch name {
 		case "forwarded", "via", "cf-ray", "cf-visitor", "true-client-ip", "x-real-ip", "x-original-forwarded-for":
-			return false
+			return true
 		}
+	}
+	return false
+}
+
+func (s *service) isLocalOperator(r *http.Request) bool {
+	if hasForwardingHeaders(r.Header, s.pairing != nil) {
+		return false
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -325,6 +332,8 @@ const (
 	hostSocket
 	viewerSocket
 	managedSocket
+	managedHostSocket
+	managedViewerSocket
 )
 
 func (p *peer) send(message any) {

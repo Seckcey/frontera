@@ -62,6 +62,11 @@ func newManagedTestLab(t *testing.T) *managedTestLab {
 		defer stop()
 		app.waitForSockets(deadline)
 	})
+	return newManagedDeviceFixture(t, &lab{app: app, server: server})
+}
+
+func newManagedDeviceFixture(t *testing.T, connected *lab) *managedTestLab {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +77,7 @@ func newManagedTestLab(t *testing.T) *managedTestLab {
 	}
 	hash := sha256.Sum256(publicKey.Bytes())
 	return &managedTestLab{
-		lab: &lab{app: app, server: server}, deviceKey: key,
+		lab: connected, deviceKey: key,
 		publicKey: hex.EncodeToString(publicKey.Bytes()), binding: hex.EncodeToString(hash[:]),
 	}
 }
