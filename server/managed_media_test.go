@@ -83,7 +83,7 @@ func (h *managedTestLab) request(ctx context.Context, op string, extras map[stri
 		fields["user_id"], fields["role"] = 42, "tech"
 	}
 	switch op {
-	case "poll", "prove", "prove_media":
+	case "poll", "prove", "prove_media", "challenge_media", "renew_media":
 		fields["public_key"] = h.publicKey
 	case "connect", "progress", "stop", "viewer":
 		fields["binding"] = h.binding
@@ -142,8 +142,13 @@ func (h *managedTestLab) connectAndSign(t *testing.T) (string, string) {
 	if !ok || poll["state"] != "challenge" {
 		t.Fatal("could not read device challenge")
 	}
+	return attempt, h.signChallenge(t, challenge)
+}
+
+func (h *managedTestLab) signChallenge(t *testing.T, challenge string) string {
+	t.Helper()
 	raw, err := hex.DecodeString(challenge)
-	if err != nil {
+	if err != nil || len(raw) != 154 {
 		t.Fatal("invalid device challenge encoding")
 	}
 	digest := sha256.Sum256(raw)
@@ -154,7 +159,25 @@ func (h *managedTestLab) connectAndSign(t *testing.T) (string, string) {
 	var signature [64]byte
 	r.FillBytes(signature[:32])
 	s.FillBytes(signature[32:])
-	return attempt, hex.EncodeToString(signature[:])
+	return hex.EncodeToString(signature[:])
+}
+
+func (h *managedTestLab) renewalChallenge(t *testing.T, id string) string {
+	t.Helper()
+	response := h.call(t, "challenge_media", map[string]any{"session": id})
+	challenge, ok := response["challenge"].(string)
+	if !ok || len(response) != 3 || response["state"] != "renewal" || response["user_id"] != float64(42) {
+		t.Fatal("did not receive the exact scoped renewal challenge")
+	}
+	raw, err := hex.DecodeString(challenge)
+	const domain = "frontera-managed-device-proof-v1\x00"
+	sessionBytes, idErr := base64.RawURLEncoding.Strict().DecodeString(id)
+	if err != nil || len(raw) != 154 || challenge != hex.EncodeToString(raw) ||
+		string(raw[:len(domain)]) != domain || raw[len(domain)] != byte(managed.RenewDeviceProof) ||
+		idErr != nil || !bytes.Equal(raw[106:122], sessionBytes) {
+		t.Fatal("renewal challenge did not bind the signaling session to operation 2")
+	}
+	return challenge
 }
 
 func managedKeyResponse(t *testing.T, response map[string]any, field string) (string, string) {
@@ -202,6 +225,8 @@ func TestManagedMilepostCredentialsRequireProofAndExactStaff(t *testing.T) {
 	approvedAt := time.Now()
 	id, hostKey := managedKeyResponse(t, h.call(t, "prove_media", proof), "host_key")
 	h.wantState(t, "prove_media", "unavailable", proof)
+	h.wantState(t, "challenge_media", "unavailable", map[string]any{"session": id})
+	h.wantState(t, "renew_media", "unavailable", map[string]any{"session": id, "signature": signature})
 	for _, mismatch := range []map[string]any{
 		{"attempt": strings.Repeat("a1", 16)}, {"user_id": 41}, {"role": "admin"},
 		{"binding": strings.Repeat("b1", 32)}, {"tenant_id": 12}, {"client_id": 22}, {"agent_id": 32},
@@ -244,7 +269,7 @@ func TestManagedMilepostCredentialsRequireProofAndExactStaff(t *testing.T) {
 	}
 }
 
-func (h *managedTestLab) pairMedia(t *testing.T) (map[string]any, *websocket.Conn, *websocket.Conn) {
+func (h *managedTestLab) pairMedia(t *testing.T) (string, map[string]any, *websocket.Conn, *websocket.Conn) {
 	t.Helper()
 	attempt, signature := h.connectAndSign(t)
 	scope := map[string]any{"attempt": attempt}
@@ -277,14 +302,96 @@ func (h *managedTestLab) pairMedia(t *testing.T) (map[string]any, *websocket.Con
 			t.Fatal("initial lease exceeded current staff authority")
 		}
 	}
-	return scope, host, viewer
+	return id, scope, host, viewer
+}
+
+func TestManagedMediaRenewalMovesOnlyTheSignedDeviceBound(t *testing.T) {
+	h := newManagedTestLab(t)
+	id, scope, host, viewer := h.pairMedia(t)
+	h.app.mu.Lock()
+	current := h.app.sessions[id]
+	initialDeadline := current.lifetime
+	h.app.mu.Unlock()
+
+	h.wantState(t, "poll", "registered", nil)
+	h.wantState(t, "progress", "authorized", scope)
+	for _, peer := range []*websocket.Conn{host, viewer} {
+		receive(t, peer, "lease")
+	}
+	h.app.mu.Lock()
+	deadline, join, staff, lease, seq := current.lifetime, current.joinDeadline, current.managed.staffDeadline, current.leaseDeadline, current.seq
+	h.app.mu.Unlock()
+	if !deadline.Equal(initialDeadline) {
+		t.Fatal("ordinary poll or progress moved the signed device bound")
+	}
+	challenge := h.renewalChallenge(t, id)
+	signature := h.signChallenge(t, challenge)
+	otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPublicKey, err := otherKey.PublicKey.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mismatch := range []map[string]any{
+		{"session": randomToken(16)}, {"role": "admin"}, {"user_id": 41}, {"tenant_id": 12},
+		{"client_id": 22}, {"agent_id": 32}, {"public_key": hex.EncodeToString(otherPublicKey)},
+	} {
+		fields := map[string]any{"session": id}
+		for key, value := range mismatch {
+			fields[key] = value
+		}
+		h.wantState(t, "challenge_media", "unavailable", fields)
+		fields["signature"] = signature
+		h.wantState(t, "renew_media", "unavailable", fields)
+	}
+	h.wantState(t, "renew_media", "unavailable", map[string]any{"session": id, "signature": strings.Repeat("00", 64)})
+	if h.renewalChallenge(t, id) != challenge {
+		t.Fatal("challenge read or invalid renewal rotated the nonce")
+	}
+	h.app.mu.Lock()
+	unchanged := current.lifetime.Equal(deadline) && current.joinDeadline.Equal(join) &&
+		current.managed.staffDeadline.Equal(staff) && current.leaseDeadline.Equal(lease) && current.seq == seq
+	h.app.mu.Unlock()
+	if !unchanged {
+		t.Fatal("challenge or rejected proof changed a media deadline")
+	}
+
+	proof := map[string]any{"session": id, "signature": signature}
+	before := time.Now()
+	h.wantState(t, "renew_media", "renewed", proof)
+	after := time.Now()
+	h.app.mu.Lock()
+	renewedDeadline := current.lifetime
+	unchanged = current.joinDeadline.Equal(join) && current.managed.staffDeadline.Equal(staff) &&
+		current.leaseDeadline.Equal(lease) && current.seq == seq
+	h.app.mu.Unlock()
+	if renewedDeadline.Before(deadline) || renewedDeadline.Before(before.Add(45*time.Second)) || renewedDeadline.After(after.Add(45*time.Second)) {
+		t.Fatal("valid proof did not extend the signed device bound to its new registration cutoff")
+	}
+	if !unchanged {
+		t.Fatal("device renewal moved the join or staff deadline or issued a media lease")
+	}
+	if h.renewalChallenge(t, id) == challenge {
+		t.Fatal("successful proof did not rotate the nonce")
+	}
+	h.wantState(t, "renew_media", "unavailable", proof)
+	h.wantState(t, "viewer", "unavailable", scope)
+	h.wantState(t, "progress", "authorized", scope)
+	for _, peer := range []*websocket.Conn{host, viewer} {
+		if grant := receive(t, peer, "lease"); grant.Seq != seq+1 || grant.TTLMillis <= 0 || grant.TTLMillis > managedStaffTTL.Milliseconds() {
+			t.Fatal("only staff progress can issue the next short lease")
+		}
+	}
 }
 
 func TestManagedMediaStopInvalidatesBothDirections(t *testing.T) {
 	for _, reason := range []string{"authorization_ended", "viewer_stopped", "host_stopped"} {
 		t.Run(reason, func(t *testing.T) {
 			h := newManagedTestLab(t)
-			scope, host, viewer := h.pairMedia(t)
+			id, scope, host, viewer := h.pairMedia(t)
+			req := map[string]any{"session": id, "signature": h.signChallenge(t, h.renewalChallenge(t, id))}
 			switch reason {
 			case "authorization_ended":
 				h.wantState(t, "stop", "stopped", scope)
@@ -298,6 +405,8 @@ func TestManagedMediaStopInvalidatesBothDirections(t *testing.T) {
 					t.Fatalf("stop reason %q, want %q", stop.Reason, reason)
 				}
 			}
+			h.wantState(t, "challenge_media", "unavailable", map[string]any{"session": id})
+			h.wantState(t, "renew_media", "unavailable", req)
 			h.wantState(t, "progress", "unavailable", scope)
 			h.wantState(t, "viewer", "unavailable", scope)
 			send(t, host, map[string]string{"type": "stopped"})
@@ -309,13 +418,16 @@ func TestManagedMediaStopInvalidatesBothDirections(t *testing.T) {
 
 func TestManagedMediaExpiresWithoutStaffProgress(t *testing.T) {
 	h := newManagedTestLab(t)
-	scope, host, viewer := h.pairMedia(t)
+	id, scope, host, viewer := h.pairMedia(t)
 	h.wantState(t, "progress", "authorized", scope)
 	for _, peer := range []*websocket.Conn{host, viewer} {
 		if lease := receive(t, peer, "lease"); lease.Seq != 2 || lease.TTLMillis <= 0 || lease.TTLMillis > managedStaffTTL.Milliseconds() {
 			t.Fatal("fresh progress did not issue a bounded renewal")
 		}
 	}
+	signed := map[string]any{"session": id, "signature": h.signChallenge(t, h.renewalChallenge(t, id))}
+	h.wantState(t, "renew_media", "renewed", signed)
+	signed["signature"] = h.signChallenge(t, h.renewalChallenge(t, id))
 	ctx, cancel := context.WithTimeout(t.Context(), managedStaffTTL+2*time.Second)
 	defer cancel()
 	for _, peer := range []*websocket.Conn{host, viewer} {
@@ -324,6 +436,8 @@ func TestManagedMediaExpiresWithoutStaffProgress(t *testing.T) {
 			t.Fatal("signaling did not expire both peers on lost progress")
 		}
 	}
+	h.wantState(t, "challenge_media", "unavailable", map[string]any{"session": id})
+	h.wantState(t, "renew_media", "unavailable", signed)
 	h.wantState(t, "progress", "unavailable", scope)
 	send(t, host, map[string]string{"type": "stopped"})
 	verifyEnded(t, host, true, "expired")
@@ -332,7 +446,7 @@ func TestManagedMediaExpiresWithoutStaffProgress(t *testing.T) {
 
 func TestManagedMediaProgressAndDisconnectDoNotDeadlock(t *testing.T) {
 	h := newManagedTestLab(t)
-	scope, host, viewer := h.pairMedia(t)
+	_, scope, host, viewer := h.pairMedia(t)
 	request, err := h.request(t.Context(), "progress", scope)
 	if err != nil {
 		t.Fatal(err)
@@ -364,4 +478,46 @@ func TestManagedMediaProgressAndDisconnectDoNotDeadlock(t *testing.T) {
 	h.wantState(t, "progress", "unavailable", scope)
 	send(t, host, map[string]string{"type": "stopped"})
 	verifyEnded(t, host, true, "viewer_disconnected")
+}
+
+func TestManagedMediaRenewalAndShutdownDoNotResurrect(t *testing.T) {
+	h := newManagedTestLab(t)
+	id, scope, host, viewer := h.pairMedia(t)
+	signed := map[string]any{"session": id, "signature": h.signChallenge(t, h.renewalChallenge(t, id))}
+	request, err := h.request(t.Context(), "renew_media", signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan bool, 1)
+	go func() {
+		response, err := h.server.Client().Do(request)
+		if err != nil {
+			result <- false
+			return
+		}
+		defer response.Body.Close()
+		var reply map[string]any
+		result <- response.StatusCode == http.StatusOK && json.NewDecoder(response.Body).Decode(&reply) == nil &&
+			len(reply) == 1 && (reply["state"] == "renewed" || reply["state"] == "unavailable")
+	}()
+	h.app.shutdown()
+	select {
+	case valid := <-result:
+		if !valid {
+			t.Fatal("in-flight renewal did not reach a valid terminal result")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight renewal stalled against shutdown")
+	}
+	for _, peer := range []*websocket.Conn{host, viewer} {
+		if stop := receive(t, peer, "stop"); stop.Reason != "service_shutdown" {
+			t.Fatal("renewal interfered with the shutdown reason")
+		}
+	}
+	h.wantState(t, "challenge_media", "unavailable", map[string]any{"session": id})
+	h.wantState(t, "renew_media", "unavailable", signed)
+	h.wantState(t, "progress", "unavailable", scope)
+	send(t, host, map[string]string{"type": "stopped"})
+	verifyEnded(t, host, true, "service_shutdown")
+	verifyEnded(t, viewer, true, "service_shutdown")
 }

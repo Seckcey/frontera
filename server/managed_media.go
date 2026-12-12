@@ -25,17 +25,13 @@ type managedMediaTransport struct {
 	identity managedIdentity
 }
 
-func (transport managedMediaTransport) StartManagedMedia(deadline time.Time) (string, string, bool) {
+func (transport managedMediaTransport) StartManagedMedia(id string, deadline time.Time) (string, bool) {
 	s := transport.app
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	if s.closing || s.pairing != nil || len(s.sessions) >= maxSessions || !now.Before(deadline) {
-		return "", "", false
-	}
-	id := randomToken(16)
-	for s.sessions[id] != nil {
-		id = randomToken(16)
+	if s.closing || s.pairing != nil || id == "" || s.sessions[id] != nil || len(s.sessions) >= maxSessions || !now.Before(deadline) {
+		return "", false
 	}
 	joinDeadline := now.Add(managedJoinWindow)
 	if deadline.Before(joinDeadline) {
@@ -46,7 +42,7 @@ func (transport managedMediaTransport) StartManagedMedia(deadline time.Time) (st
 		managed: &managedSession{identity: transport.identity, staffDeadline: joinDeadline},
 	}
 	s.sessions[id] = current
-	return id, current.seats[host].issueKey(), true
+	return current.seats[host].issueKey(), true
 }
 
 func (transport managedMediaTransport) ClaimManagedViewer(id string) (string, bool) {
@@ -78,6 +74,28 @@ func (transport managedMediaTransport) RefreshManagedMedia(id string) bool {
 		}
 	}
 	return current.phase < stopping
+}
+
+func (transport managedMediaTransport) ManagedMediaActive(id string) bool {
+	s := transport.app
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.availableManagedSession(id, time.Now())
+	return current != nil && current.phase == active
+}
+
+func (transport managedMediaTransport) ExtendManagedMedia(id string, deadline time.Time) bool {
+	s := transport.app
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	current := s.availableManagedSession(id, now)
+	if current == nil || current.phase != active || !now.Before(deadline) {
+		return false
+	}
+	// Only the signed device bound changes. Staff progress owns media leases.
+	current.lifetime = deadline
+	return true
 }
 
 func (transport managedMediaTransport) StopManagedMedia(id string) {

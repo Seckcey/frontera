@@ -56,6 +56,7 @@ type milepostAttempt struct {
 	ticket          LaunchTicket
 	authorizedUntil time.Time
 	mediaID         string
+	mediaChallenge  DeviceChallenge
 }
 
 type milepostRegistration struct {
@@ -89,9 +90,11 @@ func NewMilepostHandler(secret string) (http.Handler, error) {
 // MilepostMedia connects an opted-in adapter to an in-process signaling service.
 // Methods run under the handler lock and must never call back into the handler.
 type MilepostMedia interface {
-	StartManagedMedia(deadline time.Time) (id, hostKey string, ok bool)
+	StartManagedMedia(id string, deadline time.Time) (hostKey string, ok bool)
 	ClaimManagedViewer(id string) (key string, ok bool)
 	RefreshManagedMedia(id string) bool
+	ManagedMediaActive(id string) bool
+	ExtendManagedMedia(id string, deadline time.Time) bool
 	StopManagedMedia(id string)
 }
 
@@ -203,13 +206,19 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 			attempt.authorizedUntil = grant.ExpiresAt
 			if media {
 				deadline := earlier(online.expiresAt, grant.ExpiresAt)
-				id, key, ok := h.media.StartManagedMedia(deadline)
+				id := grant.Binding.ID
+				if !validMilepostSession(id) {
+					h.stop(online)
+					return unavailable
+				}
+				key, ok := h.media.StartManagedMedia(id, deadline)
 				if !ok {
 					h.stop(online)
 					return unavailable
 				}
 				attempt.authorizedUntil = deadline
 				attempt.mediaID = id
+				attempt.mediaChallenge = grant.RenewalChallenge
 				return milepostResponse{State: "authorized", Session: id, HostKey: key}
 			}
 			return milepostResponse{State: "authorized"}
@@ -219,6 +228,8 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 			h.stop(online)
 			return unavailable
 		}
+	case "challenge_media", "renew_media":
+		return h.applyMediaRenewal(ctx, online, request)
 	case "progress", "stop", "viewer":
 		if attempt.actor != request.actor || attempt.id != request.attempt {
 			return unavailable
@@ -253,6 +264,40 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 	default:
 		return unavailable
 	}
+}
+
+func (h *milepostHandler) applyMediaRenewal(ctx context.Context, online *milepostRegistration, request milepostRequest) milepostResponse {
+	unavailable := milepostResponse{State: "unavailable"}
+	attempt := &online.attempt
+	if attempt.mediaID == "" || attempt.mediaID != request.session || attempt.actor != request.actor ||
+		attempt.role != request.role || !h.media.ManagedMediaActive(attempt.mediaID) {
+		return unavailable
+	}
+	if request.op == "challenge_media" {
+		return milepostResponse{
+			State: "renewal", StaffID: attempt.actor, Challenge: hex.EncodeToString(attempt.mediaChallenge.SigningBytes()),
+		}
+	}
+
+	ctx = context.WithValue(ctx, milepostAccessKey{}, request.milepostAccess)
+	grant, audit := h.broker.Renew(ctx, request.actor, attempt.mediaID, DeviceProof{
+		PublicKey: request.publicKey[:], Signature: request.signature[:],
+	})
+	if audit.Outcome == InvalidDeviceProof {
+		return unavailable
+	}
+	now := h.now()
+	registrationDeadline := now.Add(milepostOnlineLifetime)
+	deviceDeadline := earlier(registrationDeadline, grant.ExpiresAt)
+	if audit.Outcome != Allowed || ctx.Err() != nil || !now.Before(online.expiresAt) ||
+		!now.Before(attempt.authorizedUntil) || !h.media.ExtendManagedMedia(attempt.mediaID, deviceDeadline) {
+		h.stop(online)
+		return unavailable
+	}
+	online.expiresAt = registrationDeadline
+	attempt.authorizedUntil = deviceDeadline
+	attempt.mediaChallenge = grant.RenewalChallenge
+	return milepostResponse{State: "renewed"}
 }
 
 func (h *milepostHandler) expire(now time.Time) {

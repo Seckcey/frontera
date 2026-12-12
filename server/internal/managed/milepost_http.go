@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ type milepostRequest struct {
 	publicKey [deviceKeyBytes]byte
 	signature [deviceSigBytes]byte
 	attempt   [milepostAttemptBytes]byte
+	session   string
 }
 
 type milepostResponse struct {
@@ -79,8 +81,8 @@ func (h *milepostHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeMilepostResponse(w, status, unavailable)
 		return
 	}
-	request, ok := parseMilepostRequest(body)
-	if !ok || (h.media == nil && (request.op == "prove_media" || request.op == "viewer")) {
+	request, ok := parseMilepostRequest(body, h.media != nil)
+	if !ok {
 		writeMilepostResponse(w, http.StatusBadRequest, unavailable)
 		return
 	}
@@ -92,7 +94,7 @@ func writeMilepostResponse(w http.ResponseWriter, status int, response milepostR
 	_ = json.NewEncoder(w).Encode(response)
 }
 
-func parseMilepostRequest(body []byte) (milepostRequest, bool) {
+func parseMilepostRequest(body []byte, mediaEnabled bool) (milepostRequest, bool) {
 	if !utf8.Valid(body) {
 		return milepostRequest{}, false
 	}
@@ -101,7 +103,7 @@ func parseMilepostRequest(body []byte) (milepostRequest, bool) {
 	if err != nil || opening != json.Delim('{') {
 		return milepostRequest{}, false
 	}
-	const maxFields = 9
+	const maxFields = 10
 	fields := make(map[string]json.RawMessage, maxFields)
 	for decoder.More() {
 		token, err := decoder.Token()
@@ -126,6 +128,12 @@ func parseMilepostRequest(body []byte) (milepostRequest, bool) {
 	var request milepostRequest
 	if json.Unmarshal(fields["op"], &request.op) != nil {
 		return milepostRequest{}, false
+	}
+	if !mediaEnabled {
+		switch request.op {
+		case "prove_media", "viewer", "challenge_media", "renew_media":
+			return milepostRequest{}, false
+		}
 	}
 	request.enrollment.Destination = Destination{
 		TenantID: positiveMilepostID(fields["tenant_id"]),
@@ -161,13 +169,19 @@ func parseMilepostRequest(body []byte) (milepostRequest, bool) {
 			return milepostRequest{}, false
 		}
 		fieldCount++
-	case "prove", "prove_media":
-		if !unmarshalMilepostHex(fields["signature"], request.signature[:]) {
+	case "challenge_media", "renew_media":
+		if json.Unmarshal(fields["session"], &request.session) != nil || !validMilepostSession(request.session) {
 			return milepostRequest{}, false
 		}
 		fieldCount++
 		fallthrough
-	case "poll":
+	case "prove", "prove_media", "poll":
+		if request.op != "poll" && request.op != "challenge_media" {
+			if !unmarshalMilepostHex(fields["signature"], request.signature[:]) {
+				return milepostRequest{}, false
+			}
+			fieldCount++
+		}
 		if !unmarshalMilepostHex(fields["public_key"], request.publicKey[:]) {
 			return milepostRequest{}, false
 		}
@@ -180,6 +194,15 @@ func parseMilepostRequest(body []byte) (milepostRequest, bool) {
 		return milepostRequest{}, false
 	}
 	return request, len(fields) == fieldCount
+}
+
+func validMilepostSession(id string) bool {
+	if len(id) != base64.RawURLEncoding.EncodedLen(sessionIDBytes) {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(id)
+	var zero [sessionIDBytes]byte
+	return err == nil && len(raw) == sessionIDBytes && !bytes.Equal(raw, zero[:])
 }
 
 func positiveMilepostID(raw json.RawMessage) int64 {

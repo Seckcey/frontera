@@ -44,7 +44,7 @@ func testMilepostFields(op string, override map[string]any) map[string]any {
 		fields["role"] = RoleTech
 	}
 	switch op {
-	case "poll", "prove":
+	case "poll", "prove", "prove_media", "challenge_media", "renew_media":
 		fields["public_key"] = hex.EncodeToString(testDevicePublicKey(testDeviceKey(1)))
 	case "connect", "progress", "stop":
 		fields["binding"] = testMilepostBinding(1)
@@ -81,7 +81,7 @@ func callMilepost(t *testing.T, h http.Handler, op string, override map[string]a
 func expectMilepost(t *testing.T, h http.Handler, op string, override map[string]any, want milepostResponse) {
 	t.Helper()
 	if status, got := callMilepost(t, h, op, override); status != http.StatusOK || got != want {
-		t.Fatalf("%s returned HTTP %d %+v, want HTTP 200 %+v", op, status, got, want)
+		t.Fatalf("%s returned HTTP %d with state %q, want HTTP 200 with state %q and exact response fields", op, status, got.State, want.State)
 	}
 }
 
