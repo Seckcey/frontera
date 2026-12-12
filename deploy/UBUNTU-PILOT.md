@@ -59,12 +59,65 @@ The separate `deploy/apache/test_portal.py` check uses disposable HTTPS and synt
 python3 -I -B '<absolute path to test_portal.py>' '<absolute Apache executable>' '<absolute Apache module directory>'
 ```
 
+## Prepare the private links offline
+
+`deploy/links/render_links.py` renders three standalone HAProxy 2.8 configurations from one reviewed JSON plan. The additional Ubuntu package is `haproxy`. Avoid starting or enabling its default service during staging. Check Python and `haproxy -v` as the non-root operator. Keep the templates beside the renderer and use an owner-only working directory. The configs are review artifacts. Distinct Tailscale reachability and authentication between the intended hosts, actual runtime exposure and signing remain separate and unverified.
+
+Each role has a separate gateway listener and certificate. The gateway host needs `admin-server.pem`, `staff-server.pem`, `employee-server.pem` and `portal-ca.pem` in its TLS directory. Milepost needs `admin-client.pem`, `staff-client.pem` and `gateway-ca.pem` in its own TLS directory. Safeharbor needs `employee-client.pem` and `gateway-ca.pem` in its own TLS directory. Each server or client PEM contains that role's certificate and private key. Only the role's owner should hold its protected private key. Both ends validate the appropriate private CA. Use distinct serverAuth leaves with role-specific DNS SANs and separate clientAuth leaves. Do not use wildcard role certificates. The gateway checks the client leaf certificate's DER SHA-256 for each role. Each client checks the role's gateway server identity and CA.
+
+To inspect a public client leaf certificate's pin in Bash, enable pipeline failure reporting and hash its DER encoding. Compare the result with the independently approved client leaf pin.
+
+```bash
+set -o pipefail
+openssl x509 -in '<public client leaf certificate>' -outform DER | openssl dgst -sha256
+```
+
+The plan has `gateway_ip`, `gateway_tls_dir`, `milepost_tls_dir`, `safeharbor_tls_dir` and exactly three `roles`. Each role has `gateway_port` for the gateway Tailscale listener, `local_port` for the portal host's loopback listener, `go_port` for the gateway's loopback backend, `server_name` for its TLS server identity and `client_sha256` for the lowercase client leaf DER pin. Each role's value must be distinct within each of those five fields. The gateway address must be a canonical Tailscale IPv4. The following is synthetic illustration only. Replace every value with independently reviewed inputs before rendering.
+
+```json
+{
+  "gateway_ip": "100.64.0.10",
+  "gateway_tls_dir": "/review/gateway",
+  "milepost_tls_dir": "/review/milepost",
+  "safeharbor_tls_dir": "/review/safeharbor",
+  "roles": {
+    "admin": {"gateway_port": 21001, "local_port": 22001, "go_port": 23001, "server_name": "admin.example.invalid", "client_sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+    "staff": {"gateway_port": 21002, "local_port": 22002, "go_port": 23002, "server_name": "staff.example.invalid", "client_sha256": "2222222222222222222222222222222222222222222222222222222222222222"},
+    "employee": {"gateway_port": 21003, "local_port": 22003, "go_port": 23003, "server_name": "employee.example.invalid", "client_sha256": "3333333333333333333333333333333333333333333333333333333333333333"}
+  }
+}
+```
+
+For each of `gateway`, `milepost` and `safeharbor`, render to a new private config file and check it using the role's local certificate files. The placeholders below name the selected role and local files. Run the check on each intended host after the needed certificates are available, without starting a service.
+
+```sh
+(set -C; python3 -I -B '<absolute path to render_links.py>' '<gateway|milepost|safeharbor>' '<absolute plan path>' > '<new private config path>')
+```
+
+```sh
+haproxy -c -dW -f '<private config path>'
+```
+
+The Milepost admin local port feeds its protected bridge and the gateway sets the exact admin loopback Host. The staff and employee local ports are the respective Apache role-loopback ports. The links preserve the viewer Host and Origin. The gateway checks the role and limits routes before forwarding to the corresponding Go loopback port. Keep admin separate from browser routing.
+
+Run isolated controls only by explicit choice in a disposable, non-root Linux container with networking set to none, writable executable `/tmp` and the reviewed source mounted read-only under `/kit`. The second check also needs the prepared release under `/tmp`, its independently checked gateway executable hash and 64-bit PHP with cURL, OpenSSL and `proc_open`. The first checks Apache through the links to synthetic role backends. The second checks the real PHP bridge through the links to the packaged Go gateway, including real assets, ticket-free WebSocket checks, synthetic proofs and Stop before attachment.
+
+```sh
+python3 -I -B /kit/deploy/links/test_links.py '<absolute HAProxy binary>' '<absolute Apache executable>' '<absolute Apache module directory>'
+```
+
+```sh
+python3 -I -B /kit/deploy/test_gateway_links.py '<absolute HAProxy binary>' '<prepared release under /tmp>' '<lowercase gateway executable SHA-256>' /kit/portal/lib/frontera_bridge.php
+```
+
+Both checks passed in a disposable Ubuntu 24.04.4 environment with HAProxy 2.8.30, Apache 2.4.58 and PHP 8.3.6. They use synthetic certificates and do not establish cross-host WebRTC, real client certificates, signing or a production change. For a later authorized supervised pilot, verify the gateway and its protected listeners first, then the gateway link, each portal-side link and finally the reviewed portal routing. Check role isolation, health and Stop at each step. Stop in reverse order, restore the previous reviewed routing and version, and remove only resources created for that task. Keep existing shared HAProxy configuration, services and tunnels untouched.
+
 ## Later supervised pilot checklist
 
 The following is a review checklist for a separately authorized private pilot. It is not an activation command or a complete reverse-proxy configuration.
 
 1. Confirm the reviewed kit, protected non-root service identity, current configuration, rollback owner and independent hashes. Review the secret separately. The Linux secret file must be a regular file owned by the running user, readable only by that user. Keep its value out of notes and command history.
-2. Verify four distinct `127.0.0.1` loopback listener ports and the protected routes below. Existing options do not configure production reverse proxies or connect an off-box portal to the gateway. Each off-box link needs its own private, authenticated encrypted transport. An off-box admin connection must terminate locally with the expected admin Host and add no forwarding headers. These transports remain to be implemented and verified.
+2. Verify four distinct `127.0.0.1` loopback listener ports and the protected routes below. Existing options do not configure production reverse proxies or establish an off-box portal connection. Each off-box link needs its own private, authenticated encrypted transport. The standalone link source provides a design for these connections. Actual reachability and authentication still require verification. The admin link must terminate locally with the expected admin Host and add no forwarding headers.
 3. For Milepost, review `managed_preview` and the matching `session_pilot` nomination. The legacy `managed_pilot` key takes precedence and suppresses session offers. Employee access separately needs `wfh_sessions` and current assignments. A nomination is discovery and scope, not session authorization.
 4. Review the intended private Tailscale network, exact portal origins, Windows helper pins and two authorized device IPv4 addresses. The built-in TURN relay binds to the gateway's Tailscale IPv4 and restricts clients to the named viewer and host IPv4 addresses. No coturn or Cloudflare change is needed for this pilot.
 5. Confirm health and both participants' visible Stop controls with synthetic data first. A matching host receipt is needed for confirmed termination. Record an unconfirmed outcome honestly. Real endpoint acceptance is a separate supervised check.
