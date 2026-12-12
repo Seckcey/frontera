@@ -1,0 +1,412 @@
+#include "web_surface.hpp"
+
+#include <WebView2EnvironmentOptions.h>
+#include <wrl.h>
+
+#include <cwchar>
+#include <system_error>
+#include <utility>
+
+namespace frontera {
+namespace {
+
+using Microsoft::WRL::Callback;
+using Microsoft::WRL::ComPtr;
+using Microsoft::WRL::Make;
+
+constexpr auto host = L"frontera-host.invalid";
+constexpr auto start_page = L"https://frontera-host.invalid/index.html";
+
+struct OutString {
+    wchar_t* value = nullptr;
+    ~OutString() { CoTaskMemFree(value); }
+    std::wstring_view get() const { return value ? std::wstring_view{value} : std::wstring_view{}; }
+};
+
+std::filesystem::path make_profile() {
+    wchar_t temporary[MAX_PATH + 1];
+    const auto length = GetTempPathW(ARRAYSIZE(temporary), temporary);
+    if (!length || length >= ARRAYSIZE(temporary)) return {};
+
+    GUID tag{};
+    wchar_t guid[39];
+    if (FAILED(CoCreateGuid(&tag)) || StringFromGUID2(tag, guid, ARRAYSIZE(guid)) != ARRAYSIZE(guid)) return {};
+
+    std::error_code error;
+    const auto base = std::filesystem::canonical(temporary, error);
+    if (error) return {};
+    const auto path = base / (std::wstring{L"Frontera-"} + guid);
+    if (!CreateDirectoryW(path.c_str(), nullptr)) return {};
+    return path;
+}
+
+bool remove_profile_tree(const std::filesystem::path& path) {
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return DeleteFileW(path.c_str());
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return RemoveDirectoryW(path.c_str());
+
+    WIN32_FIND_DATAW item{};
+    const auto search = FindFirstFileW((path / L"*").c_str(), &item);
+    if (search != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(item.cFileName, L".") && wcscmp(item.cFileName, L"..")) {
+                remove_profile_tree(path / item.cFileName);
+            }
+        } while (FindNextFileW(search, &item));
+        FindClose(search);
+    }
+    return RemoveDirectoryW(path.c_str());
+}
+
+bool local_asset(std::wstring_view uri) {
+    return uri == start_page || uri == L"https://frontera-host.invalid/main.js" ||
+           uri == L"https://frontera-host.invalid/style.css" || uri == L"https://frontera-host.invalid/favicon.ico";
+}
+
+bool signaling_socket(std::wstring_view uri) {
+    return uri.starts_with(L"wss://") || uri.starts_with(L"ws://127.0.0.1:") ||
+           uri.starts_with(L"ws://localhost:") || uri.starts_with(L"ws://[::1]:");
+}
+
+} // namespace
+
+WebSurface::WebSurface(HWND window, std::filesystem::path ui, Events events, bool smoke, unsigned smoke_port)
+    : window_(window), ui_(std::move(ui)), events_(std::move(events)), smoke_(smoke), smoke_port_(smoke_port) {}
+
+WebSurface::~WebSurface() {
+    close();
+    if (watching_browser_) environment_->remove_BrowserProcessExited(browser_exit_token_);
+}
+
+bool WebSurface::start() {
+    if (ui_.empty()) return false;
+    for (const auto* name : {L"index.html", L"main.js", L"style.css"}) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(ui_ / name, error)) return false;
+    }
+    profile_ = make_profile();
+    if (profile_.empty()) return false;
+
+    // Browser command-line or profile overrides from a parent shell can weaken isolation.
+    for (const auto* setting : {L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", L"WEBVIEW2_USER_DATA_FOLDER",
+                                L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", L"WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER",
+                                L"WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER"}) {
+        SetEnvironmentVariableW(setting, nullptr);
+    }
+
+    auto options = Make<CoreWebView2EnvironmentOptions>();
+    if (!options || FAILED(options->put_ExclusiveUserDataFolderAccess(TRUE)) ||
+        FAILED(options->put_AreBrowserExtensionsEnabled(FALSE))) return false;
+
+    return SUCCEEDED(CreateCoreWebView2EnvironmentWithOptions(nullptr, profile_.c_str(), options.Get(),
+        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [this](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
+                if (closed_) return S_OK;
+                ComPtr<ICoreWebView2Environment10> private_environment;
+                ComPtr<ICoreWebView2ControllerOptions> private_options;
+                OutString folder;
+                if (FAILED(result) || !environment || FAILED(environment->QueryInterface(IID_PPV_ARGS(&environment_))) ||
+                    FAILED(environment_->get_UserDataFolder(&folder.value)) || folder.get() != profile_.native() ||
+                    FAILED(environment_.As(&private_environment)) ||
+                    FAILED(private_environment->CreateCoreWebView2ControllerOptions(&private_options)) ||
+                    FAILED(private_options->put_IsInPrivateModeEnabled(TRUE))) {
+                    fail();
+                    return S_OK;
+                }
+                watching_browser_ = SUCCEEDED(environment_->add_BrowserProcessExited(
+                    Callback<ICoreWebView2BrowserProcessExitedEventHandler>(
+                        [this](ICoreWebView2Environment*, ICoreWebView2BrowserProcessExitedEventArgs* args) -> HRESULT {
+                            UINT32 pid = 0;
+                            if (SUCCEEDED(args->get_BrowserProcessId(&pid)) && (!browser_pid_ || browser_pid_ == pid)) {
+                                browser_exited_ = true;
+                            }
+                            return S_OK;
+                        }).Get(), &browser_exit_token_));
+                if (!watching_browser_) {
+                    fail();
+                    return S_OK;
+                }
+
+                browser_requested_ = SUCCEEDED(private_environment->CreateCoreWebView2ControllerWithOptions(
+                    window_, private_options.Get(), Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                        [this](HRESULT status, ICoreWebView2Controller* controller) -> HRESULT {
+                            if (closed_) {
+                                if (controller) controller->Close();
+                                return S_OK;
+                            }
+                            controller_ = controller;
+                            if (FAILED(status) || !controller_ || !configure()) fail();
+                            return S_OK;
+                        }).Get()));
+                if (!browser_requested_) fail();
+                return S_OK;
+            }).Get()));
+}
+
+bool WebSurface::configure() {
+    ComPtr<ICoreWebView2> core;
+    if (FAILED(controller_->get_CoreWebView2(&core)) || FAILED(core.As(&web_))) return false;
+    if (FAILED(web_->get_BrowserProcessId(&browser_pid_))) return false;
+    if (!secure_settings() || !lock_navigation() || !lock_resources() || !lock_features()) return false;
+    if (FAILED(web_->SetVirtualHostNameToFolderMapping(host, ui_.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY))) {
+        return false;
+    }
+
+    EventRegistrationToken token{};
+    if (FAILED(web_->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                receive(args);
+                return S_OK;
+            }).Get(), &token))) return false;
+
+    layout(bounds_, visible_);
+    return SUCCEEDED(web_->Navigate(start_page));
+}
+
+bool WebSurface::secure_settings() {
+    ComPtr<ICoreWebView2Settings> base_settings;
+    ComPtr<ICoreWebView2Settings6> settings;
+    ComPtr<ICoreWebView2Controller4> controller;
+    return SUCCEEDED(controller_.As(&controller)) && SUCCEEDED(controller->put_AllowExternalDrop(FALSE)) &&
+           SUCCEEDED(web_->get_Settings(&base_settings)) && SUCCEEDED(base_settings.As(&settings)) &&
+           SUCCEEDED(settings->put_AreHostObjectsAllowed(FALSE)) && SUCCEEDED(settings->put_IsWebMessageEnabled(TRUE)) &&
+           SUCCEEDED(settings->put_AreDevToolsEnabled(FALSE)) && SUCCEEDED(settings->put_AreDefaultContextMenusEnabled(FALSE)) &&
+           SUCCEEDED(settings->put_AreBrowserAcceleratorKeysEnabled(FALSE)) &&
+           SUCCEEDED(settings->put_AreDefaultScriptDialogsEnabled(FALSE)) &&
+           SUCCEEDED(settings->put_IsBuiltInErrorPageEnabled(FALSE)) && SUCCEEDED(settings->put_IsStatusBarEnabled(FALSE)) &&
+           SUCCEEDED(settings->put_IsPasswordAutosaveEnabled(FALSE)) && SUCCEEDED(settings->put_IsGeneralAutofillEnabled(FALSE)) &&
+           SUCCEEDED(settings->put_IsPinchZoomEnabled(FALSE)) && SUCCEEDED(settings->put_IsSwipeNavigationEnabled(FALSE));
+}
+
+bool WebSurface::lock_navigation() {
+    EventRegistrationToken token{};
+    if (FAILED(web_->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                OutString uri;
+                if (!navigating_ && SUCCEEDED(args->get_Uri(&uri.value)) && uri.get() == start_page) {
+                    navigating_ = true;
+                    return S_OK;
+                }
+                args->put_Cancel(TRUE);
+                fail();
+                return S_OK;
+            }).Get(), &token))) return false;
+
+    if (FAILED(web_->add_SourceChanged(Callback<ICoreWebView2SourceChangedEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2SourceChangedEventArgs*) -> HRESULT {
+                if (loaded_ && !trusted()) fail();
+                return S_OK;
+            }).Get(), &token))) return false;
+
+    if (FAILED(web_->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                BOOL loaded = FALSE;
+                if (failed_ || FAILED(args->get_IsSuccess(&loaded)) || !loaded || !trusted()) {
+                    fail();
+                } else {
+                    loaded_ = true;
+                    if (smoke_) {
+                        const std::wstring check = LR"JS((() => {
+                            if (!document.title.startsWith('Frontera') || !document.querySelector('#app > *')) return false;
+                            chrome.webview.addEventListener('sharedbufferreceived', event => {
+                                const buffer = event.getBuffer();
+                                const pixels = new Uint8Array(buffer);
+                                const valid = pixels.length === 4 && pixels[0] === 16 && pixels[1] === 32 &&
+                                              pixels[2] === 48 && pixels[3] === 255;
+                                chrome.webview.releaseBuffer(buffer);
+                                chrome.webview.postMessage(valid ? 'smoke pixels ok' : 'smoke failed');
+                            }, { once: true });
+                            return true;
+                        })())JS";
+                        if (FAILED(web_->ExecuteScript(check.c_str(),
+                            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                                [this](HRESULT result, const wchar_t* json) -> HRESULT {
+                                    constexpr std::array<std::uint8_t, 4> pixel = {16, 32, 48, 255};
+                                    if (FAILED(result) || !json || wcscmp(json, L"true") || !send_frame(pixel)) fail();
+                                    return S_OK;
+                                }).Get()))) fail();
+                    } else {
+                        events_.ready();
+                    }
+                }
+                return S_OK;
+            }).Get(), &token))) return false;
+
+    return SUCCEEDED(web_->add_FrameNavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
+        [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+            return args->put_Cancel(TRUE);
+        }).Get(), &token));
+}
+
+bool WebSurface::lock_resources() {
+    EventRegistrationToken token{};
+    return SUCCEEDED(web_->AddWebResourceRequestedFilterWithRequestSourceKinds(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                                                                               COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL)) &&
+           SUCCEEDED(web_->add_WebResourceRequested(Callback<ICoreWebView2WebResourceRequestedEventHandler>(
+               [this](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+                   ComPtr<ICoreWebView2WebResourceRequest> request;
+                   COREWEBVIEW2_WEB_RESOURCE_CONTEXT context{};
+                   OutString uri;
+                   if (SUCCEEDED(args->get_ResourceContext(&context)) && SUCCEEDED(args->get_Request(&request)) &&
+                       SUCCEEDED(request->get_Uri(&uri.value))) {
+                       if (local_asset(uri.get())) return S_OK;
+                       if (context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET) {
+                           if (!smoke_ && signaling_socket(uri.get())) return S_OK;
+                           if (smoke_port_ && uri.get() == L"ws://127.0.0.1:" + std::to_wstring(smoke_port_) + L"/probe") return S_OK;
+                       }
+                   }
+
+                   ComPtr<ICoreWebView2WebResourceResponse> response;
+                   const auto result = environment_->CreateWebResourceResponse(nullptr, 403, L"Blocked", L"", &response);
+                   if (FAILED(result) || FAILED(args->put_Response(response.Get()))) fail();
+                   return S_OK;
+               }).Get(), &token));
+}
+
+bool WebSurface::lock_features() {
+    EventRegistrationToken token{};
+    ComPtr<ICoreWebView2_27> capture_settings;
+    ComPtr<ICoreWebView2Profile> base_profile;
+    ComPtr<ICoreWebView2Profile9> profile;
+    return SUCCEEDED(web_->get_Profile(&base_profile)) && SUCCEEDED(base_profile.As(&profile)) &&
+           SUCCEEDED(profile->put_AreWebViewScriptApisEnabledForServiceWorkers(FALSE)) &&
+           SUCCEEDED(web_.As(&capture_settings)) &&
+           SUCCEEDED(capture_settings->add_ScreenCaptureStarting(Callback<ICoreWebView2ScreenCaptureStartingEventHandler>(
+               [](ICoreWebView2*, ICoreWebView2ScreenCaptureStartingEventArgs* args) -> HRESULT {
+                   args->put_Handled(TRUE);
+                   return args->put_Cancel(TRUE);
+               }).Get(), &token)) &&
+           SUCCEEDED(web_->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+               [](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                   return args->put_Handled(TRUE);
+               }).Get(), &token)) &&
+           SUCCEEDED(web_->add_LaunchingExternalUriScheme(Callback<ICoreWebView2LaunchingExternalUriSchemeEventHandler>(
+               [](ICoreWebView2*, ICoreWebView2LaunchingExternalUriSchemeEventArgs* args) -> HRESULT {
+                   return args->put_Cancel(TRUE);
+               }).Get(), &token)) &&
+           SUCCEEDED(web_->add_DownloadStarting(Callback<ICoreWebView2DownloadStartingEventHandler>(
+               [](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
+                   args->put_Handled(TRUE);
+                   return args->put_Cancel(TRUE);
+               }).Get(), &token)) &&
+           SUCCEEDED(web_->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>(
+               [](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
+                   return args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+               }).Get(), &token)) &&
+           SUCCEEDED(web_->add_BasicAuthenticationRequested(Callback<ICoreWebView2BasicAuthenticationRequestedEventHandler>(
+               [](ICoreWebView2*, ICoreWebView2BasicAuthenticationRequestedEventArgs* args) -> HRESULT {
+                   return args->put_Cancel(TRUE);
+               }).Get(), &token)) &&
+           SUCCEEDED(web_->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
+               [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*) -> HRESULT {
+                   fail();
+                   return S_OK;
+               }).Get(), &token));
+}
+
+void WebSurface::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
+    if (failed_ || !loaded_ || !trusted()) return;
+    OutString source;
+    OutString json;
+    if (FAILED(args->get_Source(&source.value)) || source.get() != start_page ||
+        FAILED(args->get_WebMessageAsJson(&json.value)) || !json.value) return;
+    const auto length = wcsnlen_s(json.value, max_packet_size + 3);
+    if (length < 3 || length > max_packet_size + 2 || json.value[0] != L'"' || json.value[length - 1] != L'"') return;
+    if (smoke_) {
+        if (json.get() == L"\"smoke pixels ok\"" && smoke_port_) {
+            const auto script = L"(() => { const socket = new WebSocket('ws://127.0.0.1:" + std::to_wstring(smoke_port_) +
+                LR"JS(/probe');
+                    socket.onerror = () => chrome.webview.postMessage('smoke failed');
+                    socket.onmessage = event => {
+                        chrome.webview.postMessage(event.data === 'Frontera synthetic probe' ? 'smoke socket ok' : 'smoke failed');
+                        socket.close();
+                    };
+                })())JS";
+            if (FAILED(web_->ExecuteScript(script.c_str(), nullptr))) fail();
+        } else if (json.get() == L"\"smoke socket ok\"" || (json.get() == L"\"smoke pixels ok\"" && !smoke_port_)) {
+            events_.smoke_done(true);
+        } else if (json.get() == L"\"smoke failed\"") {
+            fail();
+        }
+        return;
+    }
+    const auto packet = parse_packet({json.value + 1, length - 2});
+    if (packet) events_.packet(*packet);
+}
+
+bool WebSurface::trusted() const {
+    OutString source;
+    return web_ && SUCCEEDED(web_->get_Source(&source.value)) && source.get() == start_page;
+}
+
+void WebSurface::layout(RECT bounds, bool visible) {
+    bounds_ = bounds;
+    visible_ = visible;
+    if (controller_) {
+        controller_->put_Bounds(bounds_);
+        controller_->put_IsVisible(visible_);
+        controller_->NotifyParentWindowPositionChanged();
+    }
+}
+
+bool WebSurface::send(const wchar_t* packet) {
+    return !failed_ && loaded_ && trusted() && SUCCEEDED(web_->PostWebMessageAsString(packet));
+}
+
+bool WebSurface::send_frame(std::span<const std::uint8_t> pixels) {
+    if (failed_ || !loaded_ || !trusted() || pixels.empty() || pixels.size() > max_frame_bytes) return false;
+    ComPtr<ICoreWebView2SharedBuffer> buffer;
+    BYTE* memory = nullptr;
+    if (FAILED(environment_->CreateSharedBuffer(pixels.size(), &buffer)) || FAILED(buffer->get_Buffer(&memory))) return false;
+    memcpy(memory, pixels.data(), pixels.size());
+    const auto result = web_->PostSharedBufferToScript(buffer.Get(), COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, nullptr);
+    if (FAILED(result)) SecureZeroMemory(memory, pixels.size());
+    buffer->Close();
+    return SUCCEEDED(result);
+}
+
+void WebSurface::fail() {
+    if (closed_ || failed_) return;
+    failed_ = true;
+    if (smoke_) events_.smoke_done(false);
+    else events_.failed();
+}
+
+void WebSurface::close() {
+    closed_ = true;
+    loaded_ = false;
+    if (controller_) controller_->Close();
+    web_.Reset();
+    controller_.Reset();
+}
+
+bool WebSurface::remove_profile() {
+    if (profile_.empty()) return true;
+    std::error_code error;
+    const auto resolved = std::filesystem::canonical(profile_, error);
+    if (error || resolved != profile_ || !resolved.filename().native().starts_with(L"Frontera-{")) return false;
+
+    // WebView2 releases the profile after its browser and child processes exit.
+    // Pump the STA so the supported release notification can arrive before cleanup.
+    const auto deadline = GetTickCount64() + 12000;
+    while (browser_requested_ && !browser_exited_) {
+        const auto now = GetTickCount64();
+        if (now >= deadline) return false;
+        const auto wait = MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(deadline - now),
+                                                       QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (wait != WAIT_OBJECT_0) return false;
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+    }
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (remove_profile_tree(resolved)) return true;
+        Sleep(100);
+    }
+    return false;
+}
+
+} // namespace frontera
