@@ -37,6 +37,41 @@ python3 -I '<absolute path to prepare_gateway.py>' verify --archive '<absolute a
 
 Record the reviewed revision, archive hash and verification result privately. Staging a new version does not replace a previous version or start anything. Recheck the prepared files before later use. A verification result is not evidence of a live route or endpoint acceptance.
 
+## Check a private pilot file
+
+For the file-mode candidate, prepare one owner-only regular JSON file as the non-root gateway owner. Use the same file for the check and any later separately approved supervised launch. Keep the broker secret in its separate owner-only regular file and put only that file's absolute path in `secret_file`. Use canonical absolute paths with no symlinks for the file, secret and web directory, and keep the file and secret outside the web directory. Use four distinct unbracketed `127.0.0.1:port` listeners and distinct canonical HTTPS origins. The example is synthetic. Replace every address, origin, scope and path with independently reviewed values. The relay IPv4 must actually be assigned to the local Tailscale interface for the check to succeed. Do not copy these example values into an activation.
+
+```json
+{
+  "admin_listen": "127.0.0.1:23001",
+  "signal_listen": "127.0.0.1:23002",
+  "viewer_origin": "https://staff.example.invalid",
+  "employee_signal_listen": "127.0.0.1:23003",
+  "employee_origin": "https://employee.example.invalid",
+  "host_signal_listen": "127.0.0.1:23004",
+  "host_origin": "https://example-host.example-tailnet.ts.net",
+  "secret_file": "/review/private/broker-secret",
+  "scope": {"tenant_id": 1, "client_id": 2, "agent_id": 3, "staff_user_id": 4},
+  "viewer_ip": "100.64.0.11",
+  "host_ip": "100.64.0.12",
+  "relay_ip": "100.64.0.10"
+}
+```
+
+Run the staged gateway as its non-root owner, using absolute paths to the reviewed JSON file and staged `web/dist`. A previously staged package may predate file mode. Verify that the reviewed gateway build includes it before use. Without `-pilot`, the candidate checks the file, scope, secret, web assets, route settings and local Tailscale relay interface and opens no listener. Successful output is `{"ok":true,"activation":"not-attempted"}`. It does not prove ports are free, remote reachability, certificate trust or an endpoint session.
+
+```sh
+'<absolute staged gateway path>' -pilot-file '<absolute config file>' -web '<absolute staged gateway web/dist>'
+```
+
+After separate approval for a supervised launch, the same invocation also needs an explicit `-pilot`. Review the private bridge routes, portal role origins and matching Windows helper origin and relay pins first. Attended support stays separate. Follow the ordering, health, Stop and rollback checklist below.
+
+```sh
+'<absolute staged gateway path>' -pilot -pilot-file '<absolute config file>' -web '<absolute staged gateway web/dist>'
+```
+
+The file-mode candidate and this future procedure do not establish a live pilot or change existing infrastructure by themselves.
+
 ## Focused disposable tests
 
 From the release copy, run the Python test as a non-root Linux user. Its staging checks require Linux and a non-root owner. Review the output for skipped checks as well as failures.

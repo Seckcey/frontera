@@ -104,6 +104,24 @@ The source and synthetic checks do not establish a validated signed success case
 
 This check can catch a repeated version or mismatched build. It cannot authenticate source provenance by itself, approve or sign a build, inspect installed endpoints or authorize distribution.
 
+## Offline Windows pilot host check
+
+In a fresh x64 Windows PowerShell 5.1 session, `Test-FronteraPilotHost.ps1` inspects the standard local installation without changing it. Keep the script beside its review support files. Inventory reports component presence and readable versions, helper UI completeness and the local agent service state.
+
+```powershell
+.\native\packaging\Test-FronteraPilotHost.ps1 -Inventory
+```
+
+Inventory is a sanitized observation. A missing file is reported as absent. An unreadable or unsafe file, or an unreadable version, can be unknown. `ui_complete` false can mean missing or unreadable files. Service state is separately reported as running, stopped, missing or unknown. A running service alone does not establish readiness or a session.
+
+For offline verification, independently obtain the approved signed executable SHA-256 values and publisher leaf DER SHA-256, and confirm the expected three-part agent and Companion versions. Supply those reviewed values as pins.
+
+```powershell
+.\native\packaging\Test-FronteraPilotHost.ps1 -Verify -ExpectedSignedAgentExeSha256 '<approved signed agent SHA-256>' -ExpectedSignedCompanionExeSha256 '<approved signed Companion SHA-256>' -ExpectedSignedHelperExeSha256 '<approved signed helper SHA-256>' -ExpectedPublisherLeafDerSha256 '<approved publisher leaf DER SHA-256>' -ExpectedAgentVersion '<agent x.y.z>' -ExpectedCompanionVersion '<Companion x.y.z>'
+```
+
+Verify checks the pinned installed executables, versions, helper layout, configured marker and matching embedded UI, offline signature and timestamp evidence, and the same publisher leaf for all three. It reports the service state separately. Missing offline trust evidence can prevent verification. This check does not establish provenance by itself, launch the service, approve distribution or prove a live desktop session.
+
 ## Synthetic checks
 
 `FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. Include `-UnsignedAgentExecutable` to exercise the additional agent and pair checks. Include `-UnsignedCompanionExecutable` as well to exercise set checks with a configured helper build. Optionally add `-LegacyUnsignedExecutable` with a genuine older pre-embedding unsigned helper to exercise its rejection during Stage.
