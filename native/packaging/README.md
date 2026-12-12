@@ -107,3 +107,33 @@ The source and synthetic checks do not establish a validated signed success case
 ```
 
 The synthetic harness covers deterministic staging, payload and manifest integrity, path and overwrite protections, executable lineage and malformed or untrusted signature rejection. The harness uses deliberately invalid signature material and cannot establish a real signing result. Check the output for the exact revision and machine under review.
+
+## Separate helper MSI
+
+The private package source builds a separate x64 per-machine helper MSI containing `Frontera.exe` and the three reviewed `ui` files. The existing core MSI is unchanged. The builder requires Windows PowerShell 5.1, local WiX 5.0.2 and an existing fixed-drive output parent without reparse points. Use independently reviewed source and hash pins. It creates a new output directory and refuses an existing one.
+
+Review mode inspects the configured unsigned review and builds version `0.0.1` as a deliberately noninstallable review MSI. The builder calls the separate offline package audit before publishing the output. WiX may report WIX1008 warnings for the intentionally suppressed review installation actions.
+
+```powershell
+.\native\packaging\Build-FronteraPackage.ps1 -Review -OutputParent '<absolute output parent>' -ReviewDirectory '<absolute unsigned review directory>' -ReviewedSourceId '<40-character reviewed source ID>' -ExpectedReviewManifestSha256 '<approved manifest SHA-256>'
+```
+
+Candidate mode takes an explicit Windows Installer version and requires the full `-VerifySet` check on the separately supplied signed helper, agent and Companion before building. The result is an unsigned MSI candidate that requires its own separate signature and review. No signed success case has been established.
+
+```powershell
+.\native\packaging\Build-FronteraPackage.ps1 -Candidate -ProductVersion '<major.minor.build>' -OutputParent '<absolute output parent>' -ReviewDirectory '<absolute unsigned review directory>' -ReviewedSourceId '<40-character reviewed source ID>' -ExpectedReviewManifestSha256 '<approved manifest SHA-256>' -SignedDirectory '<absolute signed helper directory>' -ExpectedSignedExeSha256 '<approved signed helper SHA-256>' -UnsignedAgentExecutable '<absolute unsigned EightWestAgent.exe path>' -SignedAgentExecutable '<absolute signed EightWestAgent.exe path>' -ExpectedUnsignedAgentExeSha256 '<approved unsigned agent SHA-256>' -ExpectedSignedAgentExeSha256 '<approved signed agent SHA-256>' -UnsignedCompanionExecutable '<absolute unsigned WestyDesktop.exe path>' -SignedCompanionExecutable '<absolute signed WestyDesktop.exe path>' -ExpectedUnsignedCompanionExeSha256 '<approved unsigned Companion SHA-256>' -ExpectedSignedCompanionExeSha256 '<approved signed Companion SHA-256>'
+```
+
+The independent read-only offline audit accepts an unsigned MSI, an externally established MSI SHA-256, the product version and the corresponding payload directory. It checks package metadata and installer tables, the selected review or candidate contract, and the embedded cabinet against the four supplied payload files. Review mode also checks the review manifest. The audit does not establish signed-set trust or installation acceptance. The example is for review mode.
+
+```powershell
+.\native\packaging\Test-FronteraPackage.ps1 -Review -MsiPath '<absolute review MSI path>' -ExpectedMsiSha256 '<approved MSI SHA-256>' -ProductVersion '0.0.1' -PayloadDirectory '<absolute reviewed payload directory>'
+```
+
+Use `-Candidate` with the candidate version and signed helper payload for a candidate audit. The builder and audit do not sign, install or release the MSI. The helper package adds no service or autorun.
+
+The synthetic package tests build and inspect review fixtures with WiX 5.0.2. Supply the configured unsigned review and independently established pins. The tests also accept `-MsiPath` and `-ExpectedMsiSha256` together to inspect an existing review MSI. `-UnconfiguredBuildDirectory` is optional for an additional rejection check.
+
+```powershell
+.\native\packaging\FronteraPackage.Tests.ps1 -ReviewDirectory '<absolute unsigned review directory>' -ReviewedSourceId '<40-character reviewed source ID>' -ExpectedReviewManifestSha256 '<approved manifest SHA-256>'
+```
