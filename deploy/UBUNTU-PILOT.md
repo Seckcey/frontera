@@ -152,6 +152,40 @@ The expected successful output is `FRONTERA-GATEWAY-STAGING-OK`. The rehearsal u
 
 Each role has a separate gateway listener and certificate. The gateway host needs `admin-server.pem`, `staff-server.pem`, `employee-server.pem` and `portal-ca.pem` in its TLS directory. Milepost needs `admin-client.pem`, `staff-client.pem` and `gateway-ca.pem` in its own TLS directory. Safeharbor needs `employee-client.pem` and `gateway-ca.pem` in its own TLS directory. Each server or client PEM contains that role's certificate and private key. Only the role's owner should hold its protected private key. Both ends validate the appropriate private CA. Use distinct serverAuth leaves with role-specific DNS SANs and separate clientAuth leaves. Do not use wildcard role certificates. The gateway checks the client leaf certificate's DER SHA-256 for each role. Each client checks the role's gateway server identity and CA.
 
+For private link identities, use non-root Ubuntu Linux with Python 3.12, `python3-cryptography` 41.0.7 and OpenSSL 3.0.x. Keep `prepare_identity.py` beside the trusted `render_links.py`. Check the installed versions before use.
+
+```sh
+python3 --version
+python3 -I -B -c 'import cryptography; print(cryptography.__version__)'
+openssl version
+```
+
+Create a new request for each `admin-server`, `staff-server`, `employee-server`, `admin-client`, `staff-client` or `employee-client` role on its intended host. The tool creates a new `0700` request directory under a trusted private local parent, with `0600` files for the P-256 `<stem>.key` retained on that host and the public `<stem>.csr` for the trusted private issuer. It issues no certificate. The server example below needs the literal role DNS name. Client requests omit `--server-name`.
+
+```sh
+python3 -I -B '<absolute path to prepare_identity.py>' request admin-server --request-dir '<absolute new private request directory>' --server-name '<role server DNS name>'
+```
+
+Use separate private issuing roots for gateway and portal identities. The issuer checks each CSR out of band. Each leaf needs exact `CN=<stem>`, `CA=false` and only its matching serverAuth or clientAuth EKU. A server leaf has exactly one DNS SAN for its role. A client leaf has no SAN. Independently approve the public DER SHA-256 pins for the leaf and its direct same-side issuing root. Supply single-certificate PEM files, not chain bundles.
+
+The strict direct profile requires current certificate dates, a self-signed root with critical CA capability, keyCertSign and subject key identifier, and a leaf with authority key identifier, digitalSignature, no certificate or CRL signing, and one matching EKU. The tool uses [OpenSSL strict verification](https://docs.openssl.org/3.0/man1/openssl-verification-options/) without system trust or an online revocation lookup.
+
+```sh
+python3 -I -B '<absolute path to prepare_identity.py>' stage admin-server --request-dir '<absolute request directory>' --tls-dir '<absolute private TLS directory>' --leaf '<absolute leaf PEM>' --issuer-root '<absolute same-side root PEM>' --leaf-sha256 '<approved lowercase leaf DER SHA-256>' --issuer-sha256 '<approved lowercase root DER SHA-256>' --server-name '<role server DNS name>'
+```
+
+Use the same stem and server name as the request. Client staging omits `--server-name`. Stage checks the leaf and matching key, then writes `<stem>.pem` into an existing owner-only `0700` TLS directory without overwriting. It does not install trust roots. The same-side root used for issuance verification is separate from the opposite side's public root required by the runtime templates. Verify that runtime root independently and use the approved client leaf pins in the plan. These private links do not use Azure signing certificates or Tailscale HTTPS certificates. Keep the prior working version until any later change is approved. On failure, leave it in place and remove only this task's identified temporary material.
+
+For supplemental checks, use the isolated non-root Linux container with networking set to none and disposable `/tmp`. Mount the reviewed scripts, tests, templates and `deploy/apache/test_portal.py` under `/kit`. These tests do not activate a route.
+
+```sh
+python3 -I -B /kit/deploy/links/test_prepare_identity.py
+```
+
+```sh
+python3 -I -B /kit/deploy/links/test_identity_links.py /usr/sbin/haproxy
+```
+
 To inspect a public client leaf certificate's pin in Bash, enable pipeline failure reporting and hash its DER encoding. Compare the result with the independently approved client leaf pin.
 
 ```bash
