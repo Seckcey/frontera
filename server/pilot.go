@@ -247,7 +247,7 @@ func readPilotAssets(dir string, secret pilotSecret, config pilotConfig) (map[st
 	return readPilotViewerAssets(dir, secret, config, false)
 }
 
-func readPilotViewerAssets(dir string, secret pilotSecret, config pilotConfig, employee bool) (map[string][]byte, error) {
+func readPilotViewerAssets(dir string, secret pilotSecret, config pilotConfig, employee bool, privateFiles ...os.FileInfo) (map[string][]byte, error) {
 	origin, listen := config.viewerOrigin, config.signalListen
 	if employee {
 		origin, listen = config.employeeOrigin, config.employeeSignalListen
@@ -283,7 +283,7 @@ func readPilotViewerAssets(dir string, secret pilotSecret, config pilotConfig, e
 	defer root.Close()
 	assets := make(map[string][]byte, 3)
 	for _, name := range []string{viewer, "managed.css"} {
-		data, err := readPilotAsset(root, name, secret)
+		data, err := readPilotAsset(root, name, secret, privateFiles...)
 		if err != nil {
 			return nil, err
 		}
@@ -310,11 +310,16 @@ func readPilotViewerAssets(dir string, secret pilotSecret, config pilotConfig, e
 	return assets, nil
 }
 
-func readPilotAsset(root *os.Root, name string, secret pilotSecret) ([]byte, error) {
+func readPilotAsset(root *os.Root, name string, secret pilotSecret, privateFiles ...os.FileInfo) ([]byte, error) {
 	invalid := errors.New("pilot requires regular managed viewer assets separate from its secret")
 	info, err := root.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() || os.SameFile(info, secret.info) {
 		return nil, invalid
+	}
+	for _, privateFile := range privateFiles {
+		if os.SameFile(info, privateFile) {
+			return nil, invalid
+		}
 	}
 	file, err := root.Open(name)
 	if err != nil {
@@ -475,26 +480,46 @@ func pilotHTTPServers(config pilotConfig, app *service, adapter http.Handler, as
 	return servers
 }
 
-func runManagedPilot(ctx context.Context, opt options) error {
+type pilotSetup struct {
+	config                 pilotConfig
+	secret                 string
+	assets, employeeAssets map[string][]byte
+}
+
+type pilotSetupFailure struct {
+	stage string
+	err   error
+}
+
+func prepareManagedPilot(opt options, profile os.FileInfo) (pilotSetup, *pilotSetupFailure) {
 	config, err := validatePilot(opt)
 	if err != nil {
-		return err
+		return pilotSetup{}, &pilotSetupFailure{"configuration", err}
 	}
 	secret, err := readPilotSecret(config.secretFile)
 	if err != nil {
-		return err
+		return pilotSetup{}, &pilotSetupFailure{"secret", err}
 	}
-	assets, err := readPilotAssets(webDirectory(opt.web), secret, config)
+	if profile != nil && os.SameFile(profile, secret.info) {
+		return pilotSetup{}, &pilotSetupFailure{"secret", errors.New("pilot file and secret must be separate")}
+	}
+	web := webDirectory(opt.web)
+	assets, err := readPilotViewerAssets(web, secret, config, false, profile)
 	if err != nil {
-		return err
+		return pilotSetup{}, &pilotSetupFailure{"assets", err}
 	}
 	var employeeAssets map[string][]byte
 	if config.employeeOrigin != nil {
-		employeeAssets, err = readPilotViewerAssets(webDirectory(opt.web), secret, config, true)
+		employeeAssets, err = readPilotViewerAssets(web, secret, config, true, profile)
 		if err != nil {
-			return err
+			return pilotSetup{}, &pilotSetupFailure{"assets", err}
 		}
 	}
+	return pilotSetup{config: config, secret: secret.value, assets: assets, employeeAssets: employeeAssets}, nil
+}
+
+func runManagedPilot(ctx context.Context, setup pilotSetup) error {
+	config := setup.config
 	listeners, err := bindPilotListeners(config)
 	if err != nil {
 		return err
@@ -522,14 +547,14 @@ func runManagedPilot(ctx context.Context, opt options) error {
 	}
 	var adapter http.Handler
 	if config.employeeOrigin != nil {
-		adapter, err = managed.NewMilepostMediaHandlerWithAssignments(secret.value, transport, config.scope)
+		adapter, err = managed.NewMilepostMediaHandlerWithAssignments(setup.secret, transport, config.scope)
 	} else {
-		adapter, err = managed.NewMilepostMediaHandler(secret.value, transport, config.scope)
+		adapter, err = managed.NewMilepostMediaHandler(setup.secret, transport, config.scope)
 	}
 	if err != nil {
 		return err
 	}
-	servers := pilotHTTPServers(config, app, adapter, assets, employeeAssets)
+	servers := pilotHTTPServers(config, app, adapter, setup.assets, setup.employeeAssets)
 	maintenance, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go app.maintain(maintenance)

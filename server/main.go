@@ -40,6 +40,10 @@ type options struct {
 }
 
 func main() {
+	if args := os.Args[1:]; requestsPilotFile(args) {
+		os.Exit(runPilotFile(args, os.Stdout, requireLocalTailscaleIP))
+	}
+
 	var opt options
 	flag.StringVar(&opt.listen, "listen", "127.0.0.1:0", "loopback or private IP and port")
 	flag.StringVar(&opt.origin, "origin", "", "exact browser origin, required on a private LAN")
@@ -53,6 +57,7 @@ func main() {
 	flag.StringVar(&opt.viewerIP6, "viewer-ip6", "", "optional authorized viewer Tailscale IPv6 for HTTPS")
 	flag.StringVar(&opt.hostIP, "host-ip", "", "attended host Tailscale IPv4")
 	flag.StringVar(&opt.relayIP, "relay-ip", "", "local Tailscale IPv4 for private TURN")
+	flag.String(pilotFileFlag, "", "check an absolute owner-only private pilot JSON file with -web (add -pilot to start)")
 	opt.pilot.addFlags(flag.CommandLine)
 	flag.Parse()
 	if flag.NArg() != 0 {
@@ -82,7 +87,11 @@ func main() {
 
 func run(ctx context.Context, opt options) error {
 	if opt.pilot.enabled {
-		return runManagedPilot(ctx, opt)
+		setup, failure := prepareManagedPilot(opt, nil)
+		if failure != nil {
+			return failure.err
+		}
+		return runManagedPilot(ctx, setup)
 	}
 	if opt.pilot != (pilotOptions{}) {
 		return errors.New("pilot settings require -pilot")
