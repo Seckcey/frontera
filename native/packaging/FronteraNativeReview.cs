@@ -1,0 +1,308 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+
+namespace Frontera.Packaging
+{
+    public static class NativeReview
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateDirectory(string path, IntPtr securityAttributes);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandle(
+            Microsoft.Win32.SafeHandles.SafeFileHandle handle, StringBuilder path, uint capacity, uint flags);
+
+        public static void CreateNewDirectory(string path)
+        {
+            if (!CreateDirectory(path, IntPtr.Zero))
+                throw new IOException("Could not create a new review directory. Windows error " + Marshal.GetLastWin32Error());
+        }
+
+        public static void RequireLocalFileIdentity(FileStream stream, string expectedPath)
+        {
+            var path = new StringBuilder(32768);
+            uint length = GetFinalPathNameByHandle(stream.SafeFileHandle, path, (uint)path.Capacity, 0);
+            const string prefix = @"\\?\";
+            var resolved = path.ToString();
+            if (length == 0 || length >= path.Capacity || !resolved.StartsWith(prefix, StringComparison.Ordinal)
+                || !string.Equals(resolved.Substring(prefix.Length), expectedPath, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("A payload file resolved outside its inspected path.");
+        }
+
+        private struct ImageLayout
+        {
+            internal long Checksum, SecurityDirectory, Certificate;
+        }
+
+        public static void RequireImage(FileStream stream, bool signed)
+        {
+            ReadImage(stream, signed);
+        }
+
+        private static ImageLayout ReadImage(FileStream stream, bool signed)
+        {
+            try
+            {
+                using (var reader = new BinaryReader(stream, Encoding.UTF8, true))
+                {
+                    long length = stream.Length;
+                    Require(length >= 64 && reader.ReadUInt16() == 0x5a4d);
+                    stream.Position = 0x3c;
+                    long header = reader.ReadUInt32();
+                    Require(header >= 64 && header <= length - 24);
+                    stream.Position = header;
+                    Require(reader.ReadUInt32() == 0x00004550 && reader.ReadUInt16() == 0x8664);
+                    int sections = reader.ReadUInt16();
+                    Require(sections >= 1 && sections <= 96);
+                    stream.Position = header + 20;
+                    int optionalLength = reader.ReadUInt16();
+                    int characteristics = reader.ReadUInt16();
+                    long optional = header + 24;
+                    long sectionTable = optional + optionalLength;
+                    Require((characteristics & 0x2002) == 0x0002 && optionalLength >= 152
+                        && sectionTable + 40L * sections <= length && reader.ReadUInt16() == 0x020b);
+
+                    stream.Position = optional + 16;
+                    long entry = reader.ReadUInt32();
+                    stream.Position = optional + 60;
+                    long headers = reader.ReadUInt32();
+                    stream.Position = optional + 68;
+                    Require(entry != 0 && headers >= sectionTable + 40L * sections && headers <= length && reader.ReadUInt16() == 2);
+                    stream.Position = optional + 108;
+                    Require(reader.ReadUInt32() >= 5);
+                    stream.Position = optional + 144; // PE32+ directory 4 carries a file offset, not an RVA.
+                    long certificate = reader.ReadUInt32();
+                    long certificateLength = reader.ReadUInt32();
+                    if (signed)
+                    {
+                        Require(certificate >= headers && certificate % 8 == 0 && certificateLength >= 8
+                            && certificate + certificateLength == length);
+                        stream.Position = certificate;
+                        long recordLength = reader.ReadUInt32();
+                        Require(recordLength >= 8 && ((recordLength + 7) & ~7L) == certificateLength
+                            && reader.ReadUInt16() == 0x0200 && reader.ReadUInt16() == 0x0002);
+                    }
+                    else Require(certificate == 0 && certificateLength == 0);
+
+                    bool executableEntry = false;
+                    for (int index = 0; index < sections; index++)
+                    {
+                        stream.Position = sectionTable + 40L * index + 8;
+                        long virtualSize = reader.ReadUInt32();
+                        long address = reader.ReadUInt32();
+                        long rawSize = reader.ReadUInt32();
+                        long raw = reader.ReadUInt32();
+                        stream.Position = sectionTable + 40L * index + 36;
+                        uint flags = reader.ReadUInt32();
+                        if (rawSize != 0)
+                            Require(raw >= headers && raw + rawSize <= (signed ? certificate : length));
+                        if ((flags & 0x20000000) != 0 && entry >= address && entry - address < rawSize
+                            && (virtualSize == 0 || entry - address < virtualSize))
+                            executableEntry = true;
+                    }
+                    Require(executableEntry);
+                    return new ImageLayout
+                    {
+                        Checksum = optional + 64,
+                        SecurityDirectory = optional + 144,
+                        Certificate = certificate,
+                    };
+                }
+            }
+            finally { stream.Position = 0; }
+        }
+
+        private static void Require(bool condition)
+        {
+            if (!condition)
+                throw new InvalidDataException("Expected a valid x64 Windows GUI PE image with the required embedded signature state.");
+        }
+
+        public static void RequireSigningOnlyChanges(FileStream reviewed, FileStream signed)
+        {
+            var before = ReadImage(reviewed, false);
+            var after = ReadImage(signed, true);
+            long alignedLength = (reviewed.Length + 7) & ~7L;
+            if (after.Checksum != before.Checksum || after.SecurityDirectory != before.SecurityDirectory
+                || after.Certificate != alignedLength)
+                throw new InvalidDataException("The signed image layout does not match the reviewed executable.");
+
+            try
+            {
+                var reviewedBytes = new byte[32768];
+                var signedBytes = new byte[32768];
+                CompareRange(reviewed, signed, 0, before.Checksum, reviewedBytes, signedBytes);
+                CompareRange(reviewed, signed, before.Checksum + 4, before.SecurityDirectory, reviewedBytes, signedBytes);
+                CompareRange(reviewed, signed, before.SecurityDirectory + 8, reviewed.Length, reviewedBytes, signedBytes);
+                signed.Position = reviewed.Length;
+                for (long position = reviewed.Length; position < alignedLength; position++)
+                {
+                    if (signed.ReadByte() != 0)
+                        throw new InvalidDataException("The signing alignment padding must contain only zero bytes.");
+                }
+            }
+            finally
+            {
+                reviewed.Position = 0;
+                signed.Position = 0;
+            }
+        }
+
+        private static void CompareRange(FileStream reviewed, FileStream signed, long start, long end,
+            byte[] reviewedBytes, byte[] signedBytes)
+        {
+            reviewed.Position = signed.Position = start;
+            for (long remaining = end - start; remaining > 0;)
+            {
+                int count = (int)Math.Min(remaining, reviewedBytes.Length);
+                ReadExactly(reviewed, reviewedBytes, count);
+                ReadExactly(signed, signedBytes, count);
+                for (int index = 0; index < count; index++)
+                {
+                    if (reviewedBytes[index] != signedBytes[index])
+                        throw new InvalidDataException("A signed executable byte differs outside the allowed signing fields.");
+                }
+                remaining -= count;
+            }
+        }
+
+        private static void ReadExactly(FileStream stream, byte[] buffer, int count)
+        {
+            for (int offset = 0; offset < count;)
+            {
+                int read = stream.Read(buffer, offset, count - offset);
+                if (read == 0) throw new EndOfStreamException();
+                offset += read;
+            }
+        }
+
+        private const uint Verify = 1, Close = 2;
+        private const uint RevocationExcludeRoot = 0x80, CacheOnly = 0x1000, DisableWeakHashes = 0x2000;
+        private const uint TimestampSigner = 0x10;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct TrustFile
+        {
+            internal uint Size;
+            [MarshalAs(UnmanagedType.LPWStr)]
+            internal string Path;
+            internal IntPtr Handle, KnownSubject;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TrustData
+        {
+            internal uint Size;
+            internal IntPtr Policy, Sip;
+            internal uint UI, Revocation, Choice;
+            internal IntPtr File;
+            internal uint Action;
+            internal IntPtr State, Url;
+            internal uint Flags, Context;
+            internal IntPtr SignatureSettings;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Signer
+        {
+            internal uint Size, TimeLow, TimeHigh, CertificateCount;
+            internal IntPtr Certificates;
+            internal uint Type;
+            internal IntPtr Info;
+            internal uint Error, CounterSignerCount;
+            internal IntPtr CounterSigners, Chain;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProviderCertificate
+        {
+            internal uint Size;
+            internal IntPtr Context;
+        }
+
+        [DllImport("wintrust.dll", ExactSpelling = true)]
+        private static extern int WinVerifyTrust(IntPtr window, ref Guid action, ref TrustData data);
+
+        [DllImport("wintrust.dll", ExactSpelling = true)]
+        private static extern IntPtr WTHelperProvDataFromStateData(IntPtr state);
+
+        [DllImport("wintrust.dll", ExactSpelling = true)]
+        private static extern IntPtr WTHelperGetProvSignerFromChain(
+            IntPtr provider, uint signer, [MarshalAs(UnmanagedType.Bool)] bool counter, uint counterIndex);
+
+        [DllImport("wintrust.dll", ExactSpelling = true)]
+        private static extern IntPtr WTHelperGetProvCertFromChain(IntPtr signer, uint index);
+
+        public static string VerifySignatureOffline(FileStream stream, string path)
+        {
+            var trustFile = new TrustFile
+            {
+                Size = (uint)Marshal.SizeOf(typeof(TrustFile)), Path = path,
+                Handle = stream.SafeFileHandle.DangerousGetHandle(),
+            };
+            var pointer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(TrustFile)));
+            Marshal.StructureToPtr(trustFile, pointer, false);
+            var action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+            var trust = new TrustData
+            {
+                Size = (uint)Marshal.SizeOf(typeof(TrustData)), UI = 2, Revocation = 1, Choice = 1,
+                File = pointer, Action = Verify, Flags = RevocationExcludeRoot | CacheOnly | DisableWeakHashes,
+            };
+            try
+            {
+                int status = WinVerifyTrust(new IntPtr(-1), ref action, ref trust);
+                if (status != 0 || trust.State == IntPtr.Zero)
+                    throw new InvalidDataException("Offline Authenticode verification failed (0x" + status.ToString("X8") + ").");
+                IntPtr provider = WTHelperProvDataFromStateData(trust.State);
+                if (provider == IntPtr.Zero) throw new InvalidDataException("No verified Authenticode provider result.");
+                IntPtr primary = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
+                var signer = RequireTrustedSigner(primary);
+                if (signer.CounterSignerCount != 1)
+                    throw new InvalidDataException("A single trusted Authenticode timestamp is required.");
+                var timestamp = RequireTrustedSigner(WTHelperGetProvSignerFromChain(provider, 0, true, 0));
+                if ((timestamp.Type & TimestampSigner) == 0)
+                    throw new InvalidDataException("The verified counter-signer is not a timestamp signer.");
+
+                IntPtr certificatePointer = WTHelperGetProvCertFromChain(primary, 0);
+                if (certificatePointer == IntPtr.Zero) throw new InvalidDataException("No verified publisher certificate.");
+                var certificate = Marshal.PtrToStructure<ProviderCertificate>(certificatePointer);
+                if (certificate.Context == IntPtr.Zero) throw new InvalidDataException("No verified publisher certificate.");
+                using (var leaf = new X509Certificate2(certificate.Context))
+                {
+                    if (!string.Equals(leaf.GetNameInfo(X509NameType.SimpleName, false), "8 West Ventures, LLC", StringComparison.Ordinal))
+                        throw new InvalidDataException("The verified publisher is not 8 West Ventures, LLC.");
+                }
+
+                long fileTime = (long)((ulong)signer.TimeHigh << 32 | signer.TimeLow);
+                var verifiedTime = DateTime.FromFileTimeUtc(fileTime);
+                if (fileTime <= 0 || verifiedTime > DateTime.UtcNow)
+                    throw new InvalidDataException("The verified Authenticode timestamp is invalid.");
+                return verifiedTime.ToString("o", System.Globalization.CultureInfo.InvariantCulture);
+            }
+            finally
+            {
+                if (trust.State != IntPtr.Zero)
+                {
+                    trust.Action = Close;
+                    WinVerifyTrust(new IntPtr(-1), ref action, ref trust);
+                }
+                Marshal.DestroyStructure(pointer, typeof(TrustFile));
+                Marshal.FreeHGlobal(pointer);
+                GC.KeepAlive(stream);
+            }
+        }
+
+        private static Signer RequireTrustedSigner(IntPtr pointer)
+        {
+            if (pointer == IntPtr.Zero) throw new InvalidDataException("No verified Authenticode signer or timestamp.");
+            var signer = Marshal.PtrToStructure<Signer>(pointer);
+            // CERT_CHAIN_CONTEXT starts with cbSize followed by the CERT_TRUST_STATUS error DWORD.
+            if (signer.Error != 0 || signer.CertificateCount == 0 || signer.Chain == IntPtr.Zero || Marshal.ReadInt32(signer.Chain, 4) != 0)
+                throw new InvalidDataException("The publisher or timestamp trust chain could not be verified offline.");
+            return signer;
+        }
+    }
+}

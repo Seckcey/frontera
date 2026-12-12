@@ -1,0 +1,219 @@
+#Requires -Version 5.1
+[CmdletBinding(DefaultParameterSetName = 'Stage')]
+param(
+    [Parameter(Mandatory, ParameterSetName = 'Stage')][switch]$Stage,
+    [Parameter(Mandatory, ParameterSetName = 'Stage')][string]$BuildDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Stage')][string]$ReviewParent,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')][switch]$Verify,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')][string]$ReviewDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')][string]$SignedDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
+    [string]$ExpectedReviewManifestSha256,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
+    [string]$ExpectedSignedExeSha256,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{40}\z')][string]$ReviewedSourceId
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if ($ReviewedSourceId -cnotmatch '\A[0-9a-f]{40}\z') {
+    throw 'Use the complete lowercase reviewed Git commit ID.'
+}
+if (-not ('Frontera.Packaging.NativeReview' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'FronteraNativeReview.cs')
+}
+
+$payloadPaths = @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')
+$uiNames = @('index.html', 'main.js', 'style.css')
+$manifestName = 'review-manifest.json'
+$reviewName = 'frontera-unsigned-review-' + $ReviewedSourceId
+
+function Get-LocalPath([string]$Path, [bool]$Directory) {
+    if ($Path -notmatch '\A[A-Za-z]:[\\/]' -or $Path.Substring(2) -match '[:*?\x00-\x1f]' -or
+        ($Path.Substring(3).TrimEnd('\', '/') -split '[\\/]') -match '[. ]$') {
+        throw 'Use a fixed local drive path without traversal or alternate file syntax.'
+    }
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $drive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($fullPath))
+    if ($drive.DriveType -ne [IO.DriveType]::Fixed) { throw 'Only fixed local drives are supported.' }
+
+    $item = Get-Item -LiteralPath $fullPath -Force
+    if ([bool]$item.PSIsContainer -ne $Directory) { throw 'Unexpected payload file type.' }
+    $ancestor = $item
+    while ($null -ne $ancestor) {
+        if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Reparse points are prohibited in candidate paths.'
+        }
+        $ancestor = if ($ancestor -is [IO.DirectoryInfo]) { $ancestor.Parent } else { $ancestor.Directory }
+    }
+    return $item.FullName
+}
+
+function Require-Entries([string]$Directory, [string[]]$Expected) {
+    $actual = @(Get-ChildItem -LiteralPath $Directory -Force)
+    if ($actual.Count -ne $Expected.Count) { throw 'The candidate contains unexpected or missing entries.' }
+    foreach ($entry in $actual) {
+        if ($Expected -cnotcontains $entry.Name) { throw 'The candidate contains an unexpected entry.' }
+    }
+}
+
+function Open-LockedFile([string]$Path) {
+    $fullPath = Get-LocalPath $Path $false
+    $stream = [IO.File]::Open($fullPath, 'Open', 'Read', 'Read')
+    try {
+        [Frontera.Packaging.NativeReview]::RequireLocalFileIdentity($stream, $fullPath)
+        if ($stream.Length -eq 0) { throw 'The candidate contains an empty payload file.' }
+        return $stream
+    } catch {
+        $stream.Dispose()
+        throw
+    }
+}
+
+function Open-Payload([string]$Root) {
+    $ui = Get-LocalPath (Join-Path $Root 'ui') $true
+    Require-Entries $ui $uiNames
+    $streams = [ordered]@{}
+    try {
+        foreach ($path in $payloadPaths) { $streams[$path] = Open-LockedFile (Join-Path $Root $path) }
+        return $streams
+    } catch {
+        foreach ($stream in $streams.Values) { $stream.Dispose() }
+        throw
+    }
+}
+
+function Get-StreamHash([IO.Stream]$Stream) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $Stream.Position = 0
+        return [BitConverter]::ToString($sha.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $Stream.Position = 0
+        $sha.Dispose()
+    }
+}
+
+function Get-PayloadRecords($Streams) {
+    $records = [ordered]@{}
+    foreach ($path in $payloadPaths) {
+        $stream = $Streams[$path]
+        $records[$path] = [ordered]@{ path = $path; length = $stream.Length; sha256 = (Get-StreamHash $stream) }
+    }
+    return $records
+}
+
+function Get-Manifest($Records) {
+    $manifest = [ordered]@{
+        schema = 'frontera-native-review-v1'
+        reviewed_source_id = $ReviewedSourceId
+        status = 'unsigned-review'
+        not_for_distribution = $true
+        files = @($Records.Values)
+    }
+    $json = ConvertTo-Json -InputObject $manifest -Depth 4 -Compress
+    return ,([Text.Encoding]::UTF8.GetBytes($json + [char]10))
+}
+
+function Get-BytesHash([byte[]]$Bytes) {
+    $stream = New-Object IO.MemoryStream(,$Bytes)
+    try { return Get-StreamHash $stream }
+    finally { $stream.Dispose() }
+}
+
+function Copy-NewFile([string]$Path, [IO.Stream]$Source) {
+    $parent = Get-LocalPath ([IO.Path]::GetDirectoryName($Path)) $true
+    $fullPath = Join-Path $parent ([IO.Path]::GetFileName($Path))
+    $output = [IO.File]::Open($fullPath, 'CreateNew', 'Write', 'None')
+    try {
+        [Frontera.Packaging.NativeReview]::RequireLocalFileIdentity($output, $fullPath)
+        $Source.Position = 0
+        $Source.CopyTo($output)
+    } finally { $output.Dispose() }
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'Stage') {
+    $source = Get-LocalPath $BuildDirectory $true
+    $parent = Get-LocalPath $ReviewParent $true
+    if ($parent.Equals($source, [StringComparison]::OrdinalIgnoreCase) -or
+        $parent.StartsWith($source.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The unsigned-review folder must be outside the build.'
+    }
+    $payload = Open-Payload $source
+    try {
+        [Frontera.Packaging.NativeReview]::RequireImage($payload['Frontera.exe'], $false)
+        $records = Get-PayloadRecords $payload
+        $manifest = Get-Manifest $records
+        $candidate = Join-Path $parent $reviewName
+        [Frontera.Packaging.NativeReview]::CreateNewDirectory($candidate)
+        $null = Get-LocalPath $candidate $true
+        [Frontera.Packaging.NativeReview]::CreateNewDirectory((Join-Path $candidate 'ui'))
+        foreach ($path in $payloadPaths) { Copy-NewFile (Join-Path $candidate $path) $payload[$path] }
+        # A completed manifest is the last file written. Existing files are never opened for writing.
+        $content = New-Object IO.MemoryStream(,$manifest)
+        try { Copy-NewFile (Join-Path $candidate $manifestName) $content }
+        finally { $content.Dispose() }
+        Require-Entries $candidate @('Frontera.exe', 'ui', $manifestName)
+        Require-Entries (Join-Path $candidate 'ui') $uiNames
+        return [pscustomobject]@{
+            status = 'unsigned-review'
+            not_for_distribution = $true
+            directory = $candidate
+            reviewed_source_id = $ReviewedSourceId
+            review_manifest_sha256 = (Get-BytesHash $manifest)
+            unsigned_exe_sha256 = $records['Frontera.exe'].sha256
+        }
+    } finally {
+        foreach ($stream in $payload.Values) { $stream.Dispose() }
+    }
+}
+
+$review = Get-LocalPath $ReviewDirectory $true
+$signed = Get-LocalPath $SignedDirectory $true
+Require-Entries $review @('Frontera.exe', 'ui', $manifestName)
+Require-Entries $signed @('Frontera.exe', 'ui')
+$unsignedPayload = Open-Payload $review
+try {
+    [Frontera.Packaging.NativeReview]::RequireImage($unsignedPayload['Frontera.exe'], $false)
+    $reviewedRecords = Get-PayloadRecords $unsignedPayload
+    $manifestFile = Open-LockedFile (Join-Path $review $manifestName)
+    try {
+        $manifestPin = $ExpectedReviewManifestSha256.ToLowerInvariant()
+        if ((Get-StreamHash $manifestFile) -cne $manifestPin -or (Get-BytesHash (Get-Manifest $reviewedRecords)) -cne $manifestPin) {
+            throw 'The review manifest, reviewed source ID and payload must match the external manifest pin.'
+        }
+    } finally { $manifestFile.Dispose() }
+
+    $signedPayload = Open-Payload $signed
+    try {
+        $signedRecords = Get-PayloadRecords $signedPayload
+        $signedHash = $signedRecords['Frontera.exe'].sha256
+        if ($signedHash -cne $ExpectedSignedExeSha256.ToLowerInvariant()) {
+            throw 'The signed executable does not match the externally approved signed bytes.'
+        }
+        foreach ($path in $payloadPaths | Select-Object -Skip 1) {
+            $before = $reviewedRecords[$path]
+            $after = $signedRecords[$path]
+            if ($after.sha256 -cne $before.sha256 -or $after.length -ne $before.length) {
+                throw 'A signed-candidate UI file differs from the reviewed bytes.'
+            }
+        }
+        $executable = $signedPayload['Frontera.exe']
+        [Frontera.Packaging.NativeReview]::RequireSigningOnlyChanges($unsignedPayload['Frontera.exe'], $executable)
+        $verifiedTime = [Frontera.Packaging.NativeReview]::VerifySignatureOffline($executable, (Join-Path $signed 'Frontera.exe'))
+        return [pscustomobject]@{
+            status = 'signed-candidate-verified-offline'
+            reviewed_source_id = $ReviewedSourceId
+            review_manifest_sha256 = $manifestPin
+            unsigned_exe_sha256 = $reviewedRecords['Frontera.exe'].sha256
+            signed_exe_sha256 = $signedHash
+            executable_matches_reviewed_image = $true
+            publisher = '8 West Ventures, LLC'
+            authenticode_verification_time_utc = $verifiedTime
+        }
+    } finally {
+        foreach ($stream in $signedPayload.Values) { $stream.Dispose() }
+    }
+} finally {
+    foreach ($stream in $unsignedPayload.Values) { $stream.Dispose() }
+}

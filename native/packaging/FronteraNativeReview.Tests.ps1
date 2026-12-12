@@ -1,0 +1,199 @@
+#Requires -Version 5.1
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$BuildDirectory)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$utility = Join-Path $PSScriptRoot 'FronteraNativeReview.ps1'
+$sourceId = '1111111111111111111111111111111111111111'
+$tempParent = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath.TrimEnd('\')
+$root = Join-Path $tempParent ('frontera-packaging-tests-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $root
+$script:passed = 0
+
+function Check([bool]$Condition, [string]$Name) {
+    if (!$Condition) { throw $Name }
+    $script:passed++
+}
+
+function Refuse([string]$Pattern, [string]$Name, [scriptblock]$Operation) {
+    try { $null = & $Operation }
+    catch {
+        Check ($_.Exception.Message -match $Pattern) $Name
+        return
+    }
+    throw "Unexpected acceptance: $Name"
+}
+
+function Hash([string]$Path) {
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function New-TestFolder([string]$Name) {
+    return (New-Item -ItemType Directory -Path (Join-Path $root $Name)).FullName
+}
+
+function Copy-Inputs([string]$Source, [string]$Destination) {
+    $null = New-Item -ItemType Directory -Path (Join-Path $Destination 'ui')
+    foreach ($file in @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')) {
+        Copy-Item -LiteralPath (Join-Path $Source $file) -Destination (Join-Path $Destination $file)
+    }
+}
+
+function Write-StructuralTrailer([string]$Original, [string]$Destination, [switch]$NonzeroPadding) {
+    # The trailer body is deliberately invalid CMS data. Only structural lineage can pass.
+    $before = [IO.File]::ReadAllBytes($Original)
+    $pe = [BitConverter]::ToInt32($before, 0x3c)
+    $pad = (8 - $before.Length % 8) % 8
+    $offset = $before.Length + $pad
+    $after = New-Object byte[] ($offset + 16)
+    $before.CopyTo($after, 0)
+    [BitConverter]::GetBytes([uint32]42).CopyTo($after, $pe + 24 + 64)
+    [BitConverter]::GetBytes([uint32]$offset).CopyTo($after, $pe + 24 + 144)
+    [BitConverter]::GetBytes([uint32]16).CopyTo($after, $pe + 24 + 148)
+    [BitConverter]::GetBytes([uint32]16).CopyTo($after, $offset)
+    [BitConverter]::GetBytes([uint16]0x200).CopyTo($after, $offset + 4)
+    [BitConverter]::GetBytes([uint16]2).CopyTo($after, $offset + 6)
+    [Text.Encoding]::ASCII.GetBytes('NOT CMS!').CopyTo($after, $offset + 8)
+    if ($NonzeroPadding) {
+        Check ($pad -gt 0) 'The padding test uses a nonaligned original length.'
+        $after[$before.Length] = 1
+    }
+    [IO.File]::WriteAllBytes($Destination, $after)
+}
+
+function Compare-StructuralImages([string]$Before, [string]$After) {
+    $a = [IO.File]::OpenRead($Before)
+    try {
+        $b = [IO.File]::OpenRead($After)
+        try { [Frontera.Packaging.NativeReview]::RequireSigningOnlyChanges($a, $b) }
+        finally { $b.Dispose() }
+    } finally { $a.Dispose() }
+}
+
+try {
+    $firstParent = New-TestFolder 'first'
+    $secondParent = New-TestFolder 'second'
+    $first = & $utility -Stage -BuildDirectory $BuildDirectory -ReviewParent $firstParent -ReviewedSourceId $sourceId
+    $second = & $utility -Stage -BuildDirectory $BuildDirectory -ReviewParent $secondParent -ReviewedSourceId $sourceId
+    $manifest = Join-Path $first.directory 'review-manifest.json'
+    Check ($first.status -ceq 'unsigned-review' -and $first.not_for_distribution) 'Stage explicitly marks the candidate unsigned and not for distribution.'
+    Check ($first.review_manifest_sha256 -ceq $second.review_manifest_sha256 -and (Hash $manifest) -ceq $first.review_manifest_sha256) 'Staging is deterministic.'
+    Check ($first.unsigned_exe_sha256 -ceq (Hash (Join-Path $BuildDirectory 'Frontera.exe'))) 'Staged executable has the exact build hash.'
+    $entries = @(Get-ChildItem -LiteralPath $first.directory -Force)
+    Check ($entries.Count -eq 3 -and @($entries.Name | Where-Object { $_ -cnotin @('Frontera.exe', 'ui', 'review-manifest.json') }).Count -eq 0) 'Compiler and test artifacts are not copied.'
+    $manifestObject = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    Check ($manifestObject.files.Count -eq 4 -and $manifestObject.reviewed_source_id -ceq $sourceId) 'Manifest records the externally supplied reviewed source ID and four payload files.'
+    foreach ($item in $manifestObject.files) {
+        $stagedFile = Join-Path $first.directory $item.path
+        Check ($item.length -eq (Get-Item -LiteralPath $stagedFile).Length -and $item.sha256 -ceq (Hash $stagedFile) -and
+            $item.sha256 -ceq (Hash (Join-Path $BuildDirectory $item.path))) "Exact stage bytes for $($item.path)"
+    }
+
+    Refuse 'create a new review directory' 'An existing candidate cannot be overwritten.' {
+        & $utility -Stage -BuildDirectory $BuildDirectory -ReviewParent $firstParent -ReviewedSourceId $sourceId
+    }
+    Check ((Hash $manifest) -ceq $first.review_manifest_sha256) 'Overwrite refusal preserves the original manifest.'
+    Refuse 'traversal' 'Parent traversal is rejected before path normalization.' {
+        & $utility -Stage -BuildDirectory ($BuildDirectory + '\..\build') -ReviewParent $firstParent -ReviewedSourceId $sourceId
+    }
+
+    $badBuild = New-TestFolder 'bad-build'
+    Copy-Inputs $first.directory $badBuild
+    $badParent = New-TestFolder 'bad-parent'
+    Refuse 'outside the build' 'Staging cannot write below the build directory.' {
+        & $utility -Stage -BuildDirectory $badBuild -ReviewParent (Join-Path $badBuild 'ui') -ReviewedSourceId $sourceId
+    }
+    $extraUi = Join-Path $badBuild 'ui/extra.js'
+    [IO.File]::WriteAllText($extraUi, 'unexpected')
+    Refuse 'unexpected or missing' 'An extra UI payload is rejected.' {
+        & $utility -Stage -BuildDirectory $badBuild -ReviewParent $badParent -ReviewedSourceId $sourceId
+    }
+    [IO.File]::Delete($extraUi)
+    $missing = Join-Path $badBuild 'ui/style.css'
+    [IO.File]::Delete($missing)
+    Refuse 'unexpected or missing' 'A missing UI payload is rejected.' {
+        & $utility -Stage -BuildDirectory $badBuild -ReviewParent $badParent -ReviewedSourceId $sourceId
+    }
+    Copy-Item -LiteralPath (Join-Path $first.directory 'ui/style.css') -Destination $missing
+    [IO.File]::WriteAllText((Join-Path $badBuild 'Frontera.exe'), 'Invalid PE bytes')
+    Refuse 'x64 Windows GUI PE' 'A non-PE binary is rejected.' {
+        & $utility -Stage -BuildDirectory $badBuild -ReviewParent $badParent -ReviewedSourceId $sourceId
+    }
+    Check (@(Get-ChildItem -LiteralPath $badParent -Force).Count -eq 0) 'Bad inputs do not allocate an unsigned candidate.'
+
+    $empty = New-TestFolder 'empty'
+    $junction = Join-Path $root 'junction'
+    try {
+        $null = New-Item -ItemType Junction -Path $junction -Target $empty
+        Refuse 'Reparse points' 'A reparse-point input root is rejected.' {
+            & $utility -Stage -BuildDirectory $junction -ReviewParent $badParent -ReviewedSourceId $sourceId
+        }
+    } finally {
+        if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction, $false) }
+    }
+
+    $signed = New-TestFolder 'structural-trailer'
+    Copy-Inputs $first.directory $signed
+    $unsignedExe = Join-Path $first.directory 'Frontera.exe'
+    $signedExe = Join-Path $signed 'Frontera.exe'
+    Write-StructuralTrailer $unsignedExe $signedExe
+    Compare-StructuralImages $unsignedExe $signedExe
+    Check $true 'Structural lineage accepts only the documented signing fields and appended table.'
+    $verify = @{
+        Verify = $true; ReviewDirectory = $first.directory; SignedDirectory = $signed; ReviewedSourceId = $sourceId
+        ExpectedReviewManifestSha256 = $first.review_manifest_sha256; ExpectedSignedExeSha256 = (Hash $signedExe)
+    }
+    Refuse 'Offline Authenticode verification failed' 'The structural test trailer cannot pass real signature verification.' {
+        & $utility @verify
+    }
+
+    $wrongApproval = $verify.Clone()
+    $wrongApproval.ExpectedSignedExeSha256 = '0' * 64
+    Refuse 'externally approved signed bytes' 'An incorrect external signed hash is rejected.' { & $utility @wrongApproval }
+    $wrongApproval = $verify.Clone()
+    $wrongApproval.ExpectedReviewManifestSha256 = '0' * 64
+    Refuse 'external manifest pin' 'An incorrect external manifest hash is rejected.' { & $utility @wrongApproval }
+    $wrongApproval = $verify.Clone()
+    $wrongApproval.ReviewedSourceId = '2' * 40
+    Refuse 'external manifest pin' 'A different reviewed source ID cannot substitute for the approved one.' { & $utility @wrongApproval }
+
+    $signedStyle = Join-Path $signed 'ui/style.css'
+    $style = [IO.File]::ReadAllBytes($signedStyle)
+    [IO.File]::AppendAllText($signedStyle, '/* changed */')
+    Refuse 'differs from the reviewed bytes' 'Changed signed-candidate UI is rejected.' { & $utility @verify }
+    [IO.File]::WriteAllBytes($signedStyle, $style)
+
+    $image = [IO.File]::ReadAllBytes($signedExe)
+    $pe = [BitConverter]::ToInt32($image, 0x3c)
+    $firstSection = $pe + 24 + [BitConverter]::ToUInt16($image, $pe + 20)
+    $raw = [BitConverter]::ToInt32($image, $firstSection + 20)
+    $image[$raw] = $image[$raw] -bxor 1
+    [IO.File]::WriteAllBytes($signedExe, $image)
+    $verify.ExpectedSignedExeSha256 = Hash $signedExe
+    Refuse 'outside the allowed signing fields' 'Even a correct external hash cannot authorize differently built executable bytes.' {
+        & $utility @verify
+    }
+
+    $unaligned = Join-Path $root 'unaligned.bin'
+    $padded = Join-Path $root 'padded.bin'
+    $image = [IO.File]::ReadAllBytes($unsignedExe)
+    if ($image.Length % 8 -eq 0) { $image += [byte]42 }
+    [IO.File]::WriteAllBytes($unaligned, $image)
+    Write-StructuralTrailer $unaligned $padded
+    Compare-StructuralImages $unaligned $padded
+    Check $true 'Structural lineage accepts required zero alignment padding.'
+    Write-StructuralTrailer $unaligned $padded -NonzeroPadding
+    Refuse 'padding must contain only zero bytes' 'Nonzero signing alignment padding is rejected.' {
+        Compare-StructuralImages $unaligned $padded
+    }
+
+    Write-Output "Frontera offline packaging: $passed assertions passed."
+} finally {
+    $fixed = (Resolve-Path -LiteralPath $root).ProviderPath
+    $item = Get-Item -LiteralPath $fixed
+    if ($fixed -ceq $root -and [IO.Path]::GetDirectoryName($fixed) -ieq $tempParent -and
+        !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $fixed -Recurse -ErrorAction Stop
+    }
+}
