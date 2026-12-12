@@ -95,17 +95,32 @@ function Test-SignatureEvidence {
         $marshal::Copy((New-Object byte[] $signerSize), 0, $signerBuffer, $signerSize)
         $marshal::WriteInt32($signerBuffer, $signerSize)
         $marshal::WriteInt32($signerBuffer, $marshal::OffsetOf($signer, 'CertificateCount').ToInt32(), 1)
-        $marshal::WriteIntPtr($signerBuffer, $marshal::OffsetOf($signer, 'Chain').ToInt32(), $chain)
+        $chainOffset = $marshal::OffsetOf($signer, 'Chain').ToInt32()
+        $signerErrorOffset = $marshal::OffsetOf($signer, 'Error').ToInt32()
+        $marshal::WriteIntPtr($signerBuffer, $chainOffset, $chain)
         $marshal::WriteInt32($chain, 12)
-        $marshal::WriteInt32($chain, 4, 0x01000040)
-        Refuse 'publisher.+missing offline revocation evidence.+chain error 0x01000040' 'The publisher offline-evidence diagnostic identifies the failed chain.' {
-            $guard.Invoke($null, [object[]]@($signerBuffer, 'publisher'))
+        foreach ($case in @(
+            @('publisher', 0x01000040, 0, 'missing offline revocation evidence'),
+            @('timestamp', 0x01000040, 0, 'missing offline revocation evidence'),
+            @('publisher', 0, 0x80092013, 'missing offline revocation evidence'),
+            @('publisher', 0x00000004, 0, 'a certificate is revoked'),
+            @('timestamp', 0x01000044, 0, 'a certificate is revoked'),
+            @('timestamp', 0x01000040, 0x800b010c, 'a certificate is revoked'),
+            @('publisher', 0x01000040, 0x80092010, 'a certificate is revoked'),
+            @('publisher', 0x01000041, 0, 'certificate chain verification failed'),
+            @('timestamp', 0x01000040, 0x800b0101, 'certificate chain verification failed')
+        )) {
+            $role, $chainFlags, $signerError, $reason = $case
+            $marshal::WriteInt32($chain, 4, $chainFlags)
+            $marshal::WriteInt32($signerBuffer, $signerErrorOffset, $signerError)
+            $diagnostic = '{0} failed offline verification.+{1}.+chain error 0x{2:X8}, signer error 0x{3:X8}' -f $role, $reason, $chainFlags, $signerError
+            Refuse $diagnostic 'The chain rejection preserves the signer role, reason and exact codes.' {
+                $guard.Invoke($null, [object[]]@($signerBuffer, $role))
+            }
         }
-        Refuse 'timestamp.+missing offline revocation evidence.+chain error 0x01000040' 'The timestamp offline-evidence diagnostic identifies the failed chain.' {
-            $guard.Invoke($null, [object[]]@($signerBuffer, 'timestamp'))
-        }
-        $marshal::WriteInt32($chain, 4, 0x04)
-        Refuse 'publisher.+certificate chain verification failed.+chain error 0x00000004' 'An affirmative revocation bit has a distinct rejection from missing evidence.' {
+        $marshal::WriteIntPtr($signerBuffer, $chainOffset, [IntPtr]::Zero)
+        $marshal::WriteInt32($signerBuffer, $signerErrorOffset, 0x80092010)
+        Refuse 'publisher.+a certificate is revoked.+chain unavailable, signer error 0x80092010' 'An explicit signer revocation is reported even without a chain.' {
             $guard.Invoke($null, [object[]]@($signerBuffer, 'publisher'))
         }
     } finally {

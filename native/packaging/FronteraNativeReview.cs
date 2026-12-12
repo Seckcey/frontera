@@ -255,7 +255,10 @@ namespace Frontera.Packaging
         private const uint Verify = 1, Close = 2;
         private const uint RevocationExcludeRoot = 0x80, CacheOnly = 0x1000, DisableWeakHashes = 0x2000;
         private const uint TimestampSigner = 0x10;
-        private const uint RevocationStatusUnknown = 0x00000040, OfflineRevocation = 0x01000000;
+        private const uint CertificateRevoked = 0x00000004;
+        private const uint MissingEvidence = 0x00000040 | 0x01000000; // REVOCATION_STATUS_UNKNOWN | OFFLINE_REVOCATION
+        private const uint CryptRevoked = 0x80092010, CertRevoked = 0x800b010c;
+        private const uint NoRevocationCheck = 0x80092012, RevocationOffline = 0x80092013;
 
         public sealed class SignatureEvidence
         {
@@ -404,19 +407,30 @@ namespace Frontera.Packaging
                 throw new InvalidDataException("No verified Authenticode " + role + " signer.");
             var signer = Marshal.PtrToStructure<Signer>(pointer);
             // CERT_CHAIN_CONTEXT starts with cbSize followed by the CERT_TRUST_STATUS error DWORD.
-            if (signer.CertificateCount == 0 || signer.Chain == IntPtr.Zero || Marshal.ReadInt32(signer.Chain) < 12)
-                throw new InvalidDataException("No verified Authenticode " + role + " certificate chain (signer error 0x"
-                    + signer.Error.ToString("X8") + ").");
-            uint chainError = unchecked((uint)Marshal.ReadInt32(signer.Chain, 4));
-            if (signer.Error != 0 || chainError != 0)
+            uint? chainError = signer.Chain != IntPtr.Zero && Marshal.ReadInt32(signer.Chain) >= 12
+                ? unchecked((uint?)Marshal.ReadInt32(signer.Chain, 4))
+                : null;
+            uint flags = chainError.GetValueOrDefault();
+            if ((flags & CertificateRevoked) != 0 || signer.Error == CryptRevoked || signer.Error == CertRevoked)
+                throw SignerFailure(role, "a certificate is revoked", chainError, signer.Error);
+            if (signer.CertificateCount == 0 || !chainError.HasValue)
+                throw SignerFailure(role, "no verified certificate chain is available", chainError, signer.Error);
+            if (signer.Error != 0 || flags != 0)
             {
-                string reason = (chainError & (RevocationStatusUnknown | OfflineRevocation)) != 0
+                bool signerOnlyLacksEvidence = signer.Error == 0 || signer.Error == NoRevocationCheck || signer.Error == RevocationOffline;
+                string reason = (flags & ~MissingEvidence) == 0 && signerOnlyLacksEvidence
                     ? "missing offline revocation evidence"
                     : "certificate chain verification failed";
-                throw new InvalidDataException("The Authenticode " + role + " failed offline verification: " + reason
-                    + " (chain error 0x" + chainError.ToString("X8") + ", signer error 0x" + signer.Error.ToString("X8") + ").");
+                throw SignerFailure(role, reason, chainError, signer.Error);
             }
             return signer;
+        }
+
+        private static InvalidDataException SignerFailure(string role, string reason, uint? chainError, uint signerError)
+        {
+            string chain = chainError.HasValue ? "chain error 0x" + chainError.Value.ToString("X8") : "chain unavailable";
+            return new InvalidDataException("The Authenticode " + role + " failed offline verification: " + reason
+                + " (" + chain + ", signer error 0x" + signerError.ToString("X8") + ").");
         }
     }
 }
