@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -51,7 +52,7 @@ func newManagedTestLab(t *testing.T) *managedTestLab {
 	}
 	server.Config.Handler = managedFixtureRoutes(app, broker, http.NotFoundHandler())
 	server.Start()
-	server.Client().Timeout = 2 * time.Second
+	server.Client().Timeout = 5 * time.Second
 	ctx, cancel := context.WithCancel(t.Context())
 	go app.maintain(ctx)
 	t.Cleanup(func() {
@@ -115,16 +116,55 @@ func (h *managedTestLab) call(t *testing.T, op string, fields map[string]any) ma
 	if err != nil {
 		t.Fatalf("could not prepare %s request", op)
 	}
+	result, err := h.sendRequest(req)
+	if err != nil {
+		t.Fatalf("%s HTTP request failed: %v", op, err)
+	}
+	return result
+}
+
+func (h *managedTestLab) sendRequest(req *http.Request) (map[string]any, error) {
 	resp, err := h.server.Client().Do(req)
 	if err != nil {
-		t.Fatalf("%s HTTP request failed", op)
+		return nil, fmt.Errorf("could not complete broker request")
 	}
 	defer resp.Body.Close()
 	var result map[string]any
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&result) != nil {
-		t.Fatalf("%s returned invalid response, HTTP %d", op, resp.StatusCode)
+		return nil, fmt.Errorf("invalid broker response (HTTP %d)", resp.StatusCode)
 	}
-	return result
+	return result, nil
+}
+
+type managedStopResult struct {
+	reply map[string]any
+	err   error
+}
+
+func (h *managedTestLab) stopAsync(t *testing.T, scope map[string]any) <-chan managedStopResult {
+	t.Helper()
+	req, err := h.request(t.Context(), "stop", scope)
+	if err != nil {
+		t.Fatal("could not prepare stop request")
+	}
+	done := make(chan managedStopResult, 1)
+	go func() {
+		reply, err := h.sendRequest(req)
+		done <- managedStopResult{reply: reply, err: err}
+	}()
+	return done
+}
+
+func wantManagedStop(t *testing.T, done <-chan managedStopResult, want string) {
+	t.Helper()
+	select {
+	case result := <-done:
+		if result.err != nil || len(result.reply) != 1 || result.reply["state"] != want {
+			t.Fatalf("stop returned state %q, want %q with no other fields (error %v)", result.reply["state"], want, result.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop did not return")
+	}
 }
 
 func (h *managedTestLab) wantState(t *testing.T, op, want string, fields map[string]any) {
@@ -214,8 +254,12 @@ func TestManagedMilepostCredentialsRequireProofAndExactStaff(t *testing.T) {
 		t.Fatal("private adapter accepted an unauthenticated request")
 	}
 
-	attempt, signature := h.connectAndSign(t)
+	attempt, _ := h.connectAndSign(t)
 	scope := map[string]any{"attempt": attempt}
+	h.wantState(t, "stop", "stopped", scope)
+
+	attempt, signature := h.connectAndSign(t)
+	scope = map[string]any{"attempt": attempt}
 	h.wantState(t, "viewer", "unavailable", scope)
 	h.wantState(t, "prove", "authorized", map[string]any{"signature": signature})
 	h.wantState(t, "viewer", "unavailable", scope)
@@ -397,9 +441,11 @@ func TestManagedMediaStopInvalidatesBothDirections(t *testing.T) {
 			h := newManagedTestLab(t)
 			id, scope, host, viewer := h.pairMedia(t)
 			req := map[string]any{"session": id, "signature": h.signChallenge(t, h.renewalChallenge(t, id))}
+			var done <-chan managedStopResult
 			switch reason {
 			case "authorization_ended":
-				h.wantState(t, "stop", "stopped", scope)
+				h.wantState(t, "stop", "unavailable", map[string]any{"attempt": scope["attempt"], "role": "admin"})
+				done = h.stopAsync(t, scope)
 			case "viewer_stopped":
 				send(t, viewer, map[string]string{"type": "stop"})
 			case "host_stopped":
@@ -410,15 +456,128 @@ func TestManagedMediaStopInvalidatesBothDirections(t *testing.T) {
 					t.Fatalf("stop reason %q, want %q", stop.Reason, reason)
 				}
 			}
+			// A progress read can retire a finished local attempt. Observe the host's
+			// receipt first when Stop was initiated on the signaling socket.
+			if done != nil {
+				h.wantState(t, "challenge_media", "unavailable", map[string]any{"session": id})
+				h.wantState(t, "renew_media", "unavailable", req)
+				h.wantState(t, "progress", "unavailable", scope)
+				h.wantState(t, "viewer", "unavailable", scope)
+				h.wantState(t, "poll", "registered", nil)
+				select {
+				case <-done:
+					t.Fatal("stop returned before the host acknowledged")
+				default:
+				}
+			}
+			send(t, host, map[string]string{"type": "stopped"})
+			verifyEnded(t, host, true, reason)
+			verifyEnded(t, viewer, true, reason)
+			if done == nil {
+				h.wantState(t, "stop", "stop_confirmed", scope)
+			} else {
+				wantManagedStop(t, done, "stop_confirmed")
+			}
+			h.wantState(t, "stop", "unavailable", scope)
 			h.wantState(t, "challenge_media", "unavailable", map[string]any{"session": id})
 			h.wantState(t, "renew_media", "unavailable", req)
 			h.wantState(t, "progress", "unavailable", scope)
 			h.wantState(t, "viewer", "unavailable", scope)
-			send(t, host, map[string]string{"type": "stopped"})
-			verifyEnded(t, host, true, reason)
-			verifyEnded(t, viewer, true, reason)
 		})
 	}
+}
+
+func TestManagedMediaStopWithoutJoinedHostIsUnconfirmed(t *testing.T) {
+	h := newManagedTestLab(t)
+	attempt, signature := h.connectAndSign(t)
+	id, hostKey := managedKeyResponse(t, h.call(t, "prove_media", map[string]any{"signature": signature}), "host_key")
+	scope := map[string]any{"attempt": attempt}
+	_, viewerKey := managedKeyResponse(t, h.call(t, "viewer", scope), "viewer_key")
+	h.wantState(t, "stop", "stop_unconfirmed", scope)
+	h.wantState(t, "stop", "unavailable", scope)
+	for role, key := range map[string]string{"host": hostKey, "viewer": viewerKey} {
+		peer := h.connect(t, h.server.URL)
+		send(t, peer, joinData(id, role, key))
+		receive(t, peer, "error")
+		expectClose(t, peer)
+	}
+}
+
+func TestManagedMediaStopRejectsMissingAndInvalidHostReceipts(t *testing.T) {
+	for _, failure := range []string{"timeout", "late_receipt", "host_disconnect", "viewer_receipt", "invalid_host_receipt"} {
+		t.Run(failure, func(t *testing.T) {
+			h := newManagedTestLab(t)
+			id, scope, host, viewer := h.pairMedia(t)
+			if failure == "timeout" {
+				h.app.mu.Lock()
+				h.app.timing.receipt = 200 * time.Millisecond
+				h.app.mu.Unlock()
+			}
+			done := h.stopAsync(t, scope)
+			receive(t, host, "stop")
+			receive(t, viewer, "stop")
+			switch failure {
+			case "timeout":
+				verifyEnded(t, host, false, "authorization_ended")
+			case "late_receipt":
+				h.app.mu.Lock()
+				if current := h.app.sessions[id]; current != nil {
+					current.stopDeadline = time.Now()
+				}
+				h.app.mu.Unlock()
+				// Whether read by the server or overtaken by its expiry tick, this
+				// receipt is already outside the session's allowed deadline.
+				_ = transmit(host, map[string]string{"type": "stopped"})
+			case "host_disconnect":
+				_ = host.CloseNow()
+			case "viewer_receipt":
+				send(t, viewer, map[string]string{"type": "stopped"})
+				receive(t, viewer, "error")
+				expectClose(t, viewer)
+				select {
+				case <-done:
+					t.Fatal("a viewer receipt completed the stop observer")
+				default:
+				}
+				_ = host.CloseNow()
+			case "invalid_host_receipt":
+				send(t, host, map[string]any{"type": "stopped", "confirmed": false})
+				receive(t, host, "error")
+				expectClose(t, host)
+			}
+			if failure != "viewer_receipt" {
+				verifyEnded(t, viewer, false, "authorization_ended")
+			}
+			wantManagedStop(t, done, "stop_unconfirmed")
+			h.wantState(t, "stop", "unavailable", scope)
+		})
+	}
+}
+
+func TestManagedMediaStopCannotUseAnotherSessionsReceipt(t *testing.T) {
+	h := newManagedTestLab(t)
+	_, scope, host, viewer := h.pairMedia(t)
+	transport := managedMediaTransport{app: h.app}
+	id := randomToken(16)
+	key, _, ok := transport.StartManagedMedia(id, time.Now().Add(20*time.Second))
+	if !ok {
+		t.Fatal("could not start the unrelated synthetic session")
+	}
+	otherHost := h.connect(t, h.server.URL)
+	send(t, otherHost, joinData(id, "host", key))
+	receive(t, otherHost, "joined")
+
+	done := h.stopAsync(t, scope)
+	receive(t, host, "stop")
+	receive(t, viewer, "stop")
+	send(t, otherHost, map[string]string{"type": "stop"})
+	receive(t, otherHost, "stop")
+	send(t, otherHost, map[string]string{"type": "stopped"})
+	verifyEnded(t, otherHost, true, "host_stopped")
+
+	_ = host.CloseNow()
+	verifyEnded(t, viewer, false, "authorization_ended")
+	wantManagedStop(t, done, "stop_unconfirmed")
 }
 
 func TestManagedMediaExpiresWithoutStaffProgress(t *testing.T) {

@@ -264,7 +264,7 @@ func newPilotTestLab(t *testing.T, relay *testRelay) (*managedTestLab, *lab) {
 	})
 	admin.Start()
 	signal.Start()
-	admin.Client().Timeout = 2 * time.Second
+	admin.Client().Timeout = 5 * time.Second
 	signal.Client().Timeout = 2 * time.Second
 	ctx, cancel := context.WithCancel(context.Background())
 	go app.maintain(ctx)
@@ -370,8 +370,9 @@ func TestPilotAdminAndSignalingIsolation(t *testing.T) {
 		}
 		receive(t, peer, "ready")
 	}
-	admin.wantState(t, "stop", "stopped", scope)
+	stop := admin.stopAsync(t, scope)
 	confirmPilotStop(t, host, viewer)
+	wantManagedStop(t, stop, "stop_confirmed")
 }
 
 func confirmPilotStop(t *testing.T, host, viewer *websocket.Conn) {
@@ -473,8 +474,9 @@ func TestPilotRelayTrafficSurvivesOriginalSignedDeadlineAndStops(t *testing.T) {
 	}
 	expectTURNPacket(t, first, second, "same host allocation after the original cutoff")
 	expectTURNPacket(t, second, first, "same viewer allocation after the original cutoff")
-	admin.wantState(t, "stop", "stopped", scope)
+	stop := admin.stopAsync(t, scope)
 	confirmPilotStop(t, host, viewer)
+	wantManagedStop(t, stop, "stop_confirmed")
 	for _, peers := range [][2]net.PacketConn{{first, second}, {second, first}} {
 		if _, err := peers[0].WriteTo([]byte("traffic after stop"), peers[1].LocalAddr()); err == nil {
 			expectNoPacket(t, peers[1])

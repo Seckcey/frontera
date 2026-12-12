@@ -12,6 +12,7 @@ import (
 
 const (
 	milepostOnlineLifetime = 45 * time.Second
+	milepostStopWait       = 3500 * time.Millisecond
 	milepostMaxOnline      = 1024
 )
 
@@ -57,6 +58,7 @@ type milepostAttempt struct {
 	authorizedUntil time.Time
 	mediaID         string
 	mediaChallenge  DeviceChallenge
+	stopReceipt     <-chan bool
 }
 
 type milepostRegistration struct {
@@ -89,9 +91,10 @@ func NewMilepostHandler(secret string) (http.Handler, error) {
 }
 
 // MilepostMedia connects an opted-in adapter to an in-process signaling service.
-// Methods run under the handler lock and must never call back into the handler.
+// Methods run under the handler lock and must never wait for a receipt or call
+// back into the handler. The receive-only channel carries one media finish result.
 type MilepostMedia interface {
-	StartManagedMedia(id string, deadline time.Time) (hostKey string, ok bool)
+	StartManagedMedia(id string, deadline time.Time) (hostKey string, stopReceipt <-chan bool, ok bool)
 	ClaimManagedViewer(id string) (key string, ok bool)
 	RefreshManagedMedia(id string) bool
 	ManagedMediaActive(id string) bool
@@ -137,15 +140,32 @@ func newMilepostHandler(secret string, clock func() time.Time) (*milepostHandler
 }
 
 func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) milepostResponse {
+	response, receipt := h.applyLocked(ctx, request)
+	if receipt == nil {
+		return response
+	}
+	ctx, cancel := context.WithTimeout(ctx, milepostStopWait)
+	defer cancel()
+	select {
+	case confirmed := <-receipt:
+		if confirmed && ctx.Err() == nil {
+			response.State = "stop_confirmed"
+		}
+	case <-ctx.Done():
+	}
+	return response
+}
+
+func (h *milepostHandler) applyLocked(ctx context.Context, request milepostRequest) (milepostResponse, <-chan bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	unavailable := milepostResponse{State: "unavailable"}
-	if ctx.Err() != nil {
-		return unavailable
+	if request.op != "stop" && ctx.Err() != nil {
+		return unavailable, nil
 	}
 	dest := request.enrollment.Destination
 	if h.scope.StaffID != 0 && (dest != h.scope.Destination || (request.op != "poll" && request.actor != h.scope.StaffID)) {
-		return unavailable
+		return unavailable, nil
 	}
 	now := h.now()
 	h.expire(now)
@@ -153,31 +173,31 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 	if online == nil {
 		switch {
 		case request.op == "status":
-			return milepostResponse{State: "waiting"}
+			return milepostResponse{State: "waiting"}, nil
 		case request.op == "poll" && len(h.online) < milepostMaxOnline:
 			h.online[dest] = &milepostRegistration{
 				enrollment: request.enrollment, expiresAt: now.Add(milepostOnlineLifetime),
 			}
-			return milepostResponse{State: "registered"}
+			return milepostResponse{State: "registered"}, nil
 		default:
-			return unavailable
+			return unavailable, nil
 		}
 	}
 	if online.superseded {
-		return unavailable
+		return unavailable, nil
 	}
 	if request.enrollment.Generation != online.enrollment.Generation {
 		// Generations are opaque. Retire authorization immediately and hold the
 		// old pin only to its original deadline so late old polls cannot extend it.
 		h.stop(online)
 		online.superseded = true
-		return unavailable
+		return unavailable, nil
 	}
 	if request.op == "status" {
-		return milepostResponse{State: "ready", Binding: hex.EncodeToString(online.enrollment.DeviceKeyHash[:])}
+		return milepostResponse{State: "ready", Binding: hex.EncodeToString(online.enrollment.DeviceKeyHash[:])}, nil
 	}
 	if request.enrollment != online.enrollment {
-		return unavailable
+		return unavailable, nil
 	}
 
 	attempt := &online.attempt
@@ -185,32 +205,32 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 	case "poll":
 		online.expiresAt = now.Add(milepostOnlineLifetime)
 		if attempt.ticket.Token == "" {
-			return milepostResponse{State: "registered"}
+			return milepostResponse{State: "registered"}, nil
 		}
 		return milepostResponse{
 			State: "challenge", StaffID: attempt.actor,
 			Challenge: hex.EncodeToString(attempt.ticket.Challenge.SigningBytes()),
-		}
+		}, nil
 	case "connect":
 		if attempt.actor != 0 {
-			return unavailable
+			return unavailable, nil
 		}
 		var id [milepostAttemptBytes]byte
 		rand.Read(id[:])
 		if id == [milepostAttemptBytes]byte{} {
-			return unavailable
+			return unavailable, nil
 		}
 		ctx = context.WithValue(ctx, milepostAccessKey{}, request.milepostAccess)
 		ticket, audit := h.broker.Connect(ctx, request.actor, dest)
 		if audit.Outcome != Allowed {
-			return unavailable
+			return unavailable, nil
 		}
 		*attempt = milepostAttempt{id: id, actor: request.actor, role: request.role, ticket: ticket}
-		return milepostResponse{State: "pending", Attempt: hex.EncodeToString(id[:])}
+		return milepostResponse{State: "pending", Attempt: hex.EncodeToString(id[:])}, nil
 	case "prove", "prove_media":
 		media := request.op == "prove_media"
 		if attempt.ticket.Token == "" || attempt.actor != request.actor || (media && attempt.role != request.role) {
-			return unavailable
+			return unavailable, nil
 		}
 		ctx = context.WithValue(ctx, milepostAccessKey{}, request.milepostAccess)
 		grant, audit := h.broker.Redeem(ctx, request.actor, attempt.ticket.Token, DeviceProof{
@@ -225,60 +245,63 @@ func (h *milepostHandler) apply(ctx context.Context, request milepostRequest) mi
 				id := grant.Binding.ID
 				if !validMilepostSession(id) {
 					h.stop(online)
-					return unavailable
+					return unavailable, nil
 				}
-				key, ok := h.media.StartManagedMedia(id, deadline)
+				key, receipt, ok := h.media.StartManagedMedia(id, deadline)
 				if !ok {
 					h.stop(online)
-					return unavailable
+					return unavailable, nil
 				}
 				attempt.authorizedUntil = deadline
 				attempt.mediaID = id
 				attempt.mediaChallenge = grant.RenewalChallenge
-				return milepostResponse{State: "authorized", Session: id, HostKey: key}
+				attempt.stopReceipt = receipt
+				return milepostResponse{State: "authorized", Session: id, HostKey: key}, nil
 			}
-			return milepostResponse{State: "authorized"}
+			return milepostResponse{State: "authorized"}, nil
 		case InvalidDeviceProof:
-			return unavailable
+			return unavailable, nil
 		default:
 			h.stop(online)
-			return unavailable
+			return unavailable, nil
 		}
 	case "challenge_media", "renew_media":
-		return h.applyMediaRenewal(ctx, online, request)
+		return h.applyMediaRenewal(ctx, online, request), nil
 	case "progress", "stop", "viewer":
-		if attempt.actor != request.actor || attempt.id != request.attempt {
-			return unavailable
+		if attempt.actor != request.actor || attempt.id != request.attempt ||
+			(attempt.mediaID != "" && attempt.role != request.role) {
+			return unavailable, nil
 		}
 		if request.op == "stop" {
+			media, receipt := attempt.mediaID != "", attempt.stopReceipt
 			h.stop(online)
-			return milepostResponse{State: "stopped"}
+			if media {
+				return milepostResponse{State: "stop_unconfirmed"}, receipt
+			}
+			return milepostResponse{State: "stopped"}, nil
 		}
 		if request.op == "viewer" {
-			if attempt.mediaID == "" || attempt.role != request.role {
-				return unavailable
+			if attempt.mediaID == "" {
+				return unavailable, nil
 			}
 			key, ok := h.media.ClaimManagedViewer(attempt.mediaID)
 			if !ok {
-				return unavailable
+				return unavailable, nil
 			}
-			return milepostResponse{State: "authorized", Session: attempt.mediaID, ViewerKey: key}
+			return milepostResponse{State: "authorized", Session: attempt.mediaID, ViewerKey: key}, nil
 		}
 		if attempt.ticket.Token != "" {
-			return milepostResponse{State: "pending"}
+			return milepostResponse{State: "pending"}, nil
 		}
 		if attempt.mediaID != "" {
-			if attempt.role != request.role {
-				return unavailable
-			}
 			if !h.media.RefreshManagedMedia(attempt.mediaID) {
 				h.stop(online)
-				return unavailable
+				return unavailable, nil
 			}
 		}
-		return milepostResponse{State: "authorized"}
+		return milepostResponse{State: "authorized"}, nil
 	default:
-		return unavailable
+		return unavailable, nil
 	}
 }
 

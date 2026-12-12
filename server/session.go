@@ -167,7 +167,7 @@ func (s *service) apply(p *peer, cmd command) bool {
 			return true
 		}
 	case "stopped":
-		if p.role == host && session.phase == stopping {
+		if p.role == host && session.seats[host].peer == p && session.phase == stopping && now.Before(session.stopDeadline) {
 			s.finish(session, true)
 			return false
 		}
@@ -282,6 +282,9 @@ func (s *service) beginStop(session *session, reason string, now time.Time) {
 }
 
 func (s *service) finish(session *session, confirmed bool) {
+	if session.phase != stopping {
+		return
+	}
 	session.phase = finished
 	session.broadcast(endedMessage{Type: "ended", Confirmed: confirmed, Reason: session.stopReason})
 	for i := range session.seats {
@@ -291,6 +294,12 @@ func (s *service) finish(session *session, confirmed bool) {
 		}
 	}
 	delete(s.sessions, session.id)
+	if session.managed != nil {
+		select {
+		case session.managed.stopReceipt <- confirmed:
+		default:
+		}
+	}
 }
 
 func (s *service) reject(p *peer, message string) {

@@ -20,6 +20,7 @@ type managedIdentity struct {
 type managedSession struct {
 	identity      managedIdentity
 	staffDeadline time.Time
+	stopReceipt   chan bool
 }
 
 // managedMediaTransport never calls into the authorization broker. It shares
@@ -29,13 +30,13 @@ type managedMediaTransport struct {
 	identity managedIdentity
 }
 
-func (transport managedMediaTransport) StartManagedMedia(id string, deadline time.Time) (string, bool) {
+func (transport managedMediaTransport) StartManagedMedia(id string, deadline time.Time) (string, <-chan bool, bool) {
 	s := transport.app
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
 	if s.closing || s.pairing != nil || id == "" || s.sessions[id] != nil || len(s.sessions) >= maxSessions || !now.Before(deadline) {
-		return "", false
+		return "", nil, false
 	}
 	joinDeadline := now.Add(managedJoinWindow)
 	if deadline.Before(joinDeadline) {
@@ -43,13 +44,13 @@ func (transport managedMediaTransport) StartManagedMedia(id string, deadline tim
 	}
 	current := &session{
 		id: id, joinDeadline: joinDeadline, lifetime: deadline, iceServers: []iceServer{},
-		managed: &managedSession{identity: transport.identity, staffDeadline: joinDeadline},
+		managed: &managedSession{identity: transport.identity, staffDeadline: joinDeadline, stopReceipt: make(chan bool, 1)},
 	}
 	if s.relay != nil {
 		current.iceServers = []iceServer{s.relay.issue(joinDeadline)}
 	}
 	s.sessions[id] = current
-	return current.seats[host].issueKey(), true
+	return current.seats[host].issueKey(), current.managed.stopReceipt, true
 }
 
 func (transport managedMediaTransport) ClaimManagedViewer(id string) (string, bool) {
