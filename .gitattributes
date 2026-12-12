@@ -5,3 +5,5 @@ go.sum text eol=lf
 /deploy/*.py text eol=lf
 /deploy/*.php text eol=lf
 /deploy/apache/*.py text eol=lf
+/deploy/links/*.py text eol=lf
+/deploy/links/*.cfg.in text eol=lf

@@ -68,7 +68,7 @@ function checkGatewayInputs(string $release, string $sha256, string $bridge, int
     checkGateway(is_string($actual) && hash_equals($sha256, $actual), 'Gateway executable does not match its independent SHA256');
 }
 
-function gatewayRequest(string $origin, string $path, array $headers = [], ?string $body = null): array
+function gatewayRequest(string $origin, string $path, array $headers = [], ?string $body = null, bool $head = false): array
 {
     $curl = curl_init($origin . $path);
     $response = '';
@@ -87,6 +87,8 @@ function gatewayRequest(string $origin, string $path, array $headers = [], ?stri
     if ($body !== null) {
         $options[CURLOPT_POST] = true;
         $options[CURLOPT_POSTFIELDS] = $body;
+    } elseif ($head) {
+        $options[CURLOPT_NOBODY] = true;
     }
     try {
         if ($curl === false || !curl_setopt_array($curl, $options) || curl_exec($curl) !== true) {
@@ -187,32 +189,118 @@ function stopGateway($process): bool
     return false;
 }
 
-function testGatewayRoutes(array $origins, string $dist): void
+function linkedGatewayOrigins(array $listeners): array
+{
+    // The driver learns the already-owned backend ports and returns only the
+    // three listening link ports. Credentials never enter this exchange.
+    $backend = array_map(static fn(string $address): int => (int) substr($address, strlen('127.0.0.1:')), $listeners);
+    $ready = json_encode($backend, JSON_THROW_ON_ERROR) . "\n";
+    checkGateway(fwrite(STDOUT, $ready) === strlen($ready) && fflush(STDOUT)
+        && stream_set_blocking(STDIN, false), 'Could not open the local link readiness exchange');
+    $deadline = hrtime(true) + 30_000_000_000;
+    $line = '';
+    while (!str_contains($line, "\n")) {
+        $remaining = $deadline - hrtime(true);
+        checkGateway($remaining > 0 && strlen($line) < 256, 'Link readiness response timed out or exceeded its bound');
+        $read = [STDIN];
+        $write = $except = null;
+        $selected = @stream_select($read, $write, $except, intdiv($remaining, 1_000_000_000),
+            intdiv($remaining % 1_000_000_000, 1_000));
+        checkGateway($selected === 1, 'Link readiness response timed out');
+        $chunk = fread(STDIN, 256 - strlen($line));
+        checkGateway(is_string($chunk) && $chunk !== '', 'Link driver exited before readiness');
+        $line .= $chunk;
+    }
+    $ports = json_decode($line, true, 2);
+    checkGateway(is_array($ports) && array_keys($ports) === ['admin', 'staff', 'employee']
+        && json_encode($ports, JSON_THROW_ON_ERROR) . "\n" === $line, 'Invalid link readiness map');
+    foreach ($ports as $port) {
+        checkGateway(is_int($port) && $port >= 1024 && $port <= 65535, 'Invalid local link port');
+    }
+    checkGateway(count(array_unique($ports, SORT_NUMERIC)) === 3 && array_intersect($ports, $backend) === [],
+        'Link ports must be distinct from each other and the gateway');
+    return array_map(static fn(int $port): string => 'http://127.0.0.1:' . $port, $ports);
+}
+
+function testGatewayLinkedSocket(string $link, string $origin, string $host): void
+{
+    $socket = @stream_socket_client('tcp://' . substr($link, strlen('http://')), $errno, $error, 0.8);
+    checkGateway(is_resource($socket), 'Could not open the linked WebSocket');
+    try {
+        checkGateway(stream_set_timeout($socket, 2), 'Could not bound the linked WebSocket');
+        $key = base64_encode(random_bytes(16));
+        $request = "GET /ws HTTP/1.1\r\nHost: $host\r\nOrigin: $origin\r\nConnection: Upgrade\r\n"
+            . "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n\r\n";
+        checkGateway(fwrite($socket, $request) === strlen($request)
+            && fgets($socket, 1024) === "HTTP/1.1 101 Switching Protocols\r\n", 'Linked WebSocket did not switch protocols');
+        $deadline = hrtime(true) + 2_000_000_000;
+        $accept = [];
+        $length = 0;
+        while (true) {
+            $line = fgets($socket, 2048);
+            checkGateway(is_string($line) && str_ends_with($line, "\r\n") && hrtime(true) < $deadline,
+                'Incomplete linked WebSocket headers');
+            $length += strlen($line);
+            checkGateway($length <= 8192, 'Linked WebSocket headers exceeded their bound');
+            if ($line === "\r\n") {
+                break;
+            }
+            if (stripos($line, 'Sec-WebSocket-Accept:') === 0) {
+                $accept[] = trim(substr($line, strlen('Sec-WebSocket-Accept:')));
+            }
+        }
+        checkGateway($accept === [base64_encode(sha1($key . '258EAFA5-E914-47DA-95CA-C5AB0DC85B11', true))],
+            'Linked WebSocket accept value differs');
+        // Masked normal Close. This verifies attachment transport without joining a session.
+        $mask = random_bytes(4);
+        $close = "\x88\x82" . $mask . (pack('n', 1000) ^ substr($mask, 0, 2));
+        checkGateway(fwrite($socket, $close) === strlen($close), 'Could not close the linked WebSocket');
+    } finally {
+        fclose($socket);
+    }
+}
+
+function testGatewayRoutes(array $origins, string $dist, ?array $links = null): void
 {
     foreach (['staff' => 'bindManagedRelayViewer', 'employee' => 'bindManagedEmployeeViewer'] as $role => $binding) {
         $origin = $origins[$role];
-        $headers = ['Origin: ' . $origin];
+        $target = $links === null ? $origin : $links[$role];
+        $host = substr($origin, strlen('http://'));
+        $hostHeaders = $links === null ? [] : ['Host: ' . $host];
+        $headers = [...$hostHeaders, 'Origin: ' . $origin];
         $args = json_encode([$origin, '127.0.0.1'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
         $bootstrap = "import { $binding } from '/frontera/managed-relay.js';\n"
             . "export const startManagedViewer = $binding(...$args);\n";
-        checkGateway(gatewayRequest($origin, '/frontera/managed.js', $headers) === [200, $bootstrap],
+        checkGateway(gatewayRequest($target, '/frontera/managed.js', $headers) === [200, $bootstrap],
             "Packaged $role bootstrap did not bind its exact relay origin");
         foreach (['managed-relay.js', 'managed.css'] as $asset) {
             $expected = @file_get_contents($dist . '/' . $asset, false, null, 0, 1048577);
-            checkGateway(is_string($expected) && gatewayRequest($origin, '/frontera/' . $asset, $headers) === [200, $expected],
+            checkGateway(is_string($expected) && gatewayRequest($target, '/frontera/' . $asset, $headers) === [200, $expected],
                 "Packaged $role runtime asset differs from the prepared bytes");
         }
-        checkGateway(gatewayRequest($origin, '/v1/milepost', ['Content-Type: application/json'], '{}')[0] === 404,
+        checkGateway(gatewayRequest($target, '/v1/milepost', [...$hostHeaders, 'Content-Type: application/json'], '{}')[0] === 404,
             "The $role listener must not expose the private broker");
         $other = $role === 'staff' ? $origins['employee'] : $origins['staff'];
-        checkGateway(gatewayRequest($origin, '/ws', ['Origin: ' . $other, 'Connection: Upgrade',
+        checkGateway(gatewayRequest($target, '/ws', [...$hostHeaders, 'Origin: ' . $other, 'Connection: Upgrade',
             'Upgrade: websocket', 'Sec-WebSocket-Version: 13', 'Sec-WebSocket-Key: ' . base64_encode(random_bytes(16))])[0] === 403,
             "The $role signaling listener accepted the other portal's origin");
+        if ($links !== null) {
+            checkGateway(gatewayRequest($target, '/ready', $headers)[0] === 404
+                && gatewayRequest($target, '/frontera/managed.js', $headers, '{}')[0] === 404,
+                "The $role link served a non-viewer request");
+            foreach (['managed.js', 'managed-relay.js', 'managed.css'] as $asset) {
+                checkGateway(gatewayRequest($target, '/frontera/' . $asset, $headers, null, true) === [200, ''],
+                    "The $role link did not serve asset HEAD");
+            }
+            testGatewayLinkedSocket($target, $origin, $host);
+        }
     }
-    checkGateway(gatewayRequest($origins['employee'], '/ready')[0] === 404
-        && gatewayRequest($origins['admin'], '/frontera/managed.js')[0] === 404
-        && gatewayRequest($origins['admin'], '/v1/milepost', ['Content-Type: application/json'], '{}')[0] === 401
-        && gatewayRequest($origins['admin'], '/v1/milepost', ['Content-Type: application/json', 'Origin: ' . $origins['staff']], '{}')[0] === 403,
+    $admin = $links === null ? $origins['admin'] : $links['admin'];
+    checkGateway(($links === null ? gatewayRequest($origins['employee'], '/ready')[0] === 404
+            : gatewayRequest($admin, '/v1/milepost')[0] === 404)
+        && gatewayRequest($admin, '/frontera/managed.js')[0] === 404
+        && gatewayRequest($admin, '/v1/milepost', ['Content-Type: application/json'], '{}')[0] === 401
+        && gatewayRequest($admin, '/v1/milepost', ['Content-Type: application/json', 'Origin: ' . $origins['staff']], '{}')[0] === 403,
         'Employee readiness or private admin isolation failed');
 }
 
@@ -333,9 +421,11 @@ function gatewaySmokeMain(array $args): void
     $reservations = [];
     $failure = null;
     $clean = true;
+    $linked = count($args) === 5 && $args[4] === '--links';
     try {
         $uid = gatewayEnvironment();
-        checkGateway(count($args) === 4, 'Usage: php test_gateway_milepost.php /tmp/<prepared> <sha256> /kit/<path>/frontera_bridge.php');
+        checkGateway(count($args) === 4 || $linked,
+            'Usage: php test_gateway_milepost.php /tmp/<prepared> <sha256> /kit/<path>/frontera_bridge.php [--links]');
         [, $release, $sha256, $bridge] = $args;
         checkGatewayInputs($release, $sha256, $bridge, $uid);
         require $bridge;
@@ -366,7 +456,16 @@ function gatewaySmokeMain(array $args): void
         checkGateway(is_resource($process), 'Could not start the exact packaged gateway');
         awaitGateway($process, $listeners);
         testGatewayRoutes($origins, $dist);
-        testGatewayBridge(['origin' => $origins['admin'], 'secret' => $secret, 'managed_preview' => true, 'wfh_sessions' => true],
+        $admin = $origins['admin'];
+        if ($linked) {
+            $links = linkedGatewayOrigins($listeners);
+            $child = proc_get_status($process);
+            checkGateway($child['running'] && gatewayOwnsListeners($child['pid'], $listeners),
+                'The packaged gateway stopped owning its original listeners during link setup');
+            testGatewayRoutes($origins, $dist, $links);
+            $admin = $links['admin'];
+        }
+        testGatewayBridge(['origin' => $admin, 'secret' => $secret, 'managed_preview' => true, 'wfh_sessions' => true],
             $scope, $openssl);
     } catch (GatewaySmokeFailure $error) {
         $failure = $error->getMessage();
@@ -394,7 +493,8 @@ function gatewaySmokeMain(array $args): void
         }
         exit(1);
     }
-    fwrite(STDOUT, "PASS packaged gateway assets, private routes, staff and assigned proofs, one-use grants and pre-attachment Stop\n");
+    $label = $linked ? 'linked ' : '';
+    fwrite(STDOUT, "PASS {$label}packaged gateway assets, private routes, staff and assigned proofs, one-use grants and pre-attachment Stop\n");
 }
 
 if (PHP_SAPI !== 'cli') {
