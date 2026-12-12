@@ -7,7 +7,10 @@ param(
     [string]$ProductVersion,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedMsiSha256,
     [Parameter(Mandatory, ParameterSetName = 'Review')][switch]$Review,
-    [Parameter(Mandatory, ParameterSetName = 'Candidate')][switch]$Candidate
+    [Parameter(Mandatory, ParameterSetName = 'Candidate')][switch]$Candidate,
+    [Parameter(ParameterSetName = 'Candidate')][ValidateNotNullOrEmpty()][string]$SignedMsiPath,
+    [Parameter(ParameterSetName = 'Candidate')][ValidatePattern('\A[0-9a-fA-F]{64}\z')]
+    [string]$ExpectedSignedMsiSha256
 )
 
 Set-StrictMode -Version Latest
@@ -15,6 +18,13 @@ $ErrorActionPreference = 'Stop'
 $isReview = $PSCmdlet.ParameterSetName -eq 'Review'
 if (($isReview -and !$Review) -or (!$isReview -and !$Candidate)) {
     throw 'Specify either -Review or -Candidate with the switch enabled.'
+}
+$pairedAudit = $PSBoundParameters.ContainsKey('SignedMsiPath')
+if ($pairedAudit -ne $PSBoundParameters.ContainsKey('ExpectedSignedMsiSha256')) {
+    throw 'Specify both signed MSI path and SHA-256 pin together.'
+}
+if ($pairedAudit -and $ExpectedMsiSha256 -ieq $ExpectedSignedMsiSha256) {
+    throw 'Unsigned and signed MSI SHA-256 pins must be distinct.'
 }
 $parts = $ProductVersion.Split('.')
 if ([int]$parts[0] -gt 255 -or [int]$parts[1] -gt 255 -or [int]$parts[2] -gt 65535 -or
@@ -81,6 +91,16 @@ function Open-PackageInput([string]$Path, [long]$Limit) {
     return $stream
 }
 
+function Open-PinnedMsi([string]$Value, [string]$ExpectedHash, [string]$Label) {
+    $path = Get-PackagePath $Value $false
+    if ([IO.Path]::GetExtension($path) -ine '.msi') { throw 'Use a package with an .msi filename.' }
+    Lock-DirectoryChain ([IO.Path]::GetDirectoryName($path))
+    $stream = Open-PackageInput $path 24MB
+    $hash = Get-StreamHash $stream
+    if ($hash -cne $ExpectedHash.ToLowerInvariant()) { throw "$Label SHA-256 differs from the expected package pin." }
+    [pscustomobject]@{ Path = $path; Sha256 = $hash; Stream = $stream }
+}
+
 function Assert-PayloadEntries([string]$Root) {
     $expectedRoot = @('Frontera.exe', 'ui')
     if ($isReview) { $expectedRoot += $manifestName }
@@ -133,7 +153,7 @@ function Release-PackageCom($Object) {
     }
 }
 
-function Read-MsiRows([string]$Query, [bool]$Streams = $false) {
+function Read-MsiRows([string]$Query, [string[]]$AllowedStreamNames = @()) {
     $view = $database.OpenView($Query)
     try {
         $null = $view.Execute()
@@ -143,7 +163,7 @@ function Read-MsiRows([string]$Query, [bool]$Streams = $false) {
                 if (++$rows -gt 256) { throw 'Windows Installer table exceeds the package row bound.' }
                 $values = @(for ($i = 1; $i -le $record.FieldCount(); $i++) {
                     $value = [string]$record.StringData($i)
-                    if ($value -match '[\x00-\x1f^]' -and (!$Streams -or $value -cne ([string][char]5 + 'SummaryInformation'))) {
+                    if ($value -match '[\x00-\x1f^]' -and $AllowedStreamNames -cnotcontains $value) {
                         throw 'Windows Installer table contains an unexpected field.'
                     }
                     $value
@@ -178,33 +198,49 @@ function Assert-MsiMetadata([string]$Query, [string]$ExpectedSha256, [string]$La
     } finally { $bytes.Dispose() }
 }
 
-function Get-InlineCabinet {
-    $view = $database.OpenView('SELECT `Data` FROM `_Streams` WHERE `Name`=''frontera.cab''')
+function Get-MsiStreamNames([bool]$Signed) {
+    $names = @('frontera.cab', ([string][char]5 + 'SummaryInformation'))
+    if ($Signed) { $names += @(([string][char]5 + 'DigitalSignature'), ([string][char]5 + 'MsiDigitalSignatureEx')) }
+    return $names
+}
+
+function Read-MsiStream([string]$Name, [long]$Limit) {
+    $view = $database.OpenView('SELECT `Data` FROM `_Streams` WHERE `Name`=?')
+    $parameter = $null
     $record = $null
     $extra = $null
     $buffer = [IO.MemoryStream]::new()
     $bytesEncoding = [Text.Encoding]::GetEncoding(28591, [Text.EncoderFallback]::ExceptionFallback, [Text.DecoderFallback]::ExceptionFallback)
     try {
-        $null = $view.Execute()
+        $parameter = $installer.CreateRecord(1)
+        $parameter.StringData(1) = $Name
+        $null = $view.Execute($parameter)
         $record = $view.Fetch()
-        if ($null -eq $record -or $record.FieldCount() -ne 1) { throw 'Expected one inline cabinet stream.' }
+        if ($null -eq $record -or $record.FieldCount() -ne 1) { throw 'Expected one MSI stream.' }
         while ($true) {
             # msiReadStreamBytes preserves one byte per returned code point.
             $chunk = [string]$record.ReadStream(1, 65536, 1)
             if (!$chunk.Length) { break }
-            if ($buffer.Length + $chunk.Length -gt 24MB) { throw 'Inline cabinet exceeds its bound.' }
+            if ($buffer.Length + $chunk.Length -gt $Limit) { throw 'MSI stream exceeds its bound.' }
             $encoded = $bytesEncoding.GetBytes($chunk)
             $buffer.Write($encoded, 0, $encoded.Length)
         }
         $extra = $view.Fetch()
-        if ($null -ne $extra) { throw 'Inline cabinet stream is ambiguous.' }
+        if (!$buffer.Length -or $null -ne $extra) { throw 'MSI stream is empty or ambiguous.' }
         return ,($buffer.ToArray())
     } finally {
         $buffer.Dispose()
         Release-PackageCom $extra
         Release-PackageCom $record
+        Release-PackageCom $parameter
         try { $null = $view.Close() } finally { Release-PackageCom $view }
     }
+}
+
+function Get-MsiStreamDigest([byte[]]$Bytes) {
+    $buffer = [IO.MemoryStream]::new($Bytes, $false)
+    try { return (Get-StreamHash $buffer) }
+    finally { $buffer.Dispose() }
 }
 
 function Assert-Sequences {
@@ -269,14 +305,104 @@ function Assert-InstalledFiles($Files) {
     Assert-MsiTable 'Media' @('1^4^^#frontera.cab^^')
 }
 
-$installer = $database = $summary = $null
+function Read-MsiContent([string]$Path, $Files, [bool]$Signed, [bool]$CompareBytes) {
+    $installer = $database = $summary = $null
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $database = $installer.OpenDatabase($Path, 0)
+        $summary = $database.SummaryInformation(0)
+        $summaryFields = [ordered]@{
+            '1' = '1252'; '2' = 'Installation Database'; '3' = $productName; '4' = $publisher; '5' = 'Installer'
+            '6' = "This installer database contains the logic and data required to install $productName."
+            '7' = 'x64;0'; '8' = ''; '10' = ''; '11' = ''; '14' = '500'; '15' = '2'
+            '16' = ''; '17' = ''; '18' = 'WiX Toolset (5.0.2.0)'; '19' = '2'
+        }
+        foreach ($field in $summaryFields.Keys) {
+            if ([string]$summary.Property([int]$field) -cne $summaryFields[$field]) { throw 'Unexpected MSI summary or architecture.' }
+        }
+        $packageCode = [string]$summary.Property(9)
+        $upgradeCode = $guids[0]
+        $tables = @(
+            'Property', 'Media', 'Upgrade', 'LaunchCondition', 'File', 'Component', 'Directory', 'Feature',
+            'FeatureComponents', 'AdminUISequence', 'AdminExecuteSequence', 'AdvtExecuteSequence',
+            'InstallUISequence', 'InstallExecuteSequence', 'MsiFileHash', '_Validation'
+        )
+        Assert-ExactRows 'MSI table list' @(Read-MsiRows 'SELECT `Name` FROM `_Tables`') $tables
+        $streamNames = @(Get-MsiStreamNames $Signed)
+        Assert-ExactRows 'MSI stream list' @(Read-MsiRows 'SELECT `Name` FROM `_Streams`' $streamNames) $streamNames
+        Assert-ExactRows 'MSI storage list' @(Read-MsiRows 'SELECT `Name` FROM `_Storages`') @()
+        # The two static WiX 5.0.2 manifests are sorted ordinally and hashed to pin all column types and validation rows.
+        Assert-MsiMetadata 'SELECT * FROM `_Columns`' '050f4b8b84bcdb219da6f6b22b28cd1d7af6435c119e768b4f0b56799958b905' 'MSI schema'
+        Assert-MsiMetadata 'SELECT * FROM `_Validation`' '65619334daef6c851268267dc48ada01ca35d5a5a4006de252ab72467ba94e96' 'MSI validation'
+
+        $identifiers = @(Read-MsiRows 'SELECT `Value` FROM `Property` WHERE `Property`=''ProductCode''')
+        if ($identifiers.Count -ne 1 -or $identifiers[0] -cnotmatch $guidPattern -or $packageCode -cnotmatch $guidPattern -or
+            $identifiers[0] -ceq $packageCode -or $guids -ccontains $identifiers[0] -or $guids -ccontains $packageCode) {
+            throw 'Product and package codes must be distinct generated GUIDs.'
+        }
+        $productCode = $identifiers[0]
+        Assert-MsiTable 'Property' @(
+            'ALLUSERS^1', "Manufacturer^$publisher", "ProductCode^$productCode", 'ProductLanguage^0',
+            "ProductName^$productName", "ProductVersion^$ProductVersion", "UpgradeCode^$upgradeCode",
+            'SecureCustomProperties^WIX_DOWNGRADE_DETECTED;WIX_UPGRADE_DETECTED'
+        )
+        Assert-MsiTable 'Upgrade' @(
+            "$upgradeCode^^$ProductVersion^^1^^WIX_UPGRADE_DETECTED",
+            "$upgradeCode^$ProductVersion^^^2^^WIX_DOWNGRADE_DETECTED"
+        )
+        $conditions = @('NOT WIX_DOWNGRADE_DETECTED^A newer version of [ProductName] is already installed.')
+        if ($isReview) { $conditions += '0^This Frontera review package cannot be installed.' }
+        Assert-MsiTable 'LaunchCondition' $conditions
+        Assert-Sequences
+        Assert-InstalledFiles $files
+        try {
+            if ($isReview) {
+                [Frontera.Packaging.NativeReview]::RequireConfiguredEmbeddedUi(
+                    $files['Frontera.exe'], $files['ui/index.html'], $files['ui/main.js'], $files['ui/style.css'])
+            } else {
+                # Only the expected PE certificate-table structure. Publisher and timestamp trust are separate checks.
+                [Frontera.Packaging.NativeReview]::RequireSignedConfiguredEmbeddedUi(
+                    $files['Frontera.exe'], $files['ui/index.html'], $files['ui/main.js'], $files['ui/style.css'])
+            }
+        } catch { throw ('Configured helper image, embedded UI or availability marker differs. ' + $_.Exception.GetBaseException().Message) }
+        $cabinet = Read-MsiStream 'frontera.cab' 24MB
+        [Frontera.Packaging.PackageAudit]::RequireCabinet($cabinet,
+            $files['Frontera.exe'], $files['ui/index.html'], $files['ui/main.js'], $files['ui/style.css'])
+        $summaryHash = $cabinetHash = $null
+        if ($CompareBytes) {
+            $summaryHash = Get-MsiStreamDigest (Read-MsiStream ([string][char]5 + 'SummaryInformation') 64KB)
+            $cabinetHash = Get-MsiStreamDigest $cabinet
+        }
+        if ($Signed) {
+            foreach ($name in @(([string][char]5 + 'DigitalSignature'), ([string][char]5 + 'MsiDigitalSignatureEx'))) {
+                $null = Read-MsiStream $name 24MB
+            }
+        }
+        [pscustomobject]@{
+            ProductCode = $productCode; PackageCode = $packageCode; UpgradeCode = $upgradeCode
+            SummarySha256 = $summaryHash; CabinetSha256 = $cabinetHash
+        }
+    } finally {
+        Release-PackageCom $summary
+        Release-PackageCom $database
+        Release-PackageCom $installer
+    }
+}
+
+function Assert-MsiPair($Unsigned, $Signed) {
+    if ($Unsigned.ProductCode -cne $Signed.ProductCode -or $Unsigned.PackageCode -cne $Signed.PackageCode -or
+        $Unsigned.UpgradeCode -cne $Signed.UpgradeCode) { throw 'Signed MSI product, package or upgrade code differs.' }
+    if ($Unsigned.SummarySha256 -cne $Signed.SummarySha256) { throw 'Signed MSI raw summary stream differs.' }
+    if ($Unsigned.CabinetSha256 -cne $Signed.CabinetSha256) { throw 'Signed MSI raw cabinet stream differs.' }
+}
+
 try {
-    $msi = Get-PackagePath $MsiPath $false
-    if ([IO.Path]::GetExtension($msi) -ine '.msi') { throw 'Use a package with an .msi filename.' }
-    Lock-DirectoryChain ([IO.Path]::GetDirectoryName($msi))
-    $msiInput = Open-PackageInput $msi 24MB
-    $msiHash = Get-StreamHash $msiInput
-    if ($msiHash -cne $ExpectedMsiSha256.ToLowerInvariant()) { throw 'MSI SHA-256 differs from the expected package pin.' }
+    $unsigned = Open-PinnedMsi $MsiPath $ExpectedMsiSha256 'MSI'
+    if ($pairedAudit) {
+        $signedPath = Get-PackagePath $SignedMsiPath $false
+        if ($signedPath -ieq $unsigned.Path) { throw 'Unsigned and signed MSI paths must be distinct.' }
+        $signed = Open-PinnedMsi $signedPath $ExpectedSignedMsiSha256 'Signed MSI'
+    }
 
     $payload = Get-PackagePath $PayloadDirectory $true
     Lock-DirectoryChain (Join-Path $payload 'ui')
@@ -293,76 +419,26 @@ try {
         $reviewHash = Get-StreamHash $manifest
     }
 
-    $installer = New-Object -ComObject WindowsInstaller.Installer
-    $database = $installer.OpenDatabase($msi, 0)
-    $summary = $database.SummaryInformation(0)
-    $summaryFields = [ordered]@{
-        '1' = '1252'; '2' = 'Installation Database'; '3' = $productName; '4' = $publisher; '5' = 'Installer'
-        '6' = "This installer database contains the logic and data required to install $productName."
-        '7' = 'x64;0'; '8' = ''; '10' = ''; '11' = ''; '14' = '500'; '15' = '2'
-        '16' = ''; '17' = ''; '18' = 'WiX Toolset (5.0.2.0)'; '19' = '2'
-    }
-    foreach ($field in $summaryFields.Keys) {
-        if ([string]$summary.Property([int]$field) -cne $summaryFields[$field]) { throw 'Unexpected MSI summary or architecture.' }
-    }
-    $packageCode = [string]$summary.Property(9)
-    $upgradeCode = $guids[0]
-    $tables = @(
-        'Property', 'Media', 'Upgrade', 'LaunchCondition', 'File', 'Component', 'Directory', 'Feature',
-        'FeatureComponents', 'AdminUISequence', 'AdminExecuteSequence', 'AdvtExecuteSequence',
-        'InstallUISequence', 'InstallExecuteSequence', 'MsiFileHash', '_Validation'
-    )
-    Assert-ExactRows 'MSI table list' @(Read-MsiRows 'SELECT `Name` FROM `_Tables`') $tables
-    Assert-ExactRows 'MSI stream list' @(Read-MsiRows 'SELECT `Name` FROM `_Streams`' $true) @('frontera.cab', ([string][char]5 + 'SummaryInformation'))
-    Assert-ExactRows 'MSI storage list' @(Read-MsiRows 'SELECT `Name` FROM `_Storages`') @()
-    # The two static WiX 5.0.2 manifests are sorted ordinally and hashed to pin all column types and validation rows.
-    Assert-MsiMetadata 'SELECT * FROM `_Columns`' '050f4b8b84bcdb219da6f6b22b28cd1d7af6435c119e768b4f0b56799958b905' 'MSI schema'
-    Assert-MsiMetadata 'SELECT * FROM `_Validation`' '65619334daef6c851268267dc48ada01ca35d5a5a4006de252ab72467ba94e96' 'MSI validation'
-
-    $identifiers = @(Read-MsiRows 'SELECT `Value` FROM `Property` WHERE `Property`=''ProductCode''')
-    if ($identifiers.Count -ne 1 -or $identifiers[0] -cnotmatch $guidPattern -or $packageCode -cnotmatch $guidPattern -or
-        $identifiers[0] -ceq $packageCode -or $guids -ccontains $identifiers[0] -or $guids -ccontains $packageCode) {
-        throw 'Product and package codes must be distinct generated GUIDs.'
-    }
-    $productCode = $identifiers[0]
-    Assert-MsiTable 'Property' @(
-        'ALLUSERS^1', "Manufacturer^$publisher", "ProductCode^$productCode", 'ProductLanguage^0',
-        "ProductName^$productName", "ProductVersion^$ProductVersion", "UpgradeCode^$upgradeCode",
-        'SecureCustomProperties^WIX_DOWNGRADE_DETECTED;WIX_UPGRADE_DETECTED'
-    )
-    Assert-MsiTable 'Upgrade' @(
-        "$upgradeCode^^$ProductVersion^^1^^WIX_UPGRADE_DETECTED",
-        "$upgradeCode^$ProductVersion^^^2^^WIX_DOWNGRADE_DETECTED"
-    )
-    $conditions = @('NOT WIX_DOWNGRADE_DETECTED^A newer version of [ProductName] is already installed.')
-    if ($isReview) { $conditions += '0^This Frontera review package cannot be installed.' }
-    Assert-MsiTable 'LaunchCondition' $conditions
-    Assert-Sequences
-    Assert-InstalledFiles $files
-    try {
-        if ($isReview) {
-            [Frontera.Packaging.NativeReview]::RequireConfiguredEmbeddedUi(
-                $files['Frontera.exe'], $files['ui/index.html'], $files['ui/main.js'], $files['ui/style.css'])
-        } else {
-            # Only the expected PE certificate-table structure. Publisher and timestamp trust are separate checks.
-            [Frontera.Packaging.NativeReview]::RequireSignedConfiguredEmbeddedUi(
-                $files['Frontera.exe'], $files['ui/index.html'], $files['ui/main.js'], $files['ui/style.css'])
-        }
-    } catch { throw ('Configured helper image, embedded UI or availability marker differs. ' + $_.Exception.GetBaseException().Message) }
-    [Frontera.Packaging.PackageAudit]::RequireCabinet((Get-InlineCabinet),
-        $files['Frontera.exe'], $files['ui/index.html'], $files['ui/main.js'], $files['ui/style.css'])
-    Assert-PayloadEntries $payload
+    $originalContent = Read-MsiContent $unsigned.Path $files $false $pairedAudit
     $status = if ($isReview) { 'frontera-helper-review-verified-offline' } else { 'frontera-helper-candidate-verified-offline' }
-    [pscustomobject]@{
-        status = $status; msi_path = $msi; msi_sha256 = $msiHash
+    $receipt = [ordered]@{
+        status = $status; msi_path = $unsigned.Path; msi_sha256 = $unsigned.Sha256
         architecture = 'x64'; scope = 'per-machine'; product_version = $ProductVersion
-        product_code = $productCode; upgrade_code = $upgradeCode; package_code = $packageCode
+        product_code = $originalContent.ProductCode; upgrade_code = $originalContent.UpgradeCode; package_code = $originalContent.PackageCode
         reviewed_source_id = $reviewSource; review_manifest_sha256 = $reviewHash
         components_checked = 4; cabinet_members_checked = 4; signing_verified = $false; not_for_distribution = $true
     }
+    if ($pairedAudit) {
+        $signedContent = Read-MsiContent $signed.Path $files $true $true
+        Assert-MsiPair $originalContent $signedContent
+        $evidence = [Frontera.Packaging.NativeReview]::VerifySignatureEvidenceOffline($signed.Stream, $signed.Path)
+        $receipt['status'] = 'frontera-helper-signed-msi-verified-offline'
+        $receipt['signed_msi_sha256'] = $signed.Sha256
+        $receipt['msi_publisher_leaf_der_sha256'] = $evidence.PublisherLeafDerSha256
+        $receipt['signing_verified'] = $true
+    }
+    Assert-PayloadEntries $payload
+    [pscustomobject]$receipt
 } finally {
-    Release-PackageCom $summary
-    Release-PackageCom $database
-    Release-PackageCom $installer
     for ($i = $held.Count - 1; $i -ge 0; --$i) { $held[$i].Dispose() }
 }
