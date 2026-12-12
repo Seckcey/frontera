@@ -94,6 +94,16 @@ If cached offline revocation evidence is missing, verification rejects the candi
 
 The source and synthetic checks do not establish a validated signed success case, installation or release.
 
+## Optional pre-signing input check
+
+`Test-FronteraPilotInputs.ps1` checks a configured unsigned helper review and separately supplied unsigned agent and Companion before signing. Supply independently reviewed SHA-256 pins and source IDs. It checks that both Windows ProductVersions contain the same reviewed Milepost source ID, that each supplied three-part version is higher than its previous version, and that the executable metadata and helper review match the supplied inputs.
+
+```powershell
+.\native\packaging\Test-FronteraPilotInputs.ps1 -ReviewDirectory '<absolute unsigned helper review directory>' -ReviewedSourceId '<40-character reviewed Frontera source ID>' -ExpectedReviewManifestSha256 '<approved helper manifest SHA-256>' -UnsignedAgentExecutable '<absolute unsigned agent path>' -UnsignedCompanionExecutable '<absolute unsigned Companion path>' -ExpectedUnsignedAgentExeSha256 '<approved unsigned agent SHA-256>' -ExpectedUnsignedCompanionExeSha256 '<approved unsigned Companion SHA-256>' -MilepostSourceId '<40-character reviewed Milepost source ID>' -AgentVersion '<agent x.y.z>' -CompanionVersion '<Companion x.y.z>' -PreviousAgentVersion '<previous agent x.y.z>' -PreviousCompanionVersion '<previous Companion x.y.z>'
+```
+
+This check can catch a repeated version or mismatched build. It cannot authenticate source provenance by itself, approve or sign a build, inspect installed endpoints or authorize distribution.
+
 ## Synthetic checks
 
 `FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. Include `-UnsignedAgentExecutable` to exercise the additional agent and pair checks. Include `-UnsignedCompanionExecutable` as well to exercise set checks with a configured helper build. Optionally add `-LegacyUnsignedExecutable` with a genuine older pre-embedding unsigned helper to exercise its rejection during Stage.
