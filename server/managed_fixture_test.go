@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -52,13 +53,43 @@ func TestManagedMediaLoopbackFixture(t *testing.T) {
 	if origin.Host == portal.Host {
 		t.Fatal("managed fixture and its PHP upstream need separate ports")
 	}
-	app := newService(origin, netip.MustParseAddr("127.0.0.1"), web, nil)
+	secret := os.Getenv("FRONTERA_MILEPOST_FIXTURE_SECRET")
+	var relay *testRelay
+	var relayViewer []byte
+	var scope []managed.MilepostScope
+	if os.Getenv("MP_FRONTERA_TEST_RELAY") == "1" {
+		assets := os.Getenv("FRONTERA_MANAGED_RELAY_ASSETS")
+		if !filepath.IsAbs(assets) {
+			t.Fatal("relay browser fixture needs an absolute temporary asset directory")
+		}
+		root, openErr := os.OpenRoot(assets)
+		if openErr != nil {
+			t.Fatal("relay browser fixture could not open its temporary asset directory")
+		}
+		relayViewer, err = readPilotAsset(root, "managed-portal-relay.js", pilotSecret{value: secret})
+		_ = root.Close()
+		if err != nil {
+			t.Fatal("relay browser fixture could not load its temporary viewer module")
+		}
+		relay, err = startTestRelay()
+		if err != nil {
+			t.Fatal("relay browser fixture could not start its loopback TURN server")
+		}
+		defer relay.close()
+		scope = []managed.MilepostScope{{
+			Destination: managed.Destination{TenantID: 11, ClientID: 23, AgentID: 31}, StaffID: 42,
+		}}
+	}
+	app := newService(origin, netip.MustParseAddr("127.0.0.1"), web, relay)
 	transport := managedMediaTransport{
 		app: app, identity: managedIdentity{device: "Front desk", business: "Example client", technician: "Test technician"},
 	}
-	broker, err := managed.NewMilepostMediaHandler(os.Getenv("FRONTERA_MILEPOST_FIXTURE_SECRET"), transport)
+	broker, err := managed.NewMilepostMediaHandler(secret, transport, scope...)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if relay != nil {
+		broker = pilotAdminHandler(origin.Host, broker)
 	}
 	proxy, closeProxy := managedFixtureProxy(portal)
 	defer closeProxy()
@@ -66,7 +97,7 @@ func TestManagedMediaLoopbackFixture(t *testing.T) {
 	defer cancel()
 	go app.maintain(ctx)
 	server := &http.Server{
-		Handler:           managedFixtureRoutes(app, broker, proxy),
+		Handler:           managedFixtureRoutes(app, broker, proxy, relayViewer),
 		ReadHeaderTimeout: 2 * time.Second,
 		ReadTimeout:       5 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -160,7 +191,11 @@ func managedFixtureProxy(portal *url.URL) (http.Handler, func()) {
 	return proxy, transport.CloseIdleConnections
 }
 
-func managedFixtureRoutes(app *service, broker, portal http.Handler) http.Handler {
+func managedFixtureRoutes(app *service, broker, portal http.Handler, relayAsset ...[]byte) http.Handler {
+	var relayViewer []byte
+	if len(relayAsset) > 0 {
+		relayViewer = relayAsset[0]
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != app.origin.Host || r.TLS != nil || r.URL.IsAbs() || r.URL.Host != "" || r.URL.Opaque != "" || r.Method == http.MethodConnect {
 			http.Error(w, "invalid fixture host", http.StatusForbidden)
@@ -183,10 +218,21 @@ func managedFixtureRoutes(app *service, broker, portal http.Handler) http.Handle
 			broker.ServeHTTP(w, r)
 		case "/ws":
 			setResponseHeaders(w, app.origin)
-			if allowRequestPath(w, r) {
+			if !allowRequestPath(w, r) {
+				return
+			}
+			if relayViewer == nil {
 				app.serveSocket(w, r, managedSocket, app.origin.String())
+			} else if allowsOrigin(r, nativeOrigin) {
+				app.serveSocket(w, r, managedHostSocket, nativeOrigin)
+			} else {
+				app.serveSocket(w, r, managedViewerSocket, app.origin.String())
 			}
 		case "/frontera/lab-host":
+			if relayViewer != nil {
+				http.NotFound(w, r)
+				return
+			}
 			setResponseHeaders(w, app.origin)
 			if !allowRequestPath(w, r) {
 				return
@@ -197,7 +243,25 @@ func managedFixtureRoutes(app *service, broker, portal http.Handler) http.Handle
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = io.WriteString(w, "<!doctype html><html lang=\"en\"><title>Frontera managed test host</title><body></body></html>")
-		case "/frontera/managed.js", "/frontera/managed-host.js", "/frontera/managed.css":
+		case "/frontera/managed.js":
+			if relayViewer != nil {
+				setResponseHeaders(w, app.origin)
+				if allowRequestPath(w, r) {
+					if r.Method != http.MethodGet && r.Method != http.MethodHead {
+						http.NotFound(w, r)
+						return
+					}
+					w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+					http.ServeContent(w, r, "managed.js", time.Time{}, bytes.NewReader(relayViewer))
+				}
+				return
+			}
+			fallthrough
+		case "/frontera/managed-host.js", "/frontera/managed.css":
+			if relayViewer != nil && requested == "/frontera/managed-host.js" {
+				http.NotFound(w, r)
+				return
+			}
 			setResponseHeaders(w, app.origin)
 			if allowRequestPath(w, r) {
 				asset := r.Clone(r.Context())
