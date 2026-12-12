@@ -4,6 +4,16 @@ This utility stages an unsigned attended Windows candidate for review and can ve
 
 The private source also contains a Windows foreground status-only mode. It authenticates signed installed peers, accepts one proof per accepted process and provides visible status with an accessible Stop control. This mode does not share a screen. Source presence and this review utility do not establish a signed installation, live private networking or production release.
 
+## Native UI build boundary
+
+The packaged native build embeds the three UI assets and also requires matching `ui/index.html`, `ui/main.js` and `ui/style.css` sidecars at startup. The WebView serves the embedded bytes for the allowed requests without mapping a folder into the page. The sidecars must be ordinary matching files. Packaged WebView startup fails when the required files do not match. The status-only mode does not present the WebView.
+
+The attended helper requires a visible primary-monitor sharing notice and usable Stop control before sharing starts and while it continues. If the notice or control is missing, obscured or otherwise unusable, the helper prevents sharing or stops the session. The geometry checks are synthetic. Actual hardware and desktop acceptance and endpoint Stop receipts remain separate.
+
+The native build `-Test` checks the UI bundle and sidecar handling. `-Smoke` exercises WebView startup and a synthetic sidecar replacement after the initial check. `-SmokeLoopback` adds a local WebView loopback probe. These checks do not establish live desktop capture, endpoint acceptance or signing.
+
+`-CompileOnly` produces a separate compile-only executable without the bundled UI. It cannot run the packaged UI smoke checks and is not a usable packaged candidate. Unsigned staging records the reviewed candidate files and their hashes. It does not establish signing, runtime acceptance or distribution approval.
+
 ## Stage
 
 On Windows with PowerShell 5.1 or newer, supply the full lowercase 40-character reviewed commit ID, an existing native build directory and an existing review parent on a fixed local drive. Use distinct locations, with the review parent outside the build directory. Replace the placeholders with reviewed local paths and the independently established ID.
@@ -15,7 +25,7 @@ On Windows with PowerShell 5.1 or newer, supply the full lowercase 40-character 
   -ReviewedSourceId '<40-character reviewed source ID>'
 ```
 
-Stage creates a new `frontera-unsigned-review-<source ID>` directory. It copies only `Frontera.exe` and `ui/index.html`, `ui/main.js`, `ui/style.css`, then writes `review-manifest.json` last. The deterministic manifest binds the supplied source ID and file paths, sizes and SHA-256 hashes. Record the returned manifest hash and unsigned executable hash independently. The operator supplies the source ID. Establish independently that the build came from that commit.
+Before creating output, Stage compares the locked sidecars with the neutral embedded UI resources. Stage then creates a new `frontera-unsigned-review-<source ID>` directory. It copies only `Frontera.exe` and `ui/index.html`, `ui/main.js`, `ui/style.css`, then writes `review-manifest.json` last. The deterministic manifest binds the supplied source ID and file paths, sizes and SHA-256 hashes. Record the returned manifest hash and unsigned executable hash independently. The operator supplies the source ID. Establish independently that the build came from that commit.
 
 Inputs must be nonempty local files with no reparse-point ancestors. The UI directory must contain exactly those three files. The executable must be an unsigned x64 Windows GUI PE. Staging refuses an existing candidate and does not overwrite it. A failure may leave a partial new review directory. Inspect and handle only the directory owned by the task.
 
@@ -32,7 +42,7 @@ Keep the unsigned review and signed candidate in separate existing local directo
   -ExpectedSignedExeSha256 '<approved signed executable SHA-256>'
 ```
 
-Verification checks the external pins, manifest and reviewed payload, exact UI bytes, and executable lineage limited to the allowed signing fields, zero alignment padding and embedded signature. It requires a trusted Authenticode publisher of 8 West Ventures, LLC and one trusted timestamp. Verification uses cached/offline Windows trust information. An unavailable or untrusted chain can therefore cause rejection even when a signature might validate online. A successful check reports an offline verified candidate. Distribution approval, live endpoint acceptance and signing remain separate.
+Verification repeats the neutral embedded-resource comparison against the locked sidecars in the unsigned review. It checks the external pins, manifest and reviewed payload, exact signed UI bytes, and executable lineage limited to the allowed signing fields, zero alignment padding and embedded signature. It requires a trusted Authenticode publisher of 8 West Ventures, LLC and one trusted timestamp. Verification uses cached/offline Windows trust information. An unavailable or untrusted chain can therefore cause rejection even when a signature might validate online. A successful check reports an offline verified candidate. Distribution approval, live endpoint acceptance and signing remain separate.
 
 ## Verify the helper and agent together
 
@@ -51,18 +61,19 @@ Verification checks the external pins, manifest and reviewed payload, exact UI b
   -ExpectedSignedAgentExeSha256 '<approved signed agent SHA-256>'
 ```
 
-Each signed executable must pass offline Authenticode verification for the required publisher with one trusted timestamp. The helper and service must have the same verified publisher leaf certificate. The result describes the supplied executable pair. It does not verify a sidecar or installer and does not establish installation or release.
+Each signed executable must pass offline Authenticode verification for the required publisher with one trusted timestamp. The helper and service must have the same verified publisher leaf certificate. The result describes the supplied executable pair. It does not verify an installer or installation layout and does not establish installation or release.
 
 If cached offline revocation evidence is missing, verification rejects the candidate because it cannot establish the required certificate status. Missing evidence alone does not mean the certificate is revoked. Other trust errors, including affirmative revocation, remain separate failures. The check does not fetch revocation evidence online.
 
 ## Synthetic checks
 
-`FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. Include `-UnsignedAgentExecutable` to exercise the additional agent and pair checks with a suitable unsigned agent build.
+`FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. Include `-UnsignedAgentExecutable` to exercise the additional agent and pair checks with a suitable unsigned agent build. Optionally add `-LegacyUnsignedExecutable` with a genuine older pre-embedding unsigned helper to exercise its rejection during Stage.
 
 ```powershell
 .\native\packaging\FronteraNativeReview.Tests.ps1 `
   -BuildDirectory '<absolute unsigned native build directory>' `
-  -UnsignedAgentExecutable '<absolute unsigned EightWestAgent.exe path>'
+  -UnsignedAgentExecutable '<absolute unsigned EightWestAgent.exe path>' `
+  -LegacyUnsignedExecutable '<absolute older unsigned helper path>'
 ```
 
 The synthetic harness covers deterministic staging, payload and manifest integrity, path and overwrite protections, executable lineage and malformed or untrusted signature rejection. The harness uses deliberately invalid signature material and cannot establish a real signing result. Check the output for the exact revision and machine under review.
