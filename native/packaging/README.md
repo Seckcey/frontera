@@ -124,7 +124,7 @@ Candidate mode takes an explicit Windows Installer version and requires the full
 .\native\packaging\Build-FronteraPackage.ps1 -Candidate -ProductVersion '<major.minor.build>' -OutputParent '<absolute output parent>' -ReviewDirectory '<absolute unsigned review directory>' -ReviewedSourceId '<40-character reviewed source ID>' -ExpectedReviewManifestSha256 '<approved manifest SHA-256>' -SignedDirectory '<absolute signed helper directory>' -ExpectedSignedExeSha256 '<approved signed helper SHA-256>' -UnsignedAgentExecutable '<absolute unsigned EightWestAgent.exe path>' -SignedAgentExecutable '<absolute signed EightWestAgent.exe path>' -ExpectedUnsignedAgentExeSha256 '<approved unsigned agent SHA-256>' -ExpectedSignedAgentExeSha256 '<approved signed agent SHA-256>' -UnsignedCompanionExecutable '<absolute unsigned WestyDesktop.exe path>' -SignedCompanionExecutable '<absolute signed WestyDesktop.exe path>' -ExpectedUnsignedCompanionExeSha256 '<approved unsigned Companion SHA-256>' -ExpectedSignedCompanionExeSha256 '<approved signed Companion SHA-256>'
 ```
 
-The independent read-only offline audit accepts an unsigned MSI, an externally established MSI SHA-256, the product version and the corresponding payload directory. It checks package metadata and installer tables, the selected review or candidate contract, and the embedded cabinet against the four supplied payload files. Review mode also checks the review manifest. The audit does not establish signed-set trust or installation acceptance. The example is for review mode.
+The independent read-only offline audit accepts an unsigned MSI, an externally established MSI SHA-256, the product version and the corresponding payload directory. It checks package metadata and installer tables, the selected review or candidate contract, and the embedded cabinet against the four supplied payload files. Review mode also checks the review manifest. The example is for review mode.
 
 ```powershell
 .\native\packaging\Test-FronteraPackage.ps1 -Review -MsiPath '<absolute review MSI path>' -ExpectedMsiSha256 '<approved MSI SHA-256>' -ProductVersion '0.0.1' -PayloadDirectory '<absolute reviewed payload directory>'
@@ -132,8 +132,20 @@ The independent read-only offline audit accepts an unsigned MSI, an externally e
 
 Use `-Candidate` with the candidate version and signed helper payload for a candidate audit. The builder and audit do not sign, install or release the MSI. The helper package adds no service or autorun.
 
+For a separately signed candidate MSI, the candidate audit also accepts `-SignedMsiPath` and `-ExpectedSignedMsiSha256` together. It checks the unsigned and signed MSI contents and offline installer signature trust. This paired MSI proof covers installer trust and does not verify the three executable signatures or their lineage. The installer publisher is verified independently of the executable publisher.
+
 The synthetic package tests build and inspect review fixtures with WiX 5.0.2. Supply the configured unsigned review and independently established pins. The tests also accept `-MsiPath` and `-ExpectedMsiSha256` together to inspect an existing review MSI. `-UnconfiguredBuildDirectory` is optional for an additional rejection check.
 
 ```powershell
 .\native\packaging\FronteraPackage.Tests.ps1 -ReviewDirectory '<absolute unsigned review directory>' -ReviewedSourceId '<40-character reviewed source ID>' -ExpectedReviewManifestSha256 '<approved manifest SHA-256>'
 ```
+
+## Offline signed-set review
+
+After separate signing, `Test-FronteraSignedSet.ps1` checks the three executable signatures and signing lineage through `-VerifySet` while holding the helper payload read-only. It then checks the unsigned and signed MSI pair and matches the cabinet content to that held payload. The three runtime executables require the same trusted publisher leaf certificate. The installer publisher must pass its own offline trust verification. Supply all paths and independently approved hashes for the exact files under review.
+
+```powershell
+.\native\packaging\Test-FronteraSignedSet.ps1 -ReviewDirectory '<absolute unsigned review directory>' -SignedDirectory '<absolute signed helper directory>' -ReviewedSourceId '<40-character reviewed source ID>' -ExpectedReviewManifestSha256 '<approved manifest SHA-256>' -ExpectedSignedExeSha256 '<approved signed helper SHA-256>' -UnsignedAgentExecutable '<absolute unsigned agent path>' -SignedAgentExecutable '<absolute signed agent path>' -ExpectedUnsignedAgentExeSha256 '<approved unsigned agent SHA-256>' -ExpectedSignedAgentExeSha256 '<approved signed agent SHA-256>' -UnsignedCompanionExecutable '<absolute unsigned Companion path>' -SignedCompanionExecutable '<absolute signed Companion path>' -ExpectedUnsignedCompanionExeSha256 '<approved unsigned Companion SHA-256>' -ExpectedSignedCompanionExeSha256 '<approved signed Companion SHA-256>' -ProductVersion '<major.minor.build>' -MsiPath '<absolute unsigned MSI path>' -ExpectedMsiSha256 '<approved unsigned MSI SHA-256>' -SignedMsiPath '<absolute signed MSI path>' -ExpectedSignedMsiSha256 '<approved signed MSI SHA-256>'
+```
+
+From the repository root on Windows PowerShell 5.1, the focused `native/packaging/FronteraSignedPackage.Tests.ps1` takes a review MSI, its hash and the review directory. `native/packaging/FronteraSignedSet.Tests.ps1` takes a fixed local scratch parent, the review directory and its source and manifest pins, the unsigned agent and Companion, and the unsigned review MSI. These synthetic checks do not establish a signed success path. All resulting artifacts and receipts are for review only. Installation, pilot and release remain unverified.
