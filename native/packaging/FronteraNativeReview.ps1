@@ -94,6 +94,11 @@ function Open-Payload([string]$Root) {
     }
 }
 
+function Require-EmbeddedUi($Streams) {
+    [Frontera.Packaging.NativeReview]::RequireEmbeddedUi(
+        $Streams['Frontera.exe'], $Streams['ui/index.html'], $Streams['ui/main.js'], $Streams['ui/style.css'])
+}
+
 function Get-SignatureEvidence([IO.FileStream]$Executable, [string]$Label) {
     try {
         return [Frontera.Packaging.NativeReview]::VerifySignatureEvidenceOffline($Executable, $Executable.Name)
@@ -160,7 +165,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Stage') {
     }
     $payload = Open-Payload $source
     try {
-        [Frontera.Packaging.NativeReview]::RequireImage($payload['Frontera.exe'], $false)
+        Require-EmbeddedUi $payload
         $records = Get-PayloadRecords $payload
         $manifest = Get-Manifest $records
         $candidate = Join-Path $parent $reviewName
@@ -194,7 +199,7 @@ Require-Entries $review @('Frontera.exe', 'ui', $manifestName)
 Require-Entries $signed @('Frontera.exe', 'ui')
 $unsignedPayload = Open-Payload $review
 try {
-    [Frontera.Packaging.NativeReview]::RequireImage($unsignedPayload['Frontera.exe'], $false)
+    Require-EmbeddedUi $unsignedPayload
     $reviewedRecords = Get-PayloadRecords $unsignedPayload
     $manifestFile = Open-LockedFile (Join-Path $review $manifestName)
     try {

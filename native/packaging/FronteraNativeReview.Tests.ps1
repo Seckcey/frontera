@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$BuildDirectory,
-    [string]$UnsignedAgentExecutable
+    [string]$UnsignedAgentExecutable,
+    [string]$LegacyUnsignedExecutable
 )
 
 Set-StrictMode -Version Latest
@@ -41,6 +42,154 @@ function Copy-Inputs([string]$Source, [string]$Destination) {
     foreach ($file in @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')) {
         Copy-Item -LiteralPath (Join-Path $Source $file) -Destination (Join-Path $Destination $file)
     }
+}
+
+function Get-NumericResources([byte[]]$Image, [int]$Directory) {
+    # Offsets in the genuine test build are used only to produce disposable mutations.
+    $named = [BitConverter]::ToUInt16($Image, $Directory + 12)
+    $count = [BitConverter]::ToUInt16($Image, $Directory + 14)
+    $entries = @{}
+    for ($index = 0; $index -lt $count; $index++) {
+        $entry = $Directory + 16 + 8 * ($named + $index)
+        $id = [int][BitConverter]::ToUInt32($Image, $entry)
+        $entries[$id] = @{
+            Entry = $entry
+            Child = [int]([BitConverter]::ToUInt32($Image, $entry + 4) -band [uint32]0x7fffffff)
+        }
+    }
+    return $entries
+}
+
+function Get-UiResourceLayout([byte[]]$Image) {
+    $pe = [BitConverter]::ToInt32($Image, 0x3c)
+    $resource = $pe + 24 + 128
+    $rva = [BitConverter]::ToInt32($Image, $resource)
+    $count = [BitConverter]::ToUInt16($Image, $pe + 6)
+    $sections = $pe + 24 + [BitConverter]::ToUInt16($Image, $pe + 20)
+    $owner = -1
+    $neighbor = -1
+    for ($index = 0; $index -lt $count; $index++) {
+        $section = $sections + 40 * $index
+        $address = [BitConverter]::ToInt32($Image, $section + 12)
+        $size = [BitConverter]::ToInt32($Image, $section + 16)
+        if ($rva -ge $address -and $rva -lt $address + $size) { $owner = $section }
+        elseif ($size -gt 0 -and $size -lt [BitConverter]::ToInt32($Image, $resource + 4)) { $neighbor = $section }
+    }
+    Check ($owner -ge 0 -and $neighbor -ge 0) 'The genuine helper exposes resource and neighboring sections for mutation.'
+    $base = [BitConverter]::ToInt32($Image, $owner + 20) + $rva - [BitConverter]::ToInt32($Image, $owner + 12)
+    $types = Get-NumericResources $Image $base
+    $names = Get-NumericResources $Image ($base + $types[10].Child)
+    $indexLanguage = Get-NumericResources $Image ($base + $names[201].Child)
+    $scriptLanguage = Get-NumericResources $Image ($base + $names[202].Child)
+    $entry = $base + $indexLanguage[0].Child
+    return @{
+        Directory = $resource; Rva = $rva; Section = $owner; Neighbor = $neighbor; Root = $base
+        IndexId = $names[201].Entry; ScriptId = $names[202].Entry; IndexLanguage = $indexLanguage[0].Entry
+        IndexEntry = $entry; ScriptEntry = $base + $scriptLanguage[0].Child
+        IndexBytes = $base + [BitConverter]::ToInt32($Image, $entry) - $rva
+    }
+}
+
+function Test-EmbeddedUi([string]$Source, [string]$Legacy) {
+    $build = New-TestFolder 'resource-build'
+    $parent = New-TestFolder 'resource-review'
+    Copy-Inputs $Source $build
+    $exe = Join-Path $build 'Frontera.exe'
+    $original = [IO.File]::ReadAllBytes($exe)
+    $layout = Get-UiResourceLayout $original
+    $resource = 'read-only embedded Frontera UI resource bundle'
+    $mismatch = 'embedded Frontera UI differs from its locked sidecar'
+
+    $cases = @(
+        @{ Name = 'Changed embedded bytes with equal length'; Error = $mismatch; Change = {
+                param($image) $image[$layout.IndexBytes] = $image[$layout.IndexBytes] -bxor 1
+            } }
+        @{ Name = 'Reordered embedded resources'; Error = $mismatch; Change = {
+                param($image)
+                $first = [BitConverter]::ToUInt32($image, $layout.IndexId + 4)
+                $second = [BitConverter]::ToUInt32($image, $layout.ScriptId + 4)
+                [BitConverter]::GetBytes($second).CopyTo($image, $layout.IndexId + 4)
+                [BitConverter]::GetBytes($first).CopyTo($image, $layout.ScriptId + 4)
+            } }
+        @{ Name = 'A missing UI ordinal'; Error = $resource; Change = {
+                param($image) [BitConverter]::GetBytes([uint32]200).CopyTo($image, $layout.IndexId)
+            } }
+        @{ Name = 'An ambiguous duplicate UI ordinal'; Error = $resource; Change = {
+                param($image) [BitConverter]::GetBytes([uint32]201).CopyTo($image, $layout.ScriptId)
+            } }
+        @{ Name = 'A non-neutral UI language'; Error = $resource; Change = {
+                param($image) [BitConverter]::GetBytes([uint32]1033).CopyTo($image, $layout.IndexLanguage)
+            } }
+        @{ Name = 'A missing resource directory in an otherwise valid PE'; Error = $resource; Change = {
+                param($image) [Array]::Clear($image, $layout.Directory, 8)
+            } }
+        @{ Name = 'A resource table shorter than its root entries'; Error = $resource; Change = {
+                param($image) [BitConverter]::GetBytes([uint32]16).CopyTo($image, $layout.Directory + 4)
+            } }
+        @{ Name = 'An empty embedded payload'; Error = $resource; Change = {
+                param($image) [BitConverter]::GetBytes([uint32]0).CopyTo($image, $layout.IndexEntry + 4)
+            } }
+        @{ Name = 'An oversized embedded payload'; Error = $resource; Change = {
+                param($image) [BitConverter]::GetBytes([uint32]((1024 * 1024) + 1)).CopyTo($image, $layout.IndexEntry + 4)
+            } }
+        @{ Name = 'A payload RVA outside the resource table'; Error = $resource; Change = {
+                param($image) [BitConverter]::GetBytes([uint32]($layout.Rva - 4)).CopyTo($image, $layout.IndexEntry)
+            } }
+        @{ Name = 'A writable resource section'; Error = $resource; Change = {
+                param($image)
+                $flags = [BitConverter]::ToUInt32($image, $layout.Section + 36) -bor [uint32]2147483648
+                [BitConverter]::GetBytes([uint32]$flags).CopyTo($image, $layout.Section + 36)
+            } }
+        @{ Name = 'An executable resource section'; Error = $resource; Change = {
+                param($image)
+                $flags = [BitConverter]::ToUInt32($image, $layout.Section + 36) -bor [uint32]0x20000000
+                [BitConverter]::GetBytes([uint32]$flags).CopyTo($image, $layout.Section + 36)
+            } }
+        @{ Name = 'An ambiguous mapped resource section'; Error = $resource; Change = {
+                param($image) [BitConverter]::GetBytes([uint32]$layout.Rva).CopyTo($image, $layout.Neighbor + 12)
+            } }
+        @{ Name = 'An ambiguous resource file range'; Error = $resource; Change = {
+                param($image) [BitConverter]::GetBytes([uint32]$layout.Root).CopyTo($image, $layout.Neighbor + 20)
+            } }
+    )
+    foreach ($case in $cases) {
+        $changed = [byte[]]$original.Clone()
+        & $case.Change $changed
+        [IO.File]::WriteAllBytes($exe, $changed)
+        Refuse $case.Error $case.Name {
+            & $utility -Stage -BuildDirectory $build -ReviewParent $parent -ReviewedSourceId $sourceId
+        }
+    }
+    if ($Legacy) {
+        Copy-Item -LiteralPath $Legacy -Destination $exe -Force
+        $legacyImage = [IO.File]::OpenRead($exe)
+        try { [Frontera.Packaging.NativeReview]::RequireImage($legacyImage, $false) }
+        finally { $legacyImage.Dispose() }
+        Refuse $resource 'A genuine pre-bundle helper passes the PE check but cannot Stage.' {
+            & $utility -Stage -BuildDirectory $build -ReviewParent $parent -ReviewedSourceId $sourceId
+        }
+    }
+    $index = Join-Path $build 'ui/index.html'
+    $script = Join-Path $build 'ui/main.js'
+    $sidecar = [IO.File]::ReadAllBytes($script)
+    [IO.File]::WriteAllBytes($exe, $original)
+    [IO.File]::AppendAllText($script, '/* stale */')
+    Refuse $mismatch 'An otherwise valid helper cannot Stage with a stale sidecar.' {
+        & $utility -Stage -BuildDirectory $build -ReviewParent $parent -ReviewedSourceId $sourceId
+    }
+
+    $aliased = [byte[]]$original.Clone()
+    [Array]::Copy($original, $layout.IndexEntry, $aliased, $layout.ScriptEntry, 16)
+    [IO.File]::WriteAllBytes($exe, $aliased)
+    [IO.File]::WriteAllBytes($script, [IO.File]::ReadAllBytes($index))
+    Refuse $resource 'Even matching sidecars cannot authorize overlapping embedded payloads.' {
+        & $utility -Stage -BuildDirectory $build -ReviewParent $parent -ReviewedSourceId $sourceId
+    }
+    Check (@(Get-ChildItem -LiteralPath $parent -Force).Count -eq 0) 'The embedded UI checks run before Stage creates a directory.'
+    [IO.File]::WriteAllBytes($exe, $original)
+    [IO.File]::WriteAllBytes($script, $sidecar)
+    $fixed = & $utility -Stage -BuildDirectory $build -ReviewParent $parent -ReviewedSourceId $sourceId
+    Check ($fixed.status -ceq 'unsigned-review') 'Restoring the exact resources and sidecars permits Stage.'
 }
 
 function Write-StructuralTrailer([string]$Original, [string]$Destination, [switch]$NonzeroPadding) {
@@ -189,6 +338,7 @@ try {
         & $utility -Stage -BuildDirectory $badBuild -ReviewParent $badParent -ReviewedSourceId $sourceId
     }
     Check (@(Get-ChildItem -LiteralPath $badParent -Force).Count -eq 0) 'Bad inputs do not allocate an unsigned candidate.'
+    Test-EmbeddedUi $first.directory $LegacyUnsignedExecutable
 
     $empty = New-TestFolder 'empty'
     $junction = Join-Path $root 'junction'
@@ -214,6 +364,28 @@ try {
     }
     Refuse 'Offline Authenticode verification failed' 'The structural test trailer cannot pass real signature verification.' {
         & $utility @verify
+    }
+
+    $staleUnsignedUi = Join-Path $second.directory 'ui/index.html'
+    $staleManifest = Join-Path $second.directory 'review-manifest.json'
+    $staleManifestObject = Get-Content -LiteralPath $staleManifest -Raw | ConvertFrom-Json
+    $changedUi = [IO.File]::ReadAllBytes($staleUnsignedUi)
+    $changedUi[0] = $changedUi[0] -bxor 1
+    [IO.File]::WriteAllBytes($staleUnsignedUi, $changedUi)
+    $staleManifestObject.files[1].sha256 = Hash $staleUnsignedUi
+    $json = ConvertTo-Json -InputObject $staleManifestObject -Depth 4 -Compress
+    [IO.File]::WriteAllBytes($staleManifest, [Text.Encoding]::UTF8.GetBytes($json + [char]10))
+    $staleSigned = New-TestFolder 'stale-signed'
+    Copy-Inputs $second.directory $staleSigned
+    $staleSignedExe = Join-Path $staleSigned 'Frontera.exe'
+    Write-StructuralTrailer (Join-Path $second.directory 'Frontera.exe') $staleSignedExe
+    $staleReview = $verify.Clone()
+    $staleReview.ReviewDirectory = $second.directory
+    $staleReview.SignedDirectory = $staleSigned
+    $staleReview.ExpectedReviewManifestSha256 = Hash $staleManifest
+    $staleReview.ExpectedSignedExeSha256 = Hash $staleSignedExe
+    Refuse 'embedded Frontera UI differs from its locked sidecar' 'Unsigned Verify rejects stale UI even when its manifest and signed sidecars agree.' {
+        & $utility @staleReview
     }
 
     $wrongApproval = $verify.Clone()

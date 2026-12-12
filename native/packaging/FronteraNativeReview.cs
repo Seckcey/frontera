@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -43,6 +44,7 @@ namespace Frontera.Packaging
         private struct Section
         {
             internal long VirtualAddress, VirtualSize, RawOffset, RawSize;
+            internal uint Flags;
         }
 
         public static void RequireImage(FileStream stream, bool signed)
@@ -50,7 +52,13 @@ namespace Frontera.Packaging
             ReadImage(stream, signed, ImageKind.Frontera);
         }
 
-        private static ImageLayout ReadImage(FileStream stream, bool signed, ImageKind image)
+        public static void RequireEmbeddedUi(FileStream executable, FileStream index, FileStream script, FileStream style)
+        {
+            executable.Position = 0;
+            ReadImage(executable, false, ImageKind.Frontera, new[] { index, script, style });
+        }
+
+        private static ImageLayout ReadImage(FileStream stream, bool signed, ImageKind image, FileStream[] ui = null)
         {
             bool agent = image == ImageKind.MilepostAgent;
             int directories = agent ? 96 : 112;
@@ -100,7 +108,7 @@ namespace Frontera.Packaging
                     }
                     else Require(certificate == 0 && certificateLength == 0, image);
 
-                    var mappedSections = agent ? new Section[sections] : null;
+                    var mappedSections = agent || ui != null ? new Section[sections] : null;
                     bool executableEntry = false;
                     for (int index = 0; index < sections; index++)
                     {
@@ -113,10 +121,11 @@ namespace Frontera.Packaging
                         uint flags = reader.ReadUInt32();
                         if (rawSize != 0)
                             Require(raw >= headers && raw + rawSize <= (signed ? certificate : length), image);
-                        if (agent)
+                        if (mappedSections != null)
                             mappedSections[index] = new Section
                             {
                                 VirtualAddress = address, VirtualSize = virtualSize, RawOffset = raw, RawSize = rawSize,
+                                Flags = flags,
                             };
                         if ((flags & 0x20000000) != 0 && entry >= address && entry - address < rawSize
                             && (virtualSize == 0 || entry - address < virtualSize))
@@ -130,6 +139,18 @@ namespace Frontera.Packaging
                         long clrSize = reader.ReadUInt32();
                         RequireManagedImage(reader, mappedSections, clrRva, clrSize);
                     }
+                    if (ui != null)
+                    {
+                        stream.Position = optional + 32;
+                        long alignment = reader.ReadUInt32();
+                        stream.Position = optional + 56;
+                        long imageSize = reader.ReadUInt32();
+                        stream.Position = optional + directories + 2 * 8;
+                        long resourceRva = reader.ReadUInt32();
+                        long resourceSize = reader.ReadUInt32();
+                        long resourceFile = ResolveResourceRegion(mappedSections, resourceRva, resourceSize, alignment, imageSize, headers);
+                        new UiResourceTable(reader, resourceFile, resourceRva, resourceSize).RequireMatch(ui);
+                    }
                     return new ImageLayout
                     {
                         Checksum = optional + 64,
@@ -139,6 +160,141 @@ namespace Frontera.Packaging
                 }
             }
             finally { stream.Position = 0; }
+        }
+
+        private static void RequireResource(bool condition)
+        {
+            if (!condition)
+                throw new InvalidDataException("Expected an unambiguous read-only embedded Frontera UI resource bundle.");
+        }
+
+        private static long ResolveResourceRegion(Section[] sections, long rva, long size, long alignment, long imageSize, long headers)
+        {
+            RequireResource(rva != 0 && rva % 4 == 0 && size >= 16 && rva + size <= imageSize
+                && alignment >= 4096 && (alignment & (alignment - 1)) == 0);
+            long position = -1;
+            int owner = -1;
+            for (int index = 0; index < sections.Length; index++)
+            {
+                var section = sections[index];
+                long mappedSize = (Math.Max(section.VirtualSize, section.RawSize) + alignment - 1) & ~(alignment - 1);
+                if (mappedSize == 0) continue;
+                RequireResource(section.VirtualAddress % alignment == 0);
+                long offset = rva - section.VirtualAddress;
+                if (offset >= mappedSize || offset + size <= 0) continue;
+                RequireResource(owner == -1 && section.VirtualAddress >= headers && offset >= 0 && size <= section.VirtualSize - offset
+                    && size <= section.RawSize - offset && (section.Flags & 0xe0000000) == 0x40000000);
+                owner = index;
+                position = section.RawOffset + offset;
+            }
+            RequireResource(owner != -1);
+            for (int index = 0; index < sections.Length; index++)
+            {
+                var section = sections[index];
+                RequireResource(index == owner || section.RawSize == 0 || section.RawOffset >= position + size
+                    || section.RawOffset + section.RawSize <= position);
+            }
+            return position;
+        }
+
+        private sealed class UiResourceTable
+        {
+            private const uint DirectoryFlag = 0x80000000;
+            private const int AssetLimit = 1024 * 1024;
+            private readonly BinaryReader reader;
+            private readonly long file, rva, size;
+            private readonly List<KeyValuePair<long, long>> spans = new List<KeyValuePair<long, long>>();
+
+            internal UiResourceTable(BinaryReader reader, long file, long rva, long size)
+            {
+                this.reader = reader;
+                this.file = file;
+                this.rva = rva;
+                this.size = size;
+            }
+
+            private void Bound(long offset, long length)
+            {
+                RequireResource(offset >= 0 && length <= size - offset);
+            }
+
+            private void Claim(long offset, long length)
+            {
+                Bound(offset, length);
+                foreach (var span in spans)
+                    RequireResource(offset >= span.Value || offset + length <= span.Key);
+                spans.Add(new KeyValuePair<long, long>(offset, offset + length));
+            }
+
+            private uint[] Directory(uint offset, bool branches, params uint[] ids)
+            {
+                Bound(offset, 16);
+                reader.BaseStream.Position = file + offset;
+                RequireResource(reader.ReadUInt32() == 0); // Reserved characteristics.
+                reader.BaseStream.Position += 8;
+                int named = reader.ReadUInt16();
+                int count = reader.ReadUInt16();
+                if (!branches) RequireResource(named == 0 && count == 1);
+                Claim(offset, 16L + 8L * (named + count));
+                var found = new uint[ids.Length];
+                uint previous = 0;
+                for (int index = 0; index < named + count; index++)
+                {
+                    uint name = reader.ReadUInt32();
+                    uint child = reader.ReadUInt32();
+                    RequireResource(((child & DirectoryFlag) != 0) == branches);
+                    child &= ~DirectoryFlag;
+                    RequireResource(child != 0 && child % 4 == 0);
+                    Bound(child, 16);
+                    if (index < named)
+                    {
+                        RequireResource((name & DirectoryFlag) != 0);
+                        long nameOffset = name & ~DirectoryFlag;
+                        RequireResource(nameOffset % 2 == 0);
+                        Bound(nameOffset, 2);
+                        long next = reader.BaseStream.Position;
+                        reader.BaseStream.Position = file + nameOffset;
+                        Bound(nameOffset, 2L + 2L * reader.ReadUInt16());
+                        reader.BaseStream.Position = next;
+                        continue;
+                    }
+                    RequireResource(name <= ushort.MaxValue && (index == named || name > previous));
+                    previous = name;
+                    for (int target = 0; target < ids.Length; target++)
+                        if (name == ids[target]) found[target] = child;
+                }
+                foreach (uint child in found) RequireResource(child != 0);
+                return found;
+            }
+
+            internal void RequireMatch(FileStream[] ui)
+            {
+                uint rcdata = Directory(0, true, 10)[0];
+                uint[] entries = Directory(rcdata, true, 201, 202, 203);
+                var embedded = new byte[32768];
+                var sidecar = new byte[32768];
+                for (int index = 0; index < entries.Length; index++)
+                {
+                    uint dataEntry = Directory(entries[index], false, 0)[0];
+                    Claim(dataEntry, 16);
+                    reader.BaseStream.Position = file + dataEntry;
+                    long data = reader.ReadUInt32() - rva;
+                    int length = reader.ReadInt32();
+                    reader.BaseStream.Position += 4; // Resource code page does not change the bytes.
+                    RequireResource(reader.ReadUInt32() == 0 && length > 0 && length <= AssetLimit);
+                    Claim(data, length);
+                    if (ui[index].Length != length)
+                        throw new InvalidDataException("The embedded Frontera UI differs from its locked sidecar.");
+                    try
+                    {
+                        reader.BaseStream.Position = file + data;
+                        ui[index].Position = 0;
+                        if (!EqualBytes((FileStream)reader.BaseStream, ui[index], length, embedded, sidecar))
+                            throw new InvalidDataException("The embedded Frontera UI differs from its locked sidecar.");
+                    }
+                    finally { ui[index].Position = 0; }
+                }
+            }
         }
 
         private static long ResolveRva(Section[] sections, long rva, long size)
@@ -228,18 +384,24 @@ namespace Frontera.Packaging
             byte[] reviewedBytes, byte[] signedBytes)
         {
             reviewed.Position = signed.Position = start;
-            for (long remaining = end - start; remaining > 0;)
+            if (!EqualBytes(reviewed, signed, end - start, reviewedBytes, signedBytes))
+                throw new InvalidDataException("A signed executable byte differs outside the allowed signing fields.");
+        }
+
+        private static bool EqualBytes(FileStream first, FileStream second, long remaining, byte[] firstBytes, byte[] secondBytes)
+        {
+            while (remaining > 0)
             {
-                int count = (int)Math.Min(remaining, reviewedBytes.Length);
-                ReadExactly(reviewed, reviewedBytes, count);
-                ReadExactly(signed, signedBytes, count);
+                int count = (int)Math.Min(remaining, firstBytes.Length);
+                ReadExactly(first, firstBytes, count);
+                ReadExactly(second, secondBytes, count);
                 for (int index = 0; index < count; index++)
                 {
-                    if (reviewedBytes[index] != signedBytes[index])
-                        throw new InvalidDataException("A signed executable byte differs outside the allowed signing fields.");
+                    if (firstBytes[index] != secondBytes[index]) return false;
                 }
                 remaining -= count;
             }
+            return true;
         }
 
         private static void ReadExactly(FileStream stream, byte[] buffer, int count)
