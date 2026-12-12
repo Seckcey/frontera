@@ -109,6 +109,136 @@ function Remove-TestDirectory([IO.DirectoryInfo]$Directory) {
     [IO.Directory]::Delete($Directory.FullName, $false)
 }
 
+function Test-SigningHandoff($Verified) {
+    $stage = Join-Path $PSScriptRoot 'New-FronteraSigningInputs.ps1'
+    $expected = [ordered]@{
+        'EightWestAgent.exe' = $Verified.unsigned_agent_exe_sha256
+        'WestyDesktop.exe' = $Verified.unsigned_companion_exe_sha256
+        'Frontera.exe' = $Verified.unsigned_helper_exe_sha256
+    }
+    $sourcePaths = @($UnsignedAgentExecutable, $UnsignedCompanionExecutable)
+    foreach ($path in @('Frontera.exe', 'review-manifest.json', 'ui/index.html', 'ui/main.js', 'ui/style.css')) {
+        $sourcePaths += (Join-Path $ReviewDirectory $path)
+    }
+    $original = @{}
+    foreach ($path in $sourcePaths) { $original[$path] = Hash-File $path }
+
+    $callback = & $utility @inputs -WithLockedExecutables {
+        param($checked, $open)
+        [pscustomobject]@{
+            status = $checked.status
+            names = @($open.Keys)
+            readable = @($open.Values | Where-Object { $_ -is [IO.FileStream] -and $_.CanRead -and !$_.CanWrite }).Count
+            streams = @($open.Values)
+        }
+    }
+    Check ($callback.status -ceq $Verified.status -and ($callback.names -join ',') -ceq ($expected.Keys -join ',') -and
+        $callback.readable -eq 3 -and @($callback.streams | Where-Object CanRead).Count -eq 0) (
+        'The optional callback sees the three validated read-only streams and the verifier closes them afterwards.')
+
+    $destination = (New-Item -ItemType Directory -Path (Join-Path $workspace 'handoff')).FullName
+    $other = (New-Item -ItemType Directory -Path (Join-Path $workspace 'handoff-repeat')).FullName
+    $result = & $stage @inputs -OutputParent $destination
+    $candidate = Join-Path $destination ('frontera-unsigned-inputs-' + $ReviewedSourceId + '-' + $MilepostSourceId)
+    Check ($result.status -ceq 'frontera-unsigned-signing-inputs-staged-offline' -and $result.directory -ceq $candidate -and
+        $result.unsigned -eq $true -and $result.signing_authorized -eq $false -and $result.not_for_distribution -eq $true) (
+        'The offline handoff reports its source-specific location and no signing authority.')
+
+    $manifestPath = Join-Path $candidate 'unsigned-inputs.json'
+    $payloadPath = Join-Path $candidate 'payload'
+    Check ((@(Get-ChildItem -LiteralPath $candidate -Force | Select-Object -ExpandProperty Name | Sort-Object) -join ',') -ceq
+        'payload,unsigned-inputs.json') 'The handoff root has exactly the manifest and payload directory.'
+    Check ((@(Get-ChildItem -LiteralPath $payloadPath -Force | Select-Object -ExpandProperty Name | Sort-Object) -join ',') -ceq
+        'EightWestAgent.exe,Frontera.exe,WestyDesktop.exe') 'Payload contains only the three unsigned EXEs.'
+    $raw = [IO.File]::ReadAllText($manifestPath, [Text.UTF8Encoding]::new($false, $true))
+    $manifest = ConvertFrom-Json -InputObject $raw
+    $fields = 'schema,unsigned,signing_authorized,not_for_distribution,reviewed_source_id,milepost_source_id,review_manifest_sha256,agent_version,previous_agent_version,companion_version,previous_companion_version,files'
+    Check (($manifest.PSObject.Properties.Name -join ',') -ceq $fields -and
+        $manifest.schema -ceq 'frontera-unsigned-signing-inputs-v1' -and
+        $manifest.unsigned -is [bool] -and $manifest.unsigned -and
+        $manifest.signing_authorized -is [bool] -and !$manifest.signing_authorized -and
+        $manifest.not_for_distribution -is [bool] -and $manifest.not_for_distribution -and
+        ($manifest.files.filename -join ',') -ceq ($expected.Keys -join ',') -and
+        $raw.EndsWith([string][char]10) -and $raw -notmatch '[A-Za-z]:[\\/]|credential|secret') (
+        'The manifest contains only its defined unsigned provenance fields and no local paths or secret fields.')
+    foreach ($field in @('reviewed_source_id', 'milepost_source_id', 'review_manifest_sha256',
+        'agent_version', 'previous_agent_version', 'companion_version', 'previous_companion_version')) {
+        Check ($manifest.$field -ceq $Verified.$field) ('The manifest preserves the verified ' + $field + '.')
+    }
+    foreach ($entry in $manifest.files) {
+        Check (($entry.PSObject.Properties.Name -join ',') -ceq 'filename,sha256' -and
+            $entry.sha256 -ceq $expected[$entry.filename] -and
+            (Hash-File (Join-Path $payloadPath $entry.filename)) -ceq $entry.sha256) (
+            'The staged bytes and manifest pin match for ' + $entry.filename + '.')
+    }
+    $manifestPin = Hash-File $manifestPath
+    $repeat = & $stage @inputs -OutputParent $other
+    Check ($manifestPin -ceq $result.unsigned_inputs_manifest_sha256 -and
+        $repeat.unsigned_inputs_manifest_sha256 -ceq $manifestPin -and
+        (Hash-File (Join-Path $repeat.directory 'unsigned-inputs.json')) -ceq $manifestPin) (
+        'The on-disk UTF-8 manifest hash is deterministic across different output parents.')
+    Refuse 'create a new review directory' 'A repeated handoff refuses its existing destination.' {
+        & $stage @inputs -OutputParent $destination
+    }
+    Check ((Hash-File $manifestPath) -ceq $manifestPin) 'Refusing a repeat leaves the original handoff intact.'
+
+    $reject = (New-Item -ItemType Directory -Path (Join-Path $workspace 'handoff-negative')).FullName
+    $bad = $inputs.Clone()
+    $bad.ExpectedReviewManifestSha256 = '0' * 64
+    Refuse 'external manifest pin' 'A stale review pin fails before staging.' { & $stage @bad -OutputParent $reject }
+    $bad = $inputs.Clone()
+    $altered = [IO.File]::ReadAllBytes($UnsignedAgentExecutable)
+    $altered[0] = $altered[0] -bxor 1
+    $bad.UnsignedAgentExecutable = New-TestImage 'stale-agent-handoff' 'EightWestAgent.exe' $altered
+    Refuse 'agent does not match its SHA-256 pin' 'Stale executable bytes fail before staging.' { & $stage @bad -OutputParent $reject }
+    Refuse 'canonical fixed-drive output parent' 'An output path with traversal is rejected.' {
+        & $stage @inputs -OutputParent ($reject + '\..\' + [IO.Path]::GetFileName($reject))
+    }
+    $alias = Join-Path $workspace 'handoff-junction'
+    try {
+        $null = New-Item -ItemType Junction -Path $alias -Target $reject
+        Refuse 'without aliases' 'An aliased output parent is rejected.' { & $stage @inputs -OutputParent $alias }
+    } finally {
+        if ([IO.Directory]::Exists($alias)) { [IO.Directory]::Delete($alias, $false) }
+    }
+    Check (@(Get-ChildItem -LiteralPath $reject -Force).Count -eq 0) 'Preflight failures create no output.'
+
+    $commonParent = Join-Path $workspace 'local-reviewed-inputs'
+    $localReview = Join-Path $commonParent ('frontera-unsigned-review-' + $ReviewedSourceId)
+    $null = [IO.Directory]::CreateDirectory((Join-Path $localReview 'ui'))
+    foreach ($path in @('Frontera.exe', 'review-manifest.json', 'ui/index.html', 'ui/main.js', 'ui/style.css')) {
+        [IO.File]::Copy((Join-Path $ReviewDirectory $path), (Join-Path $localReview $path))
+    }
+    $agentReview = Join-Path $commonParent 'agent-review'
+    $companionReview = Join-Path $commonParent 'companion-review'
+    $agentChild = Join-Path $agentReview 'child'
+    $companionChild = Join-Path $companionReview 'child'
+    $null = [IO.Directory]::CreateDirectory($agentChild)
+    $null = [IO.Directory]::CreateDirectory($companionChild)
+    $bad = $inputs.Clone()
+    $bad.ReviewDirectory = $localReview
+    $bad.UnsignedAgentExecutable = Join-Path $agentReview 'EightWestAgent.exe'
+    $bad.UnsignedCompanionExecutable = Join-Path $companionReview 'WestyDesktop.exe'
+    [IO.File]::Copy($UnsignedAgentExecutable, $bad.UnsignedAgentExecutable)
+    [IO.File]::Copy($UnsignedCompanionExecutable, $bad.UnsignedCompanionExecutable)
+    foreach ($forbidden in @($localReview, (Join-Path $localReview 'ui'), $agentReview, $agentChild, $companionReview, $companionChild)) {
+        Refuse 'outside the original executable review directories' 'Handoff staging refuses to write inside a source review.' {
+            & $stage @bad -OutputParent $forbidden
+        }
+    }
+    Check (@(Get-ChildItem -LiteralPath (Join-Path $localReview 'ui') -Force).Count -eq 3) 'The scratch helper review remains untouched.'
+    Check (@(Get-ChildItem -LiteralPath $agentReview -Force).Count -eq 2 -and
+        @(Get-ChildItem -LiteralPath $companionReview -Force).Count -eq 2 -and
+        @(Get-ChildItem -LiteralPath $agentChild -Force).Count -eq 0 -and
+        @(Get-ChildItem -LiteralPath $companionChild -Force).Count -eq 0) 'The scratch agent and companion reviews remain untouched.'
+    $commonHandoff = & $stage @bad -OutputParent $commonParent
+    Check ([IO.Path]::GetDirectoryName($commonHandoff.directory) -ceq $commonParent -and
+        $commonHandoff.unsigned_inputs_manifest_sha256 -ceq $manifestPin) 'The separate reviews can share a common parent with the handoff.'
+    foreach ($path in $sourcePaths) {
+        Check ((Hash-File $path) -ceq $original[$path]) 'A reviewed source file was left byte-for-byte intact.'
+    }
+}
+
 try {
     $receipt = & $utility @inputs
     Check ($receipt.status -ceq 'frontera-pilot-unsigned-inputs-inspected-offline' -and $receipt.unsigned -and $receipt.not_for_distribution -and
@@ -177,6 +307,7 @@ try {
     }
     Refuse-TestImage 'Agent' (New-TestImage 'assembly-name' 'EightWestAgent.exe' $altered) 'managed assembly name or version differs'
 
+    Test-SigningHandoff $receipt
     Write-Output "Frontera unsigned pilot inputs: $script:checks checks passed."
 } finally {
     $scratch = Get-Item -LiteralPath $workspace -Force

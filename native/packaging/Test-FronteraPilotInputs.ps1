@@ -12,7 +12,8 @@ param(
     [Parameter(Mandatory)][string]$AgentVersion,
     [Parameter(Mandatory)][string]$CompanionVersion,
     [Parameter(Mandatory)][string]$PreviousAgentVersion,
-    [Parameter(Mandatory)][string]$PreviousCompanionVersion
+    [Parameter(Mandatory)][string]$PreviousCompanionVersion,
+    [scriptblock]$WithLockedExecutables
 )
 
 Set-StrictMode -Version Latest
@@ -84,7 +85,7 @@ $inspectionArguments = @{
     ReviewedSourceId = $ReviewedSourceId
     ExpectedReviewManifestSha256 = $ExpectedReviewManifestSha256
     WithLockedPayload = {
-        param($helperProof)
+        param($helperProof, $reviewedDirectory, $helperStreams)
         if ($helperProof.status -cne 'configured-unsigned-review-inspected-offline' -or
             !$helperProof.frontera_availability_marker_verified) {
             throw 'The configured unsigned helper review is required.'
@@ -105,7 +106,7 @@ $inspectionArguments = @{
             [Frontera.Packaging.NativeReview]::RequireUnsignedCompanionImage($companion)
             Assert-PilotMetadata $agent 'EightWestAgent' 'Milepost Agent' $AgentVersion
             Assert-PilotMetadata $companion 'WestyDesktop' 'Westy Desktop Companion' $CompanionVersion
-            [pscustomobject]@{
+            $receipt = [pscustomobject]@{
                 status = 'frontera-pilot-unsigned-inputs-inspected-offline'
                 unsigned = $true
                 not_for_distribution = $true
@@ -120,6 +121,17 @@ $inspectionArguments = @{
                 companion_version = $CompanionVersion
                 previous_companion_version = $PreviousCompanionVersion
             }
+            if ($null -ne $WithLockedExecutables) {
+                $executables = [ordered]@{
+                    'EightWestAgent.exe' = $agent
+                    'WestyDesktop.exe' = $companion
+                    'Frontera.exe' = $helperStreams['Frontera.exe']
+                }
+                [Frontera.Packaging.PackageAudit]::RequireOrdinaryFile(
+                    $executables['Frontera.exe'], (Join-Path $reviewedDirectory 'Frontera.exe'))
+                return (& $WithLockedExecutables $receipt $executables)
+            }
+            return $receipt
         } finally {
             if ($null -ne $companion) { $companion.Dispose() }
             $agent.Dispose()
@@ -127,7 +139,8 @@ $inspectionArguments = @{
     }
 }
 $inspection = & (Join-Path $PSScriptRoot 'FronteraNativeReview.ps1') @inspectionArguments
-if ($null -eq $inspection -or $inspection.status -cne 'frontera-pilot-unsigned-inputs-inspected-offline') {
+if ($null -eq $WithLockedExecutables -and
+    ($null -eq $inspection -or $inspection.status -cne 'frontera-pilot-unsigned-inputs-inspected-offline')) {
     throw 'The verifier did not complete the locked pilot input inspection.'
 }
 return $inspection
