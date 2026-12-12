@@ -1,6 +1,12 @@
 # Private Windows pilot preparation
 
-This is a preparation guide for a separately authorized supervised pilot. A signed delivery, installation, live session and rollout have not been established. The noninstallable core and Frontera helper review MSIs are for inspection. They cannot serve as the signed installation media.
+This is a preparation guide for a separately authorized supervised pilot. A private candidate set has been signed and checked locally. Distribution approval, installation, a live session and rollout have not been established. The noninstallable core and Frontera helper review MSIs are for inspection. They cannot serve as the signed installation media.
+
+## Local candidate record, 12 December 2026
+
+The private candidate contains Agent `1.31.1`, Companion `0.1.24` and a separate Frontera helper MSI `0.1.0`. All three executables and both MSIs passed local SignTool verification for the 8 West Ventures, LLC publisher and approved Microsoft Artifact Signing profile with trusted timestamps. The executables matched one publisher leaf and the reviewed unsigned inputs with signing-only differences. The helper signed-set check covered four cabinet members. The core candidate covered twelve cabinet members and 38 logical streams compared after signing. Local private `records/signing-verification.json` contains the results.
+
+These checks do not establish distribution approval, deployment, installation, customer activity or a real Milepost laptop test. Later review must preserve the existing service, enrollment and RustDesk path.
 
 ## Before a supervised pilot
 
