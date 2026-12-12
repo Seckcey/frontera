@@ -34,6 +34,35 @@ Keep the unsigned review and signed candidate in separate existing local directo
 
 Verification checks the external pins, manifest and reviewed payload, exact UI bytes, and executable lineage limited to the allowed signing fields, zero alignment padding and embedded signature. It requires a trusted Authenticode publisher of 8 West Ventures, LLC and one trusted timestamp. Verification uses cached/offline Windows trust information. An unavailable or untrusted chain can therefore cause rejection even when a signature might validate online. A successful check reports an offline verified candidate. Distribution approval, live endpoint acceptance and signing remain separate.
 
+## Verify the helper and agent together
+
+`-VerifyPair` repeats the helper review above and checks separately supplied unsigned and signed `EightWestAgent.exe` files. Supply independently approved SHA-256 pins for both agent files, as well as the reviewed helper manifest and signed helper pins. The tool checks that the signed agent retains the reviewed image apart from permitted Authenticode signing changes. The two agent inputs must each be named `EightWestAgent.exe` and satisfy the same local path protections.
+
+```powershell
+.\native\packaging\FronteraNativeReview.ps1 -VerifyPair `
+  -ReviewDirectory '<absolute unsigned helper review directory>' `
+  -SignedDirectory '<absolute signed helper candidate directory>' `
+  -ReviewedSourceId '<40-character reviewed helper source ID>' `
+  -ExpectedReviewManifestSha256 '<approved helper manifest SHA-256>' `
+  -ExpectedSignedExeSha256 '<approved signed helper SHA-256>' `
+  -UnsignedAgentExecutable '<absolute unsigned EightWestAgent.exe path>' `
+  -SignedAgentExecutable '<absolute signed EightWestAgent.exe path>' `
+  -ExpectedUnsignedAgentExeSha256 '<approved unsigned agent SHA-256>' `
+  -ExpectedSignedAgentExeSha256 '<approved signed agent SHA-256>'
+```
+
+Each signed executable must pass offline Authenticode verification for the required publisher with one trusted timestamp. The helper and service must have the same verified publisher leaf certificate. The result describes the supplied executable pair. It does not verify a sidecar or installer and does not establish installation or release.
+
+If cached offline revocation evidence is missing, verification rejects the candidate because it cannot establish the required certificate status. Missing evidence alone does not mean the certificate is revoked. Other trust errors, including affirmative revocation, remain separate failures. The check does not fetch revocation evidence online.
+
 ## Synthetic checks
 
-`FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. The synthetic harness covers deterministic staging, payload and manifest integrity, path and overwrite protections, executable lineage and malformed or untrusted signature rejection. The harness uses deliberately invalid signature material and cannot establish a real signing result. Check the output for the exact revision and machine under review.
+`FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. Include `-UnsignedAgentExecutable` to exercise the additional agent and pair checks with a suitable unsigned agent build.
+
+```powershell
+.\native\packaging\FronteraNativeReview.Tests.ps1 `
+  -BuildDirectory '<absolute unsigned native build directory>' `
+  -UnsignedAgentExecutable '<absolute unsigned EightWestAgent.exe path>'
+```
+
+The synthetic harness covers deterministic staging, payload and manifest integrity, path and overwrite protections, executable lineage and malformed or untrusted signature rejection. The harness uses deliberately invalid signature material and cannot establish a real signing result. Check the output for the exact revision and machine under review.
