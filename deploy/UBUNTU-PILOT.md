@@ -53,12 +53,18 @@ php /kit/deploy/test_gateway_milepost.php '<absolute prepared release under /tmp
 
 The integration check calls the real bridge with synthetic clients using loopback HTTP in the isolated namespace. It does not test WebRTC or a connected computer. These checks do not establish a private route or live acceptance.
 
+The separate `deploy/apache/test_portal.py` check uses disposable HTTPS and synthetic role-specific backends in a non-root, loopback-only Linux namespace. Apache 2.4.58 on Ubuntu 24.04.4 was tested with synthetic TLS, HTTP/2 assets, WebSocket 101 and echo, and portal sentinels. It does not activate a site or establish a live route. The runner takes the absolute Apache executable and module directory, requires Python 3.12 or newer and `/usr/bin/openssl`, and expects `frontera-portal.conf` beside the test. It also loads `mpm_event`, `authz_core`, `dir` and `http2` for its isolated configuration.
+
+```sh
+python3 -I -B '<absolute path to test_portal.py>' '<absolute Apache executable>' '<absolute Apache module directory>'
+```
+
 ## Later supervised pilot checklist
 
 The following is a review checklist for a separately authorized private pilot. It is not an activation command or a complete reverse-proxy configuration.
 
 1. Confirm the reviewed kit, protected non-root service identity, current configuration, rollback owner and independent hashes. Review the secret separately. The Linux secret file must be a regular file owned by the running user, readable only by that user. Keep its value out of notes and command history.
-2. Verify four distinct `127.0.0.1` loopback listener ports and the protected routes below. Existing options do not configure production reverse proxies or connect an off-box portal to the gateway. An off-box admin connection needs a separately reviewed private transport that terminates locally with the expected admin Host and adds no forwarding headers. Review and test that integration separately before use.
+2. Verify four distinct `127.0.0.1` loopback listener ports and the protected routes below. Existing options do not configure production reverse proxies or connect an off-box portal to the gateway. Each off-box link needs its own private, authenticated encrypted transport. An off-box admin connection must terminate locally with the expected admin Host and add no forwarding headers. These transports remain to be implemented and verified.
 3. For Milepost, review `managed_preview` and the matching `session_pilot` nomination. The legacy `managed_pilot` key takes precedence and suppresses session offers. Employee access separately needs `wfh_sessions` and current assignments. A nomination is discovery and scope, not session authorization.
 4. Review the intended private Tailscale network, exact portal origins, Windows helper pins and two authorized device IPv4 addresses. The built-in TURN relay binds to the gateway's Tailscale IPv4 and restricts clients to the named viewer and host IPv4 addresses. No coturn or Cloudflare change is needed for this pilot.
 5. Confirm health and both participants' visible Stop controls with synthetic data first. A matching host receipt is needed for confirmed termination. Record an unconfirmed outcome honestly. Real endpoint acceptance is a separate supervised check.
@@ -76,7 +82,11 @@ The following is a review checklist for a separately authorized private pilot. I
 | `-pilot-relay`, `-pilot-relay-ip` | Explicit `private` built-in TURN mode and the gateway's local Tailscale IPv4. |
 | `-pilot-viewer-ip`, `-pilot-host-ip` | The two permitted client Tailscale IPv4 addresses. |
 
-The staff and employee portal origins must each serve their own same-origin control pages and only the limited gateway assets `/frontera/managed.js`, `/frontera/managed-relay.js`, `/frontera/managed.css` and `/ws` route intended for that origin. Staff `GET /ready` reports `ready` true while healthy. The employee listener does not expose `/ready`. The host listener accepts only native-origin `/ws`. Routing must preserve the expected Host and Origin and add no proxy identity or forwarding headers. The four listeners are distinct, and the admin listener stays private.
+Both managed HTTPS viewers use same-origin `GET /frontera/ws`, mapped to the role-specific loopback `/ws`. The only portal asset routes sent to the gateway are `/frontera/managed.js`, `/frontera/managed-relay.js` and `/frontera/managed.css`. All other site routes, including `/ws`, `/ready` and PHP, stay with the portal. A direct staff gateway `GET /ready` reports `ready` true while healthy. The employee gateway listener does not expose `/ready`. The separate pinned native host origin uses `/ws`. Attended and HTTP loopback routes are unchanged. Preserve the expected Host and Origin and add no proxy identity or forwarding headers. The admin listener stays separate.
+
+For a later reviewed Apache change, include the template once at server scope using `Include "<absolute path to frontera-portal.conf>"`. Inside each relevant existing HTTPS virtual host, before catch-all rewrites, use `Use FronteraPortal <canonical-host[:port]> <role-loopback-port>`. Replace the placeholders with the exact canonical authority and that role's distinct local loopback port. The include requires Apache modules `macro`, `rewrite`, `headers`, `proxy`, `proxy_http` and `proxy_wstunnel`, with SSL for the HTTPS virtual hosts. Keep stock `ProxyVia Off`. Keep portal identity headers and catch-all proxy rules away from these exact gateway routes. No production configuration change is established here.
+
+Review and test the Apache change separately from gateway staging and real activation. Retain the prior site configuration and a reviewed rollback. If an isolated check fails, restore the prior configuration in that test environment and confirm ordinary portal routes remain intact. A real site change and rollback require separate supervised review.
 
 Use the exact canonical private HTTPS origins for the reviewed route. A default HTTPS origin omits an explicit `:443`.
 
