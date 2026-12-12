@@ -252,6 +252,35 @@ For each of `gateway`, `milepost` and `safeharbor`, render to a new private conf
 haproxy -c -dW -f '<private config path>'
 ```
 
+### Staff-only links
+
+For the staff-only path, use a blueprint with only `gateway_tls_dir`, `milepost_tls_dir` and the `admin` and `staff` roles. Give each role its independently approved client leaf pin, server name, gateway port and local port. Omit `gateway_ip` and both `go_port` fields from the blueprint. Do not add a placeholder employee pin or Safeharbor entry. The staff-only server names must match the issuer's fixed admin and staff role names.
+
+First run the gateway's no-`-pilot` check on the protected pilot file. That file still requires all four distinct gateway loopback ports, including employee and host ports. Then bind the staff blueprint to it in a restricted directory, with `umask 077` and a new output name. Continue only on success.
+
+```sh
+umask 077
+(set -C; python3 -I -B '<absolute path to render_links.py>' bind-staff '<absolute staff blueprint path>' '<absolute pilot file path>' > '<new private staff plan path>')
+```
+
+Recheck an existing bound staff plan against the same pilot file with `bind-staff` before use. It checks the relay address and the admin and staff backend ports. It does not replace the gateway's semantic profile validation. Protect the plan and outputs separately, and keep the pilot file and broker secret local.
+
+```sh
+python3 -I -B '<absolute path to render_links.py>' bind-staff '<absolute staff plan path>' '<absolute pilot file path>' > /dev/null
+```
+
+Render the `gateway-staff` and `milepost-staff` components from the bound plan to separate new private files using the same no-overwrite and `haproxy -c -dW` checks above. The gateway uses `admin-server.pem` and `staff-server.pem` with the appropriate peer root. The issuer still produces three public server certificates in its gateway batch. This path uses only the two named server PEMs and the two approved client identities. It creates no employee route or third client identity.
+
+```sh
+(set -C; python3 -I -B '<absolute path to render_links.py>' '<gateway-staff|milepost-staff>' '<absolute staff plan path>' > '<new private config path>')
+```
+
+The staff-only renderer has an offline synthetic test. Run it from the source root in an isolated non-root Linux environment. Review its output without treating it as live-route evidence.
+
+```sh
+python3 -I -B deploy/links/test_staff_links.py
+```
+
 The Milepost admin local port feeds its protected bridge and the gateway sets the exact admin loopback Host. The staff and employee local ports are the respective Apache role-loopback ports. The links preserve the viewer Host and Origin. The gateway checks the role and limits routes before forwarding to the corresponding Go loopback port. Keep admin separate from browser routing.
 
 Run isolated controls only by explicit choice in a disposable, non-root Linux container with networking set to none, writable executable `/tmp` and the reviewed source mounted read-only under `/kit`. The second check also needs the prepared release under `/tmp`, its independently checked gateway executable hash and 64-bit PHP with cURL, OpenSSL and `proc_open`. The first checks Apache through the links to synthetic role backends. The second checks the real PHP bridge through the links to the packaged Go gateway, including real assets, ticket-free WebSocket checks, synthetic proofs and Stop before attachment.
