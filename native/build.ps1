@@ -140,7 +140,7 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
         Join-Path $PSScriptRoot $_
     }
     $fronteraWebLibraries = @($fronteraLoader, 'user32.lib', 'ole32.lib', 'oleaut32.lib', 'shlwapi.lib', 'version.lib', 'advapi32.lib')
-    & cl.exe @fronteraFlags "/I$fronteraHeaders" "/FI$fronteraPinsHeader" @fronteraSources "/Fe$fronteraOutput" /link /SUBSYSTEM:WINDOWS `
+    & cl.exe @fronteraFlags "/d1trimfile:$PSScriptRoot" "/I$fronteraHeaders" "/FI$fronteraPinsHeader" @fronteraSources "/Fe$fronteraOutput" /link /Brepro /INCREMENTAL:NO /SUBSYSTEM:WINDOWS `
         @fronteraEmbeddedAssets @fronteraWebLibraries d3d11.lib dxgi.lib gdi32.lib wtsapi32.lib dwmapi.lib shell32.lib wintrust.lib crypt32.lib uuid.lib powrprof.lib
     if ($LASTEXITCODE -ne 0) { throw 'Frontera host compilation failed.' }
 

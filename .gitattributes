@@ -2,6 +2,7 @@
 go.mod text eol=lf
 go.sum text eol=lf
 /lab/run-paired.sh text eol=lf
+/web/index.html text eol=lf
 /deploy/*.py text eol=lf
 /deploy/*.php text eol=lf
 /deploy/apache/*.py text eol=lf
