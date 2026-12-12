@@ -1,6 +1,7 @@
-import { expect, test, type BrowserContext, type Page, type Request, type WebSocketRoute } from '@playwright/test';
+import { expect, test, type BrowserContext, type Locator, type Page, type Request, type WebSocketRoute } from '@playwright/test';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { RemoteInput } from '../src/input';
 import { fingerprint, nativeInvitation } from '../src/protocol';
 
 const operatorOrigin = 'http://127.0.0.1:47164';
@@ -232,20 +233,27 @@ test('the laptop claims only a normalized code, keeps approval separate, and han
   expect(other.url()).toBe(`${viewerOrigin}/`);
 });
 
-test('the verified paired picture expands, restores on video loss, and keeps controls at 4K', async ({ page, context }) => {
+const pictureControls = '#fullscreen-view:visible, #zoom-in:visible, #zoom-out:visible, #fit-view:visible';
+
+function sentInputs(viewer: Page): Promise<RemoteInput[]> {
+  return viewer.evaluate(() => Reflect.get(window, 'testSentInputs') as RemoteInput[]);
+}
+
+async function openVerifiedPairedPicture(host: Page, context: BrowserContext, widescreen = false): Promise<Page> {
   await mount(context, (_request, url) => {
     if (url.pathname === '/api/capabilities') return { status: 200, json: url.origin === viewerOrigin ? viewerCapability : operatorCapability };
     if (url.pathname === '/api/sessions') return { status: 201, json: first };
     if (url.pathname === '/api/claim') return { status: 200, json: { id: first.id, viewerKey } };
     return { status: 404 };
   });
-  await context.addInitScript(() => {
+  await context.addInitScript(wide => {
     const send = RTCDataChannel.prototype.send;
     const capture = HTMLCanvasElement.prototype.captureStream;
     let captures = 0;
     Reflect.set(window, 'testCaptureCount', () => captures);
     HTMLCanvasElement.prototype.captureStream = function(frameRate) {
       captures++;
+      if (wide) this.height = 540;
       return capture.call(this, frameRate);
     };
     const applyLocal = RTCPeerConnection.prototype.setLocalDescription;
@@ -253,13 +261,13 @@ test('the verified paired picture expands, restores on video loss, and keeps con
       if (description?.type === 'offer') await new Promise<void>(resolve => { Reflect.set(window, 'releaseTestOffer', resolve); });
       await applyLocal.call(this, description);
     };
-    const types: string[] = [];
-    Reflect.set(window, 'testInputTypes', types);
+    const inputs: RemoteInput[] = [];
+    Reflect.set(window, 'testSentInputs', inputs);
     RTCDataChannel.prototype.send = function(data: string) {
-      if (this.label === 'frontera-input' && typeof data === 'string') types.push(JSON.parse(data).type);
+      if (this.label === 'frontera-input' && typeof data === 'string') inputs.push(JSON.parse(data));
       send.call(this, data);
     };
-  });
+  }, widescreen);
   // Loop SDP through fixture signaling. Chromium still sends real media from the simulated canvas.
   const peers = new Map<string, WebSocketRoute>();
   const broadcast = (message: object) => { for (const peer of peers.values()) peer.send(JSON.stringify(message)); };
@@ -289,7 +297,6 @@ test('the verified paired picture expands, restores on video loss, and keeps con
     });
   });
 
-  const host = page;
   await host.setViewportSize({ width: 1366, height: 768 });
   await host.goto(operatorOrigin);
   await host.getByRole('button', { name: 'Create private session' }).click();
@@ -302,9 +309,7 @@ test('the verified paired picture expands, restores on video loss, and keeps con
   await viewer.setViewportSize({ width: 1366, height: 768 });
   await viewer.goto(viewerOrigin);
   await enter(viewer, first.pairCode);
-  const video = viewer.locator('#remote-video');
   const expand = viewer.getByRole('button', { name: 'Expand view' });
-  const restore = viewer.getByRole('button', { name: 'Restore view' });
   const accept = host.getByRole('button', { name: 'Accept access' });
   const captures = () => host.evaluate(() => (Reflect.get(window, 'testCaptureCount') as () => number)());
   await expect(host.locator('#pair-code')).toHaveValue('');
@@ -312,6 +317,7 @@ test('the verified paired picture expands, restores on video loss, and keeps con
   await expect(accept).toBeHidden();
   expect(await captures()).toBe(0);
   await expect(expand).toBeHidden();
+  await expect(viewer.locator(pictureControls)).toHaveCount(0);
   await host.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await viewer.getByRole('button', { name: 'Request access' }).click();
   await expect(viewer.locator('#video-placeholder')).toHaveText('Preparing the access request…');
@@ -326,12 +332,21 @@ test('the verified paired picture expands, restores on video loss, and keeps con
   expect(await captures()).toBe(0);
   await accept.click();
   await expect(viewer.locator('#video-placeholder')).toHaveText('The desktop accepted. Waiting for the verified shared view.');
+  await expect(viewer.locator(pictureControls)).toHaveCount(0);
   await expect.poll(() => sendLease !== undefined).toBe(true);
   sendLease?.();
   await viewer.bringToFront();
   await expect(expand).toBeVisible();
   await expect(viewer.locator('#video-placeholder')).toBeHidden();
   expect(await captures()).toBe(1);
+  return viewer;
+}
+
+test('the verified paired picture expands, restores on video loss, and keeps controls at 4K', async ({ page: host, context }) => {
+  const viewer = await openVerifiedPairedPicture(host, context);
+  const video = viewer.locator('#remote-video');
+  const expand = viewer.getByRole('button', { name: 'Expand view' });
+  const restore = viewer.getByRole('button', { name: 'Restore view' });
   const normal = await video.boundingBox();
   if (!normal) throw new Error('The verified picture was missing.');
   await expand.click();
@@ -342,7 +357,7 @@ test('the verified paired picture expands, restores on video loss, and keeps con
   await expect(viewer.getByText('8 West Lab · DEMO-PC · Test names only')).toBeVisible();
   expect(await viewer.evaluate(() => document.fullscreenElement === null)).toBe(true);
 
-  const inputTypes = () => viewer.evaluate(() => Reflect.get(window, 'testInputTypes') as string[]);
+  const inputTypes = async () => (await sentInputs(viewer)).map(input => input.type);
   await video.focus();
   await viewer.keyboard.down('Shift');
   const releases = (await inputTypes()).filter(type => type === 'release').length;
@@ -413,4 +428,207 @@ test('the verified paired picture expands, restores on video loss, and keeps con
   await expect(expand).toBeHidden();
   await expect(restore).toBeHidden();
   await expect(viewer.getByRole('heading', { name: 'Technician view' })).toBeVisible();
+});
+
+function fullscreenTarget(viewer: Page): Promise<string | null> {
+  return viewer.evaluate(() => document.fullscreenElement?.id ?? null);
+}
+
+async function expectFit(stage: Locator): Promise<void> {
+  await expect.poll(() => stage.evaluate(element => {
+    const video = element.querySelector('video')!;
+    const bounds = video.getBoundingClientRect();
+    const scale = Math.min(element.clientWidth / video.videoWidth, element.clientHeight / video.videoHeight);
+    return Math.max(Math.abs(bounds.width - scale * video.videoWidth), Math.abs(bounds.height - scale * video.videoHeight));
+  })).toBeLessThan(2);
+}
+
+test('the paired viewer uses native full screen and resizes the wide picture without losing control alignment', async ({ page: host, context }) => {
+  const viewer = await openVerifiedPairedPicture(host, context, true);
+  const stage = viewer.locator('#video-stage');
+  const video = viewer.locator('#remote-video');
+  const status = viewer.locator('#status-label');
+  const expand = viewer.getByRole('button', { name: 'Expand view' });
+  const restore = viewer.getByRole('button', { name: 'Restore view' });
+  const fullscreen = viewer.getByRole('button', { name: 'Full screen', exact: true });
+  const exit = viewer.getByRole('button', { name: 'Exit full screen' });
+  const zoomIn = viewer.getByRole('button', { name: 'Zoom in' });
+  const zoomOut = viewer.getByRole('button', { name: 'Zoom out' });
+  const fit = viewer.getByRole('button', { name: 'Fit', exact: true });
+  const zoomLevel = viewer.locator('#zoom-level');
+  const stop = viewer.getByRole('button', { name: 'Stop session' });
+
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.videoWidth / element.videoHeight)).toBeCloseTo(16 / 9, 2);
+  const normalPicture = await video.boundingBox();
+  expect(normalPicture).not.toBeNull();
+  await fullscreen.click();
+  await expect.poll(() => fullscreenTarget(viewer)).toBe('app');
+  await expect(status).toHaveText('Connected to the shared device');
+  await expect(status).toBeInViewport({ ratio: 1 });
+  await expect(exit).toBeInViewport({ ratio: 1 });
+  await expect(stop).toBeInViewport({ ratio: 1 });
+  await expect(video).toBeInViewport({ ratio: 1 });
+  await expect(zoomLevel).toHaveText('100%');
+  await expectFit(stage);
+  const fittedPicture = await video.boundingBox();
+  expect(fittedPicture!.width).toBeGreaterThan(normalPicture!.width);
+  expect(fittedPicture!.height).toBeGreaterThan(normalPicture!.height);
+
+  await zoomIn.click();
+  await expect(zoomLevel).toHaveText('125%');
+  await expect.poll(async () => (await video.boundingBox())!.width / fittedPicture!.width).toBeCloseTo(1.25, 1);
+  for (let percent = 150; percent <= 300; percent += 25) {
+    await zoomIn.click();
+    await expect(zoomLevel).toHaveText(`${percent}%`);
+  }
+  await expect(zoomIn).toBeDisabled();
+  await expect.poll(() => video.evaluate(element => {
+    const { width, height } = element.getBoundingClientRect();
+    return width / height;
+  })).toBeCloseTo(16 / 9, 2);
+
+  const point = await stage.evaluate((element, location) => {
+    const video = element.querySelector('video')!;
+    const bounds = video.getBoundingClientRect();
+    const clip = element.getBoundingClientRect();
+    const x = bounds.width * location.x / video.videoWidth;
+    const y = bounds.height * location.y / video.videoHeight;
+    element.scrollLeft += bounds.left + x - clip.left - element.clientWidth / 2;
+    element.scrollTop += bounds.top + y - clip.top - element.clientHeight / 2;
+    const panned = video.getBoundingClientRect();
+    return { x: panned.left + x, y: panned.top + y, left: element.scrollLeft, top: element.scrollTop };
+  }, { x: 460, y: 335 });
+  expect(point.left).toBeGreaterThan(0);
+  expect(point.top).toBeGreaterThan(0);
+  await viewer.mouse.click(point.x, point.y);
+  await expect(host.locator('#document-activity')).toHaveText('Editing line 5');
+  await expect(stop).toBeInViewport({ ratio: 1 });
+
+  const clipped = await status.evaluate(label => {
+    const statusBounds = label.getBoundingClientRect();
+    const x = statusBounds.left + statusBounds.width / 2;
+    const y = statusBounds.top + statusBounds.height / 2;
+    const picture = document.querySelector('#remote-video')!.getBoundingClientRect();
+    const inPictureBounds = x > picture.left && x < picture.right && y > picture.top && y < picture.bottom;
+    return { x, y, inPictureBounds, overStatus: label.contains(document.elementFromPoint(x, y)) };
+  });
+  expect(clipped.inPictureBounds).toBe(true);
+  expect(clipped.overStatus).toBe(true);
+  await video.evaluate((element: HTMLVideoElement) => {
+    element.addEventListener('pointerdown', event => { element.dataset.testPointer = String(event.pointerId); }, { once: true });
+  });
+  await viewer.mouse.down();
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.hasPointerCapture(Number(element.dataset.testPointer)))).toBe(true);
+  const beforeDrag = (await sentInputs(viewer)).length;
+  // Cross the move throttle so a position inside the clipped picture would otherwise be sent.
+  await viewer.waitForTimeout(30);
+  await viewer.mouse.move(clipped.x, clipped.y);
+  expect(await sentInputs(viewer)).toHaveLength(beforeDrag);
+  await viewer.mouse.up();
+  expect((await sentInputs(viewer)).slice(beforeDrag)).toEqual([{ type: 'button', button: 0, down: false }]);
+  await expect(host.locator('#document-activity')).toHaveText('Editing line 5');
+
+  await fit.click();
+  await expect(zoomLevel).toHaveText('100%');
+  await expectFit(stage);
+  await expect.poll(() => stage.evaluate(element => [element.scrollLeft, element.scrollTop])).toEqual([0, 0]);
+  await zoomOut.click();
+  await expect(zoomLevel).toHaveText('75%');
+  await zoomOut.click();
+  await expect(zoomLevel).toHaveText('50%');
+  await expect(zoomOut).toBeDisabled();
+  await expect.poll(async () => (await video.boundingBox())!.height / fittedPicture!.height).toBeCloseTo(.5, 1);
+  await fit.click();
+
+  await video.focus();
+  await viewer.keyboard.down('Shift');
+  const releases = (await sentInputs(viewer)).filter(input => input.type === 'release').length;
+  await viewer.evaluate(() => document.exitFullscreen());
+  await expect.poll(() => fullscreenTarget(viewer)).toBeNull();
+  await expect.poll(async () => (await sentInputs(viewer)).filter(input => input.type === 'release').length).toBeGreaterThan(releases);
+  await expect(video).not.toBeFocused();
+  await viewer.keyboard.up('Shift');
+  await expect(viewer.getByRole('heading', { name: 'Technician view' })).toBeVisible();
+  await expect(expand).toHaveAttribute('aria-expanded', 'false');
+  await expect(fullscreen).toBeVisible();
+
+  await expand.click();
+  await viewer.setViewportSize({ width: 320, height: 568 });
+  await expect(restore).toBeInViewport({ ratio: 1 });
+  await expect(stop).toBeInViewport({ ratio: 1 });
+  await expectFit(stage);
+  await fullscreen.click();
+  await expect.poll(() => fullscreenTarget(viewer)).toBe('app');
+  await expect.poll(() => viewer.evaluate(() => window.innerWidth)).toBe(320);
+  await expect(status).toBeInViewport({ ratio: 1 });
+  await expect(exit).toBeInViewport({ ratio: 1 });
+  await expect(stop).toBeInViewport({ ratio: 1 });
+  await expect(zoomIn).toBeInViewport({ ratio: 1 });
+  await expect(video).toBeInViewport({ ratio: 1 });
+  await expectFit(stage);
+  expect(await viewer.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await exit.click();
+  await expect.poll(() => fullscreenTarget(viewer)).toBeNull();
+  await expect(restore).toHaveAttribute('aria-expanded', 'true');
+  await expect(stop).toBeInViewport({ ratio: 1 });
+
+  await fullscreen.click();
+  await expect.poll(() => fullscreenTarget(viewer)).toBe('app');
+  await stop.click();
+  await expect.poll(() => fullscreenTarget(viewer)).toBeNull();
+  await expect(viewer.locator('#status-label')).toHaveText('Session ended · confirmed');
+  await expect(viewer.getByRole('heading', { name: 'Technician view' })).toBeVisible();
+  await expect(viewer.locator(pictureControls)).toHaveCount(0);
+  await expect(restore).toBeHidden();
+  await expect(video).toBeHidden();
+});
+
+for (const unavailable of ['unsupported', 'denied'] as const) {
+  test(`the ${unavailable} native full screen fallback remains usable in the tab`, async ({ page: host, context }) => {
+    await context.addInitScript(mode => {
+      const decline = () => Promise.reject(new DOMException('Full screen denied by the fixture', 'NotAllowedError'));
+      Object.defineProperty(Element.prototype, 'requestFullscreen', { value: mode === 'denied' ? decline : undefined, configurable: true });
+    }, unavailable);
+    const viewer = await openVerifiedPairedPicture(host, context);
+    const fullscreen = viewer.getByRole('button', { name: 'Full screen', exact: true });
+    const expand = viewer.getByRole('button', { name: 'Expand view' });
+    const restore = viewer.getByRole('button', { name: 'Restore view' });
+    const stop = viewer.getByRole('button', { name: 'Stop session' });
+
+    await fullscreen.click();
+    await expect(viewer.locator('#fullscreen-notice')).toHaveText('Full screen is unavailable. The shared view is expanded in this tab.');
+    await expect(viewer.locator('#fullscreen-notice')).toBeVisible();
+    await expect(restore).toHaveAttribute('aria-expanded', 'true');
+    expect(await fullscreenTarget(viewer)).toBeNull();
+    await expect(stop).toBeInViewport({ ratio: 1 });
+    await expect(viewer.locator('#remote-video')).toBeInViewport({ ratio: 1 });
+    await restore.click();
+    await expect(expand).toHaveAttribute('aria-expanded', 'false');
+    await stop.click();
+    await expect(viewer.locator('#status-label')).toHaveText('Session ended · confirmed');
+  });
+}
+
+test('a late native full screen entry exits when the verified picture has already been lost', async ({ page: host, context }) => {
+  const viewer = await openVerifiedPairedPicture(host, context);
+  await viewer.evaluate(() => {
+    const request = Element.prototype.requestFullscreen;
+    Element.prototype.requestFullscreen = async function(options) {
+      // Lose the picture after the click handler requests entry, while its browser activation is still valid.
+      await Promise.resolve();
+      const video = document.querySelector<HTMLVideoElement>('#remote-video')!;
+      (video.srcObject as MediaStream).getVideoTracks()[0]?.dispatchEvent(new Event('mute'));
+      await request.call(this, options);
+      Reflect.set(window, 'testLateFullscreenRequested', true);
+    };
+  });
+  await viewer.getByRole('button', { name: 'Full screen', exact: true }).click();
+  await expect.poll(() => viewer.evaluate(() => Reflect.get(window, 'testLateFullscreenRequested'))).toBe(true);
+  await expect.poll(() => fullscreenTarget(viewer)).toBeNull();
+  await expect(viewer.getByRole('heading', { name: 'Technician view' })).toBeVisible();
+  await expect(viewer.locator(pictureControls)).toHaveCount(0);
+  await expect(viewer.getByRole('button', { name: 'Restore view' })).toBeHidden();
+  await expect(viewer.getByRole('button', { name: 'Expand view' })).toBeHidden();
+  await expect(viewer.locator('#remote-video')).toHaveAttribute('tabindex', '-1');
+  await expect(viewer.getByRole('button', { name: 'Stop session' })).toBeInViewport({ ratio: 1 });
 });

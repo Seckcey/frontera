@@ -39,18 +39,31 @@ export function nativeCommand(input: RemoteInput): string {
   }
 }
 
-export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInput) => boolean): void {
+export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInput) => boolean): () => void {
   const keys = new Map<number, string>();
   const buttons = new Set<number>();
+  const pointers = new Set<number>();
   let lastMove = 0;
 
   const release = () => {
+    const held = keys.size > 0 || buttons.size > 0;
     keys.clear();
     buttons.clear();
-    send({ type: 'release' });
+    for (const pointer of pointers) {
+      if (video.hasPointerCapture(pointer)) video.releasePointerCapture(pointer);
+    }
+    pointers.clear();
+    if (held) send({ type: 'release' });
+  };
+
+  const releaseFocus = () => {
+    video.blur();
+    release();
   };
 
   const move = (event: PointerEvent) => {
+    // Capture still targets the video when its zoomed picture is clipped or covered by the toolbar.
+    if (pointers.has(event.pointerId) && document.elementFromPoint(event.clientX, event.clientY) !== video) return false;
     const bounds = video.getBoundingClientRect();
     if (!bounds.width || !bounds.height || !video.videoWidth || !video.videoHeight) return false;
     const scale = Math.min(bounds.width / video.videoWidth, bounds.height / video.videoHeight);
@@ -74,7 +87,12 @@ export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInp
     video.focus({ preventScroll: true });
     if (move(event) && send({ type: 'button', button: event.button, down: true })) {
       buttons.add(event.button);
-      video.setPointerCapture(event.pointerId);
+      try {
+        video.setPointerCapture(event.pointerId);
+        pointers.add(event.pointerId);
+      } catch {
+        release();
+      }
       event.preventDefault();
     }
   });
@@ -85,7 +103,10 @@ export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInp
     event.preventDefault();
   });
   video.addEventListener('pointercancel', release);
-  video.addEventListener('lostpointercapture', () => { if (buttons.size) release(); });
+  video.addEventListener('lostpointercapture', event => {
+    pointers.delete(event.pointerId);
+    if (buttons.size) release();
+  });
   video.addEventListener('contextmenu', event => event.preventDefault());
   video.addEventListener('wheel', event => {
     if (document.activeElement !== video || !event.deltaY) return;
@@ -95,7 +116,7 @@ export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInp
 
   video.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
-      video.blur();
+      releaseFocus();
       return;
     }
     if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || !typingKey(event.keyCode)) return;
@@ -114,4 +135,5 @@ export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInp
   video.addEventListener('blur', release);
   window.addEventListener('blur', release);
   document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
+  return releaseFocus;
 }

@@ -1,4 +1,4 @@
-import { bindExpandedView } from './expanded-view';
+import { bindViewerDisplay } from './expanded-view';
 import { bindViewerInput } from './input';
 import { bindPairingHandoff, pairedOperator, pairedViewer, pairingHandoffMarkup, type PairingHandoff } from './pairing';
 import { invitationFrom, nativeInvitation, pairedOperatorOrigin, pairedViewerOrigin, readCapabilities, record, type Invitation } from './protocol';
@@ -180,6 +180,7 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
   const privateSession = paired || inlineDocument;
   app.classList.toggle('paired-view', paired);
   app.classList.toggle('paired-document-host', inlineDocument);
+  app.classList.toggle('viewer-session', !host);
   app.innerHTML = `
     <section class="intro">
       <h1 id="session-title" tabindex="-1">${host ? (native ? 'Share this Windows device' : 'Share the test document') : 'Technician view'}</h1>
@@ -191,13 +192,22 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
       <div class="status-strip" role="status" aria-atomic="true" id="session-status">
         <strong id="status-label">${privateSession ? 'Connecting to the private service' : 'Connecting to the local service'}</strong>
         <span id="status-detail">Checking the one-use invitation.</span>
-        ${paired ? '<span id="expanded-context" hidden></span>' : ''}
+        ${host ? '' : '<span id="expanded-context" hidden></span>'}
       </div>
       <div class="session-actions">
-        ${paired ? '<button id="expand-view" class="button secondary" type="button" aria-expanded="false" aria-controls="video-stage" hidden>Expand view</button>' : ''}
+        ${host ? '' : `
+          <button id="expand-view" class="button secondary" type="button" aria-expanded="false" aria-controls="video-stage" hidden>Expand view</button>
+          <button id="fullscreen-view" class="button secondary" type="button" hidden>Full screen</button>
+          <div id="zoom-controls" class="zoom-controls" role="group" aria-label="Picture zoom" hidden>
+            <button id="zoom-out" class="button secondary" type="button" aria-label="Zoom out">−</button>
+            <button id="fit-view" class="button secondary" type="button">Fit</button>
+            <button id="zoom-in" class="button secondary" type="button" aria-label="Zoom in">+</button>
+            <output id="zoom-level" aria-label="Zoom level">100%</output>
+          </div>`}
         <button id="stop-session" class="button danger" type="button">Stop session</button>
         ${privateSession ? `<a id="new-pairing" class="button secondary" href="/" hidden>${inlineDocument ? 'Start another session' : 'Enter a new code'}</a>` : ''}
       </div>
+      ${host ? '' : '<p id="fullscreen-notice" class="viewer-notice" role="status" hidden></p>'}
     </div>
     <div class="work-grid session-grid">
       <aside class="panel lab-panel session-facts" aria-labelledby="participant-title">
@@ -233,7 +243,7 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
         ` : `
           <section class="panel media-panel" aria-labelledby="view-title">
             <div class="media-heading"><h2 id="view-title">Shared view</h2><button id="request" class="button primary" type="button" disabled>Request access</button></div>
-            <div id="video-stage" class="video-stage">
+            <div id="video-stage" class="video-stage" role="region" aria-label="Picture viewport">
               <div id="video-placeholder" class="empty-video">${paired ?
                 'Waiting for the desktop to connect. Keep this tab open and check the test document tab or Windows helper on the desktop.' :
                 'The shared view appears after approval.'}</div>
@@ -262,10 +272,20 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
   const request = host ? undefined : element<HTMLButtonElement>('request');
   const video = host ? undefined : element<HTMLVideoElement>('remote-video');
   const placeholder = host ? undefined : element('video-placeholder');
-  const testContext = paired ? element('expanded-context') : undefined;
-  const expanded = video && testContext ? bindExpandedView(app, video, element<HTMLButtonElement>('expand-view'), testContext) : undefined;
-
   let session: PeerSession;
+  let releaseInput: (() => void) | undefined;
+  const testContext = video ? element('expanded-context') : undefined;
+  const display = video && testContext ? bindViewerDisplay(app, element('video-stage'), video, {
+    expand: element<HTMLButtonElement>('expand-view'),
+    fullscreen: element<HTMLButtonElement>('fullscreen-view'),
+    context: testContext,
+    notice: element('fullscreen-notice'),
+    zoomControls: element('zoom-controls'),
+    zoomOut: element<HTMLButtonElement>('zoom-out'),
+    fit: element<HTMLButtonElement>('fit-view'),
+    zoomIn: element<HTMLButtonElement>('zoom-in'),
+    zoomLevel: element('zoom-level'),
+  }, () => releaseInput?.()) : undefined;
   const handoff = inlineDocument ? bindPairingHandoff(() => session.stop('The invitation expired before the laptop joined.')) : undefined;
   const view: SessionView = {
     joined(identity) {
@@ -315,9 +335,8 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
       if (inlineDocument) consent?.scrollIntoView({ block: 'nearest' });
     },
     inputs(enabled) {
-      if (!video) return;
-      if (expanded) expanded.verify(enabled);
-      else video.tabIndex = enabled ? 0 : -1;
+      if (!display) return;
+      display.verify(enabled);
       if (enabled) {
         introduction.textContent = 'Focus the shared view to click, type, or scroll. Press Escape to release controls.';
         if (paired && placeholder) placeholder.hidden = true;
@@ -328,9 +347,8 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
       video.srcObject = stream;
       video.hidden = !stream;
       if (!paired || !stream) placeholder.hidden = !!stream;
-      expanded?.watch(stream, () => session.presentedFrame());
+      display?.watch(stream, () => session.presentedFrame());
       if (stream) {
-        if (!expanded) video.requestVideoFrameCallback(() => session.presentedFrame());
         void video.play().catch(() => { /* The picture timeout will report a playback failure. */ });
       }
     },
@@ -373,8 +391,8 @@ function openSession(invitation: Invitation, mode: 'browser' | 'native' | 'paire
     stop.focus();
     void session.request();
   });
-  if (video) bindViewerInput(video, input => {
-    if (expanded && input.type !== 'release' && !expanded.canInteract()) return false;
+  if (video && display) releaseInput = bindViewerInput(video, input => {
+    if (input.type !== 'release' && !display.canInteract()) return false;
     return session.sendInput(input);
   });
   if (consent) {
