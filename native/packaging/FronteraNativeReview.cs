@@ -53,6 +53,16 @@ namespace Frontera.Packaging
             ReadImage(stream, signed, ImageKind.Frontera);
         }
 
+        public static void RequireUnsignedAgentImage(FileStream stream)
+        {
+            ReadImage(stream, false, ImageKind.MilepostAgent);
+        }
+
+        public static void RequireUnsignedCompanionImage(FileStream stream)
+        {
+            ReadImage(stream, false, ImageKind.WestyDesktop);
+        }
+
         public static void RequireEmbeddedUi(FileStream executable, FileStream index, FileStream script, FileStream style)
         {
             ReadImage(executable, false, ImageKind.Frontera, new[] { index, script, style });
