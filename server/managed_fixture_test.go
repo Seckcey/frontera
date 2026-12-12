@@ -34,14 +34,24 @@ func TestManagedMediaLoopbackFixture(t *testing.T) {
 	if !filepath.IsAbs(web) {
 		t.Fatal("managed fixture needs an absolute web build directory")
 	}
+	stopPath := filepath.Join(dir, "stop")
+	if _, err := os.Stat(stopPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("managed fixture needs a fresh temporary directory")
+	}
+	secret := os.Getenv("FRONTERA_MILEPOST_FIXTURE_SECRET")
+	pin := managed.MilepostScope{
+		Destination: managed.Destination{TenantID: 11, ClientID: 23, AgentID: 31}, StaffID: 42,
+	}
+	assignment := os.Getenv("MP_FRONTERA_TEST_WFH") == "1"
+	useRelay := os.Getenv("MP_FRONTERA_TEST_RELAY") == "1"
+	if assignment && useRelay {
+		runManagedWfhRelayFixture(t, dir, web, portal, secret, pin, stopPath)
+		return
+	}
 	for _, asset := range []string{"managed.js", "managed-host.js", "managed.css"} {
 		if info, err := os.Stat(filepath.Join(web, asset)); err != nil || !info.Mode().IsRegular() {
 			t.Fatalf("managed web build is missing %s", asset)
 		}
-	}
-	stopPath := filepath.Join(dir, "stop")
-	if _, err := os.Stat(stopPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("managed fixture needs a fresh temporary directory")
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -52,14 +62,10 @@ func TestManagedMediaLoopbackFixture(t *testing.T) {
 	if origin.Host == portal.Host {
 		t.Fatal("managed fixture and its PHP upstream need separate ports")
 	}
-	secret := os.Getenv("FRONTERA_MILEPOST_FIXTURE_SECRET")
-	pin := managed.MilepostScope{
-		Destination: managed.Destination{TenantID: 11, ClientID: 23, AgentID: 31}, StaffID: 42,
-	}
 	var relay *testRelay
 	var relayAssets map[string][]byte
 	var scope []managed.MilepostScope
-	if os.Getenv("MP_FRONTERA_TEST_RELAY") == "1" {
+	if useRelay {
 		config := pilotConfig{viewerOrigin: origin, signalListen: origin.Host, relay: pilotLoopbackTURN}
 		relayAssets, err = readPilotAssets(web, pilotSecret{value: secret}, config)
 		if err != nil {
@@ -77,7 +83,7 @@ func TestManagedMediaLoopbackFixture(t *testing.T) {
 		app: app, identity: managedIdentity{device: "Front desk", business: "Example client", technician: "Test technician"},
 	}
 	var broker http.Handler
-	if os.Getenv("MP_FRONTERA_TEST_WFH") == "1" {
+	if assignment {
 		broker, err = managed.NewMilepostMediaHandlerWithAssignments(secret, fixtureAssignmentMedia{transport}, pin)
 	} else {
 		broker, err = managed.NewMilepostMediaHandler(secret, transport, scope...)
@@ -116,25 +122,38 @@ func TestManagedMediaLoopbackFixture(t *testing.T) {
 		app.waitForSockets(ctx)
 	}()
 
-	readyPath := filepath.Join(dir, "ready")
-	ready, err := os.OpenFile(readyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	defer publishManagedFixtureFile(t, filepath.Join(dir, "ready"), []byte(origin.String()+"\n"))()
+	waitManagedFixtureStop(t, stopPath, served)
+}
+
+func publishManagedFixtureFile(t *testing.T, name string, data []byte) func() {
+	t.Helper()
+	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(readyPath)
-	_, writeErr := io.WriteString(ready, origin.String()+"\n")
-	if err := errors.Join(writeErr, ready.Close()); err != nil {
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		_ = os.Remove(name)
 		t.Fatal(err)
 	}
+	return func() {
+		if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Error(err)
+		}
+	}
+}
 
+func waitManagedFixtureStop(t *testing.T, stopPath string, served <-chan error) {
+	t.Helper()
 	deadline := time.NewTimer(130 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-served:
-			t.Fatal("managed fixture listener stopped early")
+		case err := <-served:
+			t.Fatalf("managed fixture listener stopped early: %v", err)
 		case <-deadline.C:
 			t.Fatal("managed fixture timed out")
 		case <-ticker.C:
