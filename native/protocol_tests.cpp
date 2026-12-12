@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include "indicator.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -91,11 +92,69 @@ void coordinates() {
     expect(source_pixel(Rotation::counterclockwise, 4, 2, 5, 3) == std::array<std::uint32_t, 2>{0, 4}, "counterclockwise texture");
 }
 
+void indicator_geometry() {
+    using namespace frontera::indicator;
+    constexpr Presence visible{true, true, true, true, true, true};
+    constexpr Geometry ordinary{
+        {0, 0, 1920, 1040}, {1500, 0, 1920, 56}, {1501, 1, 1919, 55},
+        {1509, 9, 1834, 47}, {1843, 9, 1911, 47}, 96, 315, 32
+    };
+    expect(usable(ordinary, visible), "visible attended indicator with working local Stop");
+    constexpr Geometry high_dpi{
+        {-1920, -100, 0, 920}, {-630, -100, 0, -16}, {-628, -98, -2, -18},
+        {-616, -86, -128, -29}, {-116, -86, -14, -29}, 144, 477, 50
+    };
+    expect(usable(high_dpi, visible), "scaled indicator in a work area with negative coordinates");
+    constexpr auto hit = center(high_dpi.stop);
+    expect(hit.x == -65 && hit.y == -58, "button center stays in screen coordinates");
+    constexpr Rect main_overlap{-1500, 112, -700, 700};
+    expect(!overlaps(main_overlap, high_dpi.stop) && !overlaps(main_overlap, high_dpi.label),
+           "a window only over the main host does not cover either control");
+    expect(overlaps({-15, -40, -13, -36}, high_dpi.stop), "even a covered Stop edge is detected");
+    expect(!overlaps({-14, -86, -2, -29}, high_dpi.stop), "an adjacent window does not cover Stop");
+
+    const struct { bool Presence::* flag; const char* failure; } losses[] = {
+        {&Presence::positioned, "failed child positioning must deny sharing"},
+        {&Presence::banner, "hidden, foreign or unusable banner must deny sharing"},
+        {&Presence::label, "hidden, replaced or disabled label must deny sharing"},
+        {&Presence::stop, "hidden, replaced or disabled Stop must deny sharing"},
+        {&Presence::center_hit, "Stop must receive a center hit"},
+        {&Presence::unobscured, "covered label or Stop must deny sharing"},
+    };
+    for (const auto& loss : losses) {
+        auto invalid = visible;
+        invalid.*(loss.flag) = false;
+        expect(!usable(ordinary, invalid), loss.failure);
+    }
+    auto bounds = high_dpi;
+    bounds.dpi = 0;
+    expect(!usable(bounds, visible), "unknown DPI must deny sharing");
+    bounds = high_dpi;
+    --bounds.stop.right;
+    expect(!usable(bounds, visible), "subminimum Stop width at 150 percent DPI must deny sharing");
+    bounds = high_dpi;
+    --bounds.stop.bottom;
+    expect(!usable(bounds, visible), "subminimum Stop height at 150 percent DPI must deny sharing");
+    bounds = high_dpi;
+    bounds.label.bottom = bounds.label.top + bounds.label_height - 1;
+    expect(!usable(bounds, visible), "a clipped text line must deny sharing");
+    bounds = high_dpi;
+    bounds.label.right = bounds.stop.left + 1;
+    expect(!usable(bounds, visible), "overlapping label and Stop must deny sharing");
+    bounds = high_dpi;
+    ++bounds.work.top;
+    expect(!usable(bounds, visible), "a banner outside the primary work area must deny sharing");
+    bounds = high_dpi;
+    bounds.stop.right = bounds.client.right + 1;
+    expect(!usable(bounds, visible), "a button clipped by the banner client must deny sharing");
+}
+
 } // namespace
 
 int main() {
     protocol();
     lifecycle();
     coordinates();
-    std::cout << "Frontera protocol, lease, and coordinate tests passed.\n";
+    indicator_geometry();
+    std::cout << "Frontera protocol, lease, coordinate, and attended indicator tests passed.\n";
 }

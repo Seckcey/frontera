@@ -1,6 +1,7 @@
 #include "desktop.hpp"
 #include "foreground.hpp"
 #include "foreground_protocol.hpp"
+#include "indicator.hpp"
 #include "web_surface.hpp"
 
 #include <dwmapi.h>
@@ -23,6 +24,12 @@ constexpr UINT_PTR watchdog_timer = 1;
 constexpr int accept_id = 100;
 constexpr int decline_id = 101;
 constexpr int stop_id = 102;
+constexpr int banner_label_id = 103;
+constexpr DWORD banner_style = WS_POPUP | WS_BORDER | WS_CLIPCHILDREN;
+constexpr DWORD banner_ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+constexpr DWORD blocked_ex_styles = WS_EX_TRANSPARENT | WS_EX_LAYERED;
+constexpr auto active_label = L"Frontera | 8 West IT 365\nSharing your primary monitor and allowing control";
+constexpr auto stop_label = L"Stop";
 
 std::filesystem::path bundled_ui() {
     wchar_t binary[32768];
@@ -35,6 +42,54 @@ bool visible_window(HWND window) {
     DWORD cloaked = 0;
     return IsWindowVisible(window) && !IsIconic(window) &&
            SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && !cloaked;
+}
+
+bool local_window(HWND window, std::wstring_view type) {
+    DWORD process = 0;
+    if (GetWindowThreadProcessId(window, &process) != GetCurrentThreadId() || process != GetCurrentProcessId()) return false;
+    wchar_t actual[64]{};
+    const auto length = GetClassNameW(window, actual, ARRAYSIZE(actual));
+    return length > 0 && CompareStringOrdinal(actual, length, type.data(), static_cast<int>(type.size()), TRUE) == CSTR_EQUAL;
+}
+
+bool indicator_control(HWND child, HWND parent, int id, std::wstring_view type, std::wstring_view text, HFONT font) {
+    if (!local_window(child, type) || GetParent(child) != parent || GetDlgCtrlID(child) != id ||
+        GetDlgItem(parent, id) != child || !IsWindowVisible(child) || !IsWindowEnabled(child)) return false;
+    const auto style = GetWindowLongPtrW(child, GWL_STYLE);
+    constexpr auto required = WS_CHILD | WS_VISIBLE;
+    if ((style & required) != required || (style & (WS_DISABLED | WS_MINIMIZE)) ||
+        (GetWindowLongPtrW(child, GWL_EXSTYLE) & (blocked_ex_styles | WS_EX_NOACTIVATE))) return false;
+    if (id == stop_id ? (style & BS_TYPEMASK) != BS_PUSHBUTTON : (style & SS_TYPEMASK) != SS_LEFT) return false;
+    wchar_t caption[128]{};
+    return GetWindowTextW(child, caption, ARRAYSIZE(caption)) > 0 && std::wstring_view(caption) == text &&
+           reinterpret_cast<HFONT>(SendMessageW(child, WM_GETFONT, 0, 0)) == font;
+}
+
+indicator::Rect indicator_rect(const RECT& rect) {
+    return {rect.left, rect.top, rect.right, rect.bottom};
+}
+
+bool controls_unobscured(HWND banner, const indicator::Rect& label, const indicator::Rect& stop) {
+    // WindowFromPoint skips disabled overlays. Check higher windows only when
+    // they intersect the label or Stop, using the visible DWM frame if available.
+    auto above = banner;
+    for (int checked = 0; checked < 512; ++checked) {
+        above = GetWindow(above, GW_HWNDPREV);
+        if (!above) return true;
+        if (!IsWindowVisible(above) || IsIconic(above)) continue;
+        RECT bounds{};
+        if (!GetWindowRect(above, &bounds)) return false;
+        const auto covers_control = [&](const RECT& other) {
+            return indicator::overlaps(label, indicator_rect(other)) || indicator::overlaps(stop, indicator_rect(other));
+        };
+        if (!covers_control(bounds)) continue;
+        RECT visible{};
+        if (SUCCEEDED(DwmGetWindowAttribute(above, DWMWA_EXTENDED_FRAME_BOUNDS, &visible, sizeof(visible))) &&
+            !covers_control(visible)) continue;
+        DWORD cloaked = 0;
+        if (FAILED(DwmGetWindowAttribute(above, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || !cloaked) return false;
+    }
+    return false;
 }
 
 bool unelevated() {
@@ -51,6 +106,7 @@ bool unelevated() {
 class Host {
 public:
     explicit Host(HINSTANCE instance) : instance_(instance) {}
+    ~Host() { if (banner_font_) DeleteObject(banner_font_); }
 
     int start(int show) {
         WNDCLASSW main_class{};
@@ -157,29 +213,96 @@ private:
         window_class.lpszClassName = banner_class;
         if (!RegisterClassW(&window_class)) return false;
 
-        banner_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, banner_class,
-                                  L"Frontera sharing status", WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
+        banner_ = CreateWindowExW(banner_ex_style, banner_class, L"Frontera sharing status", banner_style,
                                   0, 0, 1, 1, window_, nullptr, instance_, this);
         if (!banner_) return false;
-        banner_label_ = control(banner_, L"STATIC", L"Frontera is sharing this monitor and allowing control.", WS_VISIBLE);
-        banner_stop_ = control(banner_, L"BUTTON", L"Stop", WS_VISIBLE, stop_id);
+        banner_label_ = control(banner_, L"STATIC", active_label, WS_VISIBLE | SS_LEFT, banner_label_id);
+        banner_stop_ = control(banner_, L"BUTTON", stop_label, WS_VISIBLE | BS_PUSHBUTTON, stop_id);
         return banner_label_ && banner_stop_;
     }
 
+    bool banner_work_area(RECT& work) const {
+        MONITORINFO info{sizeof(info)};
+        if (!screen_ || !GetMonitorInfoW(screen_->monitor, &info) || !(info.dwFlags & MONITORINFOF_PRIMARY)) return false;
+        work = info.rcWork;
+        return !IsRectEmpty(&work);
+    }
+
     bool show_banner() {
-        MONITORINFO info{};
-        info.cbSize = sizeof(info);
-        if (!screen_ || !GetMonitorInfoW(screen_->monitor, &info)) return false;
-        const int dpi = static_cast<int>(GetDpiForWindow(window_));
-        const int width = std::min<int>(MulDiv(372, dpi, 96), info.rcWork.right - info.rcWork.left);
-        const int height = MulDiv(54, dpi, 96);
-        const int button = MulDiv(68, dpi, 96);
-        const int margin = MulDiv(8, dpi, 96);
-        SetWindowTextW(banner_label_, L"Frontera | 8 West IT 365\nSharing your primary monitor and allowing control");
-        MoveWindow(banner_label_, margin, margin, width - button - 3 * margin, height - 2 * margin, TRUE);
-        MoveWindow(banner_stop_, width - button - margin, margin, button, height - 2 * margin, TRUE);
-        return SetWindowPos(banner_, HWND_TOPMOST, info.rcWork.right - width, info.rcWork.top, width, height,
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW) && IsWindowVisible(banner_);
+        RECT work{};
+        if (banner_font_ || !banner_work_area(work) ||
+            // Set the hidden popup on the captured primary monitor before querying its DPI.
+            !SetWindowPos(banner_, HWND_TOPMOST, work.left, work.top, 1, 1, SWP_NOACTIVATE)) return false;
+        const auto dpi = GetDpiForWindow(banner_);
+        if (!dpi || MonitorFromWindow(banner_, MONITOR_DEFAULTTONULL) != screen_->monitor ||
+            GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(banner_)) != DPI_AWARENESS_PER_MONITOR_AWARE)
+            return false;
+        const auto scale = [dpi](int dip) { return static_cast<int>(indicator::scale(dip, dpi)); };
+        banner_font_ = CreateFontW(-scale(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, FF_DONTCARE, L"Segoe UI");
+        if (!banner_font_) return false;
+
+        const auto dc = GetDC(banner_);
+        if (!dc) return false;
+        const auto previous = SelectObject(dc, banner_font_);
+        RECT text{};
+        const int measured = previous && previous != HGDI_ERROR
+            ? DrawTextW(dc, active_label, -1, &text, DT_CALCRECT | DT_NOPREFIX) : 0;
+        if (previous && previous != HGDI_ERROR) SelectObject(dc, previous);
+        ReleaseDC(banner_, dc);
+        if (!measured || IsRectEmpty(&text)) return false;
+        SendMessageW(banner_label_, WM_SETFONT, reinterpret_cast<WPARAM>(banner_font_), TRUE);
+        SendMessageW(banner_stop_, WM_SETFONT, reinterpret_cast<WPARAM>(banner_font_), TRUE);
+
+        const int margin = scale(8);
+        const int button_width = scale(indicator::stop_width_dip);
+        const int label_width = text.right - text.left + scale(4);
+        const int label_height = text.bottom - text.top + scale(2);
+        const int child_height = std::max(scale(indicator::stop_height_dip), label_height);
+        RECT outer{0, 0, label_width + button_width + 3 * margin, child_height + 2 * margin};
+        if (!AdjustWindowRectExForDpi(&outer, banner_style, FALSE, banner_ex_style, dpi)) return false;
+        const int width = outer.right - outer.left;
+        const int height = outer.bottom - outer.top;
+        if (width > work.right - work.left || height > work.bottom - work.top) return false;
+        if (!SetWindowPos(banner_, HWND_TOPMOST, work.right - width, work.top, width, height, SWP_NOACTIVATE) ||
+            !MoveWindow(banner_label_, margin, margin, label_width, child_height, TRUE) ||
+            !MoveWindow(banner_stop_, label_width + 2 * margin, margin, button_width, child_height, TRUE) ||
+            !SetWindowPos(banner_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW))
+            return false;
+        banner_label_width_ = label_width;
+        banner_label_height_ = label_height;
+        banner_dpi_ = dpi;
+        return true;
+    }
+
+    bool banner_usable() const {
+        RECT work{}, banner{}, client{}, label{}, button{};
+        if (!banner_dpi_ || !banner_work_area(work) || !visible_window(banner_) || !IsWindowEnabled(banner_) ||
+            GetDpiForWindow(banner_) != banner_dpi_ ||
+            MonitorFromWindow(banner_, MONITOR_DEFAULTTONULL) != screen_->monitor ||
+            !GetWindowRect(banner_, &banner) || !GetClientRect(banner_, &client) ||
+            !GetWindowRect(banner_label_, &label) || !GetWindowRect(banner_stop_, &button)) return false;
+
+        POINT origin{client.left, client.top};
+        POINT end{client.right, client.bottom};
+        if (!ClientToScreen(banner_, &origin) || !ClientToScreen(banner_, &end)) return false;
+        client = {origin.x, origin.y, end.x, end.y};
+        const indicator::Geometry area{indicator_rect(work), indicator_rect(banner), indicator_rect(client),
+                                       indicator_rect(label), indicator_rect(button), banner_dpi_,
+                                       banner_label_width_, banner_label_height_};
+        const auto style = GetWindowLongPtrW(banner_, GWL_STYLE);
+        const auto extended = GetWindowLongPtrW(banner_, GWL_EXSTYLE);
+        const auto owned = local_window(banner_, banner_class) && GetWindow(banner_, GW_OWNER) == window_ &&
+                           GetWindowLongPtrW(banner_, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(this) &&
+                           (style & banner_style) == banner_style && !(style & (WS_CHILD | WS_DISABLED)) &&
+                           (extended & banner_ex_style) == banner_ex_style && !(extended & blocked_ex_styles);
+        const bool label_ready = owned && indicator_control(banner_label_, banner_, banner_label_id, L"Static", active_label, banner_font_);
+        const bool stop_ready = label_ready && indicator_control(banner_stop_, banner_, stop_id, L"Button", stop_label, banner_font_);
+        const auto middle = indicator::center(area.stop);
+        const bool hit = stop_ready && WindowFromPoint({static_cast<LONG>(middle.x), static_cast<LONG>(middle.y)}) == banner_stop_;
+        return indicator::usable(area, {
+            true, owned, label_ready, stop_ready, hit, hit && controls_unobscured(banner_, area.label, area.stop),
+        });
     }
 
     void layout() const {
@@ -219,15 +342,21 @@ private:
         return visible_window(window_) && desktop_available(console_session_);
     }
 
+    bool require_banner() {
+        if (stopping_) return false;
+        if (banner_usable()) return !stopping_;
+        stop(L"Session stopped. The sharing indicator or its Stop button became unavailable.", L"indicator");
+        return false;
+    }
+
     bool active() {
         if (stopping_ || session_.phase() != Phase::active || !worker_) return false;
         const auto now = GetTickCount64();
-        if (!session_.active(now) || !worker_->permitted(now) || !screen_ || !screen_unchanged(*screen_) ||
-            !visible_window(banner_) || !local_desktop()) {
-            stop(L"Session stopped. The lease, local screen or sharing indicator became unavailable.", L"session-ended");
+        if (!session_.active(now) || !worker_->permitted(now) || !screen_ || !screen_unchanged(*screen_) || !local_desktop()) {
+            stop(L"Session stopped. The lease or local screen became unavailable.", L"session-ended");
             return false;
         }
-        return true;
+        return require_banner();
     }
 
     void receive(const Packet& packet) {
@@ -293,6 +422,7 @@ private:
             stop(L"The primary monitor or local desktop changed.", L"desktop");
             return;
         }
+        if (worker_ && !require_banner()) return;
         const auto now = GetTickCount64();
         if (session_.expired(now)) {
             stop(L"The remote session lease ended.", L"lease");
@@ -307,6 +437,7 @@ private:
             stop(L"The sharing indicator could not be displayed.", L"indicator");
             return;
         }
+        if (!require_banner()) return;
         try {
             worker_ = std::make_unique<CaptureWorker>(window_, capture_event, *screen_, console_session_, session_.deadline());
             set_status(L"Sharing your primary monitor and allowing keyboard and mouse control.");
@@ -471,6 +602,10 @@ private:
     HWND banner_ = nullptr;
     HWND banner_label_ = nullptr;
     HWND banner_stop_ = nullptr;
+    HFONT banner_font_ = nullptr;
+    unsigned banner_dpi_ = 0;
+    int banner_label_width_ = 0;
+    int banner_label_height_ = 0;
     HWND title_ = nullptr;
     HWND status_ = nullptr;
     HWND question_ = nullptr;
