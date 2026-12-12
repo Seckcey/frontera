@@ -38,6 +38,8 @@ type pilotOptions struct {
 	viewerOrigin         string
 	employeeSignalListen string
 	employeeOrigin       string
+	hostSignalListen     string
+	hostOrigin           string
 	secretFile           string
 	scope                string
 	relay                string
@@ -53,6 +55,17 @@ func (p *pilotOptions) addFlags(flags *flag.FlagSet) {
 	flags.StringVar(&p.viewerOrigin, "pilot-viewer-origin", "", "exact pilot viewer origin")
 	flags.StringVar(&p.employeeSignalListen, "pilot-employee-signal-listen", "", "distinct exact 127.0.0.1 employee signaling address and port")
 	flags.StringVar(&p.employeeOrigin, "pilot-employee-origin", "", "exact assigned-computer viewer origin")
+	hostOption := func(target *string) func(string) error {
+		return func(value string) error {
+			if value == "" {
+				return errors.New("pilot host options require a nonempty value")
+			}
+			*target = value
+			return nil
+		}
+	}
+	flags.Func("pilot-host-signal-listen", "distinct exact 127.0.0.1 managed host signaling address and port", hostOption(&p.hostSignalListen))
+	flags.Func("pilot-host-origin", "exact HTTPS Tailnet origin for the managed host signal listener", hostOption(&p.hostOrigin))
 	flags.StringVar(&p.secretFile, "pilot-secret-file", "", "owner-only file containing the private broker secret")
 	flags.StringVar(&p.scope, "pilot-scope", "", "JSON object with tenant_id, client_id, agent_id and staff_user_id")
 	flags.StringVar(&p.relay, "pilot-relay", "", "direct, loopback-test or private (default direct)")
@@ -67,6 +80,8 @@ type pilotConfig struct {
 	viewerOrigin         *url.URL
 	employeeSignalListen string
 	employeeOrigin       *url.URL
+	hostSignalListen     string
+	hostOrigin           *url.URL
 	secretFile           string
 	scope                managed.MilepostScope
 	relay                string
@@ -121,22 +136,33 @@ func validatePilot(opt options) (pilotConfig, error) {
 	default:
 		return pilotConfig{}, errors.New("invalid pilot relay mode")
 	}
-	if p.employeeSignalListen == "" && p.employeeOrigin == "" {
-		return config, nil
+	if p.employeeSignalListen != "" || p.employeeOrigin != "" {
+		port, ok := pairingListenPort(p.employeeSignalListen)
+		if !ok || port == adminPort || port == signalPort || p.employeeOrigin == "" {
+			return pilotConfig{}, errors.New("employee pilot requires its own explicit 127.0.0.1 signaling port and viewer origin")
+		}
+		if config.relay == pilotPrivateTURN {
+			config.employeeOrigin, err = privatePilotViewerOrigin(p.employeeOrigin)
+		} else if p.employeeOrigin == "http://"+p.employeeSignalListen {
+			config.employeeOrigin, err = browserOrigin(p.employeeOrigin, "http", turnLoopback, strconv.FormatUint(port, 10))
+		}
+		if err != nil || config.employeeOrigin == nil || config.employeeOrigin.String() == config.viewerOrigin.String() {
+			return pilotConfig{}, errors.New("employee pilot requires a distinct exact viewer origin for its relay mode")
+		}
+		config.employeeSignalListen = p.employeeSignalListen
 	}
-	port, ok := pairingListenPort(p.employeeSignalListen)
-	if !ok || port == adminPort || port == signalPort || p.employeeOrigin == "" {
-		return pilotConfig{}, errors.New("employee pilot requires its own explicit 127.0.0.1 signaling port and viewer origin")
+	if p.hostSignalListen != "" || p.hostOrigin != "" {
+		port, ok := pairingListenPort(p.hostSignalListen)
+		if !p.enabled || config.relay != pilotPrivateTURN || !ok || port == adminPort || port == signalPort ||
+			p.hostSignalListen == config.employeeSignalListen {
+			return pilotConfig{}, errors.New("pilot host requires private relay mode and a distinct explicit 127.0.0.1 signaling port")
+		}
+		origin, err := privatePilotViewerOrigin(p.hostOrigin)
+		if err != nil || !validViewerDomain(origin.Hostname()) || p.hostOrigin == p.viewerOrigin || p.hostOrigin == p.employeeOrigin {
+			return pilotConfig{}, errors.New("pilot host requires a distinct canonical HTTPS Tailnet origin")
+		}
+		config.hostSignalListen, config.hostOrigin = p.hostSignalListen, origin
 	}
-	if config.relay == pilotPrivateTURN {
-		config.employeeOrigin, err = privatePilotViewerOrigin(p.employeeOrigin)
-	} else if p.employeeOrigin == "http://"+p.employeeSignalListen {
-		config.employeeOrigin, err = browserOrigin(p.employeeOrigin, "http", turnLoopback, strconv.FormatUint(port, 10))
-	}
-	if err != nil || config.employeeOrigin == nil || config.employeeOrigin.String() == config.viewerOrigin.String() {
-		return pilotConfig{}, errors.New("employee pilot requires a distinct exact viewer origin for its relay mode")
-	}
-	config.employeeSignalListen = p.employeeSignalListen
 	return config, nil
 }
 
@@ -323,11 +349,33 @@ func pilotAdminHandler(address string, adapter http.Handler) http.Handler {
 	})
 }
 
+func pilotHostSignalHandler(app *service, origin *url.URL) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !pilotLoopbackRequest(r, origin.Host) || hasForwardingHeaders(r.Header, true) || !allowsOrigin(r, nativeOrigin) {
+			http.Error(w, "invalid host signaling request", http.StatusForbidden)
+			return
+		}
+		if !allowRequestPath(w, r) {
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/ws" || r.RequestURI != "/ws" {
+			http.NotFound(w, r)
+			return
+		}
+		app.serveSocket(w, r, managedHostSocket, nativeOrigin)
+	})
+}
+
 func pilotSignalHandler(app *service, origin *url.URL, assets map[string][]byte) http.Handler {
 	return pilotViewerHandler(app, origin, assets, false)
 }
 
 func pilotViewerHandler(app *service, origin *url.URL, assets map[string][]byte, employee bool) http.Handler {
+	return pilotViewerRoutes(app, origin, assets, employee, !employee)
+}
+
+func pilotViewerRoutes(app *service, origin *url.URL, assets map[string][]byte, employee, allowNativeHost bool) http.Handler {
 	viewerOrigin := origin.String()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setResponseHeaders(w, origin)
@@ -343,7 +391,7 @@ func pilotViewerHandler(app *service, origin *url.URL, assets map[string][]byte,
 			switch {
 			case employee:
 				app.serveSocket(w, r, assignedViewerSocket, viewerOrigin)
-			case allowsOrigin(r, nativeOrigin):
+			case allowNativeHost && allowsOrigin(r, nativeOrigin):
 				app.serveSocket(w, r, managedHostSocket, nativeOrigin)
 			default:
 				app.serveSocket(w, r, managedViewerSocket, viewerOrigin)
@@ -396,6 +444,9 @@ func bindPilotListeners(config pilotConfig) ([]net.Listener, error) {
 	if config.employeeOrigin != nil {
 		targets = append(targets, struct{ name, address string }{"employee signaling", config.employeeSignalListen})
 	}
+	if config.hostOrigin != nil {
+		targets = append(targets, struct{ name, address string }{"host signaling", config.hostSignalListen})
+	}
 	listeners := make([]net.Listener, 0, len(targets))
 	for _, target := range targets {
 		listener, err := net.Listen("tcp4", target.address)
@@ -408,6 +459,20 @@ func bindPilotListeners(config pilotConfig) ([]net.Listener, error) {
 		listeners = append(listeners, listener)
 	}
 	return listeners, nil
+}
+
+func pilotHTTPServers(config pilotConfig, app *service, adapter http.Handler, assets, employeeAssets map[string][]byte) []*http.Server {
+	servers := []*http.Server{
+		newHTTPServer(pilotAdminHandler(config.adminListen, adapter)),
+		newHTTPServer(pilotViewerRoutes(app, config.viewerOrigin, assets, false, config.hostOrigin == nil)),
+	}
+	if config.employeeOrigin != nil {
+		servers = append(servers, newHTTPServer(pilotViewerHandler(app, config.employeeOrigin, employeeAssets, true)))
+	}
+	if config.hostOrigin != nil {
+		servers = append(servers, newHTTPServer(pilotHostSignalHandler(app, config.hostOrigin)))
+	}
+	return servers
 }
 
 func runManagedPilot(ctx context.Context, opt options) error {
@@ -464,13 +529,7 @@ func runManagedPilot(ctx context.Context, opt options) error {
 	if err != nil {
 		return err
 	}
-	servers := []*http.Server{
-		newHTTPServer(pilotAdminHandler(config.adminListen, adapter)),
-		newHTTPServer(pilotSignalHandler(app, config.viewerOrigin, assets)),
-	}
-	if config.employeeOrigin != nil {
-		servers = append(servers, newHTTPServer(pilotViewerHandler(app, config.employeeOrigin, employeeAssets, true)))
-	}
+	servers := pilotHTTPServers(config, app, adapter, assets, employeeAssets)
 	maintenance, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go app.maintain(maintenance)
