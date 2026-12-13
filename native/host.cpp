@@ -3,6 +3,7 @@
 #include "foreground_protocol.hpp"
 #include "indicator.hpp"
 #include "managed_host.hpp"
+#include "request_window.hpp"
 #include "session_link.hpp"
 #include "web_surface.hpp"
 
@@ -48,20 +49,8 @@ bool visible_window(HWND window) {
            SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && !cloaked;
 }
 
-bool local_window(HWND window, std::wstring_view type) {
-    DWORD process = 0;
-    if (GetWindowThreadProcessId(window, &process) != GetCurrentThreadId() || process != GetCurrentProcessId()) return false;
-    wchar_t actual[64]{};
-    const auto length = GetClassNameW(window, actual, ARRAYSIZE(actual));
-    return length > 0 && CompareStringOrdinal(actual, length, type.data(), static_cast<int>(type.size()), TRUE) == CSTR_EQUAL;
-}
-
-std::optional<bool> topmost_style(HWND window) {
-    SetLastError(ERROR_SUCCESS);
-    const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-    if (!style && GetLastError() != ERROR_SUCCESS) return std::nullopt;
-    return (style & WS_EX_TOPMOST) != 0;
-}
+using request_window::local_window;
+using request_window::topmost_style;
 
 bool indicator_control(HWND child, HWND parent, int id, std::wstring_view type, std::wstring_view text, HFONT font) {
     if (!local_window(child, type) || GetParent(child) != parent || GetDlgCtrlID(child) != id ||
@@ -117,17 +106,9 @@ bool unelevated() {
 class Host {
     auto request_position() {
         return [this](managed::RequestStacking change) {
-            const bool show = change == managed::RequestStacking::show_topmost;
-            if (!local_window(window_, host_class)) return !show;
-            constexpr UINT flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
-            if (show) {
-                return SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_SHOWWINDOW) &&
-                    local_window(window_, host_class) && IsWindowVisible(window_) && !IsIconic(window_) &&
-                    topmost_style(window_) == true;
-            }
-            if (topmost_style(window_) == false) return true;
-            const bool demoted = SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, flags) != FALSE;
-            return !local_window(window_, host_class) || (demoted && topmost_style(window_) == false);
+            return change == managed::RequestStacking::show_topmost
+                ? request_window::show_request(window_, host_class)
+                : request_window::restore_request(window_, host_class);
         };
     }
 
@@ -145,12 +126,11 @@ public:
         main_class.lpszClassName = host_class;
         if (!RegisterClassW(&main_class)) return 10;
 
-        window_ = CreateWindowExW(0, host_class, route_ ? L"Frontera | Managed session" : L"Frontera | 8 West IT 365",
-                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                                  CW_USEDEFAULT, CW_USEDEFAULT, 760, 720, nullptr, nullptr, instance_, this);
+        const bool request = managed_window_.opening() == managed::Opening::request;
+        window_ = request_window::create_host(instance_, host_class,
+            route_ ? L"Frontera | Managed session" : L"Frontera | 8 West IT 365", request, this);
         if (!window_) return 11;
 
-        const bool request = managed_window_.opening() == managed::Opening::request;
         if (!make_controls() || !make_banner() || (!request && !SetTimer(window_, watchdog_timer, 50, nullptr))) return 13;
         if (!ProcessIdToSessionId(GetCurrentProcessId(), &console_session_)) return 14;
         notifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION);

@@ -151,6 +151,12 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
         & '.\protocol_tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Frontera protocol tests failed.' }
 
+        $fronteraRequestWindowTests = Join-Path $PSScriptRoot 'request_window_tests.cpp'
+        & cl.exe @fronteraFlags $fronteraRequestWindowTests '/Ferequest_window_tests.exe' /link user32.lib
+        if ($LASTEXITCODE -ne 0) { throw 'Frontera request window test compilation failed.' }
+        & '.\request_window_tests.exe'
+        if ($LASTEXITCODE -ne 0) { throw 'Frontera hidden request window tests failed.' }
+
         $fronteraForegroundTests = Join-Path $PSScriptRoot 'foreground_protocol_tests.cpp'
         & cl.exe @fronteraFlags $fronteraForegroundTests '/Feforeground_protocol_tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Frontera foreground test compilation failed.' }
