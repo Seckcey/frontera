@@ -190,3 +190,60 @@
   #frontera-managed[data-private-viewer] .fm-zoom button { padding-inline: min(.625rem, 2.5vw); }
   #frontera-managed[data-private-viewer] :is(#zoom-out, #zoom-in) { min-width: min(2.25rem, 14vw); }
 }
+
+#frontera-managed[data-private-viewer][data-live]:fullscreen {
+  display: block;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+}
+#frontera-managed[data-private-viewer]:fullscreen .fm-workspace { width: 100%; height: 100%; padding: 0; }
+#frontera-managed[data-private-viewer]:fullscreen .fm-stage { border-radius: 0; background: #000; }
+#frontera-managed[data-fullscreen-fill]:fullscreen #remote-video { object-fit: fill; }
+
+#frontera-managed[data-private-viewer]:fullscreen .fm-toolbar {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: .375rem;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: .375rem;
+  width: max-content;
+  max-width: min(30rem, calc(100% - .75rem));
+  max-height: calc(100% - .75rem);
+  overflow: auto;
+  scrollbar-width: none;
+  padding: .375rem;
+  border: 1px solid var(--fm-line);
+  border-radius: .5rem;
+  box-shadow: 0 .25rem .75rem #0007;
+}
+#frontera-managed[data-private-viewer]:fullscreen .fm-actions { order: -1; justify-content: center; }
+#frontera-managed[data-private-viewer]:fullscreen .fm-zoom { order: 1; flex-basis: 100%; justify-content: center; }
+#frontera-managed[data-private-viewer]:fullscreen .fm-actions > button { min-height: 2rem; padding: .1875rem .5rem; }
+#frontera-managed[data-fullscreen-controls-bottom]:fullscreen .fm-toolbar { inset-block: auto .375rem; }
+#frontera-managed[data-fullscreen-controls-bottom]:fullscreen .fm-actions { order: 1; }
+#frontera-managed[data-fullscreen-controls-bottom]:fullscreen .fm-zoom { order: -1; }
+#frontera-managed[data-private-viewer]:fullscreen:not([data-fullscreen-controls-open]) :is(.fm-context, .fm-status) { display: none; }
+#frontera-managed[data-private-viewer]:fullscreen :is(#fit-view, #fill-view)[aria-pressed="false"] { background: #233e44; }
+#frontera-managed[data-private-viewer]:fullscreen :is(#fit-view, #fill-view)[aria-pressed="true"] {
+  border-color: #80cabd;
+  color: #e2fbf6;
+  background: #265652;
+}
+#frontera-managed[data-private-viewer]:fullscreen .fm-notice {
+  position: absolute;
+  z-index: 1;
+  inset: auto .375rem .375rem;
+  padding: .375rem .625rem;
+  border-radius: .375rem;
+  background: var(--fm-panel);
+  pointer-events: none;
+}
+#frontera-managed[data-fullscreen-controls-bottom]:fullscreen .fm-notice { inset-block: .375rem auto; }
+@media (pointer: coarse) {
+  #frontera-managed[data-private-viewer]:fullscreen .fm-actions button { min-height: 2.75rem; }
+}

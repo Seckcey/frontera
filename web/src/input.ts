@@ -39,7 +39,7 @@ export function nativeCommand(input: RemoteInput): string {
   }
 }
 
-export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInput) => boolean, signal?: AbortSignal): () => void {
+export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInput) => boolean, signal?: AbortSignal, fillsStage?: () => boolean): () => void {
   const keys = new Map<number, string>();
   const buttons = new Set<number>();
   const pointers = new Set<number>();
@@ -66,9 +66,10 @@ export function bindViewerInput(video: HTMLVideoElement, send: (input: RemoteInp
     if (pointers.has(event.pointerId) && document.elementFromPoint(event.clientX, event.clientY) !== video) return false;
     const bounds = video.getBoundingClientRect();
     if (!bounds.width || !bounds.height || !video.videoWidth || !video.videoHeight) return false;
+    const fill = fillsStage?.() === true;
     const scale = Math.min(bounds.width / video.videoWidth, bounds.height / video.videoHeight);
-    const shownWidth = video.videoWidth * scale;
-    const shownHeight = video.videoHeight * scale;
+    const shownWidth = fill ? bounds.width : video.videoWidth * scale;
+    const shownHeight = fill ? bounds.height : video.videoHeight * scale;
     const left = bounds.left + (bounds.width - shownWidth) / 2;
     const top = bounds.top + (bounds.height - shownHeight) / 2;
     const x = (event.clientX - left) / shownWidth;

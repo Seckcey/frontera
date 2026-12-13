@@ -8,6 +8,13 @@ type DisplayControls = {
   fit: HTMLButtonElement;
   zoomIn: HTMLButtonElement;
   zoomLevel: HTMLElement;
+  fullscreenTools?: {
+    toolbar: HTMLElement;
+    disclosure: HTMLButtonElement;
+    fill: HTMLButtonElement;
+    dock: HTMLButtonElement;
+    stop: HTMLButtonElement;
+  };
 };
 
 const fitZoom = 100;
@@ -24,9 +31,20 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
   let entering: { cancelled: boolean } | undefined;
   let exiting = false;
   let exitForLoss = false;
-  let zoom = fitZoom;
+  const { fullscreenTools } = controls;
+  const windowed = { zoom: fitZoom };
+  const fullView = { zoom: fitZoom, fill: true };
+  let windowedScroll: { left: number; top: number } | undefined;
+  let toolsOpen = false;
+  let toolsPinned = false;
+  let toolsAtBottom = false;
+  let hideTools: number | undefined;
   const listeners = new AbortController();
   const events = { signal: listeners.signal };
+
+  const edgeToEdge = () => fullscreen && fullscreenTools !== undefined;
+  const pictureView = () => edgeToEdge() ? fullView : windowed;
+  const fillsStage = () => edgeToEdge() && fullView.fill;
 
   function canInteract(): boolean {
     return verified && picture && !exitForLoss;
@@ -41,10 +59,13 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
     if (!canInteract() || !video.videoWidth || !video.videoHeight) return;
     // Fit against the whole stage so the appearance of scrollbars cannot change the zoom scale.
     const bounds = stage.getBoundingClientRect();
-    const scale = Math.min(bounds.width / video.videoWidth, bounds.height / video.videoHeight) * zoom / fitZoom;
+    const scale = Math.min(bounds.width / video.videoWidth, bounds.height / video.videoHeight);
     if (!scale) return;
-    const width = `${video.videoWidth * scale}px`;
-    const height = `${video.videoHeight * scale}px`;
+    const { zoom } = pictureView();
+    const factor = zoom / fitZoom;
+    const fill = fillsStage();
+    const width = `${(fill ? bounds.width : video.videoWidth * scale) * factor}px`;
+    const height = `${(fill ? bounds.height : video.videoHeight * scale) * factor}px`;
     if (stage.style.getPropertyValue('--picture-width') === width && stage.style.getPropertyValue('--picture-height') === height) return;
 
     const centerX = (stage.scrollLeft + stage.clientWidth / 2) / stage.scrollWidth;
@@ -58,6 +79,7 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
   function render(): void {
     const interactive = canInteract();
     const expanded = app.classList.contains('view-expanded');
+    const { zoom } = pictureView();
     const zoomed = interactive && zoom > fitZoom;
     video.tabIndex = interactive ? 0 : -1;
     video.inert = !interactive;
@@ -68,10 +90,27 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
       controls.expand.setAttribute('aria-expanded', String(expanded));
     }
     controls.fullscreen.hidden = !interactive;
-    controls.fullscreen.textContent = fullscreen ? 'Exit full screen' : 'Full screen';
+    controls.fullscreen.textContent = edgeToEdge() ? 'Exit' : fullscreen ? 'Exit full screen' : 'Full screen';
     controls.fullscreen.setAttribute('aria-disabled', String(exiting || !fullscreen && entering !== undefined));
     if (controls.context) controls.context.hidden = !expanded && !fullscreen;
-    controls.zoomControls.hidden = !interactive;
+    controls.zoomControls.hidden = !interactive || edgeToEdge() && !toolsOpen;
+    if (fullscreenTools) {
+      fullscreenTools.disclosure.hidden = !edgeToEdge();
+      fullscreenTools.disclosure.setAttribute('aria-expanded', String(edgeToEdge() && toolsOpen));
+      app.toggleAttribute('data-fullscreen-controls-open', edgeToEdge() && toolsOpen);
+      app.toggleAttribute('data-fullscreen-controls-bottom', edgeToEdge() && toolsAtBottom);
+      app.toggleAttribute('data-fullscreen-fill', fillsStage());
+      if (edgeToEdge()) controls.fullscreen.setAttribute('aria-label', 'Exit full screen');
+      else controls.fullscreen.removeAttribute('aria-label');
+      fullscreenTools.stop.textContent = edgeToEdge() ? 'Stop' : 'Stop session';
+      fullscreenTools.fill.hidden = !edgeToEdge();
+      fullscreenTools.fill.setAttribute('aria-pressed', String(fillsStage()));
+      fullscreenTools.dock.hidden = !edgeToEdge();
+      fullscreenTools.dock.textContent = toolsAtBottom ? 'Move to top' : 'Move to bottom';
+      controls.zoomControls.setAttribute('aria-label', edgeToEdge() ? 'Picture and toolbar controls' : 'Picture zoom');
+      if (edgeToEdge()) controls.fit.setAttribute('aria-pressed', String(!fullView.fill));
+      else controls.fit.removeAttribute('aria-pressed');
+    }
     controls.zoomOut.disabled = zoom === minZoom;
     controls.zoomIn.disabled = zoom === maxZoom;
     controls.zoomLevel.textContent = `${zoom}%`;
@@ -84,6 +123,12 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
     sizePicture();
   }
 
+  function setToolsOpen(open: boolean): void {
+    window.clearTimeout(hideTools);
+    toolsOpen = open;
+    render();
+  }
+
   function syncFullscreen(cancelledEntry = false): void {
     const active = document.fullscreenElement === app;
     const changed = active !== fullscreen;
@@ -93,8 +138,22 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
     if (changed) {
       showNotice();
       releaseInput();
+      if (fullscreenTools) {
+        window.clearTimeout(hideTools);
+        toolsOpen = false;
+        toolsPinned = false;
+        fullView.zoom = fitZoom;
+        fullView.fill = true;
+      }
     }
     render();
+    if (changed && !active && fullscreenTools) {
+      if (canInteract()) {
+        if (windowedScroll) stage.scrollTo(windowedScroll);
+        controls.fullscreen.focus({ preventScroll: true });
+      }
+      windowedScroll = undefined;
+    }
   }
 
   function reconcileFullscreen(cancelledEntry = false): void {
@@ -122,6 +181,7 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
     if (entering || exiting || !canInteract()) return;
     const attempt = { cancelled: false };
     entering = attempt;
+    if (fullscreenTools) windowedScroll = { left: stage.scrollLeft, top: stage.scrollTop };
     releaseInput();
     showNotice();
     render();
@@ -141,6 +201,7 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
     } finally {
       entering = undefined;
       reconcileFullscreen(attempt.cancelled);
+      if (!fullscreen) windowedScroll = undefined;
     }
   }
 
@@ -164,7 +225,7 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
 
   function setZoom(value: number): void {
     if (!canInteract()) return;
-    zoom = Math.max(minZoom, Math.min(maxZoom, value));
+    pictureView().zoom = Math.max(minZoom, Math.min(maxZoom, value));
     render();
   }
 
@@ -180,9 +241,58 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
     if (document.fullscreenElement === app) void leaveFullscreen();
     else void enterFullscreen();
   }, events);
-  controls.zoomOut.addEventListener('click', () => setZoom(zoom - zoomStep), events);
-  controls.fit.addEventListener('click', () => setZoom(fitZoom), events);
-  controls.zoomIn.addEventListener('click', () => setZoom(zoom + zoomStep), events);
+  controls.zoomOut.addEventListener('click', () => setZoom(pictureView().zoom - zoomStep), events);
+  controls.fit.addEventListener('click', () => {
+    if (edgeToEdge() && canInteract()) fullView.fill = false;
+    setZoom(fitZoom);
+  }, events);
+  controls.zoomIn.addEventListener('click', () => setZoom(pictureView().zoom + zoomStep), events);
+  if (fullscreenTools) {
+    const { toolbar, disclosure, fill, dock } = fullscreenTools;
+    const retractTools = () => {
+      window.clearTimeout(hideTools);
+      if (!edgeToEdge() || !toolsOpen || toolsPinned) return;
+      hideTools = window.setTimeout(() => {
+        if (!toolbar.matches(':hover') && !toolbar.contains(document.activeElement)) setToolsOpen(false);
+      }, 1200);
+    };
+    disclosure.addEventListener('click', () => {
+      if (!edgeToEdge()) return;
+      // A hover or focus preview keeps the first click available to pin the controls open.
+      toolsPinned = !toolsPinned;
+      setToolsOpen(toolsPinned);
+    }, events);
+    toolbar.addEventListener('pointerenter', event => {
+      if (edgeToEdge() && event.pointerType !== 'touch') setToolsOpen(true);
+    }, events);
+    toolbar.addEventListener('pointerleave', retractTools, events);
+    toolbar.addEventListener('pointerdown', () => {
+      if (edgeToEdge()) releaseInput();
+    }, events);
+    toolbar.addEventListener('focusin', event => {
+      if (edgeToEdge() && event.target === disclosure && disclosure.matches(':focus-visible')) setToolsOpen(true);
+    }, events);
+    toolbar.addEventListener('focusout', retractTools, events);
+    fill.addEventListener('click', () => {
+      if (!edgeToEdge() || !canInteract()) return;
+      fullView.fill = true;
+      setZoom(fitZoom);
+    }, events);
+    dock.addEventListener('click', () => {
+      if (!edgeToEdge()) return;
+      toolsAtBottom = !toolsAtBottom;
+      render();
+    }, events);
+    // Native Escape may reach the page or arrive only as a fullscreenchange event.
+    window.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !fullscreen && document.fullscreenElement !== app && !entering) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (entering) entering.cancelled = true;
+      if (document.fullscreenElement === app) void leaveFullscreen();
+      else releaseInput();
+    }, { ...events, capture: true });
+  }
   stage.addEventListener('scroll', releaseInput, events);
   document.addEventListener('fullscreenchange', () => reconcileFullscreen(), events);
   const resize = new ResizeObserver(sizePicture);
@@ -195,12 +305,14 @@ export function bindViewerDisplay(app: HTMLElement, stage: HTMLElement, video: H
   return {
     dispose() {
       listeners.abort();
+      window.clearTimeout(hideTools);
       resize.disconnect();
       trackListeners?.abort();
       verified = false;
       losePicture();
     },
     canInteract,
+    fillsStage,
     verify(enabled: boolean) {
       verified = enabled;
       updateAccess();
