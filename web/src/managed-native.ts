@@ -3,6 +3,9 @@ import { PeerSession, type ManagedSessionMode, type SessionView } from './sessio
 import { managedNativePage, NativeSurface, type Bridge } from './surfaces';
 
 const nativeHost = 'frontera-host.invalid';
+// The helper sends this fixed notice for its own panel Stop, and only after this page received
+// its ticket. It is a stop request, not a receipt. "stopped" still follows native cleanup.
+const localStopIntent = 'local-stop';
 
 export function reservedManagedPage(address: URL): boolean {
   if (address.hostname === nativeHost && (address.origin !== `https://${nativeHost}` || address.pathname !== '/index.html')) return true;
@@ -100,10 +103,11 @@ export function startManagedNative(app: HTMLElement, bridge: Bridge): void {
     close('Connection unavailable', 'This page is no longer the managed connection page.');
     return false;
   };
-  stop.addEventListener('click', () => {
+  const requestStop = () => {
     if (session) close('Stopping session', 'Waiting for confirmation that sharing has stopped.', { local: true });
     else close('Connection cancelled', 'No screen was shared.', { local: true });
-  });
+  };
+  stop.addEventListener('click', requestStop);
   window.addEventListener('pagehide', () => close('Session ended', 'This page was closed.'), { once: true });
   window.addEventListener('hashchange', currentPage);
   window.addEventListener('popstate', currentPage);
@@ -136,7 +140,10 @@ export function startManagedNative(app: HTMLElement, bridge: Bridge): void {
       if (terminal || !currentPage()) return;
       const value = event.data;
       if (usedTicket) {
-        if (!surfaceNotice(value)) failed();
+        // The panel Stop takes this page's requested-stop path once. Later copies arrive after
+        // the page is terminal and are ignored, as is the intent after any other ending.
+        if (value === localStopIntent) requestStop();
+        else if (!surfaceNotice(value)) failed();
         return;
       }
       if (value === 'stopped') {

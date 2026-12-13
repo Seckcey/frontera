@@ -3,6 +3,7 @@ param(
     [switch] $Test,
     [switch] $Smoke,
     [switch] $SmokeLoopback,
+    [switch] $SmokeManagedPanel,
     [switch] $CompileOnly,
     [string] $BuildDirectory,
     [string] $ManagedSignalOrigin,
@@ -12,7 +13,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if (($Smoke -or $SmokeLoopback) -and $CompileOnly) {
+if (($Smoke -or $SmokeLoopback -or $SmokeManagedPanel) -and $CompileOnly) {
     throw 'Smoke testing requires the packaged web build.'
 }
 
@@ -69,6 +70,35 @@ if (!$CompileOnly) {
     }
 }
 
+# Managed panel fixture markers exist only in its separate executable and renderer driver.
+function Assert-FronteraReleaseUnmarked([string[]] $Paths) {
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $markers = @('frontera-panel-smoke', 'probe frame', 'probe draw ', 'Frontera.ManagedPanelSmoke',
+                 'FronteraWebViewSmoke', '--isolated-stall')
+    foreach ($path in $Paths) {
+        # Latin-1 maps each byte to one character, so both ASCII and UTF-16LE text can be found.
+        $text = $latin1.GetString([IO.File]::ReadAllBytes($path))
+        foreach ($marker in $markers) {
+            $wide = -join ($marker.ToCharArray() | ForEach-Object { [string]$_ + [char]0 })
+            if ($text.Contains($marker) -or $text.Contains($wide)) {
+                throw "Release output $([IO.Path]::GetFileName($path)) contains a managed panel fixture marker."
+            }
+        }
+    }
+}
+
+# An ordinary last directory can still sit behind a redirected parent, so check the whole path.
+function Assert-FronteraOrdinaryLocation([string] $Path) {
+    # The final '.' removes a trailing separator, which would report a junction's target instead.
+    $full = [IO.Path]::GetFullPath($Path + '\.')
+    for ($part = [IO.DirectoryInfo]::new($full); $null -ne $part; $part = $part.Parent) {
+        if ($part.Exists -and ($part.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Managed panel fixture output must not go through a junction, symbolic link or mounted folder.'
+        }
+    }
+}
+
+if ($SmokeManagedPanel) { Assert-FronteraOrdinaryLocation $fronteraBuild }
 New-Item -ItemType Directory -Path $fronteraBuild -Force | Out-Null
 
 $fronteraPinsOwned = $false
@@ -143,6 +173,11 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
     & cl.exe @fronteraFlags "/d1trimfile:$PSScriptRoot" "/I$fronteraHeaders" "/FI$fronteraPinsHeader" @fronteraSources "/Fe$fronteraOutput" /link /Brepro /INCREMENTAL:NO /SUBSYSTEM:WINDOWS `
         @fronteraEmbeddedAssets @fronteraWebLibraries d3d11.lib dxgi.lib gdi32.lib wtsapi32.lib dwmapi.lib shell32.lib wintrust.lib crypt32.lib uuid.lib powrprof.lib
     if ($LASTEXITCODE -ne 0) { throw 'Frontera host compilation failed.' }
+    $fronteraReleaseOutputs = @(Join-Path $fronteraBuild $fronteraOutput)
+    if (!$CompileOnly) {
+        $fronteraReleaseOutputs += $fronteraAssets | ForEach-Object { Join-Path $fronteraUi $_ }
+    }
+    Assert-FronteraReleaseUnmarked $fronteraReleaseOutputs
 
     if ($Test) {
         $fronteraTests = Join-Path $PSScriptRoot 'protocol_tests.cpp'
@@ -152,7 +187,7 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
         if ($LASTEXITCODE -ne 0) { throw 'Frontera protocol tests failed.' }
 
         $fronteraRequestWindowTests = Join-Path $PSScriptRoot 'request_window_tests.cpp'
-        & cl.exe @fronteraFlags $fronteraRequestWindowTests '/Ferequest_window_tests.exe' /link user32.lib
+        & cl.exe @fronteraFlags $fronteraRequestWindowTests '/Ferequest_window_tests.exe' /link user32.lib gdi32.lib
         if ($LASTEXITCODE -ne 0) { throw 'Frontera request window test compilation failed.' }
         & '.\request_window_tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Frontera hidden request window tests failed.' }
@@ -223,6 +258,68 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
             if ($LASTEXITCODE -ne 0) { throw 'Frontera WebView2 loopback probe failed.' }
         }
     }
+    if ($SmokeManagedPanel) {
+        # Use distinct embedded resources and a separate executable. The test
+        # bridge and driver are never embedded in Frontera.exe. Every run writes
+        # only into a new ordinary subdirectory, never through a redirected path.
+        Assert-FronteraOrdinaryLocation $fronteraBuild
+        $fronteraPanelBuild = Join-Path $fronteraBuild ('managed-panel-smoke-' + [guid]::NewGuid().ToString('N'))
+        $fronteraPanelUi = Join-Path $fronteraPanelBuild 'ui'
+        foreach ($fronteraPanelDirectory in @($fronteraPanelBuild, $fronteraPanelUi)) {
+            if (Test-Path -LiteralPath $fronteraPanelDirectory) { throw 'The managed panel fixture directory must be new.' }
+            # Without -Force, New-Item refuses an existing path.
+            $fronteraInfo = New-Item -ItemType Directory -Path $fronteraPanelDirectory
+            Assert-FronteraOrdinaryLocation $fronteraPanelDirectory
+            if (!$fronteraInfo.PSIsContainer -or
+                ![String]::Equals($fronteraInfo.FullName.TrimEnd('\'), $fronteraPanelDirectory, [StringComparison]::OrdinalIgnoreCase) -or
+                @(Get-ChildItem -LiteralPath $fronteraPanelDirectory -Force).Count -ne 0) {
+                throw 'The managed panel fixture directory must be a fresh ordinary directory.'
+            }
+        }
+        # Prove that the check refuses a location behind a junction without writing through it.
+        $fronteraPanelAlias = Join-Path $fronteraPanelBuild 'alias'
+        New-Item -ItemType Junction -Path $fronteraPanelAlias -Target $fronteraPanelUi | Out-Null
+        try {
+            $fronteraRefused = $false
+            try { Assert-FronteraOrdinaryLocation (Join-Path $fronteraPanelAlias 'nested') } catch { $fronteraRefused = $true }
+            if (!$fronteraRefused) { throw 'The managed panel fixture accepted a redirected location.' }
+        } finally {
+            [IO.Directory]::Delete($fronteraPanelAlias)
+        }
+        Push-Location -LiteralPath $fronteraPanelBuild
+        try {
+            $fronteraWeb = Split-Path -Parent $fronteraDist
+            $fronteraEsbuild = Join-Path $fronteraWeb 'node_modules\esbuild\bin\esbuild'
+            $fronteraTsc = Join-Path $fronteraWeb 'node_modules\typescript\bin\tsc'
+            $fronteraPanelDriver = Join-Path $PSScriptRoot 'managed_panel_smoke.ts'
+            & node.exe $fronteraTsc --noEmit --strict --noUncheckedIndexedAccess --target es2022 `
+                --module esnext --moduleResolution bundler $fronteraPanelDriver
+            if ($LASTEXITCODE -ne 0) { throw 'Frontera managed panel renderer fixture typecheck failed.' }
+            & node.exe $fronteraEsbuild $fronteraPanelDriver --bundle --format=esm --target=es2022 --log-level=error `
+                --legal-comments=none "--outfile=$(Join-Path $fronteraPanelUi 'main.js')"
+            if ($LASTEXITCODE -ne 0) { throw 'Frontera managed panel renderer fixture bundling failed.' }
+            foreach ($fronteraSidecar in @('index.html', 'style.css')) {
+                Copy-Item -LiteralPath (Join-Path $fronteraUi $fronteraSidecar) -Destination $fronteraPanelUi
+            }
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ui_bundle.rc') -Destination '.\ui_bundle.rc' -Force
+            & rc.exe /nologo /fo ui_bundle.res ui_bundle.rc
+            if ($LASTEXITCODE -ne 0) { throw 'Frontera managed panel fixture resource compilation failed.' }
+            $fronteraPanelSources = @('managed_panel_smoke.cpp', 'web_surface.cpp', 'ui_bundle.cpp') | ForEach-Object {
+                Join-Path $PSScriptRoot $_
+            }
+            & cl.exe @fronteraFlags /DFRONTERA_MANAGED_PANEL_SMOKE "/I$fronteraHeaders" "/FI$fronteraPinsHeader" `
+                @fronteraPanelSources /Femanaged_panel_smoke.exe /link .\ui_bundle.res @fronteraWebLibraries gdi32.lib
+            if ($LASTEXITCODE -ne 0) { throw 'Frontera managed panel fixture compilation failed.' }
+            & '.\managed_panel_smoke.exe' $fronteraPanelUi
+            if ($LASTEXITCODE -ne 0) { throw "Frontera managed panel WebView2 fixture exited with code $LASTEXITCODE." }
+            # A child that never finishes must be ended with its whole job at the timeout.
+            & '.\managed_panel_smoke.exe' --timeout-check
+            if ($LASTEXITCODE -ne 0) { throw "Frontera managed panel fixture timeout cleanup exited with code $LASTEXITCODE." }
+        } finally {
+            Pop-Location
+        }
+    }
+    Assert-FronteraReleaseUnmarked $fronteraReleaseOutputs
     Write-Output (Join-Path $fronteraBuild $fronteraOutput)
 } finally {
     try {

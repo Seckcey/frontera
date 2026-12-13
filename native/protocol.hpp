@@ -132,6 +132,19 @@ public:
         return true;
     }
 
+    // A managed lease keeps the absolute deadline it had on receipt, so any delay before this call
+    // only shortens it. The newest sequence is authoritative: one that has already run out ends
+    // access, and an older or repeated one changes nothing.
+    bool lease_until(std::uint32_t sequence, std::uint64_t deadline, std::uint64_t now) {
+        if ((phase_ != Phase::granted && phase_ != Phase::active) || expired(now) || sequence <= sequence_) return false;
+        if (deadline <= now) {
+            stop();
+            return false;
+        }
+        const auto remaining = deadline - now;
+        return lease(sequence, remaining < max_lease_ms ? static_cast<std::uint32_t>(remaining) : max_lease_ms, now);
+    }
+
     bool active(std::uint64_t now) { return phase_ == Phase::active && !expired(now); }
 
     bool expired(std::uint64_t now) {

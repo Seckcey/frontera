@@ -155,7 +155,7 @@ bool WebSurface::configure() {
 
     layout(bounds_, visible_);
     if (smoke_ && events_.smoke_before_navigation && !events_.smoke_before_navigation()) return false;
-    return SUCCEEDED(web_->Navigate(managed::top_page(managed_)));
+    return open() && SUCCEEDED(web_->Navigate(managed::top_page(managed_)));
 }
 
 bool WebSurface::secure_settings() {
@@ -227,7 +227,7 @@ void WebSurface::page_loaded() {
         return style.visibility === 'visible' && style.display !== 'none' && style.pointerEvents !== 'none' &&
             bounds.width > 0 && bounds.height > 0;
     })())JS";
-    if (FAILED(web_->ExecuteScript(check, Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+    const auto ready = Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
         [this](HRESULT result, const wchar_t* json) -> HRESULT {
             if (closed_ || failed_ || managed_page_ != managed::Page::loading) return S_OK;
             if (FAILED(result) || !json || wcscmp(json, L"true") || !trusted()) {
@@ -235,10 +235,17 @@ void WebSurface::page_loaded() {
                 return S_OK;
             }
             managed_page_ = managed::Page::waiting;
+#ifdef FRONTERA_MANAGED_PANEL_SMOKE
+            if (smoke_ && events_.panel_smoke_message) {
+                events_.ready();
+                return S_OK;
+            }
+#endif
             if (smoke_) smoke_page();
             else events_.ready();
             return S_OK;
-        }).Get()))) fail();
+        });
+    if (FAILED(web_->ExecuteScript(check, ready.Get()))) fail();
 }
 
 void WebSurface::smoke_page() {
@@ -375,6 +382,12 @@ void WebSurface::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
     const auto length = wcsnlen_s(json.value, max_packet_size + 3);
     if (length < 3 || length > max_packet_size + 2 || json.value[0] != L'"' || json.value[length - 1] != L'"') return;
     if (smoke_) {
+#ifdef FRONTERA_MANAGED_PANEL_SMOKE
+        if (managed_ && events_.panel_smoke_message) {
+            events_.panel_smoke_message({json.value + 1, length - 2});
+            return;
+        }
+#endif
         if (json.get() == L"\"smoke pixels ok\"" && smoke_port_) {
             const auto script = L"(() => { const socket = new WebSocket('ws://127.0.0.1:" + std::to_wstring(smoke_port_) +
                 LR"JS(/probe');
@@ -405,9 +418,18 @@ void WebSurface::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
     events_.packet(*packet);
 }
 
+// A WebView2 call can run a callback that fails this view, or closes it and resets its interfaces. This
+// reads only the view's own state, so it can be asked again before the next call. Callers also keep their
+// own reference, because an interface must outlive a call that closes it.
+bool WebSurface::open() const { return controller_ && web_ && !closed_ && !failed_; }
+
+// When this returns true, the view was still open after the call that it makes itself.
 bool WebSurface::trusted() const {
+    const auto web = web_;
     OutString source;
-    return web_ && SUCCEEDED(web_->get_Source(&source.value)) && source.get() == managed::top_page(managed_);
+    return managed::while_open([this] { return open(); },
+        [&] { return SUCCEEDED(web->get_Source(&source.value)); },
+        [&] { return source.get() == managed::top_page(managed_); });
 }
 
 bool WebSurface::current() const {
@@ -415,41 +437,80 @@ bool WebSurface::current() const {
            managed_page_ == managed::Page::delivered) && trusted();
 }
 
+bool WebSurface::managed_rendering() const {
+    const auto controller = controller_;
+    HWND parent = nullptr;
+    BOOL visible = FALSE;
+    RECT bounds{};
+    return managed_ && visible_ && !IsRectEmpty(&bounds_) && managed::while_open([this] { return open(); },
+        [&] { return SUCCEEDED(controller->get_ParentWindow(&parent)) && parent == window_; },
+        [&] { return SUCCEEDED(controller->get_IsVisible(&visible)) && visible; },
+        [&] { return SUCCEEDED(controller->get_Bounds(&bounds)); },
+        [&] { return EqualRect(&bounds, &bounds_) != FALSE; });
+}
+
+#ifdef FRONTERA_MANAGED_PANEL_SMOKE
+bool WebSurface::start_panel_smoke() {
+    return smoke_ && managed_ && managed_page_ == managed::Page::waiting && current() &&
+           SUCCEEDED(web_->ExecuteScript(L"window.dispatchEvent(new Event('frontera-panel-smoke'))", nullptr));
+}
+#endif
+
 void WebSurface::layout(RECT bounds, bool visible) {
     bounds_ = bounds;
     visible_ = visible;
-    if (controller_) {
-        controller_->put_Bounds(bounds_);
-        controller_->put_IsVisible(visible_);
-        controller_->NotifyParentWindowPositionChanged();
-    }
+    const auto controller = controller_;
+    // Each call can run a callback that fails or closes this view. After a failure it is no longer moved
+    // or shown, but a stop can still hide it until it is closed.
+    const auto usable = [this] { return controller_ && !closed_ && (!failed_ || !visible_); };
+    if (usable()) controller->put_Bounds(bounds_);
+    if (usable()) controller->put_IsVisible(visible_);
+    if (usable()) controller->NotifyParentWindowPositionChanged();
 }
 
 bool WebSurface::send(const wchar_t* packet) {
-    return !failed_ && loaded_ && trusted() && SUCCEEDED(web_->PostWebMessageAsString(packet));
+    // Only the view must still be open here, not its page state. A stop ends the page first and then
+    // sends its final messages.
+    const auto web = web_;
+    return !failed_ && loaded_ && trusted() && SUCCEEDED(web->PostWebMessageAsString(packet));
 }
 
-bool WebSurface::send_managed_begin(const wchar_t* packet) {
-    if (!managed_ || smoke_ || managed_page_ != managed::Page::waiting || !current()) return false;
-    managed_page_ = managed::Page::delivered;
-    if (SUCCEEDED(web_->PostWebMessageAsString(packet))) return true;
-    end_managed();
-    return false;
+bool WebSurface::send_managed_begin(const wchar_t* packet, const std::function<bool()>& permitted) {
+    // current() calls WebView2, which can run a Stop. The page state is read after it, next to the ticket.
+    const auto web = web_;
+    return managed_ && !smoke_ && managed::deliver_ticket(managed_page_, permitted, [this] { return current(); },
+        [&] { return SUCCEEDED(web->PostWebMessageAsString(packet)); });
 }
 
 void WebSurface::end_managed() { managed_page_ = managed::Page::ended; }
 
-bool WebSurface::send_frame(std::span<const std::uint8_t> pixels) {
-    if (!current() || (managed_ && !smoke_ && managed_page_ != managed::Page::delivered) ||
-        pixels.empty() || pixels.size() > max_frame_bytes) return false;
+bool WebSurface::send_frame(std::span<const std::uint8_t> pixels, const std::function<bool()>& permitted,
+                            const std::function<void()>& refused) {
+    const auto web = web_;
+    const auto page_open = [this] { return open() && (!managed_ || smoke_ || managed_page_ == managed::Page::delivered); };
+    if (!current() || !page_open() || pixels.empty() || pixels.size() > max_frame_bytes) return false;
     ComPtr<ICoreWebView2SharedBuffer> buffer;
     BYTE* memory = nullptr;
-    if (FAILED(environment_->CreateSharedBuffer(pixels.size(), &buffer)) || FAILED(buffer->get_Buffer(&memory))) return false;
-    memcpy(memory, pixels.data(), pixels.size());
-    const auto result = web_->PostSharedBufferToScript(buffer.Get(), COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, nullptr);
-    if (FAILED(result)) SecureZeroMemory(memory, pixels.size());
-    buffer->Close();
-    return SUCCEEDED(result);
+    const auto prepare = [&] {
+        return SUCCEEDED(environment_->CreateSharedBuffer(pixels.size(), &buffer)) && SUCCEEDED(buffer->get_Buffer(&memory));
+    };
+    // The calls above can run a Stop or outlast the link or a lease, so access is checked again around the copy.
+    const auto deliver = [&] {
+        return managed::deliver_frame([&] { return page_open() && (!permitted || permitted()); },
+            [&] { memcpy(memory, pixels.data(), pixels.size()); },
+            [&] {
+                return SUCCEEDED(web->PostSharedBufferToScript(buffer.Get(), COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, nullptr));
+            },
+            [&] { SecureZeroMemory(memory, pixels.size()); });
+    };
+    const auto refuse = [&] {
+        if (managed_ && refused) refused();
+    };
+    return managed::carry_frame(prepare, deliver, refuse, [&] {
+        // Only a prepared buffer is closed. The last reference is dropped here in every case.
+        if (memory) buffer->Close();
+        buffer.Reset();
+    });
 }
 
 void WebSurface::fail() {

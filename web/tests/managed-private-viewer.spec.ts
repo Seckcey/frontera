@@ -1,4 +1,4 @@
-import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
+import { expect, test, type CDPSession, type JSHandle, type Page, type WebSocketRoute } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import type { RemoteInput } from '../src/input';
 
@@ -17,10 +17,22 @@ const profiles = {
   assigned: { path: '/portal/frontera.php', title: 'Work from home', wire: { technician: 'Employee', business: 'Work from home', device: 'Assigned computer' } },
 };
 type Profile = keyof typeof profiles;
+type ViewerModule = Pick<typeof import('../src/managed-relay'), 'bindManagedRelayViewer' | 'bindManagedEmployeeViewer'>;
+
+// Real window activation needs a window manager, so it is checked only in a dedicated headed mode on the
+// isolated X display that FRONTERA_ACTIVATION_DISPLAY names. DISPLAY must select that same display.
+const activationDisplay = process.env.FRONTERA_ACTIVATION_DISPLAY;
+if (activationDisplay !== undefined && (process.platform !== 'linux' ||
+    !/^:\d+(?:\.\d+)?$/.test(activationDisplay) || process.env.DISPLAY !== activationDisplay)) {
+  throw new Error('FRONTERA_ACTIVATION_DISPLAY must name the isolated local X display that DISPLAY selects.');
+}
+const launchArgs = ['--no-proxy-server', '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'];
 
 test.use({
   serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off',
-  launchOptions: { args: ['--no-proxy-server', '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'] },
+  // The dedicated activation mode runs headed and keeps Chromium on the isolated X server, even beside Wayland.
+  ...(activationDisplay === undefined ? { launchOptions: { args: launchArgs } }
+    : { headless: false, launchOptions: { args: [...launchArgs, '--ozone-platform=x11'] } }),
 });
 
 function iceServers(address: string) {
@@ -155,13 +167,22 @@ async function fixture(page: Page, profile: Profile, remoteCandidate = 'relay', 
     if (!link) throw new Error('The intercepted viewer socket did not open.');
     link.send(JSON.stringify(message));
   }
+  function renew(seq: number, ttlMs: number) {
+    send({ type: 'lease', id: session, seq, ttlMs, offerFingerprint: offerPin, answerFingerprint: answerPin });
+  }
   return {
-    overlay, back, status, detail, placeholder, messages, send,
+    overlay, back, status, detail, placeholder, messages, send, renew,
     async start({ path = profiles[profile].path, binding = portalOrigin, trustedIPv4 = relay } = {}) {
       await page.goto(portalOrigin + path);
       await back.focus();
       return await page.evaluate(async ({ profile, binding, trustedIPv4, session, viewerKey, device }) => {
-        const viewer = await import('/frontera/managed-relay.js');
+        const isViewerModule = (value: unknown): value is ViewerModule => typeof value === 'object' && value !== null &&
+          'bindManagedRelayViewer' in value && typeof value.bindManagedRelayViewer === 'function' &&
+          'bindManagedEmployeeViewer' in value && typeof value.bindManagedEmployeeViewer === 'function';
+        // Only the browser can resolve this URL, so check the module before using either viewer.
+        const viewerURL: string = '/frontera/managed-relay.js';
+        const viewer: unknown = await import(viewerURL);
+        if (!isViewerModule(viewer)) throw new Error('The built module does not export both portal viewers.');
         Reflect.set(window, 'fixtureStops', 0);
         try {
           const start = profile === 'staff' ? viewer.bindManagedRelayViewer(binding, trustedIPv4) :
@@ -180,7 +201,7 @@ async function fixture(page: Page, profile: Profile, remoteCandidate = 'relay', 
       send({ type: 'ready' });
       await expect.poll(() => messages).toEqual(['join', 'offer']);
       send({ type: 'answer', sdp: remoteSDP });
-      send({ type: 'lease', id: session, seq: 1, ttlMs: 30_000, offerFingerprint: offerPin, answerFingerprint: answerPin });
+      renew(1, 30_000);
     },
     policy() { return page.evaluate(() => Reflect.get(window, 'fixtureRtc').policy()); },
     showPicture() { return page.evaluate(() => Reflect.get(window, 'fixtureRtc').showPicture()); },
@@ -205,6 +226,163 @@ async function connectedFixture(page: Page, profile: Profile) {
 
 function fullscreenTarget(page: Page) {
   return page.evaluate(() => document.fullscreenElement?.id ?? null);
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+type Picture = { stream: MediaStream; track?: MediaStreamTrack };
+const keyDown = { type: 'key', key: 'a', vk: 65, down: true };
+const buttonDown = { type: 'button', button: 0, down: true };
+const released = [{ type: 'release' }];
+
+function pictureInput(page: Page, f: Fixture) {
+  const video = f.overlay.locator('#remote-video');
+  const fullscreen = f.overlay.getByRole('button', { name: 'Full screen', exact: true });
+  const move = (x: number, y: number) => ({
+    type: 'move', x: Math.round(x / 1280 * 65535), y: Math.round(y / 800 * 65535),
+  });
+  return {
+    async enterFullscreen() {
+      await fullscreen.click();
+      await expect.poll(() => fullscreenTarget(page)).toBe('frontera-managed');
+    },
+    // Outside full screen the toolbar and window size decide where the picture sits, so aim at the middle of its box.
+    async center() {
+      const box = (await video.boundingBox())!;
+      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    },
+    async hold({ x, y } = { x: 420, y: 340 }) {
+      await f.clearInputs();
+      await video.focus();
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.keyboard.down('a');
+      await expect.poll(() => f.inputs()).toEqual(expect.arrayContaining([keyDown, buttonDown]));
+      await f.clearInputs();
+    },
+    async checkRelease() {
+      await expect.poll(() => f.inputs()).toEqual(released);
+      await page.keyboard.up('a');
+      await page.mouse.up();
+      expect(await f.inputs()).toEqual(released);
+    },
+    picture() {
+      return video.evaluateHandle((node): Picture => {
+        const stream = (node as HTMLVideoElement).srcObject as MediaStream;
+        return { stream, track: stream.getVideoTracks()[0] };
+      });
+    },
+    samePicture(original: JSHandle<Picture>) {
+      return video.evaluate((node, { stream, track }) => {
+        const shown = (node as HTMLVideoElement).srcObject as MediaStream | null;
+        return { stream: shown === stream, track: shown?.getVideoTracks()[0] === track, live: track?.readyState === 'live' };
+      }, original);
+    },
+    // A stalled picture keeps its live track, so two frames requested only now must also reach the screen.
+    async checkNewFrames(original: JSHandle<Picture>) {
+      const frames = await video.evaluate((node, { stream, track }) => {
+        const shown = node as HTMLVideoElement;
+        const presented: { count: number; original: boolean }[] = [];
+        return new Promise<typeof presented>(resolve => {
+          let request = 0;
+          const finish = () => {
+            window.clearTimeout(limit);
+            shown.cancelVideoFrameCallback(request);
+            resolve(presented);
+          };
+          const watch = () => {
+            request = shown.requestVideoFrameCallback((_now, { presentedFrames }) => {
+              const current = shown.srcObject as MediaStream | null;
+              presented.push({
+                count: presentedFrames,
+                original: current === stream && current.getVideoTracks()[0] === track && track?.readyState === 'live',
+              });
+              if (presented.length < 2) watch();
+              else finish();
+            });
+          };
+          const limit = window.setTimeout(finish, 5_000);
+          watch();
+        });
+      }, original);
+      expect(frames.map(frame => frame.original), 'Two new frames of the original live track arrive within 5 seconds.')
+        .toEqual([true, true]);
+      const [first, second] = frames;
+      if (frames.length !== 2 || first === undefined || second === undefined) {
+        throw new Error('The picture did not present exactly two new frames.');
+      }
+      expect(second.count).toBeGreaterThan(first.count);
+    },
+    // New key and pointer input reaches the computer, including at the picture's far edge.
+    async resume() {
+      await page.mouse.click(420, 340);
+      await f.clearInputs();
+      await page.keyboard.press('b');
+      expect(await f.inputs()).toEqual([
+        { type: 'key', key: 'b', vk: 66, down: true },
+        { type: 'key', key: 'b', vk: 66, down: false },
+      ]);
+      await f.clearInputs();
+      await page.waitForTimeout(30);
+      await page.mouse.move(1230, 750);
+      expect(await f.inputs()).toEqual([move(1230, 750)]);
+      await f.clearInputs();
+      await page.mouse.down();
+      await page.waitForTimeout(30);
+      await page.mouse.move(1278, 798);
+      await page.mouse.up();
+      expect(await f.inputs()).toEqual([
+        move(1230, 750), buttonDown, move(1278, 798), move(1278, 798),
+        { type: 'button', button: 0, down: false },
+      ]);
+    },
+  };
+}
+
+// Playwright's own DevTools session emulates focus on every page, which hides real window activation.
+// A new session starts with that emulation off and ignores a lone request to disable it, so switch it on
+// and then off. Run this after the page's last navigation, because navigation can restore the emulation.
+// The emulation also keeps a background tab visible until the session that enabled it turns it off. That session
+// is Playwright's own and no public call reaches it, so go through the pinned version's in-process client.
+async function withoutFocusEmulation(target: Page) {
+  const devtools = await target.context().newCDPSession(target);
+  await devtools.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await devtools.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+  const own = Reflect.get(target, '_connection')?.toImpl?.(target)?.delegate?._mainFrameSession?._client;
+  if (typeof own?.send !== 'function') throw new Error('This Playwright version does not expose its own page session.');
+  await own.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+  return devtools;
+}
+
+function windowOf(devtools: CDPSession) {
+  return devtools.send('Browser.getWindowForTarget');
+}
+
+// Records only lifecycle labels for window focus, visibility and full screen changes, marking untrusted events.
+function watchActivation(target: Page) {
+  return target.evaluate(() => {
+    const events: string[] = [];
+    Reflect.set(window, 'fixtureActivation', events);
+    const note = (event: Event, label: string) => { events.push(event.isTrusted ? label : 'untrusted ' + label); };
+    for (const type of ['focus', 'blur']) {
+      window.addEventListener(type, event => { if (event.target === window) note(event, type); });
+    }
+    document.addEventListener('visibilitychange', event => note(event, document.visibilityState));
+    document.addEventListener('fullscreenchange', event => note(event, document.fullscreenElement ? 'fullscreen' : 'windowed'));
+  });
+}
+
+function activation(target: Page) {
+  return target.evaluate(() => ({
+    events: [...(Reflect.get(window, 'fixtureActivation') as string[])],
+    hasFocus: document.hasFocus(),
+    visible: document.visibilityState === 'visible',
+    fullscreen: document.fullscreenElement !== null,
+    pictureActive: document.activeElement?.id === 'remote-video',
+  }));
+}
+
+function resetActivation(target: Page) {
+  return target.evaluate(() => { (Reflect.get(window, 'fixtureActivation') as string[]).length = 0; });
 }
 
 test('managed full screen fills the viewport, fits on demand, and maps the drawn picture', async ({ page }) => {
@@ -328,7 +506,7 @@ test('Escape exits assigned full screen from the picture, controls and other foc
   await f.overlay.getByRole('button', { name: 'Zoom in' }).click();
   await expect(zoom).toHaveText('125%');
   await stage.evaluate(node => node.scrollTo(70, 20));
-  const before = await stage.evaluate(node => [node.scrollLeft, node.scrollTop]);
+  const before = await stage.evaluate((node): [number, number] => [node.scrollLeft, node.scrollTop]);
   expect(before[0] + before[1]).toBeGreaterThan(0);
 
   await full.click();
@@ -378,6 +556,223 @@ test('Escape exits assigned full screen from the picture, controls and other foc
   expect(await f.stops()).toBe(0);
   f.noUnexpectedNetwork();
 });
+
+test('managed viewer releases held input through display changes, then resumes on the same track', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const f = await connectedFixture(page, 'staff');
+  const viewer = pictureInput(page, f);
+  const controls = f.overlay.getByRole('button', { name: 'Controls', exact: true });
+  const fit = f.overlay.getByRole('button', { name: 'Fit', exact: true });
+  const fill = f.overlay.getByRole('button', { name: 'Fill', exact: true });
+  const picture = await viewer.picture();
+
+  await viewer.enterFullscreen();
+  await controls.click();
+  for (const mode of [fit, fill]) {
+    await viewer.hold();
+    await mode.focus();
+    await page.keyboard.press('Enter');
+    await expect(mode).toHaveAttribute('aria-pressed', 'true');
+    await viewer.checkRelease();
+  }
+
+  await viewer.hold();
+  await page.evaluate(() => document.exitFullscreen());
+  await expect.poll(() => fullscreenTarget(page)).toBeNull();
+  await viewer.checkRelease();
+
+  await viewer.enterFullscreen();
+  await viewer.hold();
+  await page.keyboard.press('Escape');
+  await expect.poll(() => fullscreenTarget(page)).toBeNull();
+  await viewer.checkRelease();
+
+  await expect(f.status).toHaveText('Connected');
+  expect(await viewer.samePicture(picture)).toEqual({ stream: true, track: true, live: true });
+  await viewer.enterFullscreen();
+  await viewer.resume();
+  expect(f.messages).toEqual(['join', 'offer']);
+  expect(await f.stops()).toBe(0);
+  f.noUnexpectedNetwork();
+});
+
+test.describe('managed viewer window activation', () => {
+  test.skip(activationDisplay === undefined,
+    'Needs the dedicated headed mode: set FRONTERA_ACTIVATION_DISPLAY to the isolated X display that DISPLAY names.');
+
+  test('another active window releases held input once while the viewer stays visible, then the same stream resumes', async ({ page, browser }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    // A second context always opens its own browser window, so the viewer never becomes a background tab here.
+    const elsewhere = await browser.newContext();
+    try {
+      const other = await elsewhere.newPage();
+      const f = await connectedFixture(page, 'staff');
+      const viewer = pictureInput(page, f);
+      const picture = await viewer.picture();
+      const viewerDevtools = await withoutFocusEmulation(page);
+      const otherDevtools = await withoutFocusEmulation(other);
+      expect((await windowOf(otherDevtools)).windowId).not.toBe((await windowOf(viewerDevtools)).windowId);
+      await watchActivation(page);
+      await watchActivation(other);
+      const windows = async () => ({
+        viewer: { ...(await activation(page)), minimized: (await windowOf(viewerDevtools)).bounds.windowState === 'minimized' },
+        other: await activation(other),
+      });
+      const viewerState = (events: string[], hasFocus: boolean) =>
+        ({ events, hasFocus, visible: true, fullscreen: true, pictureActive: true, minimized: false });
+      const otherState = (events: string[], hasFocus: boolean) =>
+        ({ events, hasFocus, visible: true, fullscreen: false, pictureActive: false });
+
+      // Activate the viewer window through the window manager and prove it holds focus and input before leaving.
+      await page.bringToFront();
+      await expect.poll(async () => {
+        const state = await windows();
+        return [state.viewer.hasFocus, state.other.hasFocus];
+      }, { message: 'The window manager activates the viewer window.' }).toEqual([true, false]);
+      await viewer.enterFullscreen();
+      await viewer.hold();
+      await resetActivation(page);
+      await resetActivation(other);
+      expect({ ...(await windows()), inputs: await f.inputs() }).toEqual({
+        viewer: viewerState([], true), other: otherState([], false), inputs: [],
+      });
+
+      // Stay in the other window for longer than one lease while the computer keeps renewing it.
+      f.renew(2, 8_000);
+      const leftAt = Date.now();
+      await other.bringToFront();
+      const away = { viewer: viewerState(['blur'], false), other: otherState(['focus'], true), inputs: released };
+      await expect.poll(async () => ({ ...(await windows()), inputs: await f.inputs() }), {
+        message: 'Only the other window has focus, and the visible viewer released held input once.',
+      }).toEqual(away);
+      for (let sequence = 3; sequence <= 5; ++sequence) {
+        await page.waitForTimeout(3_000);
+        f.renew(sequence, 8_000);
+      }
+      expect(Date.now() - leftAt).toBeGreaterThan(8_000);
+      expect({ ...(await windows()), inputs: await f.inputs() }).toEqual(away);
+      await expect(f.status).toHaveText('Connected');
+
+      // Raising the viewer can bring the real pointer back over the picture, which it reports as a move.
+      const held = async () => (await f.inputs()).filter(input => input.type !== 'move');
+      await page.bringToFront();
+      await expect.poll(async () => ({ ...(await windows()), held: await held() }), {
+        message: 'Only the viewer window has focus again, and no held input returned.',
+      }).toEqual({ viewer: viewerState(['blur', 'focus'], true), other: otherState(['focus', 'blur'], false), held: released });
+      f.renew(6, 30_000);
+      await page.keyboard.up('a');
+      await page.mouse.up();
+      expect(await held()).toEqual(released);
+      await expect(f.status).toHaveText('Connected');
+      expect(await viewer.samePicture(picture)).toEqual({ stream: true, track: true, live: true });
+      await viewer.checkNewFrames(picture);
+      await viewer.resume();
+      expect(f.messages).toEqual(['join', 'offer']);
+      expect(await f.stops()).toBe(0);
+      f.noUnexpectedNetwork();
+    } finally {
+      await elsewhere.close();
+    }
+  });
+
+  test('another active tab hides the viewer and releases held input once, then the same stream resumes', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const f = await connectedFixture(page, 'staff');
+    const viewer = pictureInput(page, f);
+    const picture = await viewer.picture();
+    // A page in the viewer's own context opens as a second tab of its window, so activating that tab hides the viewer.
+    const other = await page.context().newPage();
+    const viewerDevtools = await withoutFocusEmulation(page);
+    const otherDevtools = await withoutFocusEmulation(other);
+    expect((await windowOf(otherDevtools)).windowId).toBe((await windowOf(viewerDevtools)).windowId);
+    await watchActivation(page);
+    await watchActivation(other);
+    // The browser does not promise whether focus or visibility changes first, so compare their events in name order.
+    const hides = ['blur', 'hidden'];
+    const shows = ['focus', 'visible'];
+    const tab = async (target: Page) => {
+      const state = await activation(target);
+      return { ...state, events: state.events.sort() };
+    };
+    const tabs = async () => ({
+      viewer: await tab(page), other: await tab(other), messages: f.messages, stops: await f.stops(),
+    });
+    const expectedTabs = (viewerEvents: string[], otherEvents: string[], viewerInFront: boolean) => ({
+      viewer: { events: viewerEvents, hasFocus: viewerInFront, visible: viewerInFront, fullscreen: false, pictureActive: true },
+      other: { events: otherEvents, hasFocus: !viewerInFront, visible: !viewerInFront, fullscreen: false, pictureActive: false },
+      messages: ['join', 'offer'], stops: 0,
+    });
+
+    // Return the viewer to the front and prove it holds focus and input before leaving.
+    await page.bringToFront();
+    await expect.poll(async () => {
+      const state = await tabs();
+      return [state.viewer.hasFocus, state.viewer.visible, state.other.hasFocus, state.other.visible];
+    }, { message: 'Only the viewer tab is visible and focused.' }).toEqual([true, true, false, false]);
+    await viewer.hold(await viewer.center());
+    await resetActivation(page);
+    await resetActivation(other);
+    expect({ ...(await tabs()), inputs: await f.inputs() }).toEqual({ ...expectedTabs([], [], true), inputs: [] });
+
+    // Stay in the other tab for longer than one lease while the computer keeps renewing it.
+    f.renew(2, 8_000);
+    const leftAt = Date.now();
+    await other.bringToFront();
+    const away = { ...expectedTabs(hides, shows, false), inputs: released };
+    await expect.poll(async () => ({ ...(await tabs()), inputs: await f.inputs() }), {
+      message: 'Only the other tab is visible and focused, and the hidden viewer released held input once.',
+    }).toEqual(away);
+    for (let sequence = 3; sequence <= 5; ++sequence) {
+      await page.waitForTimeout(3_000);
+      f.renew(sequence, 8_000);
+    }
+    expect(Date.now() - leftAt).toBeGreaterThan(8_000);
+    expect({ ...(await tabs()), inputs: await f.inputs() }).toEqual(away);
+    await expect(f.status).toHaveText('Connected');
+
+    // Showing the viewer can bring the real pointer back over the picture, which it reports as a move.
+    const held = async () => (await f.inputs()).filter(input => input.type !== 'move');
+    await resetActivation(page);
+    await resetActivation(other);
+    await page.bringToFront();
+    await expect.poll(async () => ({ ...(await tabs()), held: await held() }), {
+      message: 'Only the viewer tab is visible and focused again, and no held input returned.',
+    }).toEqual({ ...expectedTabs(shows, hides, true), held: released });
+    f.renew(6, 30_000);
+    await page.keyboard.up('a');
+    await page.mouse.up();
+    expect(await held()).toEqual(released);
+    await expect(f.status).toHaveText('Connected');
+    expect(await viewer.samePicture(picture)).toEqual({ stream: true, track: true, live: true });
+    await viewer.checkNewFrames(picture);
+
+    // The shared typing and pointer check expects the picture to fill the screen.
+    await viewer.enterFullscreen();
+    await viewer.resume();
+    expect(f.messages).toEqual(['join', 'offer']);
+    expect(await f.stops()).toBe(0);
+    f.noUnexpectedNetwork();
+  });
+});
+
+for (const [event, detail] of [
+  ['pagehide', 'This page was closed.'],
+  ['freeze', 'The browser suspended this page.'],
+  ['expired lease', 'The session grant expired.'],
+] as const) {
+  test('managed viewer continues to stop on ' + event, async ({ page }) => {
+    const f = await connectedFixture(page, 'staff');
+    if (event === 'pagehide') await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
+    else if (event === 'freeze') await page.evaluate(() => document.dispatchEvent(new Event('freeze')));
+    else f.renew(2, 350);
+    await expect.poll(() => f.messages).toEqual(['join', 'offer', 'interrupt']);
+    await expect(f.detail).toContainText(detail);
+    f.send({ type: 'ended', confirmed: false });
+    await expect(f.detail).toContainText('did not confirm');
+    expect(await f.stops()).toBe(1);
+    f.noUnexpectedNetwork();
+  });
+}
 
 test('managed full screen preserves windowed zoom on denial and leaves on picture loss or Stop', async ({ page }) => {
   const f = await connectedFixture(page, 'staff');

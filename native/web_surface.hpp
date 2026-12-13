@@ -25,6 +25,9 @@ public:
         std::function<void()> failed;
         std::function<void(bool)> smoke_done;
         std::function<bool()> smoke_before_navigation{};
+#ifdef FRONTERA_MANAGED_PANEL_SMOKE
+        std::function<void(std::wstring_view)> panel_smoke_message{};
+#endif
     };
 
     WebSurface(HWND window, std::filesystem::path ui, Events events, bool smoke = false, unsigned smoke_port = 0,
@@ -36,12 +39,23 @@ public:
     bool start();
     void layout(RECT bounds, bool visible);
     bool send(const wchar_t* packet);
-    bool send_managed_begin(const wchar_t* packet);
+    // `permitted` reads the access behind a post. It must not call WebView2 or run a callback.
+    // Here it is asked before the page check and again directly before the ticket is posted.
+    bool send_managed_begin(const wchar_t* packet, const std::function<bool()>& permitted);
     void end_managed();
     bool current() const;
-    bool send_frame(std::span<const std::uint8_t> pixels);
+    bool managed_rendering() const;
+    // Here `permitted` is asked before any pixel is copied and again directly before the post. Once a
+    // managed frame has asked for its buffer, a failure calls `refused` at once: after a rejected copy
+    // is wiped, and before the buffer is closed or released, which can run a callback. An attended
+    // frame never calls it.
+    bool send_frame(std::span<const std::uint8_t> pixels, const std::function<bool()>& permitted = {},
+                    const std::function<void()>& refused = {});
     void close();
     bool remove_profile();
+#ifdef FRONTERA_MANAGED_PANEL_SMOKE
+    bool start_panel_smoke();
+#endif
 
 private:
     bool configure();
@@ -52,6 +66,7 @@ private:
     void page_loaded();
     void smoke_page();
     void receive(ICoreWebView2WebMessageReceivedEventArgs* args);
+    bool open() const;
     bool trusted() const;
     void fail();
 

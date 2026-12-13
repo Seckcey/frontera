@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "capture_state.hpp"
 #include "protocol.hpp"
 
 namespace frontera {
@@ -50,6 +51,7 @@ public:
     void request_frame();
     bool renew(std::uint64_t deadline, std::uint64_t now);
     bool permitted(std::uint64_t now) const;
+    CaptureEnd terminal_reason() const { return state_.recorded(); }
     void stop();
     bool finished() const { return finished_.load(); }
     Result take_result(std::vector<std::uint8_t>& pixels);
@@ -61,7 +63,7 @@ private:
     UINT message_;
     Screen screen_;
     DWORD session_;
-    std::atomic<std::uint64_t> deadline_;
+    CaptureState state_;
     std::atomic<bool> finished_{false};
     std::mutex lock_;
     std::condition_variable wake_;
