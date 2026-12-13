@@ -56,6 +56,13 @@ bool local_window(HWND window, std::wstring_view type) {
     return length > 0 && CompareStringOrdinal(actual, length, type.data(), static_cast<int>(type.size()), TRUE) == CSTR_EQUAL;
 }
 
+std::optional<bool> topmost_style(HWND window) {
+    SetLastError(ERROR_SUCCESS);
+    const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if (!style && GetLastError() != ERROR_SUCCESS) return std::nullopt;
+    return (style & WS_EX_TOPMOST) != 0;
+}
+
 bool indicator_control(HWND child, HWND parent, int id, std::wstring_view type, std::wstring_view text, HFONT font) {
     if (!local_window(child, type) || GetParent(child) != parent || GetDlgCtrlID(child) != id ||
         GetDlgItem(parent, id) != child || !IsWindowVisible(child) || !IsWindowEnabled(child)) return false;
@@ -108,9 +115,25 @@ bool unelevated() {
 }
 
 class Host {
+    auto request_position() {
+        return [this](managed::RequestStacking change) {
+            const bool show = change == managed::RequestStacking::show_topmost;
+            if (!local_window(window_, host_class)) return !show;
+            constexpr UINT flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+            if (show) {
+                return SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_SHOWWINDOW) &&
+                    local_window(window_, host_class) && IsWindowVisible(window_) && !IsIconic(window_) &&
+                    topmost_style(window_) == true;
+            }
+            if (topmost_style(window_) == false) return true;
+            const bool demoted = SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, flags) != FALSE;
+            return !local_window(window_, host_class) || (demoted && topmost_style(window_) == false);
+        };
+    }
+
 public:
     Host(HINSTANCE instance, std::optional<managed::RoutePins> route, managed::Opening opening)
-        : instance_(instance), route_(route), managed_window_(opening, GetTickCount64()) {}
+        : instance_(instance), route_(route), managed_window_(opening, GetTickCount64()), presentation_(opening) {}
     ~Host() { if (banner_font_) DeleteObject(banner_font_); }
 
     int start(int show) {
@@ -127,12 +150,29 @@ public:
                                   CW_USEDEFAULT, CW_USEDEFAULT, 760, 720, nullptr, nullptr, instance_, this);
         if (!window_) return 11;
 
-        if (!make_controls() || !make_banner() || !SetTimer(window_, watchdog_timer, 50, nullptr)) return 13;
+        const bool request = managed_window_.opening() == managed::Opening::request;
+        if (!make_controls() || !make_banner() || (!request && !SetTimer(window_, watchdog_timer, 50, nullptr))) return 13;
         if (!ProcessIdToSessionId(GetCurrentProcessId(), &console_session_)) return 14;
         notifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION);
         if (!notifications_) return 15;
-        // A launch shortcut that requests minimization must not conceal the host.
-        ShowWindow(window_, show == SW_SHOWMAXIMIZED ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+        if (request) {
+            layout();
+            if (!stopping_ && require_request_wait() && !presentation_.present(request_position())) {
+                stop(L"Managed support needs a visible Stop on the unlocked local desktop.", L"managed");
+            }
+            if (stopping_ && IsWindow(window_)) finish_stop();
+            // Present the real Stop before the first watchdog tick or any WebView callbacks.
+            if (!IsWindow(window_)) return 0;
+            if (!SetTimer(window_, watchdog_timer, 50, nullptr)) {
+                stop(L"Managed authorization is unavailable.", L"managed");
+                if (IsWindow(window_)) DestroyWindow(window_);
+                return 0;
+            }
+        } else {
+            // A launch shortcut that requests minimization must not conceal the host.
+            ShowWindow(window_, show == SW_SHOWMAXIMIZED ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+        }
+        if (!may_start_web()) return 0;
 
         web_ = std::make_unique<WebSurface>(window_, bundled_ui(), WebSurface::Events{
             [this](Packet packet) { receive(packet); },
@@ -145,6 +185,7 @@ public:
         }, false, 0, route_);
 
         layout();
+        if (!may_start_web()) return 0;
         if (!web_->start()) {
             stop(L"The local Frontera web view could not start. Check the packaged UI and WebView2 Runtime.");
         }
@@ -153,6 +194,7 @@ public:
 
     bool cleanup() {
         if (link_) link_->stop();
+        presentation_.stop(request_position());
         if (notifications_ && IsWindow(window_)) WTSUnRegisterSessionNotification(window_);
         if (web_) web_->close();
         if (IsWindow(window_)) DestroyWindow(window_);
@@ -283,6 +325,7 @@ private:
         if (!SetWindowPos(banner_, HWND_TOPMOST, work.right - width, work.top, width, height, SWP_NOACTIVATE) ||
             !MoveWindow(banner_label_, margin, margin, label_width, child_height, TRUE) ||
             !MoveWindow(banner_stop_, label_width + 2 * margin, margin, button_width, child_height, TRUE) ||
+            stopping_ ||
             !SetWindowPos(banner_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW))
             return false;
         banner_label_width_ = label_width;
@@ -406,8 +449,12 @@ private:
         return false;
     }
 
+    bool may_start_web() {
+        return !stopping_ && presentation_.may_start() && require_request_wait();
+    }
+
     void web_ready() {
-        if (stopping_ || !require_request_wait()) return;
+        if (!may_start_web()) return;
         ready_ = true;
         if (!route_) {
             set_status(L"Ready. No screen is shared.");
@@ -418,6 +465,7 @@ private:
             stop(L"Managed support needs a visible Stop on the unlocked local desktop.", L"managed");
             return;
         }
+        if (!may_start_web()) return;
         try {
             link_.emplace();
             if (link_->start(window_, session_pending, session_ended, managed_window_.opening())) return;
@@ -550,11 +598,18 @@ private:
             if (!worker_->renew(session_.deadline(), GetTickCount64())) stop(L"The remote session lease ended.", L"lease");
             return;
         }
-        if (!show_banner()) {
-            stop(L"The sharing indicator could not be displayed.", L"indicator");
+        const auto confirm_indicator = [this] {
+            if (managed_window_.opening() == managed::Opening::request && topmost_style(window_) != false) return false;
+            if (!(route_ ? require_managed() : require_banner())) return false;
+            if (session_.active(GetTickCount64())) return true;
+            stop(L"The remote session lease ended.", L"lease");
+            return false;
+        };
+        if (!presentation_.show_verified_banner(request_position(), [this] { return show_banner(); }, confirm_indicator)) {
+            if (!stopping_) stop(L"The sharing indicator could not be displayed.", L"indicator");
+            else if (IsWindow(window_)) finish_stop();
             return;
         }
-        if (route_ ? !require_managed() : !require_banner()) return;
         try {
             worker_ = std::make_unique<CaptureWorker>(window_, capture_event, *screen_, console_session_, session_.deadline());
             set_status(route_ ? sharing_label() : L"Sharing your primary monitor and allowing keyboard and mouse control.");
@@ -587,16 +642,15 @@ private:
         if (stopping_) return;
         idle_stop_ = session_.phase() == Phase::waiting;
         stopping_ = true;
+        if (route_) managed_stop_status_ = status;
         session_.stop();
         if (worker_) worker_->stop();
         handoff_.stop();
         if (link_) link_->stop();
+        presentation_.stop(request_position());
         if (route_ && web_) web_->end_managed();
         frame_pending_ = false;
-        if (route_) {
-            managed_stop_status_ = status;
-            set_status(L"Ending the managed connection.");
-        } else set_status(status);
+        set_status(route_ ? L"Ending the managed connection." : status);
         show_prompt(false);
         if (IsWindowVisible(banner_)) SetWindowTextW(banner_label_, L"Frontera | Ending the session");
         EnableWindow(stop_button_, FALSE);
@@ -610,6 +664,7 @@ private:
     }
 
     void finish_stop() {
+        if (presentation_.changing()) return;
         if (!worker_ || worker_->finished()) {
             worker_.reset();
             ShowWindow(banner_, SW_HIDE);
@@ -630,7 +685,7 @@ private:
             }
             if (web_) web_->send(L"stopped");
         }
-        if (closing_ || (route_ && managed_window_.close_due(now))) DestroyWindow(window_);
+        if (closing_ || presentation_.restore_failed() || (route_ && managed_window_.close_due(now))) DestroyWindow(window_);
     }
 
     void watchdog() {
@@ -747,6 +802,7 @@ private:
     HINSTANCE instance_;
     const std::optional<managed::RoutePins> route_;
     managed::WindowLifetime managed_window_;
+    managed::RequestPresentation presentation_;
     std::optional<managed::SessionLink> link_;
     managed::Handoff handoff_;
     HWND window_ = nullptr;

@@ -87,6 +87,67 @@ private:
     std::optional<std::uint64_t> completed_at_;
 };
 
+enum class RequestStacking { show_topmost, restore_normal };
+
+class RequestPresentation {
+public:
+    explicit constexpr RequestPresentation(Opening opening) : requested_(opening == Opening::request) {}
+
+    template <class Position>
+    bool present(Position position) {
+        if (!requested_ || stopped_ || stacking_ != Stacking::initial) return false;
+        stacking_ = Stacking::raising;
+        const bool shown = position(RequestStacking::show_topmost);
+        stacking_ = Stacking::raised;
+        if (shown && !stopped_) return true;
+        stopped_ = true;
+        restore(position);
+        return false;
+    }
+
+    template <class Position, class Show, class Confirm>
+    bool show_verified_banner(Position position, Show show, Confirm confirm) {
+        if (stopped_ || banner_attempted_ || (requested_ && stacking_ != Stacking::raised)) return false;
+        banner_attempted_ = true;
+        // Demoting the main window also demotes its owned popup. Show the popup only afterward.
+        if (!restore(position) || stopped_) return false;
+        showing_banner_ = true;
+        const bool verified = show() && !stopped_ && confirm() && !stopped_;
+        showing_banner_ = false;
+        return verified;
+    }
+
+    template <class Position>
+    void stop(Position position) {
+        stopped_ = true;
+        restore(position);
+    }
+
+    bool restore_failed() const { return stacking_ == Stacking::restore_failed; }
+    bool changing() const { return stacking_ == Stacking::raising || stacking_ == Stacking::restoring || showing_banner_; }
+    bool may_start() const { return !stopped_ && (!requested_ || stacking_ == Stacking::raised); }
+
+private:
+    enum class Stacking { initial, raising, raised, restoring, restored, restore_failed };
+
+    template <class Position>
+    bool restore(Position& position) {
+        if (stacking_ == Stacking::initial || stacking_ == Stacking::restored) return true;
+        // SetWindowPos may dispatch Stop inline. Let the outer placement finish before restoring.
+        if (stacking_ != Stacking::raised) return false;
+        stacking_ = Stacking::restoring;
+        const bool restored = position(RequestStacking::restore_normal);
+        stacking_ = restored ? Stacking::restored : Stacking::restore_failed;
+        return restored;
+    }
+
+    const bool requested_;
+    Stacking stacking_ = Stacking::initial;
+    bool banner_attempted_ = false;
+    bool showing_banner_ = false;
+    bool stopped_ = false;
+};
+
 inline std::wstring begin_message(Role role, std::string_view session, std::string_view key, const RoutePins& route) {
     if (!route.configured() || !canonical_token(session, 16) || !canonical_token(key, 32)) return {};
     if (role != Role::staff && role != Role::assigned) return {};

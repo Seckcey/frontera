@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <vector>
 
 namespace {
 
@@ -225,6 +226,114 @@ void managed_window_lifetime() {
     }
 }
 
+void request_presentation() {
+    using namespace frontera::managed;
+    enum class Step { raise, lower, show, verify };
+    std::vector<Step> steps;
+    const auto position = [&](RequestStacking change) {
+        steps.push_back(change == RequestStacking::show_topmost ? Step::raise : Step::lower);
+        return true;
+    };
+    const auto show = [&] { steps.push_back(Step::show); return true; };
+    const auto verify = [&] { steps.push_back(Step::verify); return true; };
+
+    RequestPresentation normal(Opening::manual);
+    expect(normal.may_start() && !normal.present(position) && normal.show_verified_banner(position, show, verify),
+           "manual managed and attended openings never change main-window stacking");
+    normal.stop(position);
+    expect(steps == std::vector{Step::show, Step::verify}, "normal openings only show and verify the existing banner");
+
+    steps.clear();
+    RequestPresentation request(Opening::request);
+    expect(!request.may_start() && !request.show_verified_banner(position, show, verify) && steps.empty(),
+           "on-demand startup and handoff wait for a successfully presented request");
+    expect(request.present(position) && request.may_start() && !request.present(position),
+           "request promotion is one-shot");
+    expect(request.show_verified_banner(position, show, verify) && !request.may_start() && !request.present(position),
+           "active sharing leaves the main window at ordinary stacking");
+    request.stop(position);
+    expect(steps == std::vector{Step::raise, Step::lower, Step::show, Step::verify},
+           "the owned banner is raised and verified only after the main window returns to normal");
+
+    steps.clear();
+    RequestPresentation stopped_early(Opening::request);
+    stopped_early.stop(position);
+    expect(!stopped_early.present(position) && !stopped_early.may_start() &&
+           !stopped_early.show_verified_banner(position, show, verify) && steps.empty(),
+           "Stop during initial layout prevents promotion, startup and handoff");
+
+    RequestPresentation stopped_while_waiting(Opening::request);
+    expect(stopped_while_waiting.present(position), "the waiting request starts with ordinary windows below it");
+    stopped_while_waiting.stop(position);
+    stopped_while_waiting.stop(position);
+    expect(!stopped_while_waiting.may_start() && !stopped_while_waiting.show_verified_banner(position, show, verify) &&
+           steps == std::vector{Step::raise, Step::lower}, "Stop while waiting immediately restores ordinary stacking once");
+
+    steps.clear();
+    RequestPresentation stopped_during_raise(Opening::request);
+    const auto abort_raise = [&](RequestStacking change) {
+        position(change);
+        if (change == RequestStacking::show_topmost) {
+            expect(stopped_during_raise.changing(), "promotion remains in flight during synchronous window messages");
+            stopped_during_raise.stop(position);
+            expect(!stopped_during_raise.may_start() && steps.size() == 1, "Stop defers demotion until promotion returns");
+        }
+        return true;
+    };
+    expect(!stopped_during_raise.present(abort_raise) && !stopped_during_raise.may_start() &&
+           steps == std::vector{Step::raise, Step::lower}, "reentrant Stop restores once after promotion");
+
+    steps.clear();
+    RequestPresentation stopped_during_restore(Opening::request);
+    expect(stopped_during_restore.present(position), "present the request before testing reentrant loss");
+    const auto abort_restore = [&](RequestStacking change) {
+        position(change);
+        expect(stopped_during_restore.changing(), "demotion remains in flight during synchronous window messages");
+        stopped_during_restore.stop(position);
+        return true;
+    };
+    expect(!stopped_during_restore.show_verified_banner(abort_restore, show, verify) &&
+           steps == std::vector{Step::raise, Step::lower}, "Stop during demotion cannot show the sharing banner");
+
+    steps.clear();
+    RequestPresentation failed_raise(Opening::request);
+    const auto fail_raise = [&](RequestStacking change) {
+        position(change);
+        return change != RequestStacking::show_topmost;
+    };
+    expect(!failed_raise.present(fail_raise) && !failed_raise.may_start() && !failed_raise.restore_failed() &&
+           steps == std::vector{Step::raise, Step::lower}, "failed promotion also unwinds any partial stacking change");
+
+    steps.clear();
+    RequestPresentation failed_restore(Opening::request);
+    expect(failed_restore.present(position), "present the request before testing demotion failure");
+    const auto fail_restore = [&](RequestStacking change) { position(change); return false; };
+    expect(!failed_restore.show_verified_banner(fail_restore, show, verify) && failed_restore.restore_failed(),
+           "failed demotion requests a terminal close and denies capture");
+    failed_restore.stop(position);
+    expect(!failed_restore.present(position) && steps == std::vector{Step::raise, Step::lower},
+           "terminal stacking failure never retries promotion");
+
+    steps.clear();
+    RequestPresentation unusable_banner(Opening::request);
+    const auto hidden_stop = [&] { verify(); return false; };
+    expect(unusable_banner.present(position) && !unusable_banner.show_verified_banner(position, show, hidden_stop) &&
+           steps == std::vector{Step::raise, Step::lower, Step::show, Step::verify},
+           "successful stacking and banner display cannot grant capture with a covered or unusable Stop");
+
+    steps.clear();
+    RequestPresentation stopped_at_banner(Opening::request);
+    const auto abort_banner = [&] {
+        show();
+        expect(stopped_at_banner.changing(), "banner positioning defers terminal UI cleanup");
+        stopped_at_banner.stop(position);
+        return true;
+    };
+    expect(stopped_at_banner.present(position) && !stopped_at_banner.show_verified_banner(position, abort_banner, verify) &&
+           !stopped_at_banner.changing() && steps == std::vector{Step::raise, Step::lower, Step::show},
+           "Stop during banner presentation cannot start capture");
+}
+
 } // namespace
 
 int main() {
@@ -234,5 +343,6 @@ int main() {
     indicator_geometry();
     managed_host_boundary();
     managed_window_lifetime();
+    request_presentation();
     std::cout << "Frontera protocol, lease, coordinate, indicator, and managed host boundary tests passed.\n";
 }
