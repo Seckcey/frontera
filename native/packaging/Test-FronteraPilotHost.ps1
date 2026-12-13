@@ -3,14 +3,29 @@
 param(
     [Parameter(Mandatory, ParameterSetName = 'Inventory')][switch]$Inventory,
     [Parameter(Mandatory, ParameterSetName = 'Verify')][switch]$Verify,
-    [Parameter(Mandatory, ParameterSetName = 'Verify')][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedSignedAgentExeSha256,
-    [Parameter(Mandatory, ParameterSetName = 'Verify')][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedSignedCompanionExeSha256,
-    [Parameter(Mandatory, ParameterSetName = 'Verify')][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedSignedHelperExeSha256,
-    [Parameter(Mandatory, ParameterSetName = 'Verify')][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedPublisherLeafDerSha256,
+    [Parameter(Mandatory, ParameterSetName = 'SupervisedUpgradePreflight')][switch]$SupervisedUpgradePreflight,
     [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(Mandatory, ParameterSetName = 'SupervisedUpgradePreflight')]
+    [ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedSignedAgentExeSha256,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(Mandatory, ParameterSetName = 'SupervisedUpgradePreflight')]
+    [ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedSignedCompanionExeSha256,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(Mandatory, ParameterSetName = 'SupervisedUpgradePreflight')]
+    [ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedSignedHelperExeSha256,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(Mandatory, ParameterSetName = 'SupervisedUpgradePreflight')]
+    [ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedPublisherLeafDerSha256,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(Mandatory, ParameterSetName = 'SupervisedUpgradePreflight')]
     [ValidatePattern('\A(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\z')][string]$ExpectedAgentVersion,
     [Parameter(Mandatory, ParameterSetName = 'Verify')]
-    [ValidatePattern('\A(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\z')][string]$ExpectedCompanionVersion
+    [Parameter(Mandatory, ParameterSetName = 'SupervisedUpgradePreflight')]
+    [ValidatePattern('\A(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\z')][string]$ExpectedCompanionVersion,
+    [Parameter(Mandatory, ParameterSetName = 'SupervisedUpgradePreflight')]
+    [ValidatePattern('\A\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}\z')][string]$ExpectedInstalledHelperProductCode,
+    [Parameter(Mandatory, ParameterSetName = 'SupervisedUpgradePreflight')]
+    [ValidatePattern('\A(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,4})\z')][string]$ExpectedInstalledHelperProductVersion
 )
 
 Set-StrictMode -Version Latest
@@ -124,7 +139,7 @@ function Get-PilotFileHash([IO.FileStream]$File) {
     }
 }
 
-function Test-PinnedPilotFiles([string]$Root, $Pins, $Versions) {
+function Test-PinnedPilotFiles([string]$Root, $Pins, $Versions, [hashtable]$HelperObservations = $null) {
     $held = [Collections.Generic.List[IDisposable]]::new()
     $directories = @{}
     $files = @{}
@@ -171,6 +186,19 @@ function Test-PinnedPilotFiles([string]$Root, $Pins, $Versions) {
         if (!(Test-PilotEntries $helper @('Frontera.exe', 'ui')) -or !(Test-PilotEntries $ui @('index.html', 'main.js', 'style.css'))) {
             throw $failure
         }
+        if ($null -ne $HelperObservations) {
+            $failure = 'The installed helper file identities could not be retained.'
+            $HelperObservations['Frontera.exe'] = @{
+                identity = [Frontera.Packaging.HelperUpgradeProbe]::FileIdentity($files.helper)
+                sha256 = $Pins.helper
+            }
+            foreach ($name in $sidecars.Keys) {
+                $HelperObservations[$name] = @{
+                    identity = [Frontera.Packaging.HelperUpgradeProbe]::FileIdentity($sidecars[$name])
+                    sha256 = Get-PilotFileHash $sidecars[$name]
+                }
+            }
+        }
         return [ordered]@{
             status = 'pinned-files-verified-offline'
             agent_version = $Versions.agent; companion_version = $Versions.companion
@@ -179,6 +207,103 @@ function Test-PinnedPilotFiles([string]$Root, $Pins, $Versions) {
     } catch {
         return [ordered]@{ status = 'verification-failed'; detail = $failure }
     } finally { Close-PilotHandles $held }
+}
+
+function New-PilotUpgradeReceipt([string]$Status, [string]$Reason) {
+    return [ordered]@{
+        status = $Status
+        reason = $Reason
+        checked_at_utc = [DateTime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+    }
+}
+
+function Get-PilotUpgradeState([string]$Helper, [string]$Product, [string]$Version) {
+    $state = [Frontera.Packaging.HelperUpgradeProbe]::ReadIdle()
+    if ($state -ne [Frontera.Packaging.HelperUpgradeState]::Clear) { return $state }
+    $state = [Frontera.Packaging.HelperUpgradeProbe]::ReadPendingOperations($Helper)
+    if ($state -ne [Frontera.Packaging.HelperUpgradeState]::Clear) { return $state }
+    return [Frontera.Packaging.HelperUpgradeProbe]::ReadRegistration($Product, $Version)
+}
+
+function ConvertTo-PilotUpgradeReceipt([Frontera.Packaging.HelperUpgradeState]$State) {
+    switch ($State) {
+        'HelperRunning' { return New-PilotUpgradeReceipt 'busy' 'helper-running' }
+        'InstallerBusy' { return New-PilotUpgradeReceipt 'busy' 'installer-active' }
+        'InstallerExecuteMutexPresent' { return New-PilotUpgradeReceipt 'busy' 'installer-execute-mutex-present' }
+        'PendingHelperOperation' { return New-PilotUpgradeReceipt 'busy' 'pending-helper-operation' }
+        'IdleIndeterminate' { return New-PilotUpgradeReceipt 'indeterminate' 'idle-state-unverified' }
+        'PendingIndeterminate' { return New-PilotUpgradeReceipt 'indeterminate' 'pending-file-state-unverified' }
+        'RegistrationMismatch' { return New-PilotUpgradeReceipt 'indeterminate' 'installed-product-mismatch' }
+        'RegistrationIndeterminate' { return New-PilotUpgradeReceipt 'indeterminate' 'installed-registration-unverified' }
+        default { return New-PilotUpgradeReceipt 'indeterminate' 'upgrade-state-unverified' }
+    }
+}
+
+function ConvertFrom-PilotExclusiveError([Exception]$Failure) {
+    $cause = $Failure.GetBaseException()
+    if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 32) {
+        return New-PilotUpgradeReceipt 'busy' 'helper-file-sharing-violation'
+    }
+    return New-PilotUpgradeReceipt 'indeterminate' 'helper-file-unverified'
+}
+
+function Test-ExclusivePilotHelperFiles([string]$Helper, [hashtable]$Expected) {
+    $held = [Collections.Generic.List[IDisposable]]::new()
+    $directories = @{}
+    $ui = [IO.Path]::Combine($Helper, 'ui')
+    $leaves = @('index.html', 'main.js', 'style.css')
+    try {
+        # Only directory handles are held across the four probes. The baseline file handles are already closed.
+        Hold-PilotDirectory $ui $held $directories
+        if (!(Test-PilotEntries $Helper @('Frontera.exe', 'ui')) -or !(Test-PilotEntries $ui $leaves)) {
+            return New-PilotUpgradeReceipt 'indeterminate' 'helper-layout-changed'
+        }
+        foreach ($name in @('Frontera.exe') + $leaves) {
+            if (!$Expected.ContainsKey($name)) { return New-PilotUpgradeReceipt 'indeterminate' 'helper-proof-unavailable' }
+            $directory = if ($name -ceq 'Frontera.exe') { $Helper } else { $ui }
+            $path = [IO.Path]::Combine($directory, $name)
+            $limit = if ($name -ceq 'Frontera.exe') { 32MB } else { 1MB }
+            $file = $null
+            try {
+                $file = [Frontera.Packaging.HelperUpgradeProbe]::OpenExclusiveRead($path)
+                [Frontera.Packaging.PackageAudit]::RequireOrdinaryFile($file, $path)
+                if ($file.Length -le 0 -or $file.Length -gt $limit -or
+                    [Frontera.Packaging.HelperUpgradeProbe]::FileIdentity($file) -cne $Expected[$name].identity -or
+                    (Get-PilotFileHash $file) -cne $Expected[$name].sha256) {
+                    return New-PilotUpgradeReceipt 'indeterminate' 'helper-payload-changed'
+                }
+            } catch {
+                return ConvertFrom-PilotExclusiveError $_.Exception
+            } finally {
+                if ($null -ne $file) { $file.Dispose() }
+            }
+        }
+        if (!(Test-PilotEntries $Helper @('Frontera.exe', 'ui')) -or !(Test-PilotEntries $ui $leaves)) {
+            return New-PilotUpgradeReceipt 'indeterminate' 'helper-layout-changed'
+        }
+        return $null
+    } catch {
+        return New-PilotUpgradeReceipt 'indeterminate' 'helper-layout-unverified'
+    } finally { Close-PilotHandles $held }
+}
+
+function Test-SupervisedPilotUpgrade([string]$Root, $Pins, $Versions, [string]$Product, [string]$Version) {
+    $helper = [IO.Path]::Combine($Root, 'Frontera')
+    $clear = [Frontera.Packaging.HelperUpgradeState]::Clear
+    $before = Get-PilotUpgradeState $helper $Product $Version
+    if ($before -ne $clear) { return ConvertTo-PilotUpgradeReceipt $before }
+
+    $observed = @{}
+    $baseline = Test-PinnedPilotFiles $Root $Pins $Versions $observed
+    if ($baseline.status -cne 'pinned-files-verified-offline') {
+        return New-PilotUpgradeReceipt 'indeterminate' 'installed-set-unverified'
+    }
+    $exclusiveBlocker = Test-ExclusivePilotHelperFiles $helper $observed
+    $after = Get-PilotUpgradeState $helper $Product $Version
+    if ($null -ne $exclusiveBlocker -and $exclusiveBlocker.status -ceq 'busy') { return $exclusiveBlocker }
+    if ($after -ne $clear) { return ConvertTo-PilotUpgradeReceipt $after }
+    if ($null -ne $exclusiveBlocker) { return $exclusiveBlocker }
+    return New-PilotUpgradeReceipt 'no-blocker-observed' 'clear-at-sample'
 }
 
 function Get-PilotLocalServiceState {
@@ -206,7 +331,9 @@ try {
         throw 'Expected x64 Windows PowerShell 5.1.'
     }
     $inspect = $PSCmdlet.ParameterSetName -ceq 'Inventory'
-    if (($inspect -and !$Inventory) -or (!$inspect -and !$Verify)) { throw 'Select an enabled inspection mode.' }
+    $supervised = $PSCmdlet.ParameterSetName -ceq 'SupervisedUpgradePreflight'
+    if (($inspect -and !$Inventory) -or ($supervised -and !$SupervisedUpgradePreflight) -or
+        (!$inspect -and !$supervised -and !$Verify)) { throw 'Select an enabled inspection mode.' }
     $root = Get-PilotInstallRoot
     if (!('Frontera.Packaging.PackageAudit' -as [type])) {
         Add-Type -Path (Join-Path $PSScriptRoot 'FronteraPackageAudit.cs')
@@ -222,12 +349,27 @@ try {
             helper = $ExpectedSignedHelperExeSha256.ToLowerInvariant(); publisher = $ExpectedPublisherLeafDerSha256.ToLowerInvariant()
         }
         $versions = @{ agent = $ExpectedAgentVersion; companion = $ExpectedCompanionVersion }
-        $receipt = Test-PinnedPilotFiles $root $pins $versions
+        if ($supervised) {
+            if (!('Frontera.Packaging.HelperUpgradeProbe' -as [type])) {
+                Add-Type -Path (Join-Path $PSScriptRoot 'FronteraHelperUpgradeProbe.cs')
+            }
+            $receipt = Test-SupervisedPilotUpgrade $root $pins $versions $ExpectedInstalledHelperProductCode $ExpectedInstalledHelperProductVersion
+        } else {
+            $receipt = Test-PinnedPilotFiles $root $pins $versions
+        }
     }
-    $receipt['service_state'] = Get-PilotLocalServiceState
+    if (!$supervised) { $receipt['service_state'] = Get-PilotLocalServiceState }
     ConvertTo-Json -InputObject $receipt -Depth 4 -Compress
+    if ($supervised) {
+        if ($receipt.status -ceq 'no-blocker-observed') { exit 0 }
+        exit 1
+    }
     if ($receipt.status -ceq 'verification-failed') { exit 1 }
 } catch {
+    if ($PSCmdlet.ParameterSetName -ceq 'SupervisedUpgradePreflight') {
+        ConvertTo-Json -InputObject (New-PilotUpgradeReceipt 'indeterminate' 'preflight-unavailable') -Depth 4 -Compress
+        exit 1
+    }
     [Console]::Error.WriteLine('Frontera pilot host check could not read the local installation. Use x64 Windows PowerShell 5.1 with an enabled mode.')
     exit 1
 }

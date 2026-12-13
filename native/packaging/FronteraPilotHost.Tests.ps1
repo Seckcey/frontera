@@ -55,13 +55,21 @@ function Remove-TestDirectory([IO.DirectoryInfo]$Directory) {
 
 $utility = Join-Path $PSScriptRoot 'Test-FronteraPilotHost.ps1'
 $command = Get-Command -Name $utility
-Check (@($command.ParameterSets.Name | Sort-Object) -join ',' -ceq 'Inventory,Verify' -and
+Check (@($command.ParameterSets.Name | Sort-Object) -join ',' -ceq 'Inventory,SupervisedUpgradePreflight,Verify' -and
     !$command.Parameters.ContainsKey('Root') -and !$command.Parameters.ContainsKey('SkipTrust')) 'The public command exposes only the fixed inspection modes.'
+$inventory = $command.ParameterSets | Where-Object Name -CEQ 'Inventory'
+Check ((@($inventory.Parameters | Where-Object IsMandatory | ForEach-Object Name) -join ',') -ceq 'Inventory') (
+    'Inventory still requires only its mode switch.')
 $verify = $command.ParameterSets | Where-Object Name -CEQ 'Verify'
 $mandatory = @($verify.Parameters | Where-Object IsMandatory | ForEach-Object Name | Sort-Object)
 Check (($mandatory -join ',') -ceq
     'ExpectedAgentVersion,ExpectedCompanionVersion,ExpectedPublisherLeafDerSha256,ExpectedSignedAgentExeSha256,ExpectedSignedCompanionExeSha256,ExpectedSignedHelperExeSha256,Verify') (
     'All independent receipts are mandatory for verification.')
+$upgrade = $command.ParameterSets | Where-Object Name -CEQ 'SupervisedUpgradePreflight'
+$upgradeMandatory = @($upgrade.Parameters | Where-Object IsMandatory | ForEach-Object Name | Sort-Object)
+Check (($upgradeMandatory -join ',') -ceq
+    'ExpectedAgentVersion,ExpectedCompanionVersion,ExpectedInstalledHelperProductCode,ExpectedInstalledHelperProductVersion,ExpectedPublisherLeafDerSha256,ExpectedSignedAgentExeSha256,ExpectedSignedCompanionExeSha256,ExpectedSignedHelperExeSha256,SupervisedUpgradePreflight') (
+    'The supervised mode requires independent installed product code and version plus all pinned inputs.')
 
 # Load only the script's private functions into this test scope. The installed
 # path resolver, service reader and public entrypoint are never invoked here.
@@ -131,6 +139,16 @@ try {
     Write-StructuralTrailer $unsignedHelper $paths.helper
     $pins.helper = Get-FixtureHash $paths.helper
     Check-Failure (Test-PinnedPilotFiles $root $pins $versions) 'agent signature or timestamp'
+    foreach ($role in @('agent', 'companion')) {
+        $reader = [IO.File]::Open($paths[$role], 'Open', 'Read', 'Read')
+        try {
+            Check-Failure (Test-PinnedPilotFiles $root $pins $versions) 'agent signature or timestamp'
+        } finally { $reader.Dispose() }
+        $exclusive = [IO.File]::Open($paths[$role], 'Open', 'Read', 'None')
+        try {
+            Check-Failure (Test-PinnedPilotFiles $root $pins $versions) 'missing, unreadable or unsafe'
+        } finally { $exclusive.Dispose() }
+    }
     $style = Join-Path $ui 'style.css'
     $original = [IO.File]::ReadAllBytes($style)
     $different = [byte[]]$original.Clone()
