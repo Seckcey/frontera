@@ -43,21 +43,21 @@ export function mountManaged(computer: string, controls: string, workspace: stri
   }
   // Both fragments are fixed markup owned by the entry points. Participant data is text only.
   root.innerHTML = `
-    <header class="fm-toolbar">
-      <div class="fm-context">
+    <header id="managed-toolbar" class="fm-toolbar">
+      <div id="managed-context" class="fm-context">
         <div class="fm-device">
           <h1 id="managed-title" tabindex="-1"></h1>
           ${privateTitle ? '' : '<span class="fm-test">Test document</span>'}
         </div>
         ${privateTitle ? '<p id="managed-device" dir="auto"></p>' : '<p id="managed-identity" hidden></p>'}
       </div>
-      <div class="fm-status" role="status" aria-atomic="true">
+      <div id="managed-status" class="fm-status" role="status" aria-atomic="true">
         <strong id="status-label" tabindex="-1">Connecting</strong>
         <p id="status-detail">${privateTitle ? 'Starting the viewer.' : 'Waiting for the managed test session.'}</p>
       </div>
       <div class="fm-actions">
         ${controls}
-        <button id="stop-session" class="fm-stop" type="button">Stop session</button>
+        <button id="stop-session" class="fm-stop" type="button"${privateTitle ? ' aria-label="Stop session"' : ''}>Stop session</button>
       </div>
     </header>
     <div class="fm-workspace">${workspace}</div>`;

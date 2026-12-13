@@ -4,12 +4,15 @@ import { mountManaged } from './managed-ui';
 import { isManagedRelayIPv4, type Invitation } from './protocol';
 import { PeerSession, type ManagedSessionMode, type SessionView } from './session';
 
-const viewerActions = `
+const viewerActions = (privateViewer: boolean) => `
+  ${privateViewer ? '<button id="fullscreen-controls" type="button" aria-expanded="false" aria-controls="managed-context managed-status zoom-controls" hidden>Controls</button>' : ''}
   <div id="zoom-controls" class="fm-zoom" role="group" aria-label="Picture zoom" hidden>
     <button id="fit-view" type="button">Fit</button>
+    ${privateViewer ? '<button id="fill-view" type="button" hidden>Fill</button>' : ''}
     <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
     <output id="zoom-level" aria-label="Zoom level">100%</output>
     <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+    ${privateViewer ? '<button id="move-controls" type="button" hidden>Move to bottom</button>' : ''}
   </div>
   <button id="fullscreen-view" type="button" hidden>Full screen</button>`;
 
@@ -26,7 +29,7 @@ export function showManagedViewer(invitation: Invitation, computerName: string, 
       mode.trustedIPv4 !== '127.0.0.1' && isManagedRelayIPv4(mode.trustedIPv4)
     ? (mode.kind === 'assigned' ? 'Work from home' : 'Remote support')
     : undefined;
-  const ui = mountManaged(computerName.trim() || 'Computer', viewerActions, viewerWorkspace(!!privateTitle), privateTitle);
+  const ui = mountManaged(computerName.trim() || 'Computer', viewerActions(!!privateTitle), viewerWorkspace(!!privateTitle), privateTitle);
   const { element } = ui;
   const video = element<HTMLVideoElement>('remote-video');
   const placeholder = element('video-placeholder');
@@ -90,11 +93,18 @@ export function showManagedViewer(invitation: Invitation, computerName: string, 
       fit: element<HTMLButtonElement>('fit-view'),
       zoomIn: element<HTMLButtonElement>('zoom-in'),
       zoomLevel: element('zoom-level'),
+      fullscreenTools: privateTitle ? {
+        toolbar: element('managed-toolbar'),
+        disclosure: element<HTMLButtonElement>('fullscreen-controls'),
+        fill: element<HTMLButtonElement>('fill-view'),
+        dock: element<HTMLButtonElement>('move-controls'),
+        stop: ui.stop,
+      } : undefined,
     }, () => releaseInput?.());
     releaseInput = bindViewerInput(video, input => {
       if (input.type !== 'release' && !display?.canInteract()) return false;
       return session?.sendInput(input) === true;
-    }, ui.signal);
+    }, ui.signal, () => display?.fillsStage() === true);
     session = new PeerSession(invitation, view, undefined, mode);
     ui.stop.addEventListener('click', () => session?.stop(), { signal: ui.signal });
   } catch {
