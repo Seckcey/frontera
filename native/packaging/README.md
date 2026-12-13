@@ -142,6 +142,14 @@ For offline verification, independently obtain the approved signed executable SH
 
 Verify checks the pinned installed executables, versions, helper layout, configured marker and matching embedded UI, offline signature and timestamp evidence, and the same publisher leaf for all three. It reports the service state separately. Missing offline trust evidence can prevent verification. This check does not establish provenance by itself, launch the service, approve distribution or prove a live desktop session.
 
+For an optional supervised helper upgrade, first pause new sessions in Companion and confirm that no session is active. Immediately before the intended upgrade, run `-SupervisedUpgradePreflight` in a fresh x64 Windows PowerShell 5.1 session, with the support files beside the script. Supply independently approved pins for the **currently installed** signed agent, Companion and helper executables and publisher leaf, their installed agent and Companion versions, and the installed helper's product code and version. Use installed values, not the incoming candidate's pins. For example:
+
+```powershell
+.\native\packaging\Test-FronteraPilotHost.ps1 -SupervisedUpgradePreflight -ExpectedSignedAgentExeSha256 '<installed agent SHA-256>' -ExpectedSignedCompanionExeSha256 '<installed Companion SHA-256>' -ExpectedSignedHelperExeSha256 '<installed helper SHA-256>' -ExpectedPublisherLeafDerSha256 '<installed publisher leaf DER SHA-256>' -ExpectedAgentVersion '<installed agent x.y.z>' -ExpectedCompanionVersion '<installed Companion x.y.z>' -ExpectedInstalledHelperProductCode '<installed helper product code in braces>' -ExpectedInstalledHelperProductVersion '<installed helper x.y.z>'
+```
+
+The check verifies the installed set offline, checks registration, pending helper file operations, helper and Installer activity, and briefly tests exclusive access to the four helper files. Exit `0` with `no-blocker-observed` means only that no blocker was observed at that sample. Exit `1` means `busy` or `indeterminate`. Inspect the receipt and resolve or investigate before proceeding. The check does not pause sessions, lock the machine against subsequent activity, install anything or guarantee an upgrade without a restart. Keep the pause in place through upgrade and post-install verification. If Installer returns `3010`, a restart is required. Follow the [pilot recovery guidance](WINDOWS-PILOT.md#local-candidate-record-12-december-2026) and verify the installed files before resuming.
+
 ## Synthetic checks
 
 `FronteraNativeReview.Tests.ps1` takes `-BuildDirectory` for an existing suitable unsigned native build. Include `-UnsignedAgentExecutable` to exercise the additional agent and pair checks. Include `-UnsignedCompanionExecutable` as well to exercise set checks with a configured helper build. Optionally add `-LegacyUnsignedExecutable` with a genuine older pre-embedding unsigned helper to exercise its rejection during Stage.
