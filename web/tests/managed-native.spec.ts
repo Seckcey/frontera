@@ -1,4 +1,5 @@
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const nativeOrigin = 'https://frontera-host.invalid';
@@ -39,7 +40,8 @@ async function fixture(page: Page, withBridge = true) {
     const listeners = new Map<string, Array<(event: unknown) => void>>();
     const commands: string[] = [];
     const peers: { iceTransportPolicy?: string; urls: unknown }[] = [];
-    let broken = false;
+    // True closes the whole bridge. A command name fails only that command.
+    let broken: boolean | string = false;
     const deliver = (data: unknown) => {
       for (const callback of [...(listeners.get('message') ?? [])]) callback({ data });
     };
@@ -53,7 +55,7 @@ async function fixture(page: Page, withBridge = true) {
       },
       postMessage(command: string) {
         commands.push(command);
-        if (broken) throw new Error('Fixture bridge closed.');
+        if (broken === true || broken === command) throw new Error('Fixture bridge closed.');
         if (command === 'frame') queueMicrotask(() => deliver('idle'));
       },
       releaseBuffer() {},
@@ -86,7 +88,9 @@ async function fixture(page: Page, withBridge = true) {
       close() { this.connectionState = 'closed'; }
     }
     Reflect.set(window, 'RTCPeerConnection', LocalPeer);
-    Reflect.set(window, 'fixtureNative', { deliver, commands, errors, peers, breakBridge: () => { broken = true; } });
+    Reflect.set(window, 'fixtureNative', {
+      deliver, commands, errors, peers, breakBridge: (command?: string) => { broken = command ?? true; },
+    });
   }, { answerPin });
 
   const native = (value: unknown) => page.evaluate(value => Reflect.get(window, 'fixtureNative').deliver(value), value);
@@ -336,4 +340,160 @@ test('a native decline after the verified offer tears down the pending handoff',
   await expect(page.locator('#stop-session')).toBeDisabled();
   expect(await host.commands()).toEqual(['consent', 'stop']);
   expect(await host.errors()).toEqual([]);
+});
+
+type Host = Awaited<ReturnType<typeof fixture>>;
+// The exact notice the Windows helper sends, so the page and the native contract cannot drift.
+const localStop = /local_stop_intent\[\] = L"([a-z-]+)";/.exec(
+  readFileSync(new URL('../../native/managed_stop.hpp', import.meta.url), 'utf8'))?.[1] ?? '';
+// Signaling shutdown messages from the shared device, in order.
+const shutdown = (host: Host) => host.messages.map(message => message.type)
+  .filter(type => type === 'stop' || type === 'interrupt' || type === 'stopped');
+const nativeStops = async (host: Host) => (await host.commands()).filter(command => command === 'stop');
+
+async function share(page: Page, host: Host, role: Role = 'STAFF') {
+  await page.goto(managedPage);
+  await host.start(role);
+  host.join(role);
+  host.send({ type: 'ready' });
+  await expect(page.getByRole('status')).toContainText('Waiting for the viewer');
+  host.offer();
+  await expect.poll(host.commands).toEqual(['consent']);
+  await host.native('accepted 32 32');
+  await expect.poll(() => host.messages.some(message => message.type === 'answer')).toBe(true);
+  host.send({ type: 'lease', id: session, seq: 1, ttlMs: 7_000, offerFingerprint: offerPin, answerFingerprint: answerPin });
+  await expect.poll(host.commands).toContain('frame');
+  await expect(page.getByRole('status')).toContainText('Sharing is active');
+  expect(shutdown(host)).toEqual([]);
+}
+
+for (const role of ['STAFF', 'ASSIGNED'] as const) test(`native ${role} panel Stop takes the requested stop path once`, async ({ page }) => {
+  const host = await fixture(page);
+  await share(page, host, role);
+  await host.native(localStop);
+  await expect.poll(() => shutdown(host)).toEqual(['stop']);
+  await expect(page.getByRole('status')).toContainText('Waiting for confirmation that sharing has stopped.');
+  await expect(page.locator('#stop-session')).toBeDisabled();
+  expect(await nativeStops(host)).toEqual(['stop']);
+  // Cleanup is still held. A duplicate intent is neither a second stop nor a receipt.
+  await host.native(localStop);
+  expect(await nativeStops(host)).toEqual(['stop']);
+  expect(shutdown(host)).toEqual(['stop']);
+  await host.native('stopped');
+  await expect.poll(() => shutdown(host)).toEqual(['stop', 'stopped']);
+  host.send({ type: 'ended', reason: 'host_stopped', confirmed: true });
+  await expect(page.getByRole('status')).toContainText('The session service confirmed the stop.');
+  await host.native(localStop);
+  await host.native('stopped');
+  expect(shutdown(host)).toEqual(['stop', 'stopped']);
+  expect(await nativeStops(host)).toEqual(['stop']);
+  expect(host.sockets).toHaveLength(1);
+  expect(host.requests).toEqual([]);
+  expect(await host.errors()).toEqual([]);
+  expect(host.pageErrors).toEqual([]);
+});
+
+test('a native panel Stop during setup is requested before its receipt', async ({ page }) => {
+  const host = await fixture(page);
+  await page.goto(managedPage);
+  await host.start('ASSIGNED');
+  host.join('ASSIGNED');
+  host.send({ type: 'ready' });
+  await expect(page.getByRole('status')).toContainText('Waiting for the viewer');
+  // With no capture or held input to clean up, the helper sends both notices together.
+  await page.evaluate(notices => {
+    for (const notice of notices) Reflect.get(window, 'fixtureNative').deliver(notice);
+  }, [localStop, 'stopped']);
+  await expect.poll(() => shutdown(host)).toEqual(['stop', 'stopped']);
+  host.send({ type: 'ended', reason: 'host_stopped', confirmed: true });
+  await expect(page.getByRole('status')).toContainText('The session service confirmed the stop.');
+  expect(await host.commands()).toEqual(['stop']);
+  expect(await host.errors()).toEqual([]);
+  expect(host.pageErrors).toEqual([]);
+});
+
+test('a native panel Stop without a cleanup receipt never reports one', async ({ page }) => {
+  const host = await fixture(page);
+  await share(page, host);
+  await host.native(localStop);
+  await expect.poll(() => shutdown(host)).toEqual(['stop']);
+  // NativeSurface waits for cleanup, then the session closes unconfirmed.
+  await expect(page.getByRole('status')).toContainText('The connection closed before the stop could be confirmed.');
+  expect(shutdown(host)).toEqual(['stop']);
+  await host.native('stopped');
+  expect(shutdown(host)).toEqual(['stop']);
+  expect(await nativeStops(host)).toEqual(['stop']);
+  expect(await host.errors()).toEqual([]);
+  expect(host.pageErrors).toEqual([]);
+});
+
+test('a failed native receipt keeps the requested stop unconfirmed', async ({ page }) => {
+  const host = await fixture(page);
+  await share(page, host);
+  await page.evaluate(() => Reflect.get(window, 'fixtureNative').breakBridge('stop'));
+  await host.native(localStop);
+  await expect.poll(() => shutdown(host)).toEqual(['stop']);
+  expect(await nativeStops(host)).toEqual(['stop']);
+  // The page could not ask the helper to confirm, so a later notice is not a receipt.
+  await host.native('stopped');
+  host.send({ type: 'ended', reason: 'host_stopped', confirmed: false });
+  await expect(page.getByRole('status')).toContainText('Session ended · unconfirmed');
+  expect(shutdown(host)).toEqual(['stop']);
+  expect(await host.errors()).toEqual([]);
+  expect(host.pageErrors).toEqual([]);
+});
+
+for (const first of ['remote', 'native'] as const) test(`a ${first} stop that arrives first keeps its classification`, async ({ page }) => {
+  const host = await fixture(page);
+  await share(page, host);
+  const remote = () => host.send({ type: 'stop', reason: 'viewer_stopped' });
+  if (first === 'remote') {
+    remote();
+    await expect.poll(() => nativeStops(host)).toEqual(['stop']);
+    await host.native(localStop);
+  } else {
+    await host.native(localStop);
+    remote();
+  }
+  await expect.poll(() => nativeStops(host)).toEqual(['stop']);
+  await host.native('stopped');
+  const expected = first === 'remote' ? ['stopped'] : ['stop', 'stopped'];
+  await expect.poll(() => shutdown(host)).toEqual(expected);
+  host.send({ type: 'ended', reason: first === 'remote' ? 'viewer_stopped' : 'host_stopped', confirmed: true });
+  await expect(page.getByRole('status')).toContainText('The session service confirmed the stop.');
+  expect(shutdown(host)).toEqual(expected);
+  expect(await nativeStops(host)).toEqual(['stop']);
+  expect(await host.errors()).toEqual([]);
+  expect(host.pageErrors).toEqual([]);
+});
+
+for (const [name, notices] of [
+  ['an unexplained native stop', ['stopped']],
+  ['a native hide error', ['error indicator-hidden', 'stopped']],
+  ['a native indicator error', ['error indicator', 'stopped']],
+  ['a native expiry error', ['error session-lease-expired', 'stopped']],
+  ['a native transport error', ['error transport', 'stopped']],
+  ['a malformed intent', [`${localStop} `, 'stopped']],
+  ['a renamed intent', [localStop.toUpperCase(), 'stopped']],
+] as const) test(`${name} after a ticket stays an interruption`, async ({ page }) => {
+  const host = await fixture(page);
+  await share(page, host);
+  for (const notice of notices) await host.native(notice);
+  await expect.poll(() => shutdown(host)).toEqual(['interrupt', 'stopped']);
+  await expect(page.locator('#stop-session')).toBeDisabled();
+  await host.native(localStop);
+  expect(shutdown(host)).toEqual(['interrupt', 'stopped']);
+  expect(await host.errors()).toEqual([]);
+  expect(host.pageErrors).toEqual([]);
+});
+
+test('the native Stop intent cannot stand in for a ticket', async ({ page }) => {
+  const host = await fixture(page);
+  await page.goto(managedPage);
+  await host.native(localStop);
+  await expect(page.getByRole('status')).toContainText('Connection unavailable');
+  await host.native(packet('STAFF'));
+  expect(await host.commands()).toEqual(['stop']);
+  expect(host.sockets).toHaveLength(0);
+  expect(host.pageErrors).toEqual([]);
 });

@@ -8,13 +8,15 @@
 #endif
 #include <Windows.h>
 
-#include <optional>
 #include <string_view>
 
 namespace frontera::request_window {
 
-inline constexpr UINT retain_window_geometry = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
-inline constexpr UINT request_show_flags = retain_window_geometry | SWP_SHOWWINDOW | SWP_NOZORDER;
+inline constexpr DWORD managed_style = WS_POPUP | WS_BORDER | WS_CLIPCHILDREN;
+inline constexpr DWORD managed_ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+inline constexpr UINT managed_move_flags = SWP_NOACTIVATE | SWP_NOZORDER;
+inline constexpr UINT managed_show_flags = managed_move_flags | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+inline constexpr LRESULT managed_mouse_activate = MA_NOACTIVATE;
 
 inline bool local_window(HWND window, std::wstring_view type) {
     DWORD process = 0;
@@ -24,30 +26,30 @@ inline bool local_window(HWND window, std::wstring_view type) {
     return length > 0 && CompareStringOrdinal(actual, length, type.data(), static_cast<int>(type.size()), TRUE) == CSTR_EQUAL;
 }
 
-inline std::optional<bool> topmost_style(HWND window) {
-    SetLastError(ERROR_SUCCESS);
-    const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-    if (!style && GetLastError() != ERROR_SUCCESS) return std::nullopt;
-    return (style & WS_EX_TOPMOST) != 0;
+inline bool panel_identity(HWND window, std::wstring_view type, const void* owner) {
+    if (!local_window(window, type) || GetWindow(window, GW_OWNER) ||
+        GetWindowLongPtrW(window, GWLP_USERDATA) != reinterpret_cast<LONG_PTR>(owner)) return false;
+    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+    const auto extended = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    constexpr auto blocked = WS_CHILD | WS_DISABLED | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_DLGFRAME | WS_THICKFRAME;
+    constexpr auto blocked_ex = WS_EX_APPWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+    return (style & managed_style) == managed_style && !(style & blocked) &&
+           (extended & managed_ex_style) == managed_ex_style && !(extended & blocked_ex);
 }
 
-inline HWND create_host(HINSTANCE instance, LPCWSTR window_class, LPCWSTR caption, bool request, void* context) {
-    return CreateWindowExW(request ? WS_EX_TOPMOST : 0, window_class, caption, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+inline HWND create_host(HINSTANCE instance, LPCWSTR window_class, LPCWSTR caption, bool managed, void* context) {
+    if (managed) return CreateWindowExW(managed_ex_style, window_class, caption, managed_style,
+                                       0, 0, 1, 1, nullptr, nullptr, instance, context);
+    return CreateWindowExW(0, window_class, caption, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                            CW_USEDEFAULT, CW_USEDEFAULT, 760, 720, nullptr, nullptr, instance, context);
 }
 
-inline bool show_request(HWND window, std::wstring_view window_class) {
-    // Preserve the topmost band established at creation while showing without activation.
-    return local_window(window, window_class) && topmost_style(window) == true &&
-           SetWindowPos(window, nullptr, 0, 0, 0, 0, request_show_flags) &&
-           local_window(window, window_class) && IsWindowVisible(window) && !IsIconic(window) &&
-           topmost_style(window) == true;
-}
+enum class PanelCommand { system, collapse, restore };
 
-inline bool restore_request(HWND window, std::wstring_view window_class) {
-    if (!local_window(window, window_class) || topmost_style(window) == false) return true;
-    const bool demoted = SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, retain_window_geometry) != FALSE;
-    return !local_window(window, window_class) || (demoted && topmost_style(window) == false);
+constexpr PanelCommand panel_command(WPARAM command) {
+    if ((command & 0xfff0) == SC_MINIMIZE) return PanelCommand::collapse;
+    if ((command & 0xfff0) == SC_RESTORE) return PanelCommand::restore;
+    return PanelCommand::system;
 }
 
 } // namespace frontera::request_window

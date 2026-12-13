@@ -111,7 +111,7 @@ private:
         if (info.LastPresentTime.QuadPart == 0 && staging_) return CaptureWorker::Result::idle;
 
         ComPtr<ID3D11Texture2D> texture;
-        if (FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) return CaptureWorker::Result::failure;
+        if (!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) return CaptureWorker::Result::failure;
 
         const bool rotated = rotation_ == Rotation::clockwise || rotation_ == Rotation::counterclockwise;
         D3D11_TEXTURE2D_DESC desc{};
@@ -258,7 +258,7 @@ bool HeldInput::empty() const {
 }
 
 CaptureWorker::CaptureWorker(HWND window, UINT message, Screen screen, DWORD session, std::uint64_t deadline)
-    : window_(window), message_(message), screen_(screen), session_(session), deadline_(deadline),
+    : window_(window), message_(message), screen_(screen), session_(session), state_(deadline),
       thread_(&CaptureWorker::run, this) {}
 
 CaptureWorker::~CaptureWorker() {
@@ -274,19 +274,15 @@ void CaptureWorker::request_frame() {
 }
 
 bool CaptureWorker::renew(std::uint64_t deadline, std::uint64_t now) {
-    auto old = deadline_.load();
-    while (old != 0 && now < old) {
-        if (deadline_.compare_exchange_weak(old, deadline)) return true;
-    }
-    return false;
+    return state_.renew(deadline, now);
 }
 
 bool CaptureWorker::permitted(std::uint64_t now) const {
-    return now < deadline_.load();
+    return state_.reason(now) == CaptureEnd::none;
 }
 
 void CaptureWorker::stop() {
-    deadline_.store(0);
+    state_.end(CaptureEnd::stopped);
     wake_.notify_one();
 }
 
@@ -300,51 +296,63 @@ CaptureWorker::Result CaptureWorker::take_result(std::vector<std::uint8_t>& pixe
 
 void CaptureWorker::run() {
     std::vector<std::uint8_t> pixels;
-    bool failed = false;
+    const auto permitted_now = [this] {
+        const auto reason = state_.reason(GetTickCount64());
+        if (reason == CaptureEnd::none) return true;
+        state_.end(reason);
+        return false;
+    };
+    const auto check_environment = [this] {
+        if (!desktop_available(session_)) return CaptureEnd::desktop;
+        if (!screen_unchanged(screen_)) return CaptureEnd::primary;
+        return CaptureEnd::none;
+    };
     try {
         Duplication capture;
-        if (permitted(GetTickCount64()) && desktop_available(session_) && screen_unchanged(screen_) && capture.open(screen_)) {
-            while (permitted(GetTickCount64())) {
-                std::unique_lock guard(lock_);
-                wake_.wait_for(guard, std::chrono::milliseconds(50), [&] {
-                    return requested_ || !permitted(GetTickCount64());
-                });
-                if (!permitted(GetTickCount64())) break;
-                if (!requested_) continue;
-                requested_ = false;
-                guard.unlock();
+        if (permitted_now()) {
+            const auto environment = check_environment();
+            if (environment != CaptureEnd::none) state_.end(environment);
+            else if (!capture.open(screen_)) state_.end(CaptureEnd::duplication_open);
+        }
+        while (permitted_now()) {
+            std::unique_lock guard(lock_);
+            wake_.wait_for(guard, std::chrono::milliseconds(50), [&] {
+                    return requested_ || !permitted_now();
+            });
+            if (!permitted_now()) break;
+            if (!requested_) continue;
+            requested_ = false;
+            guard.unlock();
 
-                if (!desktop_available(session_) || !screen_unchanged(screen_)) {
-                    failed = true;
-                    break;
-                }
-                const auto result = capture.read(screen_, pixels);
-                if (!permitted(GetTickCount64())) break;
-                if (result == Result::failure) {
-                    failed = true;
-                    break;
-                }
-
-                guard.lock();
-                result_ = result;
-                pixels_.swap(pixels);
-                guard.unlock();
-                if (!PostMessageW(window_, message_, 0, 0)) {
-                    failed = true;
-                    break;
-                }
+            const auto environment = check_environment();
+            if (environment != CaptureEnd::none) {
+                state_.end(environment);
+                break;
             }
-        } else {
-            failed = true;
+            const auto result = capture.read(screen_, pixels);
+            if (result == Result::failure) {
+                state_.end(CaptureEnd::duplication_read);
+                break;
+            }
+            if (!permitted_now()) break;
+
+            guard.lock();
+            result_ = result;
+            pixels_.swap(pixels);
+            guard.unlock();
+            if (!PostMessageW(window_, message_, 0, 0)) {
+                state_.end(CaptureEnd::delivery);
+                break;
+            }
         }
     } catch (...) {
-        failed = true;
+        state_.end(CaptureEnd::internal);
     }
     if (!pixels.empty()) SecureZeroMemory(pixels.data(), pixels.size());
-    stop();
     {
         std::scoped_lock guard(lock_);
-        if (failed) result_ = Result::failure;
+        const auto reason = terminal_reason();
+        if (reason != CaptureEnd::stopped && reason != CaptureEnd::deadline) result_ = Result::failure;
     }
     finished_.store(true);
     PostMessageW(window_, message_, 0, 0);

@@ -6,6 +6,7 @@ namespace frontera::indicator {
 
 struct Rect {
     std::int64_t left, top, right, bottom;
+    constexpr bool operator==(const Rect&) const = default;
     constexpr std::int64_t width() const { return right - left; }
     constexpr std::int64_t height() const { return bottom - top; }
     constexpr bool nonempty() const { return width() > 0 && height() > 0; }
