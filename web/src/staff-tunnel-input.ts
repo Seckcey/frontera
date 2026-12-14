@@ -1,0 +1,419 @@
+import { typingKey, type RemoteInput } from './input';
+
+export interface CanvasRect {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface StaffCanvasInputOptions {
+  readonly canvas: HTMLCanvasElement;
+  readonly canSendInput: () => boolean;
+  readonly sendInput: (input: RemoteInput) => boolean;
+  readonly fillsStage: () => boolean;
+  readonly onInteractionStateChange?: (
+    active: boolean,
+    reason: 'active' | 'blurred' | 'hidden',
+  ) => void;
+  readonly signal?: AbortSignal;
+}
+
+export interface StaffCanvasInputBinding {
+  readonly release: () => void;
+  readonly releaseFocus: () => void;
+  readonly dispose: () => void;
+  readonly isInputActive: () => boolean;
+}
+
+const MOVE_PACE_MS = 24;
+
+export function mapCanvasPointToRemote(
+  bounds: CanvasRect,
+  frameWidth: number,
+  frameHeight: number,
+  clientX: number,
+  clientY: number,
+  fill: boolean,
+): { readonly x: number; readonly y: number } | null {
+  if (
+    !(bounds.width > 0) ||
+    !(bounds.height > 0) ||
+    !Number.isInteger(frameWidth) ||
+    !Number.isInteger(frameHeight) ||
+    frameWidth < 1 ||
+    frameHeight < 1 ||
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY)
+  ) {
+    return null;
+  }
+
+  const scale = Math.min(bounds.width / frameWidth, bounds.height / frameHeight);
+  if (!(scale > 0) || !Number.isFinite(scale)) {
+    return null;
+  }
+
+  const shownWidth = fill ? bounds.width : frameWidth * scale;
+  const shownHeight = fill ? bounds.height : frameHeight * scale;
+  if (!(shownWidth > 0) || !(shownHeight > 0)) {
+    return null;
+  }
+
+  const left = bounds.left + (bounds.width - shownWidth) / 2;
+  const top = bounds.top + (bounds.height - shownHeight) / 2;
+  const normX = (clientX - left) / shownWidth;
+  const normY = (clientY - top) / shownHeight;
+  if (normX < 0 || normX > 1 || normY < 0 || normY > 1) {
+    return null;
+  }
+
+  return {
+    x: Math.min(65535, Math.max(0, Math.round(normX * 65535))),
+    y: Math.min(65535, Math.max(0, Math.round(normY * 65535))),
+  };
+}
+
+export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCanvasInputBinding {
+  const { canvas, canSendInput, sendInput, fillsStage, onInteractionStateChange, signal } = options;
+  const localAbort = new AbortController();
+  const listenerSignal = localAbort.signal;
+
+  const keys = new Map<number, string>();
+  const buttons = new Set<number>();
+  const pointers = new Set<number>();
+  let lastMoveMonoMs = -Infinity;
+  let windowFocused = true;
+  let disposed = false;
+
+  const isCanvasVisible = (): boolean => {
+    if (
+      disposed ||
+      !canvas.isConnected ||
+      canvas.hidden ||
+      document.hidden ||
+      canvas.width < 1 ||
+      canvas.height < 1
+    ) {
+      return false;
+    }
+    const rect = canvas.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+
+  const isInputActive = (): boolean => {
+    return (
+      !disposed &&
+      windowFocused &&
+      document.activeElement === canvas &&
+      isCanvasVisible() &&
+      canSendInput()
+    );
+  };
+
+  const notifyState = (): void => {
+    if (disposed || !onInteractionStateChange) {
+      return;
+    }
+    if (document.hidden) {
+      onInteractionStateChange(false, 'hidden');
+    } else if (isInputActive()) {
+      onInteractionStateChange(true, 'active');
+    } else {
+      onInteractionStateChange(false, 'blurred');
+    }
+  };
+
+  const release = (): void => {
+    const held = keys.size > 0 || buttons.size > 0;
+    keys.clear();
+    buttons.clear();
+    for (const pointerId of pointers) {
+      try {
+        if (canvas.hasPointerCapture(pointerId)) {
+          canvas.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore capture release errors during teardown.
+      }
+    }
+    pointers.clear();
+    if (held && !disposed && canSendInput()) {
+      sendInput({ type: 'release' });
+    }
+  };
+
+  const releaseFocus = (): void => {
+    try {
+      if (document.activeElement === canvas) {
+        canvas.blur();
+      }
+    } catch {
+      // Ignore blur errors during teardown.
+    }
+    release();
+    notifyState();
+  };
+
+  const dispose = (): void => {
+    if (disposed) {
+      return;
+    }
+    releaseFocus();
+    disposed = true;
+    localAbort.abort();
+  };
+
+  if (signal?.aborted) {
+    disposed = true;
+    localAbort.abort();
+    return Object.freeze({ release, releaseFocus, dispose, isInputActive });
+  }
+
+  signal?.addEventListener('abort', dispose, { once: true, signal: listenerSignal });
+
+  const move = (event: PointerEvent): boolean => {
+    if (!isInputActive()) {
+      return false;
+    }
+    if (
+      pointers.has(event.pointerId) &&
+      document.elementFromPoint(event.clientX, event.clientY) !== canvas
+    ) {
+      return false;
+    }
+    const bounds = canvas.getBoundingClientRect();
+    const mapped = mapCanvasPointToRemote(
+      bounds,
+      canvas.width,
+      canvas.height,
+      event.clientX,
+      event.clientY,
+      fillsStage() === true,
+    );
+    if (!mapped) {
+      return false;
+    }
+    return sendInput({ type: 'move', x: mapped.x, y: mapped.y });
+  };
+
+  canvas.addEventListener(
+    'pointermove',
+    (event: PointerEvent): void => {
+      if (!isInputActive()) {
+        return;
+      }
+      const now = performance.now();
+      if (now - lastMoveMonoMs < MOVE_PACE_MS) {
+        return;
+      }
+      lastMoveMonoMs = now;
+      move(event);
+    },
+    { signal: listenerSignal },
+  );
+
+  canvas.addEventListener(
+    'pointerdown',
+    (event: PointerEvent): void => {
+      if (disposed || event.button < 0 || event.button > 2) {
+        return;
+      }
+      if (!isCanvasVisible() || !canSendInput()) {
+        return;
+      }
+      windowFocused = true;
+      canvas.focus({ preventScroll: true });
+      notifyState();
+      if (!isInputActive()) {
+        return;
+      }
+      if (move(event) && sendInput({ type: 'button', button: event.button, down: true })) {
+        lastMoveMonoMs = performance.now();
+        buttons.add(event.button);
+        try {
+          canvas.setPointerCapture(event.pointerId);
+          pointers.add(event.pointerId);
+        } catch {
+          release();
+          return;
+        }
+        event.preventDefault();
+      }
+    },
+    { signal: listenerSignal },
+  );
+
+  canvas.addEventListener(
+    'pointerup',
+    (event: PointerEvent): void => {
+      if (!buttons.delete(event.button)) {
+        return;
+      }
+      if (pointers.delete(event.pointerId)) {
+        try {
+          if (canvas.hasPointerCapture(event.pointerId)) {
+            canvas.releasePointerCapture(event.pointerId);
+          }
+        } catch {
+          // Capture may already be released by the browser.
+        }
+      }
+      if (isInputActive()) {
+        move(event);
+      }
+      if (!disposed && canSendInput()) {
+        sendInput({ type: 'button', button: event.button, down: false });
+      }
+      event.preventDefault();
+    },
+    { signal: listenerSignal },
+  );
+
+  canvas.addEventListener('pointercancel', release, { signal: listenerSignal });
+
+  canvas.addEventListener(
+    'lostpointercapture',
+    (event: PointerEvent): void => {
+      pointers.delete(event.pointerId);
+      if (buttons.size > 0) {
+        release();
+      }
+    },
+    { signal: listenerSignal },
+  );
+
+  canvas.addEventListener(
+    'contextmenu',
+    (event: MouseEvent): void => {
+      if (!canvas.hidden) {
+        event.preventDefault();
+      }
+    },
+    { signal: listenerSignal },
+  );
+
+  canvas.addEventListener(
+    'wheel',
+    (event: WheelEvent): void => {
+      if (!isInputActive() || !event.deltaY || !Number.isFinite(event.deltaY)) {
+        return;
+      }
+      const notches = Math.min(4, Math.max(1, Math.round(Math.abs(event.deltaY) / 120)));
+      const delta = -Math.sign(event.deltaY) * notches * 120;
+      if (delta !== 0 && sendInput({ type: 'wheel', delta })) {
+        event.preventDefault();
+      }
+    },
+    { passive: false, signal: listenerSignal },
+  );
+
+  canvas.addEventListener(
+    'keydown',
+    (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        releaseFocus();
+        return;
+      }
+      if (!isInputActive()) {
+        return;
+      }
+      if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) {
+        return;
+      }
+      const vk = event.keyCode;
+      const key = event.key;
+      if (key.length === 0 || key.length > 12 || !typingKey(vk)) {
+        return;
+      }
+      if (sendInput({ type: 'key', key, vk, down: true })) {
+        keys.set(vk, key);
+        event.preventDefault();
+      }
+    },
+    { signal: listenerSignal },
+  );
+
+  canvas.addEventListener(
+    'keyup',
+    (event: KeyboardEvent): void => {
+      const vk = event.keyCode;
+      const key = keys.get(vk);
+      if (key === undefined) {
+        return;
+      }
+      keys.delete(vk);
+      if (!disposed && canSendInput()) {
+        sendInput({ type: 'key', key, vk, down: false });
+      }
+      event.preventDefault();
+    },
+    { signal: listenerSignal },
+  );
+
+  canvas.addEventListener(
+    'focus',
+    (): void => {
+      windowFocused = true;
+      notifyState();
+    },
+    { signal: listenerSignal },
+  );
+
+  canvas.addEventListener(
+    'blur',
+    (): void => {
+      release();
+      notifyState();
+    },
+    { signal: listenerSignal },
+  );
+
+  window.addEventListener(
+    'focus',
+    (): void => {
+      windowFocused = true;
+      notifyState();
+    },
+    { signal: listenerSignal },
+  );
+
+  window.addEventListener(
+    'blur',
+    (): void => {
+      windowFocused = false;
+      release();
+      notifyState();
+    },
+    { signal: listenerSignal },
+  );
+
+  document.addEventListener(
+    'visibilitychange',
+    (): void => {
+      if (document.hidden) {
+        release();
+      }
+      notifyState();
+    },
+    { signal: listenerSignal },
+  );
+
+  document.addEventListener(
+    'fullscreenchange',
+    (): void => {
+      if (document.activeElement !== canvas) {
+        release();
+      }
+      notifyState();
+    },
+    { signal: listenerSignal },
+  );
+
+  return Object.freeze({
+    release,
+    releaseFocus,
+    dispose,
+    isInputActive,
+  });
+}

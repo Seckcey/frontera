@@ -1,0 +1,967 @@
+import {
+  prepareTunnel,
+  type PreparedTunnel,
+  type TunnelBootstrap,
+  type TunnelEndStatus,
+  type TunnelFrame,
+  type TunnelSession,
+} from './tunnel-client';
+import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-records';
+import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunnel-input';
+
+const ENDPOINT_PATH = '/frontera-v2.php';
+const POLL_INTERVAL_MS = 2_000;
+const WORK_REQUEST_TIMEOUT_MS = 4_000;
+const PRE_CLAIM_TIMEOUT_MS = 60_000;
+// Leave time for the portal's five-second broker call and the browser round trip.
+const STOP_REQUEST_TIMEOUT_MS = 7_000;
+const MAX_JSON_RESPONSE_BYTES = 16_384;
+const MAX_JPEG_BYTES = 262_144;
+const MAX_FRAME_DIMENSION = 8_192;
+const MAX_FRAME_PIXELS = 16_777_216;
+const HANDLE_RE = /^[0-9a-f]{64}$/;
+const CANONICAL_KEY_32_RE = /^[A-Za-z0-9_-]{43}$/;
+
+type TerminalReason = 'user_stop' | 'remote_stop' | 'expired' | 'unavailable' | 'lifecycle';
+type ServerStopOutcome =
+  | 'none'
+  | 'pending'
+  | 'no_evidence'
+  | 'stop_confirmed'
+  | 'stopped'
+  | 'stop_unconfirmed';
+type ViewerAction = 'connect' | 'progress' | 'viewer' | 'stop';
+
+interface FormCredentials {
+  readonly endpointUrl: string;
+  readonly csrf: string;
+  readonly handle: string;
+}
+
+interface ActionReply {
+  readonly status: number;
+  readonly body: Record<string, unknown>;
+}
+
+const utf8Encoder = new TextEncoder();
+
+function copyToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const buffer = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(buffer).set(bytes);
+  return buffer;
+}
+
+function parseBoundedJpegDimensions(
+  jpeg: Uint8Array,
+): { readonly width: number; readonly height: number } | null {
+  const len = jpeg.byteLength;
+  if (len < 4 || len > MAX_JPEG_BYTES) {
+    return null;
+  }
+  if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg[2] !== 0xff) {
+    return null;
+  }
+  let i = 2;
+  while (i < len) {
+    if (jpeg[i] !== 0xff) {
+      return null;
+    }
+    while (i < len && jpeg[i] === 0xff) {
+      i++;
+    }
+    const marker = jpeg[i];
+    if (marker === undefined) {
+      return null;
+    }
+    i++;
+    if (marker === 0xd9 || marker === 0xda) {
+      return null;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      continue;
+    }
+    const lenHi = jpeg[i];
+    const lenLo = jpeg[i + 1];
+    if (lenHi === undefined || lenLo === undefined) {
+      return null;
+    }
+    const segLen = (lenHi << 8) | lenLo;
+    if (segLen < 2 || i + segLen > len) {
+      return null;
+    }
+    const isSof =
+      marker >= 0xc0 &&
+      marker <= 0xcf &&
+      marker !== 0xc4 &&
+      marker !== 0xc8 &&
+      marker !== 0xcc;
+    if (isSof) {
+      if (segLen < 7) {
+        return null;
+      }
+      const hHi = jpeg[i + 3];
+      const hLo = jpeg[i + 4];
+      const wHi = jpeg[i + 5];
+      const wLo = jpeg[i + 6];
+      if (
+        hHi === undefined ||
+        hLo === undefined ||
+        wHi === undefined ||
+        wLo === undefined
+      ) {
+        return null;
+      }
+      const height = (hHi << 8) | hLo;
+      const width = (wHi << 8) | wLo;
+      if (
+        width < 1 ||
+        height < 1 ||
+        width > MAX_FRAME_DIMENSION ||
+        height > MAX_FRAME_DIMENSION ||
+        width * height > MAX_FRAME_PIXELS
+      ) {
+        return null;
+      }
+      return { width, height };
+    }
+    i += segLen;
+  }
+  return null;
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string | null> {
+  const declared = response.headers.get('content-length');
+  if (declared !== null) {
+    if (!/^\d+$/.test(declared)) {
+      return null;
+    }
+    const declaredBytes = Number(declared);
+    if (!Number.isSafeInteger(declaredBytes) || declaredBytes > maxBytes) {
+      return null;
+    }
+  }
+
+  if (!response.body) {
+    const fallbackText = await response.text();
+    return utf8Encoder.encode(fallbackText).byteLength <= maxBytes ? fallbackText : null;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const step = await reader.read();
+      if (step.done) {
+        break;
+      }
+      const chunk = step.value;
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(merged);
+  } catch {
+    return null;
+  }
+}
+
+function clearCanvasPixels(canvas: HTMLCanvasElement): void {
+  try {
+    const ctx = canvas.getContext('2d');
+    if (ctx && canvas.width > 0 && canvas.height > 0) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  } catch {
+    // Ignore context errors on teardown.
+  }
+  canvas.width = 0;
+  canvas.height = 0;
+  canvas.hidden = true;
+}
+
+function isAllowedViewerOrigin(): boolean {
+  return window.isSecureContext === true && window.location.protocol === 'https:';
+}
+
+async function sendActionRequest(
+  credentials: FormCredentials,
+  action: ViewerAction,
+  workSignal?: AbortSignal,
+  viewerKeys?: { readonly kx: string; readonly sign: string },
+): Promise<ActionReply | null> {
+  if (workSignal?.aborted) {
+    return null;
+  }
+
+  const params = new URLSearchParams({
+    csrf: credentials.csrf,
+    handle: credentials.handle,
+    action,
+  });
+  if (action === 'viewer' && viewerKeys) {
+    params.set('kx', viewerKeys.kx);
+    params.set('sign', viewerKeys.sign);
+  }
+
+  const keepalive = action === 'stop';
+  const requestAbort = new AbortController();
+  const abortRequest = (): void => requestAbort.abort();
+  const timeout = setTimeout(
+    abortRequest,
+    keepalive ? STOP_REQUEST_TIMEOUT_MS : WORK_REQUEST_TIMEOUT_MS,
+  );
+  workSignal?.addEventListener('abort', abortRequest, { once: true });
+  try {
+    const response = await fetch(credentials.endpointUrl, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      },
+      body: params.toString(),
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      mode: 'same-origin',
+      keepalive,
+      signal: requestAbort.signal,
+    });
+    if (
+      requestAbort.signal.aborted ||
+      response.type === 'opaqueredirect' ||
+      response.redirected ||
+      (response.url !== '' && response.url !== credentials.endpointUrl)
+    ) {
+      return null;
+    }
+
+    // The fetch signal also aborts an outstanding read of the response body.
+    const rawText = await readBoundedText(response, MAX_JSON_RESPONSE_BYTES);
+    if (rawText === null || requestAbort.signal.aborted) {
+      return null;
+    }
+    const body = parseUniqueJsonObject(rawText, MAX_JSON_RESPONSE_BYTES);
+    return body === null ? null : { status: response.status, body };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+    workSignal?.removeEventListener('abort', abortRequest);
+    // Release the body if the headers or size checks stopped us from consuming it.
+    abortRequest();
+  }
+}
+
+function extractFormCredentials(
+  form: HTMLFormElement,
+  stopControl: HTMLButtonElement | HTMLInputElement,
+): FormCredentials | null {
+  if (!isAllowedViewerOrigin()) {
+    return null;
+  }
+  if (!form.contains(stopControl)) {
+    return null;
+  }
+  if (stopControl.getAttribute('name') !== 'action' || stopControl.getAttribute('value') !== 'stop') {
+    return null;
+  }
+  const methodAttr = (form.getAttribute('method') ?? 'post').toLowerCase();
+  if (methodAttr !== 'post') {
+    return null;
+  }
+
+  let endpoint: URL;
+  try {
+    const rawAction = form.getAttribute('action') ?? ENDPOINT_PATH;
+    endpoint = new URL(rawAction, window.location.origin);
+  } catch {
+    return null;
+  }
+
+  if (
+    endpoint.origin !== window.location.origin ||
+    endpoint.pathname !== ENDPOINT_PATH ||
+    endpoint.search !== '' ||
+    endpoint.hash !== '' ||
+    endpoint.username !== '' ||
+    endpoint.password !== ''
+  ) {
+    return null;
+  }
+
+  const csrfInputs = form.querySelectorAll<HTMLInputElement>('input[name="csrf"]');
+  const handleInputs = form.querySelectorAll<HTMLInputElement>('input[name="handle"]');
+  if (csrfInputs.length !== 1 || handleInputs.length !== 1) {
+    return null;
+  }
+  const csrfInput = csrfInputs[0];
+  const handleInput = handleInputs[0];
+  if (!csrfInput || !handleInput) {
+    return null;
+  }
+
+  const csrf = csrfInput.value;
+  const handle = handleInput.value;
+  if (
+    csrf.length < 1 ||
+    csrf.length > 512 ||
+    /[\r\n\0]/.test(csrf) ||
+    !HANDLE_RE.test(handle)
+  ) {
+    return null;
+  }
+
+  return Object.freeze({
+    endpointUrl: endpoint.href,
+    csrf,
+    handle,
+  });
+}
+
+function createScaleToggleButton(fullscreenBtn: HTMLButtonElement): HTMLButtonElement {
+  const existing = document.getElementById('ft-scale');
+  if (existing instanceof HTMLButtonElement) {
+    existing.type = 'button';
+    existing.disabled = true;
+    existing.textContent = 'Fill view';
+    existing.setAttribute('aria-pressed', 'false');
+    return existing;
+  }
+  const btn = document.createElement('button');
+  btn.id = 'ft-scale';
+  btn.type = 'button';
+  btn.disabled = true;
+  btn.textContent = 'Fill view';
+  btn.setAttribute('aria-pressed', 'false');
+  fullscreenBtn.before(btn);
+  return btn;
+}
+
+function bootStaffTunnelViewer(): void {
+  const root = document.getElementById('ft-root');
+  if (!(root instanceof HTMLElement)) {
+    return;
+  }
+
+  const deviceEl = document.getElementById('ft-device');
+  const statusEl = document.getElementById('ft-status');
+  const canvasEl = document.getElementById('ft-screen');
+  const fullscreenEl = document.getElementById('ft-fullscreen');
+  const formEl = document.getElementById('ft-form');
+  const stopEl = document.getElementById('ft-stop');
+  const backEl = document.getElementById('ft-back');
+
+  const setStatusText = (message: string): void => {
+    if (statusEl instanceof HTMLElement && statusEl.textContent !== message) {
+      statusEl.textContent = message;
+    }
+  };
+
+  if (
+    !(deviceEl instanceof HTMLElement) ||
+    !(statusEl instanceof HTMLElement) ||
+    !(canvasEl instanceof HTMLCanvasElement) ||
+    !(fullscreenEl instanceof HTMLButtonElement) ||
+    !(formEl instanceof HTMLFormElement) ||
+    !(stopEl instanceof HTMLButtonElement || stopEl instanceof HTMLInputElement) ||
+    !(backEl instanceof HTMLElement) ||
+    !root.contains(deviceEl) ||
+    !root.contains(statusEl) ||
+    !root.contains(canvasEl) ||
+    !root.contains(fullscreenEl) ||
+    !root.contains(formEl) ||
+    !root.contains(stopEl) ||
+    !root.contains(backEl)
+  ) {
+    if (canvasEl instanceof HTMLCanvasElement) {
+      clearCanvasPixels(canvasEl);
+    }
+    if (fullscreenEl instanceof HTMLButtonElement) {
+      fullscreenEl.disabled = true;
+    }
+    setStatusText('Session unavailable.');
+    return;
+  }
+
+  const statusNode = statusEl;
+  const canvas = canvasEl;
+  const fullscreenBtn = fullscreenEl;
+  const form = formEl;
+  const stopBtn = stopEl;
+
+  if (statusNode.getAttribute('role') !== 'status') {
+    statusNode.setAttribute('role', 'status');
+  }
+  if (!statusNode.hasAttribute('aria-live')) {
+    statusNode.setAttribute('aria-live', 'polite');
+  }
+  if (!canvas.hasAttribute('tabindex')) {
+    canvas.tabIndex = 0;
+  }
+  if (!canvas.hasAttribute('aria-label')) {
+    const labelName = (deviceEl.textContent ?? '').trim();
+    canvas.setAttribute(
+      'aria-label',
+      labelName.length > 0 ? `Remote screen for ${labelName}` : 'Remote computer screen',
+    );
+  }
+
+  clearCanvasPixels(canvas);
+  fullscreenBtn.type = 'button';
+  fullscreenBtn.disabled = true;
+  stopBtn.hidden = false;
+  stopBtn.disabled = false;
+
+  const scaleBtn = createScaleToggleButton(fullscreenBtn);
+  root.setAttribute('data-scale', 'fit');
+  root.removeAttribute('data-live');
+  root.removeAttribute('data-ended');
+
+  const credentials = extractFormCredentials(form, stopBtn);
+
+  let cleanedUp = false;
+  let stopRequestSent = false;
+  let viewerClaimSent = false;
+  let tunnelWasStarted = false;
+  let hasPaintedLiveFrame = false;
+  let fillMode = false;
+  let preparedTunnel: PreparedTunnel | null = null;
+  let tunnelSession: TunnelSession | null = null;
+  let preClaimTimer: ReturnType<typeof setTimeout> | undefined;
+  let terminalReason: TerminalReason | null = null;
+  let transportStopConfirmed = false;
+  let serverStopOutcome: ServerStopOutcome = credentials ? 'pending' : 'none';
+
+  const workAbort = new AbortController();
+  const inputAbort = new AbortController();
+
+  const isFullscreenSupported = (): boolean => {
+    return (
+      typeof root.requestFullscreen === 'function' &&
+      document.fullscreenEnabled !== false
+    );
+  };
+
+  const syncFullscreenButton = (): void => {
+    const inFullscreen = document.fullscreenElement === root;
+    fullscreenBtn.textContent = inFullscreen ? 'Exit fullscreen' : 'Fullscreen';
+    fullscreenBtn.setAttribute('aria-pressed', inFullscreen ? 'true' : 'false');
+    if (cleanedUp) {
+      fullscreenBtn.disabled = !inFullscreen;
+    } else {
+      fullscreenBtn.disabled = !inFullscreen && (!hasPaintedLiveFrame || !isFullscreenSupported());
+    }
+  };
+
+  const renderTerminalStatus = (): void => {
+    const reason = terminalReason ?? 'unavailable';
+    const serverConfirmed = serverStopOutcome === 'stop_confirmed';
+    const serverExplicitUnconfirmed = serverStopOutcome === 'stop_unconfirmed';
+    const confirmed = serverConfirmed || (transportStopConfirmed && !serverExplicitUnconfirmed);
+
+    if (reason === 'unavailable') {
+      if (serverStopOutcome === 'pending' || serverStopOutcome === 'none') {
+        setStatusText('Session unavailable.');
+      } else if (confirmed) {
+        setStatusText('Session unavailable — stop confirmed.');
+      } else if (serverStopOutcome === 'stopped' && !tunnelWasStarted) {
+        setStatusText('Session unavailable — stopped.');
+      } else {
+        setStatusText('Session unavailable — stop unconfirmed.');
+      }
+      return;
+    }
+
+    if (reason === 'expired') {
+      if (serverStopOutcome === 'pending') {
+        setStatusText('Session expired — stopping…');
+      } else if (confirmed) {
+        setStatusText('Session expired — stop confirmed.');
+      } else {
+        setStatusText('Session expired — stop unconfirmed.');
+      }
+      return;
+    }
+
+    if (serverStopOutcome === 'pending') {
+      setStatusText('Stopping session…');
+      return;
+    }
+    if (confirmed) {
+      setStatusText('Session stop confirmed.');
+      return;
+    }
+    if (serverStopOutcome === 'stopped' && !tunnelWasStarted) {
+      setStatusText('Session stopped.');
+      return;
+    }
+    setStatusText('Session stop unconfirmed.');
+  };
+
+  let inputBinding: StaffCanvasInputBinding | null = null;
+
+  const updateLiveStatus = (): void => {
+    if (cleanedUp || !hasPaintedLiveFrame) {
+      return;
+    }
+    if (document.hidden) {
+      setStatusText('Live session — input paused while page is hidden.');
+      return;
+    }
+    if (inputBinding?.isInputActive() === true) {
+      setStatusText('Live session — input active.');
+      return;
+    }
+    setStatusText('Live session — select screen to control.');
+  };
+
+  inputBinding = bindStaffCanvasInput({
+    canvas,
+    canSendInput: (): boolean => {
+      if (cleanedUp || !hasPaintedLiveFrame || tunnelSession === null) {
+        return false;
+      }
+      return tunnelSession.getSnapshot().canSendInput === true;
+    },
+    sendInput: (input): boolean => {
+      if (cleanedUp || !hasPaintedLiveFrame || tunnelSession === null) {
+        return false;
+      }
+      if (!tunnelSession.getSnapshot().canSendInput) {
+        return false;
+      }
+      return tunnelSession.sendInput(input);
+    },
+    fillsStage: (): boolean => fillMode,
+    onInteractionStateChange: (): void => {
+      updateLiveStatus();
+    },
+    signal: inputAbort.signal,
+  });
+
+  const sendKeepaliveStopOnce = (): void => {
+    if (stopRequestSent || !credentials) {
+      if (!credentials) {
+        serverStopOutcome = 'none';
+      }
+      renderTerminalStatus();
+      return;
+    }
+    stopRequestSent = true;
+    serverStopOutcome = 'pending';
+    renderTerminalStatus();
+
+    void (async (): Promise<void> => {
+      const reply = await sendActionRequest(credentials, 'stop');
+      serverStopOutcome = 'no_evidence';
+      if (reply && hasExactKeys(reply.body, ['state'])) {
+        if (reply.status === 200 && reply.body.state === 'stop_confirmed') {
+          serverStopOutcome = 'stop_confirmed';
+        } else if (reply.status === 200 && reply.body.state === 'stopped') {
+          serverStopOutcome = 'stopped';
+        } else if (reply.status === 503 && reply.body.state === 'stop_unconfirmed') {
+          serverStopOutcome = 'stop_unconfirmed';
+        }
+      }
+      renderTerminalStatus();
+    })();
+  };
+
+  const cleanup = (reason: TerminalReason): void => {
+    if (cleanedUp) {
+      return;
+    }
+
+    inputBinding?.dispose();
+    cleanedUp = true;
+    terminalReason = reason;
+    hasPaintedLiveFrame = false;
+
+    inputAbort.abort();
+    clearTimeout(preClaimTimer);
+    workAbort.abort();
+
+    clearCanvasPixels(canvas);
+    root.removeAttribute('data-live');
+    root.setAttribute('data-ended', '');
+    scaleBtn.disabled = true;
+    stopBtn.hidden = false;
+    stopBtn.disabled = false;
+    syncFullscreenButton();
+
+    if (preparedTunnel !== null) {
+      const held = preparedTunnel;
+      preparedTunnel = null;
+      try {
+        held.dispose();
+      } catch {
+        // Ignore key disposal errors.
+      }
+    }
+
+    if (tunnelSession !== null) {
+      const activeSession = tunnelSession;
+      try {
+        activeSession.stop();
+      } catch {
+        // Ignore transport stop errors.
+      }
+    }
+
+    sendKeepaliveStopOnce();
+  };
+
+  const onStopAction = (event: Event): void => {
+    event.preventDefault();
+    cleanup('user_stop');
+  };
+
+  form.addEventListener('submit', onStopAction);
+  stopBtn.addEventListener('click', onStopAction);
+
+  scaleBtn.addEventListener(
+    'click',
+    (): void => {
+      if (cleanedUp || !hasPaintedLiveFrame) {
+        return;
+      }
+      fillMode = !fillMode;
+      root.setAttribute('data-scale', fillMode ? 'fill' : 'fit');
+      scaleBtn.setAttribute('aria-pressed', fillMode ? 'true' : 'false');
+    },
+    { signal: workAbort.signal },
+  );
+
+  fullscreenBtn.addEventListener('click', (): void => {
+    if (document.fullscreenElement === root) {
+      void document.exitFullscreen().catch(() => {});
+      return;
+    }
+    if (cleanedUp || !hasPaintedLiveFrame || !isFullscreenSupported()) {
+      return;
+    }
+    void root.requestFullscreen().catch(() => {});
+  });
+
+  document.addEventListener('fullscreenchange', syncFullscreenButton);
+
+  window.addEventListener('pagehide', (): void => {
+    cleanup('lifecycle');
+  });
+
+  window.addEventListener('pageshow', (event: PageTransitionEvent): void => {
+    if (event.persisted) {
+      cleanup('lifecycle');
+    }
+  });
+
+  document.addEventListener('freeze', (): void => {
+    cleanup('lifecycle');
+  });
+
+  document.addEventListener('resume', (): void => {
+    // Never resurrect after freeze/cleanup.
+    if (cleanedUp) {
+      renderTerminalStatus();
+    }
+  });
+
+  if (!credentials) {
+    cleanup('unavailable');
+    return;
+  }
+
+  const waitPollInterval = (): Promise<boolean> => {
+    if (workAbort.signal.aborted) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        workAbort.signal.removeEventListener('abort', onAbort);
+        resolve(true);
+      }, POLL_INTERVAL_MS);
+      workAbort.signal.addEventListener('abort', onAbort, { once: true });
+    });
+  };
+
+  const pollProgress = async (): Promise<'pending' | 'authorized' | null> => {
+    if (!(await waitPollInterval()) || workAbort.signal.aborted) {
+      return null;
+    }
+    const reply = await sendActionRequest(credentials, 'progress', workAbort.signal);
+    if (!reply || !hasExactKeys(reply.body, ['state'])) {
+      return null;
+    }
+    if (reply.status === 200 && reply.body.state === 'authorized') {
+      return 'authorized';
+    }
+    if (!viewerClaimSent && reply.status === 202 && reply.body.state === 'pending') {
+      return 'pending';
+    }
+    return null;
+  };
+
+  const handleTunnelActive = (): void => {
+    if (cleanedUp || hasPaintedLiveFrame) {
+      return;
+    }
+    setStatusText('Waiting for remote screen…');
+  };
+
+  const handleTunnelFrame = async (frame: TunnelFrame): Promise<void> => {
+    if (cleanedUp || !frame.canPaint()) {
+      return;
+    }
+    const headerDims = parseBoundedJpegDimensions(frame.jpeg);
+    if (!headerDims) {
+      return;
+    }
+
+    let bitmap: ImageBitmap | null = null;
+    try {
+      const blob = new Blob([copyToArrayBuffer(frame.jpeg)], { type: 'image/jpeg' });
+      bitmap = await createImageBitmap(blob);
+      if (
+        cleanedUp ||
+        !frame.canPaint() ||
+        bitmap.width < 1 ||
+        bitmap.height < 1 ||
+        bitmap.width > MAX_FRAME_DIMENSION ||
+        bitmap.height > MAX_FRAME_DIMENSION ||
+        bitmap.width * bitmap.height > MAX_FRAME_PIXELS
+      ) {
+        return;
+      }
+
+      const readyBitmap = bitmap;
+      let paintedToCanvas = false;
+      const presented = frame.present((): boolean => {
+        if (cleanedUp) {
+          return false;
+        }
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          return false;
+        }
+        const width = readyBitmap.width;
+        const height = readyBitmap.height;
+        if (canvas.width !== width) {
+          canvas.width = width;
+        }
+        if (canvas.height !== height) {
+          canvas.height = height;
+        }
+        ctx.drawImage(readyBitmap, 0, 0, width, height);
+        paintedToCanvas = true;
+        return true;
+      });
+
+      if (!presented || cleanedUp) {
+        if (paintedToCanvas) {
+          clearCanvasPixels(canvas);
+        }
+        return;
+      }
+
+      const firstPaint = !hasPaintedLiveFrame;
+      hasPaintedLiveFrame = true;
+      if (canvas.hidden) {
+        canvas.hidden = false;
+      }
+      if (firstPaint) {
+        root.setAttribute('data-live', '');
+        scaleBtn.disabled = false;
+        syncFullscreenButton();
+        updateLiveStatus();
+      }
+    } catch {
+      // Corrupt frame bytes are dropped safely; bitmap is closed in finally.
+    } finally {
+      if (bitmap !== null) {
+        try {
+          bitmap.close();
+        } catch {
+          // Ignore bitmap close errors.
+        }
+        bitmap = null;
+      }
+    }
+  };
+
+  const handleTunnelCleanup = (): void => {
+    if (!cleanedUp) {
+      cleanup('remote_stop');
+    }
+  };
+
+  const handleTunnelEnd = (status: TunnelEndStatus): void => {
+    transportStopConfirmed ||=
+      status.confirmed === true && status.signedEnded === true && status.reason === 'stop_confirmed';
+    if (!cleanedUp) {
+      cleanup(status.state === 'expired' ? 'expired' : 'remote_stop');
+      return;
+    }
+    if (terminalReason === 'remote_stop' && status.state === 'expired') {
+      terminalReason = 'expired';
+    }
+    renderTerminalStatus();
+  };
+
+  preClaimTimer = setTimeout(() => cleanup('unavailable'), PRE_CLAIM_TIMEOUT_MS);
+  void (async (): Promise<void> => {
+    setStatusText('Preparing secure viewer…');
+
+    let prepared: PreparedTunnel;
+    try {
+      prepared = await prepareTunnel('viewer');
+    } catch {
+      cleanup('unavailable');
+      return;
+    }
+
+    if (cleanedUp || workAbort.signal.aborted) {
+      try {
+        prepared.dispose();
+      } catch {
+        // Ignore disposal errors.
+      }
+      return;
+    }
+
+    if (
+      typeof prepared.kx !== 'string' ||
+      typeof prepared.sign !== 'string' ||
+      !CANONICAL_KEY_32_RE.test(prepared.kx) ||
+      !CANONICAL_KEY_32_RE.test(prepared.sign) ||
+      prepared.kx === prepared.sign
+    ) {
+      try {
+        prepared.dispose();
+      } catch {
+        // Ignore disposal errors.
+      }
+      cleanup('unavailable');
+      return;
+    }
+
+    preparedTunnel = prepared;
+    setStatusText('Connecting to computer…');
+
+    const connectReply = await sendActionRequest(credentials, 'connect', workAbort.signal);
+    if (cleanedUp || workAbort.signal.aborted) {
+      return;
+    }
+    if (
+      !connectReply ||
+      connectReply.status !== 202 ||
+      !hasExactKeys(connectReply.body, ['state']) ||
+      connectReply.body.state !== 'pending'
+    ) {
+      cleanup('unavailable');
+      return;
+    }
+
+    setStatusText('Waiting for authorization…');
+
+    while (!cleanedUp) {
+      const state = await pollProgress();
+      if (state === 'authorized') {
+        break;
+      }
+      if (state !== 'pending') {
+        cleanup('unavailable');
+        return;
+      }
+    }
+
+    if (cleanedUp || workAbort.signal.aborted || viewerClaimSent || preparedTunnel === null) {
+      return;
+    }
+
+    viewerClaimSent = true;
+    clearTimeout(preClaimTimer);
+    const claimingPrepared = preparedTunnel;
+    setStatusText('Starting encrypted session…');
+
+    const viewerReply = await sendActionRequest(credentials, 'viewer', workAbort.signal, {
+      kx: claimingPrepared.kx,
+      sign: claimingPrepared.sign,
+    });
+    if (cleanedUp || workAbort.signal.aborted) {
+      return;
+    }
+    if (
+      !viewerReply ||
+      viewerReply.status !== 200 ||
+      !hasExactKeys(viewerReply.body, ['state', 'bootstrap']) ||
+      viewerReply.body.state !== 'connected' ||
+      !isPlainRecord(viewerReply.body.bootstrap)
+    ) {
+      cleanup('unavailable');
+      return;
+    }
+
+    preparedTunnel = null;
+    tunnelWasStarted = true;
+    setStatusText('Joining encrypted tunnel…');
+    let startedSession: TunnelSession;
+    try {
+      startedSession = claimingPrepared.start(
+        viewerReply.body.bootstrap as unknown as TunnelBootstrap,
+        {
+          onActive: handleTunnelActive,
+          onFrame: handleTunnelFrame,
+          onCleanup: handleTunnelCleanup,
+          onEnd: handleTunnelEnd,
+        },
+      );
+    } catch {
+      tunnelWasStarted = false;
+      cleanup('unavailable');
+      return;
+    }
+    if (cleanedUp) {
+      try {
+        startedSession.stop();
+      } catch {
+        // Session already stopping.
+      }
+      renderTerminalStatus();
+      return;
+    }
+
+    tunnelSession = startedSession;
+    while (!cleanedUp) {
+      if ((await pollProgress()) !== 'authorized') {
+        cleanup('unavailable');
+        return;
+      }
+    }
+  })();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootStaffTunnelViewer, { once: true });
+} else {
+  bootStaffTunnelViewer();
+}

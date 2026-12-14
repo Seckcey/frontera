@@ -1,0 +1,1659 @@
+import { expect, test, type Page, type Route } from '@playwright/test';
+import { build, type Plugin } from 'esbuild';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const specDir = dirname(fileURLToPath(import.meta.url));
+const candidateWebRoot = dirname(specDir);
+const isNestedLayout = existsSync(join(candidateWebRoot, 'src', 'staff-tunnel-viewer.ts'));
+const webRoot = isNestedLayout ? candidateWebRoot : specDir;
+const srcDir = isNestedLayout ? join(candidateWebRoot, 'src') : specDir;
+
+const TEST_ORIGIN = 'https://viewer.staff.test';
+const ENDPOINT_URL = `${TEST_ORIGIN}/frontera-v2.php`;
+const JS_URL = `${TEST_ORIGIN}/frontera-v2-js.php`;
+const CSS_URL = `${TEST_ORIGIN}/frontera-v2-css.php`;
+
+const VALID_CSRF = 'csrf_7f3a9d12e4b801c6a5209f8431b7d2e0';
+const VALID_HANDLE = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const FAKE_KX = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE';
+const FAKE_SIGN = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBM';
+
+// True production CSP (no unsafe-inline, no unsafe-eval).
+const PRODUCTION_CSP = [
+  "default-src 'none'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "style-src 'self'",
+  "connect-src 'self'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join('; ');
+
+// Blocks all inline scripts and inline styles while allowing Playwright page.evaluate() to drive the injected fake transport.
+const HARNESS_NO_INLINE_CSP = [
+  "default-src 'none'",
+  "script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'",
+  "style-src 'self'",
+  "connect-src 'self'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join('; ');
+
+interface CapturedPost {
+  readonly action: string | null;
+  readonly csrf: string | null;
+  readonly handle: string | null;
+  readonly kx: string | null;
+  readonly sign: string | null;
+  readonly keys: readonly string[];
+  readonly accept: string | null;
+  readonly contentType: string | null;
+  readonly url: string;
+  readonly timestampMs: number;
+}
+
+interface FakeHarnessSummary {
+  readonly prepareCalls: number;
+  readonly disposeCalls: number;
+  readonly startCalls: number;
+  readonly stopCalls: number;
+  readonly sentInputs: ReadonlyArray<Record<string, unknown>>;
+  readonly bitmapsCreated: number;
+  readonly bitmapsClosed: number;
+  readonly lastPresentSyncDraw: boolean;
+  readonly lastPresentCalled: boolean;
+  readonly startedBootstrap: Record<string, unknown> | null;
+}
+
+function syntheticViewerHtml(options?: {
+  readonly deviceName?: string;
+  readonly csrf?: string;
+  readonly handle?: string;
+}): string {
+  const device = options?.deviceName ?? 'FINANCE-WS-04';
+  const csrf = options?.csrf ?? VALID_CSRF;
+  const handle = options?.handle ?? VALID_HANDLE;
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Remote Viewer</title>
+  <link rel="stylesheet" href="/frontera-v2-css.php">
+  <script src="/frontera-v2-js.php" defer></script>
+</head>
+<body>
+  <div id="ft-root">
+    <header>
+      <h1 id="ft-device">${device}</h1>
+      <p id="ft-status" role="status">Initializing…</p>
+      <button id="ft-fullscreen" type="button" disabled>Fullscreen</button>
+      <form id="ft-form" method="post" action="/frontera-v2.php">
+        <input type="hidden" name="csrf" value="${csrf}">
+        <input type="hidden" name="handle" value="${handle}">
+        <button id="ft-stop" type="submit" name="action" value="stop">Stop session</button>
+      </form>
+      <a id="ft-back" href="/computers.php">Back to computer</a>
+    </header>
+    <main>
+      <canvas id="ft-screen" hidden></canvas>
+    </main>
+  </div>
+</body>
+</html>`;
+}
+
+function sampleBootstrap(): Record<string, unknown> {
+  return {
+    role: 'viewer',
+    sid: 'CCCCCCCCCCCCCCCCCCCCCC',
+    binding: 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD',
+    purpose: 'staff',
+    viewerOrigin: TEST_ORIGIN,
+    hostOrigin: 'https://host.staff.test',
+    sourceOrigin: TEST_ORIGIN,
+    socketTarget: 'wss://viewer.staff.test',
+    authorityPublicKey: 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE',
+    hardExpiryMs: Date.now() + 300_000,
+    tickets: {
+      control: 'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE',
+      media: 'GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG',
+    },
+  };
+}
+
+function parseCapturedPost(route: Route): CapturedPost {
+  const req = route.request();
+  const body = req.postData() ?? '';
+  const params = new URLSearchParams(body);
+  const keys = Array.from(params.keys());
+  return {
+    action: params.get('action'),
+    csrf: params.get('csrf'),
+    handle: params.get('handle'),
+    kx: params.get('kx'),
+    sign: params.get('sign'),
+    keys,
+    accept: req.headers()['accept'] ?? null,
+    contentType: req.headers()['content-type'] ?? null,
+    url: req.url(),
+    timestampMs: Date.now(),
+  };
+}
+
+async function buildFakeTransportBundle(options?: {
+  readonly initialHoldPrepare?: boolean;
+}): Promise<{ js: string; css: string }> {
+  const holdPrepLiteral = options?.initialHoldPrepare === true ? 'true' : 'false';
+  const fakeTunnelSource = `
+    const state = {
+      holdPrepare: ${holdPrepLiteral},
+      failPrepare: false,
+      failStart: false,
+      holdBitmapDecode: false,
+      prepareCalls: 0,
+      disposeCalls: 0,
+      startCalls: 0,
+      stopCalls: 0,
+      canSendInput: false,
+      firstFrameReady: false,
+      tunnelState: 'joining',
+      sentInputs: [],
+      bitmapsCreated: 0,
+      bitmapsClosed: 0,
+      lastPresentSyncDraw: false,
+      lastPresentCalled: false,
+      startedBootstrap: null,
+      callbacks: null,
+      pendingPrepareResolvers: [],
+      pendingBitmapResolvers: [],
+    };
+
+    const origCreateImageBitmap = globalThis.createImageBitmap.bind(globalThis);
+    globalThis.createImageBitmap = async function (...args) {
+      if (state.holdBitmapDecode) {
+        await new Promise((resolve) => {
+          state.pendingBitmapResolvers.push(resolve);
+        });
+      }
+      const bmp = await origCreateImageBitmap(...args);
+      state.bitmapsCreated += 1;
+      let closed = false;
+      const origClose = bmp.close.bind(bmp);
+      bmp.close = () => {
+        if (!closed) {
+          closed = true;
+          state.bitmapsClosed += 1;
+        }
+        origClose();
+      };
+      return bmp;
+    };
+
+    function makePrepared() {
+      let disposed = false;
+      let started = false;
+      return Object.freeze({
+        kx: '${FAKE_KX}',
+        sign: '${FAKE_SIGN}',
+        dispose() {
+          disposed = true;
+          state.disposeCalls += 1;
+        },
+        start(bootstrap, callbacks) {
+          if (disposed || started) {
+            throw new Error('Prepared tunnel already consumed or disposed');
+          }
+          started = true;
+          state.startCalls += 1;
+          if (state.failStart) {
+            throw new Error('Rejected invalid bootstrap');
+          }
+          state.startedBootstrap = bootstrap;
+          state.callbacks = callbacks ?? {};
+          state.tunnelState = 'joining';
+          const session = Object.freeze({
+            role: 'viewer',
+            get state() {
+              return state.tunnelState;
+            },
+            getSnapshot() {
+              return Object.freeze({
+                role: 'viewer',
+                state: state.tunnelState,
+                manifestDigest: 'fake-digest',
+                localLeaseSeq: 1,
+                peerLeaseSeq: 1,
+                localLeaseRemainingMs: 2500,
+                peerLeaseRemainingMs: 2500,
+                firstFrameReady: state.firstFrameReady,
+                canSendFrame: false,
+                canSendInput: state.canSendInput && state.firstFrameReady && state.tunnelState === 'active',
+                end: null,
+              });
+            },
+            stop() {
+              state.stopCalls += 1;
+              state.canSendInput = false;
+              state.tunnelState = 'stopped';
+              if (state.callbacks && typeof state.callbacks.onCleanup === 'function') {
+                state.callbacks.onCleanup();
+              }
+            },
+            sendFrame() {
+              return false;
+            },
+            sendInput(input) {
+              if (!state.canSendInput || !state.firstFrameReady || state.tunnelState !== 'active') {
+                return false;
+              }
+              state.sentInputs.push(input);
+              return true;
+            },
+            present() {
+              return true;
+            },
+          });
+          return session;
+        },
+      });
+    }
+
+    export async function prepareTunnel(role) {
+      if (role !== 'viewer') {
+        throw new Error('Expected viewer role');
+      }
+      state.prepareCalls += 1;
+      if (state.holdPrepare) {
+        await new Promise((resolve) => {
+          state.pendingPrepareResolvers.push(resolve);
+        });
+      }
+      if (state.failPrepare) {
+        throw new Error('Simulated key preparation failure');
+      }
+      return makePrepared();
+    }
+
+    globalThis.__ftFakeTransport = {
+      configure(opts) {
+        Object.assign(state, opts);
+      },
+      releasePrepare() {
+        const list = state.pendingPrepareResolvers.splice(0);
+        for (const resolve of list) resolve();
+      },
+      releaseBitmapDecode() {
+        const list = state.pendingBitmapResolvers.splice(0);
+        for (const resolve of list) resolve();
+      },
+      activate(allowInput = true) {
+        state.tunnelState = 'active';
+        state.canSendInput = allowInput;
+        if (state.callbacks && typeof state.callbacks.onActive === 'function') {
+          state.callbacks.onActive();
+        }
+      },
+      setCanSendInput(allow) {
+        state.canSendInput = Boolean(allow);
+      },
+      async makeQuadrantJpeg(width, height) {
+        const off = document.createElement('canvas');
+        off.width = width;
+        off.height = height;
+        const ctx = off.getContext('2d');
+        const hw = Math.floor(width / 2);
+        const hh = Math.floor(height / 2);
+        ctx.fillStyle = '#e02020';
+        ctx.fillRect(0, 0, hw, hh);
+        ctx.fillStyle = '#20c040';
+        ctx.fillRect(hw, 0, width - hw, hh);
+        ctx.fillStyle = '#2050e0';
+        ctx.fillRect(0, hh, hw, height - hh);
+        ctx.fillStyle = '#f0d020';
+        ctx.fillRect(hw, hh, width - hw, height - hh);
+        const blob = await new Promise((resolve) => off.toBlob(resolve, 'image/jpeg', 0.92));
+        const buf = await blob.arrayBuffer();
+        return Array.from(new Uint8Array(buf));
+      },
+      async pushFrameBytes(byteArray, options = {}) {
+        const jpeg = new Uint8Array(byteArray);
+        let paintAllowed = options.initialCanPaint !== false;
+        const presentAccepts = options.presentResult !== false;
+        state.lastPresentSyncDraw = false;
+        state.lastPresentCalled = false;
+
+        const frameObj = Object.freeze({
+          frameId: options.frameId || 'frame-1',
+          sequence: options.sequence || 1,
+          peerLeaseSequence: 1,
+          jpeg,
+          canPaint() {
+            return paintAllowed && state.tunnelState === 'active';
+          },
+          present(paint) {
+            state.lastPresentCalled = true;
+            if (!paintAllowed || state.tunnelState !== 'active') {
+              return false;
+            }
+            const ok = paint();
+            if (ok !== true) {
+              return false;
+            }
+            const screen = document.getElementById('ft-screen');
+            if (screen instanceof HTMLCanvasElement && screen.width > 0 && screen.height > 0) {
+              const ctx = screen.getContext('2d');
+              const sample = ctx ? ctx.getImageData(2, 2, 1, 1).data : null;
+              state.lastPresentSyncDraw = Boolean(sample && sample[3] === 255 && screen.hidden === true);
+            }
+            if (!presentAccepts) {
+              return false;
+            }
+            state.firstFrameReady = true;
+            return true;
+          },
+        });
+
+        const promise = state.callbacks.onFrame(frameObj);
+        if (options.revokeWhileDecoding) {
+          paintAllowed = false;
+          const list = state.pendingBitmapResolvers.splice(0);
+          for (const resolve of list) resolve();
+        }
+        await promise;
+      },
+      emitEnd(endStatus) {
+        state.canSendInput = false;
+        state.tunnelState = endStatus.state;
+        if (state.callbacks && typeof state.callbacks.onEnd === 'function') {
+          state.callbacks.onEnd(endStatus);
+        }
+      },
+      clearInputs() {
+        state.sentInputs.length = 0;
+      },
+      summary() {
+        return {
+          prepareCalls: state.prepareCalls,
+          disposeCalls: state.disposeCalls,
+          startCalls: state.startCalls,
+          stopCalls: state.stopCalls,
+          sentInputs: state.sentInputs.slice(),
+          bitmapsCreated: state.bitmapsCreated,
+          bitmapsClosed: state.bitmapsClosed,
+          lastPresentSyncDraw: state.lastPresentSyncDraw,
+          lastPresentCalled: state.lastPresentCalled,
+          startedBootstrap: state.startedBootstrap,
+        };
+      },
+    };
+  `;
+
+  const fakePlugin: Plugin = {
+    name: 'fake-staff-tunnel-client',
+    setup(pluginBuild) {
+      pluginBuild.onResolve({ filter: /^\.\/tunnel-client$/ }, (args) => {
+        if (args.importer.endsWith('staff-tunnel-viewer.ts')) {
+          return { path: 'fake-tunnel-client', namespace: 'test-fake' };
+        }
+        return null;
+      });
+      pluginBuild.onLoad({ filter: /^fake-tunnel-client$/, namespace: 'test-fake' }, () => {
+        return { contents: fakeTunnelSource, loader: 'ts' };
+      });
+    },
+  };
+
+  const jsResult = await build({
+    entryPoints: [join(srcDir, 'staff-tunnel-viewer.ts')],
+    bundle: true,
+    write: false,
+    platform: 'browser',
+    format: 'iife',
+    target: 'es2022',
+    sourcemap: false,
+    legalComments: 'none',
+    plugins: [fakePlugin],
+  });
+
+  const cssResult = await build({
+    entryPoints: [join(srcDir, 'staff-tunnel-viewer.css')],
+    bundle: true,
+    write: false,
+    target: 'es2022',
+    sourcemap: false,
+    legalComments: 'none',
+  });
+
+  const jsOut = jsResult.outputFiles[0];
+  const cssOut = cssResult.outputFiles[0];
+  if (!jsOut || !cssOut) {
+    throw new Error('Failed to build test bundle');
+  }
+  return { js: jsOut.text, css: cssOut.text };
+}
+
+let realBundleJs = '';
+let realBundleCss = '';
+let fakeBundleJs = '';
+let fakeBundleHoldPrepJs = '';
+let fakeBundleCss = '';
+
+test.beforeAll(async () => {
+  const buildModuleUrl = pathToFileURL(join(webRoot, 'build-staff-tunnel.mjs')).href;
+  const mod = (await import(buildModuleUrl)) as {
+    buildStaffTunnel?: () => Promise<Record<string, unknown>>;
+  };
+  if (typeof mod.buildStaffTunnel === 'function') {
+    await mod.buildStaffTunnel();
+  }
+
+  const outDir = join(webRoot, 'dist-staff-tunnel');
+  realBundleJs = await readFile(join(outDir, 'viewer.js'), 'utf8');
+  realBundleCss = await readFile(join(outDir, 'viewer.css'), 'utf8');
+
+  const [fakeNormal, fakeHoldPrep] = await Promise.all([
+    buildFakeTransportBundle({ initialHoldPrepare: false }),
+    buildFakeTransportBundle({ initialHoldPrepare: true }),
+  ]);
+  fakeBundleJs = fakeNormal.js;
+  fakeBundleHoldPrepJs = fakeHoldPrep.js;
+  fakeBundleCss = fakeNormal.css;
+});
+
+async function getHarnessSummary(page: Page): Promise<FakeHarnessSummary> {
+  return page.evaluate(() => {
+    const h = (globalThis as unknown as { __ftFakeTransport: { summary: () => FakeHarnessSummary } })
+      .__ftFakeTransport;
+    return h.summary();
+  });
+}
+
+test('packaging outputs self-contained ES2022 bundle, digest manifest, strict CSP compliance and zero backdoors', async ({
+  page,
+}) => {
+  const outDir = join(webRoot, 'dist-staff-tunnel');
+  const files = (await readdir(outDir)).sort();
+  expect(files).toEqual(['manifest.json', 'viewer.css', 'viewer.js']);
+
+  const [jsBytes, cssBytes, manifestRaw] = await Promise.all([
+    readFile(join(outDir, 'viewer.js')),
+    readFile(join(outDir, 'viewer.css')),
+    readFile(join(outDir, 'manifest.json'), 'utf8'),
+  ]);
+
+  const manifest = JSON.parse(manifestRaw) as Record<string, unknown>;
+  expect(Object.keys(manifest).sort()).toEqual(['css_sha256', 'js_sha256', 'version']);
+  expect(manifest.version).toBe(2);
+
+  const expectedJsHash = createHash('sha256').update(jsBytes).digest('hex').toLowerCase();
+  const expectedCssHash = createHash('sha256').update(cssBytes).digest('hex').toLowerCase();
+  expect(manifest.js_sha256).toBe(expectedJsHash);
+  expect(manifest.css_sha256).toBe(expectedCssHash);
+  expect(manifest.js_sha256).toMatch(/^[0-9a-f]{64}$/);
+  expect(manifest.css_sha256).toMatch(/^[0-9a-f]{64}$/);
+
+  expect(realBundleJs).not.toContain('sourceMappingURL');
+  expect(realBundleCss).not.toContain('sourceMappingURL');
+  expect(realBundleJs).not.toContain('__ftFakeTransport');
+  expect(realBundleJs).not.toMatch(/\bimport\s*\(/);
+  expect(realBundleCss).not.toMatch(/@import\b|url\s*\(/i);
+
+  const posts: CapturedPost[] = [];
+  const pageErrors: string[] = [];
+  const consoleMessages: string[] = [];
+  const unexpectedUrls: string[] = [];
+
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => consoleMessages.push(msg.text()));
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const url = req.url();
+    if (url === ENDPOINT_URL && req.method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        headers: { 'Content-Security-Policy': PRODUCTION_CSP },
+        body: syntheticViewerHtml(),
+      });
+      return;
+    }
+    if (url === CSS_URL && req.method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/css; charset=utf-8',
+        body: realBundleCss,
+      });
+      return;
+    }
+    if (url === JS_URL && req.method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript; charset=utf-8',
+        body: realBundleJs,
+      });
+      return;
+    }
+    if (url === ENDPOINT_URL && req.method() === 'POST') {
+      const post = parseCapturedPost(route);
+      posts.push(post);
+      if (post.action === 'connect') {
+        await route.fulfill({
+          status: 202,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'pending' }),
+        });
+        return;
+      }
+      if (post.action === 'progress') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'authorized' }),
+        });
+        return;
+      }
+      if (post.action === 'viewer') {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'unavailable' }),
+        });
+        return;
+      }
+      if (post.action === 'stop') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'stopped' }),
+        });
+        return;
+      }
+    }
+    unexpectedUrls.push(url);
+    await route.abort();
+  });
+
+  await page.goto(ENDPOINT_URL);
+  await expect(page.locator('#ft-status')).toHaveText('Session unavailable — stopped.');
+  await expect(page.locator('#ft-screen')).toBeHidden();
+  await expect(page.locator('#ft-stop')).toBeVisible();
+  await expect(page.locator('#ft-stop')).toBeEnabled();
+  await expect(page.locator('[style]')).toHaveCount(0);
+
+  expect(unexpectedUrls).toEqual([]);
+  expect(pageErrors).toEqual([]);
+  for (const logText of consoleMessages) {
+    expect(logText).not.toContain(VALID_CSRF);
+    expect(logText).not.toContain(VALID_HANDLE);
+    expect(logText.toLowerCase()).not.toContain('content security policy');
+  }
+
+  expect(posts.map((p) => p.action)).toEqual(['connect', 'progress', 'viewer', 'stop']);
+  expect(posts[0]?.keys).toEqual(['csrf', 'handle', 'action']);
+  expect(posts[0]?.accept).toBe('application/json');
+  expect(posts[0]?.contentType).toContain('application/x-www-form-urlencoded');
+  expect(posts[2]?.keys).toEqual(['csrf', 'handle', 'action', 'kx', 'sign']);
+  expect(posts[2]?.kx).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(posts[2]?.sign).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(posts[2]?.kx).not.toBe(posts[2]?.sign);
+  expect(page.url()).toBe(ENDPOINT_URL);
+});
+
+test('cancellation during connect aborts pending request, disposes prepared keys, sends one independent keepalive stop and ignores late responses', async ({
+  page,
+}) => {
+  const posts: CapturedPost[] = [];
+  let releaseConnect: () => void = () => {};
+  const connectResponseReady = new Promise<void>((resolve) => {
+    releaseConnect = resolve;
+  });
+  let connectAborted = false;
+
+  page.on('requestfailed', (req) => {
+    if (req.url() === ENDPOINT_URL && req.method() === 'POST') {
+      const data = new URLSearchParams(req.postData() ?? '');
+      if (data.get('action') === 'connect') {
+        connectAborted = true;
+      }
+    }
+  });
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const url = req.url();
+    if (url === ENDPOINT_URL && req.method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP },
+        body: syntheticViewerHtml(),
+      });
+      return;
+    }
+    if (url === CSS_URL) {
+      await route.fulfill({ status: 200, contentType: 'text/css', body: fakeBundleCss });
+      return;
+    }
+    if (url === JS_URL) {
+      await route.fulfill({ status: 200, contentType: 'application/javascript', body: fakeBundleJs });
+      return;
+    }
+    if (url === ENDPOINT_URL && req.method() === 'POST') {
+      const post = parseCapturedPost(route);
+      posts.push(post);
+      if (post.action === 'connect') {
+        await connectResponseReady;
+        try {
+          await route.fulfill({
+            status: 202,
+            contentType: 'application/json',
+            body: JSON.stringify({ state: 'pending' }),
+          });
+        } catch {
+          // Request was aborted by viewer Stop.
+        }
+        return;
+      }
+      if (post.action === 'stop') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'stopped' }),
+        });
+        return;
+      }
+    }
+    await route.abort();
+  });
+
+  try {
+    await page.goto(ENDPOINT_URL);
+    await expect.poll(() => posts.filter((p) => p.action === 'connect').length).toBe(1);
+    await expect(page.locator('#ft-status')).toHaveText('Connecting to computer…');
+    await expect(page.locator('#ft-stop')).toBeEnabled();
+
+    await page.locator('#ft-stop').click();
+    await expect.poll(() => connectAborted).toBe(true);
+  } finally {
+    releaseConnect();
+  }
+
+  await expect(page.locator('#ft-status')).toHaveText('Session stopped.');
+  await expect(page.locator('#ft-screen')).toBeHidden();
+  await expect(page.locator('#ft-fullscreen')).toBeDisabled();
+
+  // Clicking Stop again is idempotent and does not send a second POST.
+  await page.locator('#ft-stop').click();
+
+  expect(posts.map((p) => p.action)).toEqual(['connect', 'stop']);
+  expect(posts[1]?.keys).toEqual(['csrf', 'handle', 'action']);
+
+  const summary = await getHarnessSummary(page);
+  expect(summary.prepareCalls).toBe(1);
+  expect(summary.disposeCalls).toBe(1);
+  expect(summary.startCalls).toBe(0);
+});
+
+test('wrong server states and stop during key preparation dispose late keys and report exact unavailable or unconfirmed outcomes', async ({
+  page,
+}) => {
+  // Part A: Wrong state on connect (200 authorized instead of 202 pending) + 503 stop_unconfirmed
+  let posts: CapturedPost[] = [];
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const url = req.url();
+    if (url === ENDPOINT_URL && req.method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP },
+        body: syntheticViewerHtml(),
+      });
+      return;
+    }
+    if (url === CSS_URL) {
+      await route.fulfill({ status: 200, contentType: 'text/css', body: fakeBundleCss });
+      return;
+    }
+    if (url === JS_URL) {
+      await route.fulfill({ status: 200, contentType: 'application/javascript', body: fakeBundleJs });
+      return;
+    }
+    if (url === ENDPOINT_URL && req.method() === 'POST') {
+      const post = parseCapturedPost(route);
+      posts.push(post);
+      if (post.action === 'connect') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'authorized' }),
+        });
+        return;
+      }
+      if (post.action === 'stop') {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'stop_unconfirmed' }),
+        });
+        return;
+      }
+    }
+    await route.abort();
+  });
+
+  await page.goto(ENDPOINT_URL);
+  await expect(page.locator('#ft-status')).toHaveText('Session unavailable — stop unconfirmed.');
+  await expect(page.locator('#ft-stop')).toBeVisible();
+  await expect(page.locator('#ft-stop')).toBeEnabled();
+  expect(posts.map((p) => p.action)).toEqual(['connect', 'stop']);
+
+  const wrongStateSummary = await getHarnessSummary(page);
+  expect(wrongStateSummary.disposeCalls).toBe(1);
+  expect(wrongStateSummary.startCalls).toBe(0);
+
+  // Part B: Stop while prepareTunnel('viewer') is still pending; late resolution disposes keys and never calls connect
+  posts = [];
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const url = req.url();
+    if (url === ENDPOINT_URL && req.method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP },
+        body: syntheticViewerHtml(),
+      });
+      return;
+    }
+    if (url === CSS_URL) {
+      await route.fulfill({ status: 200, contentType: 'text/css', body: fakeBundleCss });
+      return;
+    }
+    if (url === JS_URL) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: fakeBundleHoldPrepJs,
+      });
+      return;
+    }
+    if (url === ENDPOINT_URL && req.method() === 'POST') {
+      const post = parseCapturedPost(route);
+      posts.push(post);
+      if (post.action === 'stop') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'stopped' }),
+        });
+        return;
+      }
+    }
+    await route.abort();
+  });
+
+  await page.goto(ENDPOINT_URL);
+  await expect(page.locator('#ft-status')).toHaveText('Preparing secure viewer…');
+  await expect(page.locator('#ft-stop')).toBeEnabled();
+
+  await page.locator('#ft-stop').click();
+  await expect(page.locator('#ft-status')).toHaveText('Session stopped.');
+
+  await page.evaluate(() => {
+    (
+      globalThis as unknown as { __ftFakeTransport: { releasePrepare: () => void } }
+    ).__ftFakeTransport.releasePrepare();
+  });
+
+  await expect.poll(async () => (await getHarnessSummary(page)).disposeCalls).toBe(1);
+  const latePrepSummary = await getHarnessSummary(page);
+  expect(latePrepSummary.prepareCalls).toBe(1);
+  expect(latePrepSummary.startCalls).toBe(0);
+  expect(posts.map((p) => p.action)).toEqual(['stop']);
+});
+
+test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup, Fit/Fill letterboxing input mapping, blur/hidden release, and confirmed Stop', async ({
+  page,
+}) => {
+  const posts: CapturedPost[] = [];
+  let progressCount = 0;
+  let progressInFlight = 0;
+  let maxConcurrentProgress = 0;
+  let firstProgressDoneMs = 0;
+  let secondProgressStartMs = 0;
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const url = req.url();
+    if (url === ENDPOINT_URL && req.method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP },
+        body: syntheticViewerHtml({ deviceName: 'LAB-CAD-09' }),
+      });
+      return;
+    }
+    if (url === CSS_URL) {
+      await route.fulfill({ status: 200, contentType: 'text/css', body: fakeBundleCss });
+      return;
+    }
+    if (url === JS_URL) {
+      await route.fulfill({ status: 200, contentType: 'application/javascript', body: fakeBundleJs });
+      return;
+    }
+    if (url === ENDPOINT_URL && req.method() === 'POST') {
+      const post = parseCapturedPost(route);
+      posts.push(post);
+      if (post.action === 'connect') {
+        await route.fulfill({
+          status: 202,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'pending' }),
+        });
+        return;
+      }
+      if (post.action === 'progress') {
+        progressCount += 1;
+        progressInFlight += 1;
+        maxConcurrentProgress = Math.max(maxConcurrentProgress, progressInFlight);
+        if (progressCount === 1) {
+          await new Promise((r) => setTimeout(r, 450));
+          firstProgressDoneMs = Date.now();
+          progressInFlight -= 1;
+          await route.fulfill({
+            status: 202,
+            contentType: 'application/json',
+            body: JSON.stringify({ state: 'pending' }),
+          });
+          return;
+        }
+        secondProgressStartMs = Date.now();
+        progressInFlight -= 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'authorized' }),
+        });
+        return;
+      }
+      if (post.action === 'viewer') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            state: 'connected',
+            bootstrap: sampleBootstrap(),
+          }),
+        });
+        return;
+      }
+      if (post.action === 'stop') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'stop_confirmed' }),
+        });
+        return;
+      }
+    }
+    await route.abort();
+  });
+
+  await page.goto(ENDPOINT_URL);
+  await expect(page.locator('#ft-device')).toHaveText('LAB-CAD-09');
+  await expect(page.locator('#ft-back')).toHaveAttribute('href', '/computers.php');
+
+  await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+
+  expect(maxConcurrentProgress).toBe(1);
+  expect(secondProgressStartMs - firstProgressDoneMs).toBeGreaterThanOrEqual(1850);
+  expect(posts.map((p) => p.action)).toEqual(['connect', 'progress', 'progress', 'viewer']);
+  expect(posts[3]?.kx).toBe(FAKE_KX);
+  expect(posts[3]?.sign).toBe(FAKE_SIGN);
+
+  // Activate transport: canvas MUST remain hidden until a valid JPEG is actually painted.
+  await page.evaluate(() => {
+    (
+      globalThis as unknown as { __ftFakeTransport: { activate: (allow: boolean) => void } }
+    ).__ftFakeTransport.activate(true);
+  });
+  await expect(page.locator('#ft-status')).toHaveText('Waiting for remote screen…');
+  await expect(page.locator('#ft-screen')).toBeHidden();
+  await expect(page.locator('#ft-fullscreen')).toBeDisabled();
+  await expect(page.locator('#ft-scale')).toBeDisabled();
+
+  // Invalid / unbounded frames (PNG header and JPEG SOF bomb 10000x10000) are rejected before createImageBitmap.
+  await page.evaluate(async () => {
+    const h = (
+      globalThis as unknown as {
+        __ftFakeTransport: {
+          pushFrameBytes: (b: number[], opts?: Record<string, unknown>) => Promise<void>;
+        };
+      }
+    ).__ftFakeTransport;
+    await h.pushFrameBytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    await h.pushFrameBytes([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x27, 0x10, 0x27, 0x10, 0x01, 0x01, 0x11, 0x00,
+      0xff, 0xd9,
+    ]);
+  });
+  let summary = await getHarnessSummary(page);
+  expect(summary.bitmapsCreated).toBe(0);
+  await expect(page.locator('#ft-screen')).toBeHidden();
+
+  // Frame whose canPaint() turns false during async createImageBitmap closes bitmap and does NOT present or show live.
+  const validJpegBytes = await page.evaluate(async () => {
+    const h = (
+      globalThis as unknown as {
+        __ftFakeTransport: {
+          configure: (o: Record<string, unknown>) => void;
+          makeQuadrantJpeg: (w: number, h: number) => Promise<number[]>;
+          pushFrameBytes: (b: number[], opts?: Record<string, unknown>) => Promise<void>;
+        };
+      }
+    ).__ftFakeTransport;
+    const jpeg = await h.makeQuadrantJpeg(200, 80);
+    h.configure({ holdBitmapDecode: true });
+    await h.pushFrameBytes(jpeg, { frameId: 'revoked-frame', revokeWhileDecoding: true });
+    h.configure({ holdBitmapDecode: false });
+    return jpeg;
+  });
+
+  summary = await getHarnessSummary(page);
+  expect(summary.bitmapsCreated).toBe(1);
+  expect(summary.bitmapsClosed).toBe(1);
+  expect(summary.lastPresentCalled).toBe(false);
+  await expect(page.locator('#ft-screen')).toBeHidden();
+
+  // Valid bounded 200x80 JPEG paints synchronously inside present(), closes bitmap, and transitions to live.
+  await page.evaluate(async (jpeg) => {
+    const h = (
+      globalThis as unknown as {
+        __ftFakeTransport: {
+          pushFrameBytes: (b: number[], opts?: Record<string, unknown>) => Promise<void>;
+        };
+      }
+    ).__ftFakeTransport;
+    await h.pushFrameBytes(jpeg, { frameId: 'live-frame-1', sequence: 1 });
+  }, validJpegBytes);
+
+  summary = await getHarnessSummary(page);
+  expect(summary.bitmapsCreated).toBe(2);
+  expect(summary.bitmapsClosed).toBe(2);
+  expect(summary.lastPresentCalled).toBe(true);
+  expect(summary.lastPresentSyncDraw).toBe(true);
+
+  const canvas = page.locator('#ft-screen');
+  await expect(canvas).toBeVisible();
+  await expect(page.locator('#ft-fullscreen')).toBeEnabled();
+  await expect(page.locator('#ft-scale')).toBeEnabled();
+  await expect(page.locator('#ft-scale')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('#ft-status')).toHaveText('Live session — select screen to control.');
+
+  // Unfocused canvas gates keyboard input.
+  await page.keyboard.press('a');
+  expect((await getHarnessSummary(page)).sentInputs).toEqual([]);
+
+  const box = await canvas.boundingBox();
+  expect(box).not.toBeNull();
+  if (!box) {
+    throw new Error('Expected visible canvas bounding box');
+  }
+
+  // Fit mode letterboxing geometry for 200x80 frame inside ~1304x910 canvas box.
+  const scale = Math.min(box.width / 200, box.height / 80);
+  const shownWidth = 200 * scale;
+  const shownHeight = 80 * scale;
+  const imageTop = box.y + (box.height - shownHeight) / 2;
+  const imageLeft = box.x + (box.width - shownWidth) / 2;
+  expect(imageTop - box.y).toBeGreaterThan(40);
+
+  // Clicking in the top letterbox bar focuses the canvas without sending out-of-image coordinates.
+  const letterboxX = box.x + box.width / 2;
+  const letterboxY = box.y + 12;
+  await page.mouse.click(letterboxX, letterboxY);
+  await expect(page.locator('#ft-status')).toHaveText('Live session — input active.');
+  expect((await getHarnessSummary(page)).sentInputs).toEqual([]);
+
+  // Clicking the exact center of the letterboxed image maps to ~(32768, 32768).
+  const centerX = imageLeft + shownWidth / 2;
+  const centerY = imageTop + shownHeight / 2;
+  await page.mouse.click(centerX, centerY);
+
+  summary = await getHarnessSummary(page);
+  const centerMoves = summary.sentInputs.filter((i) => i.type === 'move') as Array<{
+    type: string;
+    x: number;
+    y: number;
+  }>;
+  const centerButtons = summary.sentInputs.filter((i) => i.type === 'button');
+  expect(centerMoves.length).toBeGreaterThanOrEqual(1);
+  for (const m of centerMoves) {
+    expect(Math.abs(m.x - 32768)).toBeLessThanOrEqual(100);
+    expect(Math.abs(m.y - 32768)).toBeLessThanOrEqual(100);
+  }
+  expect(centerButtons).toEqual([
+    { type: 'button', button: 0, down: true },
+    { type: 'button', button: 0, down: false },
+  ]);
+
+  // Switch to Fill mode via dynamic toggle near Fullscreen; former letterbox coordinate now maps accurately.
+  await page.evaluate(() => {
+    (
+      globalThis as unknown as { __ftFakeTransport: { clearInputs: () => void } }
+    ).__ftFakeTransport.clearInputs();
+  });
+  await page.locator('#ft-scale').click();
+  await expect(page.locator('#ft-scale')).toHaveAttribute('aria-pressed', 'true');
+
+  await page.mouse.click(letterboxX, letterboxY);
+  summary = await getHarnessSummary(page);
+  const fillMoves = summary.sentInputs.filter((i) => i.type === 'move') as Array<{
+    type: string;
+    x: number;
+    y: number;
+  }>;
+  expect(fillMoves.length).toBeGreaterThanOrEqual(1);
+  const expectedFillY = Math.round((12 / box.height) * 65535);
+  for (const m of fillMoves) {
+    expect(Math.abs(m.x - 32768)).toBeLessThanOrEqual(100);
+    expect(Math.abs(m.y - expectedFillY)).toBeLessThanOrEqual(140);
+  }
+
+  // canSendInput=false gates input even when canvas is focused and visible.
+  await page.evaluate(() => {
+    const h = (
+      globalThis as unknown as {
+        __ftFakeTransport: { clearInputs: () => void; setCanSendInput: (v: boolean) => void };
+      }
+    ).__ftFakeTransport;
+    h.clearInputs();
+    h.setCanSendInput(false);
+  });
+  await page.keyboard.press('b');
+  expect((await getHarnessSummary(page)).sentInputs).toEqual([]);
+
+  // Re-enable canSendInput, test wheel + held key, then blur releases held key and restores safe status.
+  await page.evaluate(() => {
+    (
+      globalThis as unknown as {
+        __ftFakeTransport: { setCanSendInput: (v: boolean) => void };
+      }
+    ).__ftFakeTransport.setCanSendInput(true);
+  });
+  await canvas.focus();
+  await page.mouse.move(centerX, centerY);
+  await page.mouse.wheel(0, 120);
+  await page.keyboard.down('a');
+
+  summary = await getHarnessSummary(page);
+  expect(summary.sentInputs).toContainEqual({ type: 'wheel', delta: -120 });
+  expect(summary.sentInputs).toContainEqual({ type: 'key', key: 'a', vk: 65, down: true });
+
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('blur'));
+  });
+  await expect(page.locator('#ft-status')).toHaveText('Live session — select screen to control.');
+  summary = await getHarnessSummary(page);
+  expect(summary.sentInputs.at(-1)).toEqual({ type: 'release' });
+  await page.keyboard.up('a');
+
+  const setPageHidden = (hidden: boolean): Promise<void> =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+
+  // Visibility alone does not restore input after window blur.
+  await setPageHidden(true);
+  await expect(page.locator('#ft-status')).toHaveText(
+    'Live session — input paused while page is hidden.',
+  );
+  await setPageHidden(false);
+  await expect(page.locator('#ft-status')).toHaveText('Live session — select screen to control.');
+  const inputsWhileBlurred = (await getHarnessSummary(page)).sentInputs;
+  await page.keyboard.press('w');
+  expect((await getHarnessSummary(page)).sentInputs).toEqual(inputsWhileBlurred);
+
+  // Synthetic blur leaves the canvas focused, so restore window focus explicitly.
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('focus'));
+  });
+  await expect(page.locator('#ft-status')).toHaveText('Live session — input active.');
+
+  // Hiding a focused page releases its held key and blocks further input.
+  const inputsBeforeHidden = (await getHarnessSummary(page)).sentInputs.length;
+  const heldKey = { type: 'key', key: 'w', vk: 87, down: true };
+  await page.keyboard.down('w');
+  expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden)).toEqual([heldKey]);
+
+  await setPageHidden(true);
+  await expect(page.locator('#ft-status')).toHaveText(
+    'Live session — input paused while page is hidden.',
+  );
+  const inputsAfterRelease = [heldKey, { type: 'release' }];
+  expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden)).toEqual(
+    inputsAfterRelease,
+  );
+
+  await page.keyboard.up('w');
+  await page.keyboard.press('s');
+  expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden)).toEqual(
+    inputsAfterRelease,
+  );
+
+  await setPageHidden(false);
+  await expect(page.locator('#ft-status')).toHaveText('Live session — input active.');
+
+  // Verify narrow width usability and zero inline styles.
+  await page.setViewportSize({ width: 360, height: 640 });
+  await expect(page.locator('#ft-stop')).toBeVisible();
+  await expect(page.locator('[style]')).toHaveCount(0);
+  const stopBox = await page.locator('#ft-stop').boundingBox();
+  expect(stopBox).not.toBeNull();
+  if (stopBox) {
+    expect(stopBox.x).toBeGreaterThanOrEqual(0);
+    expect(stopBox.x + stopBox.width).toBeLessThanOrEqual(360);
+  }
+
+  // Enter actual fullscreen and reach Stop by tabbing backward from the remote screen.
+  await page.locator('#ft-fullscreen').click();
+  await expect.poll(() => page.evaluate(() => document.fullscreenElement?.id)).toBe('ft-root');
+  await canvas.focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.locator('#ft-back')).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.locator('#ft-stop')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#ft-status')).toHaveText('Session stop confirmed.');
+  await expect(canvas).toBeHidden();
+  await expect(page.locator('#ft-scale')).toBeDisabled();
+  await expect(page.locator('#ft-fullscreen')).toHaveText('Exit fullscreen');
+  await page.locator('#ft-fullscreen').click();
+  await expect.poll(() => page.evaluate(() => document.fullscreenElement === null)).toBe(true);
+  await expect(page.locator('#ft-fullscreen')).toBeDisabled();
+
+  const clearedDims = await page.evaluate(() => {
+    const c = document.getElementById('ft-screen') as HTMLCanvasElement;
+    return { width: c.width, height: c.height, hidden: c.hidden };
+  });
+  expect(clearedDims).toEqual({ width: 0, height: 0, hidden: true });
+
+  // Attempt resurrection via late frame, resume event, and persisted pageshow.
+  await page.evaluate(async (jpeg) => {
+    const h = (
+      globalThis as unknown as {
+        __ftFakeTransport: {
+          pushFrameBytes: (b: number[], opts?: Record<string, unknown>) => Promise<void>;
+        };
+      }
+    ).__ftFakeTransport;
+    await h.pushFrameBytes(jpeg, { frameId: 'late-frame-after-stop', sequence: 2 });
+    document.dispatchEvent(new Event('resume'));
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  }, validJpegBytes);
+
+  await expect(canvas).toBeHidden();
+  await expect(page.locator('#ft-status')).toHaveText('Session stop confirmed.');
+
+  summary = await getHarnessSummary(page);
+  expect(summary.stopCalls).toBe(1);
+  expect(posts.filter((p) => p.action === 'stop').length).toBe(1);
+});
+
+test('transport expiry clears pixels, keeps Stop live, and reports unconfirmed outcome without false confirmation', async ({
+  page,
+}) => {
+  const posts: CapturedPost[] = [];
+
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    const url = req.url();
+    if (url === ENDPOINT_URL && req.method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP },
+        body: syntheticViewerHtml({ deviceName: 'OPS-TERM-02' }),
+      });
+      return;
+    }
+    if (url === CSS_URL) {
+      await route.fulfill({ status: 200, contentType: 'text/css', body: fakeBundleCss });
+      return;
+    }
+    if (url === JS_URL) {
+      await route.fulfill({ status: 200, contentType: 'application/javascript', body: fakeBundleJs });
+      return;
+    }
+    if (url === ENDPOINT_URL && req.method() === 'POST') {
+      const post = parseCapturedPost(route);
+      posts.push(post);
+      if (post.action === 'connect') {
+        await route.fulfill({
+          status: 202,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'pending' }),
+        });
+        return;
+      }
+      if (post.action === 'progress') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'authorized' }),
+        });
+        return;
+      }
+      if (post.action === 'viewer') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'connected', bootstrap: sampleBootstrap() }),
+        });
+        return;
+      }
+      if (post.action === 'stop') {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'stop_unconfirmed' }),
+        });
+        return;
+      }
+    }
+    await route.abort();
+  });
+
+  await page.goto(ENDPOINT_URL);
+  await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+
+  await page.evaluate(async () => {
+    const h = (
+      globalThis as unknown as {
+        __ftFakeTransport: {
+          activate: (allow: boolean) => void;
+          makeQuadrantJpeg: (w: number, h: number) => Promise<number[]>;
+          pushFrameBytes: (b: number[], opts?: Record<string, unknown>) => Promise<void>;
+        };
+      }
+    ).__ftFakeTransport;
+    h.activate(true);
+    const jpeg = await h.makeQuadrantJpeg(160, 90);
+    await h.pushFrameBytes(jpeg, { frameId: 'frame-exp-1', sequence: 1 });
+  });
+
+  await expect(page.locator('#ft-screen')).toBeVisible();
+
+  await page.evaluate(() => {
+    (
+      globalThis as unknown as {
+        __ftFakeTransport: { emitEnd: (s: Record<string, unknown>) => void };
+      }
+    ).__ftFakeTransport.emitEnd({
+      state: 'expired',
+      reason: 'lease_expired',
+      confirmed: false,
+      signedEnded: true,
+      digest: 'fake-digest',
+      endedMs: Date.now(),
+    });
+  });
+
+  await expect(page.locator('#ft-screen')).toBeHidden();
+  await expect(page.locator('#ft-status')).toHaveText('Session expired — stop unconfirmed.');
+  await expect(page.locator('#ft-stop')).toBeVisible();
+  await expect(page.locator('#ft-stop')).toBeEnabled();
+  expect(posts.filter((p) => p.action === 'stop').length).toBe(1);
+});
+
+type HarnessAction = 'connect' | 'progress' | 'viewer' | 'stop';
+
+function fulfillJson(route: Route, status: number, body: Record<string, unknown>): Promise<void> {
+  return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+}
+
+async function routeViewerHarness(
+  page: Page,
+  handlers: Partial<Record<HarnessAction, (route: Route) => Promise<void>>> = {},
+  origin = TEST_ORIGIN,
+): Promise<CapturedPost[]> {
+  const posts: CapturedPost[] = [];
+  await page.route('**/*', async (route) => {
+    const request = route.request();
+    const url = request.url();
+    if (url === `${origin}/frontera-v2.php`) {
+      if (request.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP },
+          body: syntheticViewerHtml(),
+        });
+        return;
+      }
+      if (request.method() === 'POST') {
+        const post = parseCapturedPost(route);
+        posts.push(post);
+        switch (post.action) {
+          case 'connect':
+            return handlers.connect?.(route) ?? fulfillJson(route, 202, { state: 'pending' });
+          case 'progress':
+            return handlers.progress?.(route) ?? fulfillJson(route, 200, { state: 'authorized' });
+          case 'viewer':
+            return handlers.viewer?.(route) ?? fulfillJson(route, 200, {
+              state: 'connected',
+              bootstrap: sampleBootstrap(),
+            });
+          case 'stop':
+            return handlers.stop?.(route) ?? fulfillJson(route, 200, { state: 'stop_confirmed' });
+        }
+      }
+    }
+    if (url === `${origin}/frontera-v2-js.php`) {
+      return route.fulfill({ status: 200, contentType: 'application/javascript', body: fakeBundleJs });
+    }
+    if (url === `${origin}/frontera-v2-css.php`) {
+      return route.fulfill({ status: 200, contentType: 'text/css', body: fakeBundleCss });
+    }
+    return route.abort();
+  });
+  return posts;
+}
+
+function deferRoute() {
+  let release: () => void = () => {};
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { ready, release };
+}
+
+async function emitSignedStopConfirmation(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const harness = (
+      globalThis as unknown as {
+        __ftFakeTransport: { emitEnd: (status: Record<string, unknown>) => void };
+      }
+    ).__ftFakeTransport;
+    harness.emitEnd({
+      state: 'stopped',
+      reason: 'stop_confirmed',
+      confirmed: true,
+      signedEnded: true,
+      digest: 'fake-digest',
+      endedMs: Date.now(),
+    });
+  });
+}
+
+test('HTTP loopback does not prepare viewer keys or send a POST', async ({ page }) => {
+  const loopback = 'http://127.0.0.1';
+  const posts = await routeViewerHarness(page, {}, loopback);
+
+  await page.goto(`${loopback}/frontera-v2.php`);
+  expect(await page.evaluate(() => window.isSecureContext)).toBe(true);
+  await expect(page.locator('#ft-status')).toHaveText('Session unavailable.');
+  expect((await getHarnessSummary(page)).prepareCalls).toBe(0);
+  expect(posts).toEqual([]);
+});
+
+test('progress renews authorization through joining and live video, then rejects pending after claim', async ({
+  page,
+}) => {
+  let authorized = true;
+  const posts = await routeViewerHarness(page, {
+    progress: (route) =>
+      authorized
+        ? fulfillJson(route, 200, { state: 'authorized' })
+        : fulfillJson(route, 202, { state: 'pending' }),
+  });
+  const status = page.locator('#ft-status');
+  const canvas = page.locator('#ft-screen');
+
+  await page.goto(ENDPOINT_URL);
+  await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+  const viewer = posts.find((post) => post.action === 'viewer');
+  expect(viewer).toBeDefined();
+
+  const progressAfterClaim = () =>
+    posts.filter((post) => post.action === 'progress' && post.timestampMs > (viewer?.timestampMs ?? 0));
+  await expect.poll(() => progressAfterClaim().length).toBeGreaterThanOrEqual(1);
+  await expect(status).toHaveText('Joining encrypted tunnel…');
+  await expect(canvas).toBeHidden();
+
+  await page.evaluate(async () => {
+    const harness = (
+      globalThis as unknown as {
+        __ftFakeTransport: {
+          activate: (allow: boolean) => void;
+          makeQuadrantJpeg: (width: number, height: number) => Promise<number[]>;
+          pushFrameBytes: (bytes: number[], options: Record<string, unknown>) => Promise<void>;
+        };
+      }
+    ).__ftFakeTransport;
+    harness.activate(true);
+    await harness.pushFrameBytes(await harness.makeQuadrantJpeg(160, 90), {
+      frameId: 'authorization-poll-frame',
+      sequence: 1,
+    });
+  });
+  await expect(canvas).toBeVisible();
+
+  await expect.poll(
+    () => (progressAfterClaim().at(-1)?.timestampMs ?? 0) - (viewer?.timestampMs ?? 0),
+    { timeout: 13_000 },
+  ).toBeGreaterThan(8_000);
+  await expect(canvas).toBeVisible();
+
+  authorized = false;
+  await expect(status).toHaveText('Session unavailable — stop confirmed.');
+  await expect(canvas).toBeHidden();
+  expect((await getHarnessSummary(page)).stopCalls).toBe(1);
+  expect(posts.filter((post) => post.action === 'viewer')).toHaveLength(1);
+  expect(posts.filter((post) => post.action === 'stop')).toHaveLength(1);
+});
+
+test('Stop aborts an in-flight post-claim progress request without waiting or claiming again', async ({
+  page,
+}) => {
+  const heldProgress = deferRoute();
+  let polls = 0;
+  let abortedProgress = false;
+  let attemptedLateReply = false;
+  page.on('requestfailed', (request) => {
+    const data = new URLSearchParams(request.postData() ?? '');
+    if (request.url() === ENDPOINT_URL && data.get('action') === 'progress') {
+      abortedProgress = true;
+    }
+  });
+  const posts = await routeViewerHarness(page, {
+    progress: async (route) => {
+      polls += 1;
+      if (polls === 1) {
+        await fulfillJson(route, 200, { state: 'authorized' });
+        return;
+      }
+      await heldProgress.ready;
+      await fulfillJson(route, 200, { state: 'authorized' }).catch(() => {});
+      attemptedLateReply = true;
+    },
+  });
+
+  try {
+    await page.goto(ENDPOINT_URL);
+    await expect.poll(() => polls).toBe(2);
+    await page.locator('#ft-stop').click();
+    await expect.poll(() => abortedProgress).toBe(true);
+    await expect(page.locator('#ft-status')).toHaveText('Session stop confirmed.');
+  } finally {
+    heldProgress.release();
+  }
+
+  await expect.poll(() => attemptedLateReply).toBe(true);
+  await expect(page.locator('#ft-status')).toHaveText('Session stop confirmed.');
+  expect(posts.map((post) => post.action)).toEqual(['connect', 'progress', 'viewer', 'progress', 'stop']);
+  expect((await getHarnessSummary(page)).stopCalls).toBe(1);
+});
+
+for (const receiptOrder of ['signed-first', 'http-first'] as const) {
+  test(`verified signed confirmation survives missing HTTP Stop evidence (${receiptOrder})`, async ({
+    page,
+  }) => {
+    const heldStop = deferRoute();
+    const posts = await routeViewerHarness(page, {
+      stop: async (route) => {
+        if (receiptOrder === 'signed-first') {
+          await heldStop.ready;
+          await route.fulfill({
+            status: 503,
+            contentType: 'application/json',
+            body: '{"state":',
+          });
+        } else {
+          await route.abort('failed');
+        }
+      },
+    });
+    const status = page.locator('#ft-status');
+
+    try {
+      await page.goto(ENDPOINT_URL);
+      await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+      await page.locator('#ft-stop').click();
+      await expect.poll(() => posts.filter((post) => post.action === 'stop').length).toBe(1);
+      if (receiptOrder === 'http-first') {
+        await expect(status).toHaveText('Session stop unconfirmed.');
+      }
+      await emitSignedStopConfirmation(page);
+    } finally {
+      heldStop.release();
+    }
+
+    await expect(status).toHaveText('Session stop confirmed.');
+    expect((await getHarnessSummary(page)).stopCalls).toBe(1);
+  });
+}
+
+test('an explicit 503 unconfirmed Stop outcome differs from lost HTTP evidence', async ({ page }) => {
+  const heldStop = deferRoute();
+  const posts = await routeViewerHarness(page, {
+    stop: async (route) => {
+      await heldStop.ready;
+      await fulfillJson(route, 503, { state: 'stop_unconfirmed' });
+    },
+  });
+
+  try {
+    await page.goto(ENDPOINT_URL);
+    await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+    await page.locator('#ft-stop').click();
+    await expect.poll(() => posts.filter((post) => post.action === 'stop').length).toBe(1);
+    await emitSignedStopConfirmation(page);
+  } finally {
+    heldStop.release();
+  }
+
+  await expect(page.locator('#ft-status')).toHaveText('Session stop unconfirmed.');
+});
+
+test('keepalive Stop allows the broker receipt window and times out when no evidence arrives', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2026-12-01T00:00:00Z') });
+  const heldStop = deferRoute();
+  let stopAborted = false;
+  page.on('requestfailed', (request) => {
+    const data = new URLSearchParams(request.postData() ?? '');
+    if (request.url() === ENDPOINT_URL && data.get('action') === 'stop') {
+      stopAborted = true;
+    }
+  });
+  const posts = await routeViewerHarness(page, {
+    stop: async (route) => {
+      await heldStop.ready;
+      await route.abort().catch(() => {});
+    },
+  });
+  const status = page.locator('#ft-status');
+
+  try {
+    await page.goto(ENDPOINT_URL);
+    await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+    await page.locator('#ft-stop').click();
+    await expect.poll(() => posts.filter((post) => post.action === 'stop').length).toBe(1);
+
+    await page.clock.fastForward(5_250);
+    await expect(status).toHaveText('Stopping session…');
+    expect(stopAborted).toBe(false);
+    await page.clock.fastForward(2_000);
+    await expect.poll(() => stopAborted).toBe(true);
+    await expect(status).toHaveText('Session stop unconfirmed.');
+  } finally {
+    heldStop.release();
+  }
+  expect(posts.filter((post) => post.action === 'stop')).toHaveLength(1);
+});
+
+test('a Connect response body that stalls is aborted within the request deadline', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-12-01T00:00:00Z') });
+  await page.addInitScript(() => {
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const response = await nativeFetch(input, init);
+      const params = new URLSearchParams(typeof init?.body === 'string' ? init.body : '');
+      if (params.get('action') !== 'connect') {
+        return response;
+      }
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          document.documentElement.dataset.connectBody = 'reading';
+          const signal = init?.signal;
+          signal?.addEventListener('abort', () => {
+            document.documentElement.dataset.connectBody = 'aborted';
+            controller.error(signal?.reason);
+          }, { once: true });
+          controller.enqueue(new TextEncoder().encode('{"state":'));
+        },
+      });
+      return new Response(body, { status: response.status });
+    };
+  });
+  const posts = await routeViewerHarness(page);
+
+  await page.goto(ENDPOINT_URL);
+  await expect(page.locator('html')).toHaveAttribute('data-connect-body', 'reading');
+  await page.clock.fastForward(4_100);
+  await expect(page.locator('html')).toHaveAttribute('data-connect-body', 'aborted');
+  await expect(page.locator('#ft-status')).toHaveText('Session unavailable — stop confirmed.');
+  expect(posts.map((post) => post.action)).toEqual(['connect', 'stop']);
+  expect((await getHarnessSummary(page)).disposeCalls).toBe(1);
+});
+
+test('the overall pre-claim deadline cancels an indefinitely pending authorization', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2026-12-01T00:00:00Z') });
+  const posts = await routeViewerHarness(page, {
+    progress: (route) => fulfillJson(route, 202, { state: 'pending' }),
+  });
+
+  await page.goto(ENDPOINT_URL);
+  await expect.poll(() => posts.some((post) => post.action === 'progress')).toBe(true);
+  await expect(page.locator('#ft-status')).toHaveText('Waiting for authorization…');
+  await page.clock.fastForward(60_000);
+
+  await expect(page.locator('#ft-status')).toHaveText('Session unavailable — stop confirmed.');
+  expect(posts.some((post) => post.action === 'viewer')).toBe(false);
+  expect(posts.filter((post) => post.action === 'stop')).toHaveLength(1);
+  expect((await getHarnessSummary(page)).disposeCalls).toBe(1);
+});

@@ -1,0 +1,299 @@
+html:has(#ft-root),
+body:has(#ft-root) {
+  margin: 0;
+  padding: 0;
+  background: #101f26;
+  color: #edf4f1;
+}
+
+#ft-root {
+  --ft-ink: #edf4f1;
+  --ft-muted: #acbfbe;
+  --ft-line: #3b555b;
+  --ft-panel: #1a343a;
+  --ft-stage: #101f26;
+  --ft-well: #091419;
+  --ft-focus: #83ddd0;
+  --ft-btn-bg: #233e44;
+  --ft-btn-border: #668086;
+  --ft-btn-hover: #34545a;
+  --ft-active-bg: #265652;
+  --ft-active-border: #80cabd;
+  --ft-active-ink: #e2fbf6;
+  --ft-stop-bg: #7d3037;
+  --ft-stop-border: #c87578;
+  --ft-stop-ink: #fff2f0;
+  --ft-stop-hover: #973d42;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  min-width: 0;
+  min-height: 18rem;
+  overflow: hidden;
+  color: var(--ft-ink);
+  background: var(--ft-stage);
+  font: 400 0.875rem/1.4 "Segoe UI", system-ui, -apple-system, sans-serif;
+  color-scheme: dark;
+}
+
+#ft-root *,
+#ft-root *::before,
+#ft-root *::after {
+  box-sizing: inherit;
+}
+
+#ft-root [hidden],
+#ft-screen[hidden] {
+  display: none !important;
+}
+
+#ft-root p,
+#ft-root h1,
+#ft-root h2 {
+  margin: 0;
+}
+
+#ft-root > header,
+#ft-root > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.875rem;
+  min-width: 0;
+  padding: 0.625rem 1rem;
+  border-bottom: 1px solid var(--ft-line);
+  background: var(--ft-panel);
+}
+
+#ft-root > header > div,
+#ft-root > :first-child:not(#ft-screen):not(:has(#ft-screen)) > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem 0.625rem;
+  min-width: 0;
+}
+
+#ft-root > header > div:has(#ft-status),
+#ft-root > :first-child:not(#ft-screen):not(:has(#ft-screen)) > div:has(#ft-status) {
+  flex: 1 1 16rem;
+}
+
+#ft-device {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--ft-ink);
+  font-size: 1.0625rem;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.012em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#ft-status {
+  flex: 1 1 13rem;
+  min-width: 0;
+  color: var(--ft-muted);
+  font-size: 0.84375rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+#ft-root[data-live] #ft-status {
+  color: var(--ft-ink);
+}
+
+#ft-form {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+}
+
+#ft-root button,
+#ft-root input[type="submit"] {
+  display: inline-flex;
+  flex: none;
+  justify-content: center;
+  align-items: center;
+  min-height: 2.375rem;
+  padding: 0.375rem 0.6875rem;
+  border: 1px solid var(--ft-btn-border);
+  border-radius: 0.375rem;
+  color: var(--ft-ink);
+  background: var(--ft-btn-bg);
+  font: inherit;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+#ft-root button:hover:not(:disabled),
+#ft-root input[type="submit"]:hover:not(:disabled) {
+  background: var(--ft-btn-hover);
+}
+
+#ft-root button:disabled,
+#ft-root input[type="submit"]:disabled,
+#ft-root button[aria-disabled="true"] {
+  opacity: 0.56;
+  cursor: default;
+}
+
+#ft-scale[aria-pressed="true"],
+#ft-fullscreen[aria-pressed="true"] {
+  border-color: var(--ft-active-border);
+  color: var(--ft-active-ink);
+  background: var(--ft-active-bg);
+}
+
+#ft-scale[aria-pressed="true"]:hover:not(:disabled),
+#ft-fullscreen[aria-pressed="true"]:hover:not(:disabled) {
+  background: #336a63;
+}
+
+#ft-stop {
+  border-color: var(--ft-stop-border);
+  color: var(--ft-stop-ink);
+  background: var(--ft-stop-bg);
+}
+
+#ft-stop:hover:not(:disabled) {
+  background: var(--ft-stop-hover);
+}
+
+#ft-back {
+  display: inline-flex;
+  flex: none;
+  justify-content: center;
+  align-items: center;
+  min-height: 2.375rem;
+  padding: 0.375rem 0.625rem;
+  border: 1px solid var(--ft-line);
+  border-radius: 0.375rem;
+  color: var(--ft-ink);
+  background: transparent;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+#ft-back:hover {
+  border-color: var(--ft-btn-border);
+  background: #203940;
+}
+
+#ft-root :focus-visible {
+  outline: 3px solid var(--ft-focus);
+  outline-offset: 2px;
+}
+
+#ft-root > main,
+#ft-root > :has(#ft-screen) {
+  position: relative;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0.5rem;
+  background: var(--ft-stage);
+}
+
+#ft-root > :has(#ft-screen) :has(> #ft-screen) {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#ft-screen {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  max-height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0.375rem;
+  background: var(--ft-well);
+  object-fit: contain;
+  object-position: center;
+  touch-action: none;
+  user-select: none;
+}
+
+#ft-root[data-scale="fill"] #ft-screen {
+  object-fit: fill;
+}
+
+#ft-screen:focus-visible {
+  outline: 3px solid var(--ft-focus);
+  outline-offset: -3px;
+}
+
+#ft-root:fullscreen {
+  width: 100%;
+  height: 100%;
+  background: #000;
+}
+
+#ft-root:fullscreen::backdrop {
+  background: #000;
+}
+
+#ft-root:fullscreen > header,
+#ft-root:fullscreen > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
+  padding: 0.4375rem 0.75rem;
+}
+
+#ft-root:fullscreen > main,
+#ft-root:fullscreen > :has(#ft-screen) {
+  padding: 0;
+  background: #000;
+}
+
+#ft-root:fullscreen #ft-screen {
+  border-radius: 0;
+  background: #000;
+}
+
+@media (max-width: 44rem) {
+  #ft-root > header,
+  #ft-root > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
+    padding: 0.5rem 0.75rem;
+    gap: 0.4375rem 0.5rem;
+  }
+
+  #ft-device {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  #ft-status {
+    flex-basis: 100%;
+  }
+}
+
+@media (pointer: coarse) {
+  #ft-root button,
+  #ft-root input[type="submit"],
+  #ft-back {
+    min-height: 2.75rem;
+  }
+}
