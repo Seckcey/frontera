@@ -37,6 +37,33 @@ Set-Location ..
 
 `npm.cmd test` builds `web/dist` before running the browser tests. The lab executable expects the `web/dist` directory beside it. Run the lab using [LAB.md](../LAB.md). These commands describe how to run tests. Check the results for the revision being used. To verify a prebuilt Windows lab package with the browser tests, set `FRONTERA_LAB_BINARY` to the absolute path of its `Frontera-Lab.exe` before running `npm.cmd test`. Keep the matching `web/dist` beside the executable.
 
+## Synthetic staff transport proof
+
+The separate v2 transport proof uses a viewer and host on distinct HTTPS loopback origins. A local reverse proxy forwards separate secure WebSocket connections for control and media to the relay. The proxy strips cookies and forwarding or authorization headers before the relay. The browser peers verify signed session records and use application-level cryptography for media and input. The synthetic host sends bounded JPEG frames from a generated canvas. Input is blocked until the first frame is ready.
+
+The fixture supplies its own temporary role cookies and trusted registration service. It does not establish real staff identity, account or device authorization, or user consent. The application assets and registration service are trusted by this proof. Application encryption does not protect against a compromised asset or registration service. A real integration must establish authorization and consent before starting a session.
+
+The tests exercise viewer and host Stop, confirmed cleanup and an unconfirmed result when host cleanup fails. They also exercise expiry and interrupted media, with blank pictures and no further input or frames after cleanup. A confirmed result in this fixture is evidence of its synthetic host cleanup, not confirmation of cleanup on a real endpoint.
+
+The intended product direction is self-hosted video on `frontera-01` with ordinary Windows Chrome and no endpoint Tailscale requirement. This local proof does not establish access through a real Tunnel provider, regular Windows behavior, helper or app integration, production readiness or endpoint rollout. It does not activate Frontera or change RustDesk.
+
+To run the opt-in proof, follow the isolated VM setup in `/srv/8west/testing/README.md`. Use a separate task directory and synthetic data. Prepare Go 1.27.5, Node.js, npm and the Playwright Chromium headless shell in that environment. Node 24.18.0 and Playwright 1.65.2 were used for this proof. Install dependencies and the browser before entering a network-isolated test environment. From the copied checkout root on the VM, run the following with a private temporary directory.
+
+```bash
+(
+set -eu
+task_tmp="$(mktemp -d)"
+trap 'rm -rf -- "$task_tmp"' EXIT
+(cd server && go test -c -o "$task_tmp/tunnel.test" ./internal/tunnel)
+export FRONTERA_TUNNEL_BINARY="$task_tmp/tunnel.test"
+cd web
+npm run build
+npx playwright test tests/tunnel-browser.spec.ts --reporter=list
+)
+```
+
+Run `npm ci` and `npx playwright install chromium --only-shell` during dependency preparation. The binary path must be absolute. Without it the end-to-end fixture cases are skipped. Playwright builds a temporary fixture asset and starts and stops the Go fixture for each case. Do not run the fixture directly or print or retain its startup output, which contains private role cookies. Do not enable traces, video, screenshots or other recording for this test. Remove task-created test artifacts after inspecting the results and stop any task containers as directed by the VM guide.
+
 The opt-in paired live test is skipped when its two environment variables are unset. To run it separately, configure an isolated test computer where the same browser is intentionally authorized to reach both the operator and viewer origins, then replace both placeholders with the exact running lab origins. A locked-down operator-only browser cannot run both roles. From the `web` folder in PowerShell run the following.
 
 ```powershell
