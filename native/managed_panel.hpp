@@ -6,6 +6,7 @@
 
 namespace frontera::managed_panel {
 
+using indicator::Point;
 using indicator::Rect;
 using indicator::contains;
 using indicator::overlaps;
@@ -74,6 +75,131 @@ struct Presence {
 constexpr bool usable(const Layout& expected, const Layout& actual, const Presence& known) {
     return expected == actual && known.window && known.title && known.status && known.toggle && known.stop &&
            known.viewport && known.stop_hit && known.toggle_hit && known.unobscured;
+}
+
+// The result of one complete inspection. Structural covers placement, ownership, DPI, monitor, every
+// control, the captions and the viewport. The rest are visibility failures: the scan of the windows
+// above could not finish, a center hit missed its button, or a window above verifiably covers the panel.
+enum class Check { clear, structural, uncertain, missed, covered };
+
+// Only visibility failures stop as an occlusion, and only they are inspected once more.
+constexpr bool occluded(Check check) {
+    return check == Check::uncertain || check == Check::missed || check == Check::covered;
+}
+
+// The scan of the windows above the panel. A failed query or the traversal limit is never a cover.
+enum class Scan { clear, uncertain, covered };
+
+// Structure is decided first, so a structural loss is never reported as covered. Then a verified
+// cover, an unfinished scan and a missed hit, in that order. Clear implies usable().
+constexpr Check classify(const Layout& expected, const Layout& actual, const Presence& known, Scan scan) {
+    auto intact = known;
+    intact.stop_hit = intact.toggle_hit = intact.unobscured = true;
+    if (!usable(expected, actual, intact)) return Check::structural;
+    if (scan == Scan::covered) return Check::covered;
+    if (scan != Scan::clear || !known.unobscured) return Check::uncertain;
+    return known.stop_hit && known.toggle_hit ? Check::clear : Check::missed;
+}
+
+// What no other window may cover: both caption lines, the toggle and Stop.
+struct Protected { Rect text, toggle, stop; };
+
+constexpr bool touches(const Protected& areas, const Rect& other) {
+    return overlaps(areas.text, other) || overlaps(areas.toggle, other) || overlaps(areas.stop, other);
+}
+
+// What the scan read about one window above the panel. A query that failed stays empty.
+struct Above {
+    bool shown = false;          // visible and not minimized
+    std::optional<Rect> bounds;  // window rectangle
+    std::optional<Rect> frame;   // visible DWM frame
+    std::optional<bool> cloaked; // DWM cloaking
+};
+
+// A hidden or cloaked window, or one whose rectangle or visible frame misses every protected area, is
+// clear. Only a window whose visible frame was read, overlaps and is known to be uncloaked covers the
+// panel. Anything else is uncertain. Pass and fail match the attended scan.
+constexpr Scan judge(const Above& above, const Protected& areas) {
+    if (!above.shown) return Scan::clear;
+    if (!above.bounds) return Scan::uncertain;
+    if (!touches(areas, *above.bounds)) return Scan::clear;
+    if (above.frame && !touches(areas, *above.frame)) return Scan::clear;
+    if (!above.cloaked) return Scan::uncertain;
+    if (*above.cloaked) return Scan::clear;
+    return above.frame ? Scan::covered : Scan::uncertain;
+}
+
+// Reads one window above the panel for judge(), in its order. DWM is asked for the visible frame only
+// when the window's rectangle touches a protected area, and for cloaking only when that frame was not
+// read or touches one too. What judge() would not use is never asked, and the verdict is the same.
+template <class Shown, class Bounds, class Frame, class Cloaked>
+Above read_above(const Protected& areas, Shown shown, Bounds bounds, Frame frame, Cloaked cloaked) {
+    Above above{};
+    above.shown = shown();
+    if (!above.shown) return above;
+    above.bounds = bounds();
+    if (!above.bounds || !touches(areas, *above.bounds)) return above;
+    above.frame = frame();
+    if (!above.frame || touches(areas, *above.frame)) above.cloaked = cloaked();
+    return above;
+}
+
+inline constexpr int scan_limit = 512;
+
+enum class Walk { window, top, failed };
+
+// Scans every window above the panel, nearest first, up to the top. `up` reads the next window into
+// `above`, or reports the confirmed top or a failed step. Any uncertainty decides the scan, so a cover
+// is only reported when the whole scan finished.
+template <class Up>
+Scan scan_above(const Protected& areas, Up up) {
+    auto result = Scan::clear;
+    for (int checked = 0; checked < scan_limit; ++checked) {
+        Above above{};
+        const auto step = up(above);
+        if (step == Walk::top) return result;
+        if (step != Walk::window) return Scan::uncertain;
+        const auto verdict = judge(above, areas);
+        if (verdict == Scan::uncertain) return Scan::uncertain;
+        if (verdict == Scan::covered) result = Scan::covered;
+    }
+    return Scan::uncertain;
+}
+
+// The walk from the panel to the top of the z-order, for scan_above. `first` asks once, before the walk,
+// which window is the top. That is the only positive evidence of the top: a missing answer fails the
+// scan. `previous` reads the window directly above one, and `read` reads one window for judge(). The
+// walk ends only on that same top, and only once `confirmed` finds it still the top above a valid
+// panel. A step without a window before the top, a step back to the panel, or a top that changed is a
+// failed step, even after a cover.
+template <class Handle, class First, class Previous, class Confirmed, class Read>
+Scan walk_above(Handle panel, const Protected& areas, First first, Previous previous, Confirmed confirmed, Read read) {
+    const Handle top = first();
+    auto current = panel;
+    return scan_above(areas, [&](Above& above) {
+        if (!top) return Walk::failed;
+        if (current == top) return confirmed(top) ? Walk::top : Walk::failed;
+        const Handle next = previous(current);
+        if (!next || next == panel) return Walk::failed;
+        current = next;
+        above = read(next);
+        return Walk::window;
+    });
+}
+
+// The repair of one visibility failure, inside the placement transaction with access suspended. It is
+// exactly one complete, fresh inspection, and `ground` is read directly before and after it. `ground`
+// holds only on the desktop, primary monitor and work area that the panel was placed in. It stops a
+// lost desktop or display with its own cause. A work area that merely changed is not recovered here.
+// Only a clear inspection on that ground, with no stop, recovers. Otherwise `failure` keeps the last
+// result that was not clear, so an unresolved visibility failure still stops as one. Nothing is moved,
+// raised or retried.
+template <class Ground, class Inspect, class Stopping>
+bool recover(Check& failure, Ground ground, Inspect inspect, Stopping stopping) {
+    if (stopping() || !ground() || stopping()) return false;
+    const auto fresh = inspect();
+    if (fresh != Check::clear) failure = fresh;
+    return fresh == Check::clear && !stopping() && ground() && !stopping();
 }
 
 } // namespace frontera::managed_panel

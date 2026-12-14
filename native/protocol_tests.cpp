@@ -5,6 +5,7 @@
 #include "managed_panel.hpp"
 #include "managed_stop.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -532,6 +533,13 @@ struct SyntheticAccess {
 
     bool ticket() {
         last = managed::ticket_access(stopping, [&] { return desktop; }, [&] { return link_current(); });
+        return last == managed::Access::live;
+    }
+
+    // The host's read directly before a managed idle, with the worker that the idle began with.
+    bool idle(const SyntheticWorker* expected) {
+        last = managed::idle_access(stopping, expected, worker.get(), session, now, [&] { return desktop; },
+                                    [&] { return link_current(); });
         return last == managed::Access::live;
     }
 
@@ -1530,6 +1538,1297 @@ void stop_publication() {
     expect(writes.size() == StopPublication::attempt_limit && !failing.committed(), "a write that keeps failing is retried within a limit");
 }
 
+// Each inspection is classified from fresh facts. Structure decides first, and only a positively verified
+// cover by a window above is a cover. A failed query, a failed step or the traversal limit never is.
+void panel_inspection() {
+    using namespace frontera::managed_panel;
+    constexpr Rect work{0, 0, 1920, 1038};
+    constexpr Insets frame{1, 1, 1, 1};
+    constexpr Presence intact{true, true, true, true, true, true, true, true, true};
+    bool Presence::* const structure[] = {&Presence::window, &Presence::title, &Presence::status, &Presence::toggle,
+                                          &Presence::stop, &Presence::viewport};
+    bool Presence::* const facts[] = {&Presence::window, &Presence::title, &Presence::status, &Presence::toggle,
+                                      &Presence::stop, &Presence::viewport, &Presence::stop_hit, &Presence::toggle_hit};
+    // What the host builds: unobscured is exactly a clear scan.
+    const auto seen = [](Presence known, Scan result) {
+        known.unobscured = result == Scan::clear;
+        return known;
+    };
+    for (const bool collapsed : {false, true}) {
+        const auto placed = dock(work, 96, collapsed, frame);
+        const auto moved = dock({0, 0, 1700, 1038}, 96, collapsed, frame);
+        expect(placed && moved, "both layouts dock in both work areas");
+        expect(classify(*placed, *placed, seen(intact, Scan::clear), Scan::clear) == Check::clear,
+               "an intact panel with both hits and a clear scan is clear in both layouts");
+        expect(classify(*placed, *placed, seen(intact, Scan::covered), Scan::covered) == Check::covered,
+               "a disabled overlay passes both hits, and the scan still finds it covering");
+        expect(classify(*placed, *placed, seen(intact, Scan::uncertain), Scan::uncertain) == Check::uncertain,
+               "a scan error or exhaustion is uncertain, never a cover");
+        for (const auto result : {Scan::clear, Scan::uncertain, Scan::covered}) {
+            expect(classify(*placed, *moved, seen(intact, result), result) == Check::structural,
+                   "moved geometry is structural whatever the scan found");
+            for (const auto flag : structure) {
+                auto lost = seen(intact, result);
+                lost.*flag = false;
+                expect(classify(*placed, *placed, lost, result) == Check::structural,
+                       "a wrong identity, or a lost control, caption or viewport, is structural and never covered");
+            }
+            for (const auto flag : {&Presence::stop_hit, &Presence::toggle_hit}) {
+                auto missed = seen(intact, result);
+                missed.*flag = false;
+                const auto expected = result == Scan::clear ? Check::missed
+                                    : result == Scan::covered ? Check::covered : Check::uncertain;
+                expect(classify(*placed, *placed, missed, result) == expected,
+                       "a missed center hit counts only with a clear scan, and a verified cover or uncertainty decides first");
+            }
+        }
+        for (unsigned bits = 0; bits < (1u << 8); ++bits) {
+            for (const auto result : {Scan::clear, Scan::uncertain, Scan::covered}) {
+                auto known = intact;
+                for (unsigned index = 0; index < 8; ++index) known.*facts[index] = ((bits >> index) & 1u) != 0;
+                known = seen(known, result);
+                const auto check = classify(*placed, *placed, known, result);
+                const bool built = known.window && known.title && known.status && known.toggle && known.stop && known.viewport;
+                expect((check == Check::clear) == usable(*placed, *placed, known),
+                       "only what the original rule accepts is clear, so no check was weakened");
+                expect(occluded(check) == (built && check != Check::clear),
+                       "only an intact panel can stop as covered, and a structural loss keeps its own cause");
+            }
+        }
+    }
+
+    const auto placed = dock(work, 96, false, frame);
+    const Protected areas{{placed->title.left, placed->title.top, placed->status.right, placed->status.bottom},
+                          placed->toggle, placed->stop};
+    const auto& button = placed->stop;
+    const Rect corner{button.right - 1, button.bottom - 1, button.right + 40, button.bottom + 40};
+    const Rect beside{button.right, button.top, button.right + 40, button.bottom};
+    const auto shown = [](const Rect& bounds) { return Above{true, bounds, bounds, false}; };
+    expect(judge(shown(corner), areas) == Scan::covered, "a visible, uncloaked window over one pixel of Stop covers it");
+    for (const auto& area : {areas.text, areas.toggle, areas.stop}) {
+        expect(judge(shown({area.left, area.top, area.left + 1, area.top + 1}), areas) == Scan::covered,
+               "a partial cover of the captions, the toggle or Stop is a cover");
+    }
+    expect(judge(shown(beside), areas) == Scan::clear, "an adjacent window covers nothing");
+    expect(judge(Above{false, corner, corner, false}, areas) == Scan::clear, "a hidden or minimized window is skipped");
+    expect(judge(Above{true, corner, beside, false}, areas) == Scan::clear, "an overlapping invisible border alone is not a cover");
+    expect(judge(Above{true, corner, corner, true}, areas) == Scan::clear &&
+           judge(Above{true, corner, std::nullopt, true}, areas) == Scan::clear, "a cloaked window is skipped");
+    expect(judge(Above{true, std::nullopt, corner, false}, areas) == Scan::uncertain &&
+           judge(Above{true, corner, std::nullopt, false}, areas) == Scan::uncertain &&
+           judge(Above{true, corner, corner, std::nullopt}, areas) == Scan::uncertain,
+           "an unread rectangle, visible frame or cloaking is uncertain, never a cover");
+
+    struct Step { Walk walk; Above above; };
+    unsigned asked = 0;
+    const auto scanned = [&](const std::vector<Step>& stack) {
+        asked = 0;
+        return scan_above(areas, [&](Above& above) {
+            const auto index = asked++;
+            if (index >= stack.size()) return Walk::top;
+            above = stack[index].above;
+            return stack[index].walk;
+        });
+    };
+    const Step clear{Walk::window, shown(beside)};
+    const Step hidden{Walk::window, Above{false, corner, corner, false}};
+    const Step cover{Walk::window, shown(corner)};
+    const Step unread{Walk::window, Above{true, corner, std::nullopt, std::nullopt}};
+    const Step failed{Walk::failed, Above{}};
+    expect(scanned({}) == Scan::clear && asked == 1, "nothing above the panel is clear");
+    expect(scanned({clear, hidden}) == Scan::clear && asked == 3, "the scan reads every window up to the top");
+    expect(scanned({clear, cover, clear}) == Scan::covered && asked == 4, "a verified cover is reported only after the whole scan");
+    expect(scanned({cover, unread}) == Scan::uncertain && scanned({unread, cover}) == Scan::uncertain && asked == 1,
+           "any uncertainty decides the scan, so a cover is never reported from an incomplete one");
+    expect(scanned({clear, failed, cover}) == Scan::uncertain && asked == 2, "a failed step is neither clear nor covered");
+    const auto limit = static_cast<std::size_t>(scan_limit);
+    std::vector<Step> crowded(limit, clear);
+    expect(scanned(crowded) == Scan::uncertain && asked == limit, "an exhausted traversal is uncertain");
+    crowded.pop_back();
+    expect(scanned(crowded) == Scan::clear && asked == limit, "reaching the top within the limit is clear");
+}
+
+// The production walk with synthetic handles. 1 is the panel and 0 is no window. `order` is the z-order
+// from the top down to the panel, and each window above reads as `facts(window)`. `inside_read` runs
+// within a read, like another process changing the z-order meanwhile.
+struct SyntheticZOrder {
+    std::vector<int> order;
+    std::function<managed_panel::Above(int)> facts;
+    std::function<void(int)> inside_read = [](int) {};
+    std::optional<int> first_answer; // what a query for the top answers instead, if set
+    int broken = 0;                  // a valid window whose step up finds no window
+    int loops = 0;                   // a window whose step up returns the panel
+    unsigned reads = 0;
+
+    int top() const { return order.empty() ? 0 : order.front(); }
+    bool valid(int window) const { return std::find(order.begin(), order.end(), window) != order.end(); }
+
+    managed_panel::Scan scan(const managed_panel::Protected& areas) {
+        reads = 0;
+        return managed_panel::walk_above(1, areas, [&] { return first_answer ? *first_answer : top(); },
+            [&](int window) {
+                if (window == loops) return 1;
+                const auto at = std::find(order.begin(), order.end(), window);
+                return window == broken || at == order.end() || at == order.begin() ? 0 : *(at - 1);
+            },
+            [&](int known) { return valid(1) && valid(known) && top() == known; },
+            [&](int window) {
+                ++reads;
+                inside_read(window);
+                return facts(window);
+            });
+    }
+};
+
+// The scan ends only on the top that was asked for first, once it is confirmed afresh. A missing top, a
+// failed step on a valid window, a step back to the panel, a changed top and the traversal limit are
+// uncertain, even after a cover. DWM is asked only about windows that touch a protected area.
+void panel_walk() {
+    using namespace frontera::managed_panel;
+    const auto placed = dock({0, 0, 1920, 1038}, 96, false, {1, 1, 1, 1});
+    expect(placed.has_value(), "the panel docks");
+    const Protected areas{{placed->title.left, placed->title.top, placed->status.right, placed->status.bottom},
+                          placed->toggle, placed->stop};
+    const auto& button = placed->stop;
+    const Rect corner{button.right - 1, button.bottom - 1, button.right + 40, button.bottom + 40};
+    const Rect beside{button.right, button.top, button.right + 40, button.bottom};
+    // Window 2 covers a corner of Stop. Every other window is beside it.
+    const auto facts = [corner, beside](int window) {
+        const auto& at = window == 2 ? corner : beside;
+        return Above{true, at, at, false};
+    };
+    const auto stack = [&](std::vector<int> order) {
+        SyntheticZOrder z;
+        z.order = std::move(order);
+        z.facts = facts;
+        return z;
+    };
+
+    auto alone = stack({1});
+    expect(alone.scan(areas) == Scan::clear && alone.reads == 0, "a panel that is the confirmed top has nothing above it");
+    auto clear = stack({4, 3, 1});
+    expect(clear.scan(areas) == Scan::clear && clear.reads == 2, "the walk reads every window up to the known top");
+    auto covered = stack({4, 2, 3, 1});
+    expect(covered.scan(areas) == Scan::covered && covered.reads == 3, "a cover counts once the walk reached the confirmed top");
+    auto top_covers = stack({2, 3, 1});
+    expect(top_covers.scan(areas) == Scan::covered && top_covers.reads == 2, "the top window itself is judged");
+
+    auto unknown = stack({4, 2, 1});
+    unknown.first_answer = 0;
+    expect(unknown.scan(areas) == Scan::uncertain && unknown.reads == 0, "without a known top nothing is read or clear");
+    auto broken = stack({4, 2, 3, 1});
+    broken.broken = 2;
+    expect(broken.scan(areas) == Scan::uncertain && broken.reads == 2,
+           "a failed step from a valid window below the top is uncertain, even after a cover");
+    auto early = stack({2, 3, 1});
+    early.first_answer = 9;
+    expect(early.scan(areas) == Scan::uncertain && early.reads == 2,
+           "a walk that runs out of windows before the reported top is uncertain, even after a cover");
+    auto looped = stack({4, 3, 1});
+    looped.loops = 3;
+    expect(looped.scan(areas) == Scan::uncertain && looped.reads == 1, "a step back to the panel is contradictory");
+    auto changed = stack({2, 3, 1});
+    changed.inside_read = [&](int window) {
+        if (window == 2) changed.order.insert(changed.order.begin(), 5);
+    };
+    expect(changed.scan(areas) == Scan::uncertain && changed.reads == 2,
+           "a top that changed during the walk is not confirmed, even after a cover");
+    auto vanished = stack({4, 3, 1});
+    vanished.inside_read = [&](int window) {
+        if (window == 4) vanished.order.pop_back();
+    };
+    expect(vanished.scan(areas) == Scan::uncertain, "a panel that is gone when the top is reached is not confirmed");
+
+    const auto crowd = [&](int count) {
+        std::vector<int> order;
+        for (int window = count + 2; window >= 3; --window) order.push_back(window);
+        order.push_back(1);
+        return stack(std::move(order));
+    };
+    auto within = crowd(scan_limit - 1);
+    expect(within.scan(areas) == Scan::clear && within.reads == static_cast<unsigned>(scan_limit - 1),
+           "a top reached within the traversal limit is clear");
+    auto beyond = crowd(scan_limit);
+    beyond.order[beyond.order.size() - 2] = 2;
+    expect(beyond.scan(areas) == Scan::uncertain && beyond.reads == static_cast<unsigned>(scan_limit),
+           "the traversal limit is uncertain, even after a cover");
+
+    using Asked = std::pair<unsigned, unsigned>;
+    const auto asked = [&](const Above& truth) {
+        Asked counted{};
+        const auto seen = read_above(areas, [&] { return truth.shown; }, [&] { return truth.bounds; },
+            [&] {
+                ++counted.first;
+                return truth.frame;
+            },
+            [&] {
+                ++counted.second;
+                return truth.cloaked;
+            });
+        expect(judge(seen, areas) == judge(truth, areas), "reading only what is needed never changes the verdict");
+        return counted;
+    };
+    expect(asked(Above{false, corner, corner, false}) == Asked{0, 0} && asked(Above{true, beside, beside, false}) == Asked{0, 0} &&
+           asked(Above{true, std::nullopt, corner, false}) == Asked{0, 0},
+           "a hidden window, one beside every protected area and one without a rectangle are not asked about");
+    expect(asked(Above{true, corner, beside, false}) == Asked{1, 0}, "a visible frame that misses needs no cloaking");
+    expect(asked(Above{true, corner, corner, false}) == Asked{1, 1} && asked(Above{true, corner, std::nullopt, true}) == Asked{1, 1},
+           "an overlapping window is asked for its visible frame and cloaking");
+}
+
+// One repair with the production recovery: exactly one fresh inspection, on the ground read directly
+// before and after it. The ground is the desktop, primary monitor and work area that the panel was
+// placed in. `inside` runs within the inspection, like a callback or another process.
+struct SyntheticGround {
+    using Check = managed_panel::Check;
+    managed::RequestPresentation panel;
+    managed::FirstCause first;
+    managed_panel::Rect work{0, 0, 1920, 1040};   // the work area now
+    managed_panel::Rect placed{0, 0, 1920, 1040}; // what the last placement recorded
+    bool desktop = true;
+    bool display = true;
+    bool stopping = false;
+    Check found = Check::clear;
+    std::function<void()> inside = [] {};
+    unsigned inspected = 0;
+    unsigned grounds = 0;
+
+    explicit SyntheticGround(bool shown = true) {
+        if (shown) expect(panel.present([] { return true; }), "the panel is shown before any repair");
+    }
+
+    void stop(managed::StopCause cause) {
+        if (stopping) return;
+        stopping = true;
+        first.record(cause, 1'000);
+        panel.stop();
+    }
+
+    // The host's placed_ground(): a lost desktop or display stops with its own cause.
+    bool ground() {
+        ++grounds;
+        if (stopping) return false;
+        if (!desktop) {
+            stop(managed::StopCause::desktop_unavailable);
+            return false;
+        }
+        if (!display) {
+            stop(managed::StopCause::display_changed);
+            return false;
+        }
+        return work == placed;
+    }
+
+    bool reinspect(Check& failure) {
+        return managed_panel::recover(failure, [&] { return ground(); }, [&] {
+            ++inspected;
+            inside();
+            return found;
+        }, [&] { return stopping; });
+    }
+
+    // The host's settle_panel(): a failure stops with the class of what was last found.
+    bool settle(bool ok, Check failure) {
+        if (!ok) stop(managed_panel::occluded(failure) ? managed::StopCause::indicator_occluded
+                                                       : managed::StopCause::indicator_unusable);
+        return ok && !stopping;
+    }
+
+    // The host's repair_panel(): its own update.
+    bool repair(Check seen) {
+        auto failure = seen;
+        const bool ok = panel.repair([&] { return reinspect(failure); });
+        return settle(ok, failure);
+    }
+
+    // The host's change_panel(): the placement records the work area it read, then finds `seen` and
+    // repairs in place, as place_panel does.
+    bool place(Check seen, bool shown_first = false) {
+        auto failure = Check::structural;
+        const auto verify = [&] {
+            placed = work;
+            failure = seen;
+            return failure == Check::clear ||
+                   (managed_panel::occluded(failure) && panel.repair([&] { return reinspect(failure); }));
+        };
+        // `failure` is read only after the placement, which sets it, has returned.
+        const bool ok = shown_first ? panel.present(verify) : panel.update(verify);
+        return settle(ok, failure);
+    }
+
+    // The host's require_managed_panel(): one reading of the work area, then the check. A clear panel in a
+    // new work area is moved. After a visibility failure only the repair's own readings decide.
+    bool require(Check check) {
+        const auto read = work;
+        if (check == Check::clear) return read == placed || place(Check::clear);
+        if (!managed_panel::occluded(check)) return settle(false, check);
+        return repair(check);
+    }
+};
+
+// Exactly one fresh inspection, and recovery only when it is clear on the ground the panel was placed
+// in. A work area that changed before or during a standalone or nested repair is not recovered, and a
+// genuine desktop or display loss keeps its own first cause.
+void panel_recovery() {
+    using managed::StopCause;
+    using Check = managed_panel::Check;
+    const managed_panel::Rect moved{0, 0, 1920, 1000};
+    const managed_panel::Rect shrunk{0, 0, 1920, 980};
+
+    SyntheticGround fleeting;
+    fleeting.found = Check::clear;
+    expect(fleeting.repair(Check::covered) && fleeting.inspected == 1 && fleeting.grounds == 2 &&
+           fleeting.panel.may_start() && !fleeting.first.cause(), "a fleeting failure recovers on one clear inspection");
+    const struct { Check found; StopCause cause; } persistent[] = {
+        {Check::covered, StopCause::indicator_occluded}, {Check::missed, StopCause::indicator_occluded},
+        {Check::uncertain, StopCause::indicator_occluded}, {Check::structural, StopCause::indicator_unusable},
+    };
+    for (const auto& outcome : persistent) {
+        SyntheticGround still;
+        still.found = outcome.found;
+        expect(!still.repair(Check::covered) && still.inspected == 1 && still.first.cause() == outcome.cause &&
+               !still.panel.may_start() && !still.panel.repair([] { return true; }),
+               "a persistent cover, missed hit or uncertain scan stops as an occlusion and a structural loss as unusable, "
+               "after one inspection and without another attempt");
+    }
+
+    SyntheticGround changed_before;
+    changed_before.work = moved;
+    expect(!changed_before.repair(Check::covered) && changed_before.inspected == 0 &&
+           changed_before.first.cause() == StopCause::indicator_occluded,
+           "a work area that changed before a standalone repair is not recovered, and the occlusion stops as one");
+    SyntheticGround changed_during;
+    changed_during.inside = [&] { changed_during.work = moved; };
+    expect(!changed_during.repair(Check::covered) && changed_during.inspected == 1 && changed_during.grounds == 2 &&
+           changed_during.first.cause() == StopCause::indicator_occluded,
+           "a work area that changed during a standalone repair is not recovered, although the panel looked clear");
+
+    SyntheticGround redocked;
+    redocked.work = moved;
+    expect(redocked.place(Check::covered) && redocked.placed == moved && redocked.inspected == 1 && redocked.panel.may_start(),
+           "a repair nested in an update recovers on the work area that the update recorded");
+    SyntheticGround nested;
+    nested.work = moved;
+    nested.inside = [&] { nested.work = shrunk; };
+    expect(!nested.place(Check::covered) && nested.placed == moved && nested.inspected == 1 &&
+           nested.first.cause() == StopCause::indicator_occluded, "a work area that changed during a nested repair is not recovered");
+    SyntheticGround initial(false);
+    initial.inside = [&] { initial.work = moved; };
+    expect(!initial.place(Check::covered, true) && initial.first.cause() == StopCause::indicator_occluded && !initial.panel.may_start(),
+           "a work area that changed during the repair inside the first placement is not recovered either");
+
+    // The reading before the check is older than the repair's. It can neither pass the repair nor move the panel.
+    SyntheticGround older;
+    older.work = moved;
+    expect(!older.require(Check::covered) && older.placed != moved && older.first.cause() == StopCause::indicator_occluded,
+           "a visibility failure in a changed work area stops, and the older reading does not move the panel");
+    SyntheticGround healthy;
+    healthy.work = moved;
+    expect(healthy.require(Check::clear) && healthy.placed == moved && healthy.inspected == 0 && !healthy.first.cause(),
+           "a clear panel in a new work area is still moved there");
+
+    SyntheticGround locked;
+    locked.inside = [&] { locked.desktop = false; };
+    expect(!locked.repair(Check::covered) && locked.first.cause() == StopCause::desktop_unavailable,
+           "a desktop lost during the repair keeps its own first cause");
+    SyntheticGround display;
+    display.display = false;
+    expect(!display.repair(Check::covered) && display.inspected == 0 && display.first.cause() == StopCause::display_changed,
+           "a primary monitor that changed before the repair stops as a display change, never as an occlusion");
+    SyntheticGround clicked;
+    clicked.inside = [&] { clicked.stop(StopCause::local_stop); };
+    expect(!clicked.repair(Check::covered) && clicked.grounds == 1 && clicked.first.cause() == StopCause::local_stop,
+           "a Stop inside the inspection wins, and nothing is read again");
+}
+
+// A repair runs inside the placement transaction: in place inside a placement, or as its own update.
+// Access stays suspended inside it, inline packets are handled as during placement, and a stop wins.
+void repair_transaction() {
+    using namespace frontera::managed;
+    const auto verify = [] { return true; };
+    RequestPresentation panel;
+    expect(!panel.repair(verify) && panel.repairs() == 0, "nothing is repaired before the panel is shown");
+    expect(panel.present(verify), "the panel is shown once");
+    SyntheticAccess host;
+    const auto* worker = host.worker.get();
+    const auto suspended = [&] {
+        const auto ticket = ticket_access(panel.changing(), [] { return true; }, [] { return true; });
+        const auto media = managed_access(panel.changing(), worker, host.worker.get(), host.session, host.now,
+                                          [] { return true; }, [] { return true; });
+        return panel.changing() && !panel.may_start() && !panel.update(verify) && ticket == Access::gone && media == Access::gone;
+    };
+    expect(panel.repair([&] {
+        expect(suspended(), "a repair outside placement suspends tickets, input and pixels while it checks");
+        return true;
+    }) && panel.repairs() == 1 && panel.may_start(), "a clear repair keeps the panel");
+    expect(panel.update([&] {
+        return panel.repair([&] {
+            expect(suspended(), "a repair inside a placement stays inside it");
+            return true;
+        });
+    }) && panel.repairs() == 2 && panel.may_start(), "a repair inside a placement runs in place, not as a nested one");
+
+    InlineGate gate;
+    const auto admit = [&](const wchar_t* text) { return gate.admit(*parse_packet(text), 1'000); };
+    expect(panel.repair([&] {
+        expect(gate.busy(panel.changing()), "page packets wait while the panel is repaired");
+        for (const auto* dropped : {L"key 65 1", L"button 0 1", L"move 9 9", L"wheel 120"}) {
+            expect(admit(dropped) == Inline::drop, "presses and movement during a repair are dropped and never replayed");
+        }
+        expect(admit(L"key 16 0") == Inline::defer && admit(L"frame") == Inline::defer && admit(L"stop") == Inline::handle,
+               "an up becomes one owed release, a frame demand one obligation, and Stop is handled at once");
+        return true;
+    }), "the repair returns after inline delivery");
+    unsigned released = 0;
+    gate.settle(panel.changing(), [&] { ++released; });
+    const auto drained = gate.take(panel.changing());
+    expect(released == 1 && drained && drained->frame && !drained->release && !gate.pending(),
+           "the owed release completes after the repair, and the frame demand drains once");
+
+    expect(!panel.repair([&] {
+        panel.stop();
+        return true;
+    }) && !panel.may_start() && !panel.repair(verify) && !panel.update(verify) && panel.repairs() == 4,
+           "a stop inside a repair is terminal, and no later repair or placement can reverse it");
+    RequestPresentation failing;
+    expect(failing.present(verify) && !failing.repair([] { return false; }) && !failing.may_start() &&
+           !failing.repair(verify) && failing.repairs() == 1, "an unresolved repair ends access, without another attempt");
+}
+
+// SyntheticInput whose packet checks can find the panel failing. The checks then repair it inside the
+// placement transaction, and `during` runs within that repair like a nested callback. The worker, link
+// and leases are SyntheticAccess, read before and after the checks through valid_through as the host
+// does. Each packet carries the snapshot that the view read as it began to arrive.
+struct SyntheticRepair : SyntheticInput {
+    managed::RequestPresentation panel;
+    SyntheticAccess access;
+    std::function<void()> during = [] {};
+    std::function<void()> earlier = [] {}; // a drain's work before its frame answer
+    // One call each, which can run anything: inside the view's own check before an idle, inside the
+    // preparation of a frame's shared buffer, inside the copy (stricter than the host's plain copy), inside
+    // the post of pixels or idle, and inside the release of the shared buffer.
+    std::function<void()> viewing, preparing, copying, posting, releasing;
+    managed::Page page = managed::Page::delivered; // frame demands follow the delivered ticket
+    bool failing = false;
+    bool rejecting = false;      // the pixel post itself fails
+    bool capturing = false;      // the host's frame_pending_
+    std::uint64_t requested = 0; // the host's frame_repairs_
+
+    SyntheticRepair() { expect(panel.present([] { return true; }), "the panel is shown before any packet"); }
+
+    static void once(std::function<void()>& call) {
+        if (call) std::exchange(call, nullptr)();
+    }
+
+    // The host's stop() also clears the gate with any claimed frame demand, ends the page, and ends the
+    // presentation, so no later repair or placement can reverse it.
+    void stop(managed::StopCause cause) {
+        if (!stopping) {
+            gate.clear();
+            capturing = false;
+            page = managed::Page::ended;
+        }
+        panel.stop();
+        SyntheticStop::stop(cause);
+    }
+
+    // The host's stop_access(): access that was lost stops with its own cause.
+    void lose(managed::Access lost) {
+        using managed::Access;
+        switch (lost) {
+        case Access::worker_ended:
+            stop(managed::capture_cause(access.worker->terminal_reason()));
+            break;
+        case Access::session_expired:
+            stop(managed::StopCause::session_expired);
+            break;
+        case Access::worker_expired:
+            stop(managed::capture_cause(CaptureEnd::deadline));
+            break;
+        case Access::desktop_lost:
+            stop(managed::StopCause::desktop_unavailable);
+            break;
+        case Access::link_ended:
+            stop(managed::StopCause::link_ended);
+            break;
+        default:
+            break;
+        }
+    }
+
+    // The host's require_managed(): the panel, repaired once inside the placement transaction when it fails.
+    bool checked() {
+        if (std::exchange(failing, false)) {
+            const bool clear = panel.repair([&] {
+                placing = panel.changing();
+                during();
+                return !stopping;
+            });
+            placing = panel.changing();
+            if (!clear) stop(managed::StopCause::indicator_occluded);
+            finish();
+        }
+        return !stopping;
+    }
+
+    // The host's active(): access, the checks, then access again. A repair inside the checks drops
+    // whatever waited on them.
+    bool active() {
+        const auto seen = panel.repairs();
+        const auto* worker = access.worker.get();
+        return managed::valid_through([&] {
+            access.stopping = stopping || panel.changing();
+            if (access.live(worker)) return true;
+            lose(access.last);
+            return false;
+        }, [&] { return checked(); }) && seen == panel.repairs();
+    }
+
+    // The host's send_idle(): the view's own check can run anything, so the page and access are read after
+    // it, through the production decision with the worker that the idle began with. The claim ends directly
+    // before the post, inside which the page's next demand can arrive.
+    void idle() {
+        auto latest = managed::Access::live;
+        const auto* worker = access.worker.get();
+        if (managed::deliver_idle(page, [&] {
+            once(viewing);
+            return true;
+        }, [&] {
+            access.stopping = stopping || panel.changing();
+            access.idle(worker);
+            latest = access.last;
+            if (latest != managed::Access::live) return false;
+            gate.answer_frame();
+            return true;
+        }, [&] {
+            log.push_back("idle");
+            once(posting);
+            return true;
+        })) return;
+        lose(latest);
+        stop(managed::StopCause::transport);
+    }
+
+    // The host's serve_frame(): idle while the session is still live, and a capture request only for a
+    // demand that is not stale. The request keeps the demand claimed.
+    void serve_frame(const managed::Ingress& seen) {
+        const bool live = active();
+        if (stopping) return;
+        if (!live || panel.stale(seen)) {
+            idle();
+            return;
+        }
+        capturing = true;
+        requested = panel.repairs();
+        log.push_back("capture");
+    }
+
+    // The host's deliver_capture() for one pixel result: the checks, the shared buffer from its preparation
+    // to its release, idle when only a repair refused the pixels, and the host's own copy wiped last.
+    void capture() {
+        if (!capturing) return;
+        flight.run([&] {
+            const auto* worker = access.worker.get();
+            const auto asked = requested; // a demand served inside the post requests its own capture
+            const auto unrepaired = [&] { return asked == panel.repairs(); };
+            const bool live = active() && unrepaired();
+            if (!stopping) {
+                capturing = false;
+                auto latest = managed::Access::live;
+                bool repaired = false;
+                // As in the host, only the post itself ends the claim, never either check.
+                const auto permitted = [&] {
+                    access.stopping = stopping || panel.changing();
+                    access.live(worker);
+                    latest = access.last;
+                    repaired = !unrepaired();
+                    return latest == managed::Access::live && !repaired;
+                };
+                const auto refused = [&] {
+                    if (repaired && latest == managed::Access::live) return;
+                    lose(latest);
+                    stop(managed::StopCause::media);
+                };
+                if (!live) {
+                    idle();
+                } else if (!managed::carry_frame([&] {
+                    once(preparing);
+                    return true;
+                }, [&] {
+                    return managed::deliver_frame(permitted, [&] {
+                        log.push_back("copied");
+                        once(copying);
+                    }, [&] {
+                        gate.answer_frame(); // WebSurface::send_frame's `posting`, directly before the post
+                        log.push_back("pixels");
+                        once(posting);
+                        return !rejecting;
+                    }, [&] { log.push_back("wiped"); });
+                }, refused, [&] {
+                    once(releasing);
+                    log.push_back("released");
+                })) {
+                    refused();
+                }
+                if (repaired && latest == managed::Access::live && !stopping) idle();
+            }
+            log.push_back("cleared");
+        }, [&] {
+            if (stopping) finish();
+        });
+    }
+
+    // The host's order for one page packet: the gate, then the checks, then any injection or answer.
+    void deliver(const Packet& packet, const managed::Ingress& seen) {
+        if (stopping || (gate.busy(placing) && gate.admit(packet, 1'000, seen) != managed::Inline::handle)) return;
+        if (packet.type == PacketType::stop) {
+            gate.clear();
+            stop(managed::StopCause::page_stop);
+            return;
+        }
+        gate.run([&] {
+            // As in the host's handle_packet(), a release is never input, fresh or stale.
+            if (packet.type == PacketType::release) {
+                release();
+                return;
+            }
+            if (packet.type == PacketType::frame) {
+                if (gate.claim_frame(seen)) serve_frame(seen);
+                return;
+            }
+            if (panel.stale(seen) || !active()) {
+                if (!stopping && managed::releases_input(packet)) release();
+                return;
+            }
+            if (packet.type == PacketType::key) inject(packet.first, packet.second == 1);
+            else log.push_back("input");
+        }, [&] { release(); });
+    }
+
+    // A packet whose view calls ran nothing else.
+    void deliver(const Packet& packet) { deliver(packet, panel.ingress()); }
+
+    // WebSurface::receive(): the snapshot first, then the view's own calls, which can run anything.
+    void arrive(const Packet& packet, const std::function<void()>& view_calls) {
+        const auto seen = panel.ingress();
+        view_calls();
+        deliver(packet, seen);
+    }
+
+    // The host's drain_inline(): its earlier work, then at most one frame answer.
+    void drain() {
+        const auto owed = gate.take(placing);
+        if (!owed || stopping) return;
+        gate.run([&] {
+            if (owed->release) release();
+            earlier();
+            // A repeat during the work above was ignored: the demand stays claimed until its answer begins.
+            if (owed->frame && !stopping) serve_frame(*owed->frame);
+        }, [&] { release(); });
+    }
+};
+
+// Packets whose checks needed a repair, and packets that arrive inside it. Nothing that waited is replayed,
+// an owed up still releases, and a stop inside the repair keeps its cause through cleanup and receipt.
+void repaired_input() {
+    using namespace frontera::managed;
+    using Log = std::vector<std::string>;
+    const auto key = [](std::uint32_t code, std::uint32_t down) { return Packet{PacketType::key, code, down}; };
+
+    SyntheticRepair host;
+    host.keys.down = {true};
+    host.failing = true;
+    host.during = [&] {
+        for (const auto& packet : {key(0, 0), key(2, 1), Packet{PacketType::frame}}) host.deliver(packet);
+    };
+    host.deliver(key(1, 1));
+    expect(host.log == Log{"up 0"} && host.keys.empty() && !host.stopping,
+           "a press whose check needed a repair is dropped, so is a press inside it, and the up owed inside it releases");
+    const auto rest = host.gate.take(host.placing);
+    expect(rest && rest->frame && host.panel.stale(*rest->frame) && !rest->release && !host.gate.pending(),
+           "the frame demand from inside the repair drains once, and it is stale");
+    host.during = [] {};
+    host.deliver(key(3, 1));
+    expect(host.log == Log{"up 0", "press 3"}, "the next press after a clean check is injected");
+    host.failing = true;
+    host.deliver(key(3, 0));
+    expect(host.log == Log{"up 0", "press 3", "up 3"} && host.keys.empty(),
+           "an up whose check needed a repair releases all held input instead of being replayed");
+
+    for (const auto cause : {StopCause::indicator_hidden, StopCause::window_closed, StopCause::local_stop}) {
+        SyntheticRepair faulted;
+        expect(faulted.order.post_ticket([] { return true; }), "the ticket is delivered before any input");
+        faulted.keys.down = {true};
+        faulted.failing = true;
+        faulted.during = [&] {
+            faulted.stop(cause);
+            faulted.stop(StopCause::local_stop);
+            faulted.deliver(Packet{PacketType::stop});
+            faulted.deliver(key(2, 1));
+        };
+        faulted.deliver(key(1, 1));
+        expect(faulted.first.cause() == cause && !faulted.panel.may_start() && !faulted.panel.repair([] { return true; }),
+               "a hide, close or Stop inside the repair is the first cause, and no later check clears it");
+        expect(faulted.log == Log{"revoked", "shown", cause == StopCause::local_stop ? "local-stop" : "no intent", "up 0", "stopped"},
+               "cleanup waits for the repair, then releases held input before the one receipt");
+    }
+
+    // A link, lease or worker that ends inside the repair is found by the production access rules through
+    // valid_through after the checks, and stops with that access's own cause. A later Stop cannot replace it.
+    using Loss = std::function<void(SyntheticAccess&)>;
+    const struct { Loss end; StopCause cause; } losses[] = {
+        {[](SyntheticAccess& target) { target.linked = false; }, StopCause::link_ended},
+        {[](SyntheticAccess& target) { target.now = target.link_deadline = 3'000; }, StopCause::link_ended},
+        {[](SyntheticAccess& target) { target.now = 8'000; }, StopCause::session_expired},
+        {[](SyntheticAccess& target) {
+            expect(target.worker->state.renew(5'000, target.now), "the worker lease can be shorter than the session lease");
+            target.now = 5'000;
+        }, StopCause::worker_expired},
+        {[](SyntheticAccess& target) { target.worker->state.end(CaptureEnd::duplication_read); }, StopCause::duplication_read},
+    };
+    for (const auto& loss : losses) {
+        SyntheticRepair faulted;
+        expect(faulted.order.post_ticket([] { return true; }), "the ticket is delivered before any input");
+        faulted.keys.down = {true};
+        faulted.failing = true;
+        faulted.during = [&] {
+            loss.end(faulted.access);
+            faulted.deliver(key(2, 1));
+        };
+        faulted.deliver(key(1, 1));
+        faulted.stop(StopCause::local_stop);
+        faulted.deliver(Packet{PacketType::stop});
+        expect(faulted.first.cause() == loss.cause && faulted.access.last != Access::live && !faulted.panel.may_start() &&
+               !faulted.panel.repair([] { return true; }),
+               "a link that is cancelled or outlasted, a session or worker lease that runs out, or a worker that ends "
+               "inside the repair is the first cause");
+        expect(faulted.log == Log{"revoked", "shown", "no intent", "up 0", "stopped"},
+               "no press passes, and held input is released before the one receipt");
+    }
+}
+
+// The host's order for one managed frame. A repair since its request, or inside its own WebView2 calls,
+// refuses only the pixels: any copy is wiped, the shared buffer is released, and then idle answers the
+// demand. A stop keeps its cause, and its receipt still waits for the frame.
+void repaired_frame() {
+    using namespace frontera::managed;
+    using Log = std::vector<std::string>;
+    using Step = std::function<void(RequestPresentation&, SyntheticStop&)>;
+    struct Calls {
+        Step before{};
+        Step creating{};
+        Step copying{};
+        Step releasing{};
+    };
+    const auto deliver = [](const Calls& calls) {
+        SyntheticAccess host;
+        SyntheticStop ending;
+        RequestPresentation panel;
+        expect(panel.present([] { return true; }) && ending.order.post_ticket([] { return true; }),
+               "the panel is shown and the ticket delivered before any frame");
+        const auto run = [&](const Step& step) {
+            if (step) step(panel, ending);
+        };
+        const auto requested = panel.repairs();
+        run(calls.before);
+        const auto* worker = host.worker.get();
+        const auto unrepaired = [&] { return requested == panel.repairs(); };
+        ending.flight.run([&] {
+            const bool live = !ending.stopping && unrepaired();
+            auto latest = Access::live;
+            bool repaired = false;
+            const auto permitted = [&] {
+                host.stopping = ending.stopping || panel.changing();
+                const bool access = host.live(worker);
+                latest = host.last;
+                repaired = !unrepaired();
+                return access && !repaired;
+            };
+            const auto refused = [&] {
+                if (repaired && latest == Access::live) return;
+                ending.stop(StopCause::media);
+            };
+            if (live) {
+                const bool sent = carry_frame([&] {
+                    run(calls.creating);
+                    return true;
+                }, [&] {
+                    return deliver_frame(permitted, [&] {
+                        ending.log.push_back("copied");
+                        run(calls.copying);
+                    }, [&] {
+                        ending.log.push_back("posted");
+                        return true;
+                    }, [&] { ending.log.push_back("wiped"); });
+                }, refused, [&] {
+                    run(calls.releasing);
+                    ending.log.push_back("released");
+                });
+                if (!sent) refused();
+            } else {
+                ending.log.push_back("idle");
+            }
+            if (repaired && latest == Access::live && !ending.stopping) ending.log.push_back("idle");
+            ending.log.push_back("cleared");
+        }, [&] {
+            if (ending.stopping) ending.finish();
+        });
+        ending.finish();
+        return std::pair{ending.first.cause(), ending.log};
+    };
+
+    const Step repair = [](RequestPresentation& panel, SyntheticStop&) {
+        expect(panel.repair([] { return true; }), "a fleeting failure is repaired");
+    };
+    const Step failed_repair = [](RequestPresentation& panel, SyntheticStop& ending) {
+        expect(!panel.repair([&] {
+            ending.stop(StopCause::indicator_occluded);
+            return false;
+        }), "a persistent cover ends the repair with an occlusion");
+    };
+    const Step click_stop = [](RequestPresentation&, SyntheticStop& ending) {
+        ending.log.push_back("click");
+        ending.stop(StopCause::local_stop);
+    };
+    using Result = std::pair<std::optional<StopCause>, Log>;
+    const std::optional<StopCause> none;
+    expect(deliver({}) == Result{none, Log{"copied", "posted", "released", "cleared"}},
+           "without a repair the frame is posted and nothing stops");
+    expect(deliver({repair}) == Result{none, Log{"idle", "cleared"}},
+           "a frame requested before a repair is answered with idle, and its pixels are never copied");
+    Calls in_creation;
+    in_creation.creating = repair;
+    expect(deliver(in_creation) == Result{none, Log{"released", "idle", "cleared"}},
+           "a repair while the buffer is prepared copies nothing, releases the buffer, then answers idle");
+    Calls in_copy;
+    in_copy.copying = repair;
+    expect(deliver(in_copy) == Result{none, Log{"copied", "wiped", "released", "idle", "cleared"}},
+           "a repair after the copy wipes it before the buffer is released, then answers idle");
+    in_creation.releasing = click_stop;
+    expect(deliver(in_creation) == Result{StopCause::local_stop,
+           Log{"click", "revoked", "shown", "released", "cleared", "local-stop", "stopped"}},
+           "a click inside the release of a refused frame is the first cause, and no idle or receipt overtakes the release");
+    Calls failed;
+    failed.creating = failed_repair;
+    expect(deliver(failed) == Result{StopCause::indicator_occluded,
+           Log{"revoked", "shown", "released", "cleared", "no intent", "stopped"}},
+           "a repair that fails inside the frame keeps the occlusion as the cause, and the receipt follows the release");
+}
+
+// Messages whose own view calls ran a whole repair before they reached the host. The snapshot was read
+// first, so each is stale: movement, presses and the wheel are dropped, an up or release still releases
+// held input, a frame demand gets idle once, and Stop still stops at once. Fresh messages are served.
+void stale_ingress() {
+    using namespace frontera::managed;
+    using Log = std::vector<std::string>;
+    const auto key = [](std::uint32_t code, std::uint32_t down) { return Packet{PacketType::key, code, down}; };
+    SyntheticRepair host;
+    const auto repaired = [&] {
+        expect(host.panel.repair([] { return true; }) && !host.panel.changing(), "a repair completes inside the view's calls");
+    };
+    const auto quiet = [] {};
+
+    host.keys.down = {true};
+    for (const auto& input : {key(1, 1), *parse_packet(L"move 9 9"), *parse_packet(L"wheel 120"), *parse_packet(L"button 0 1")}) {
+        host.arrive(input, repaired);
+    }
+    expect(host.log.empty() && host.keys.down[0] && !host.stopping && !host.gate.pending(),
+           "stale presses, movement and the wheel are dropped without a queue, and held input stays held");
+    host.arrive(key(0, 0), repaired);
+    expect(host.log == Log{"up 0"} && host.keys.empty(), "a stale up releases all held input");
+    host.arrive(Packet{PacketType::frame}, repaired);
+    expect(host.log == Log{"up 0", "idle"} && !host.gate.pending(), "a stale frame demand is answered once with idle");
+
+    host.arrive(key(2, 1), quiet);
+    host.arrive(*parse_packet(L"move 9 9"), quiet);
+    host.arrive(Packet{PacketType::frame}, quiet);
+    expect(host.log == Log{"up 0", "idle", "press 2", "input", "capture"},
+           "messages that began to arrive after the repair are injected or captured as before");
+    host.arrive(Packet{PacketType::release}, repaired);
+    expect(host.log == Log{"up 0", "idle", "press 2", "input", "capture", "up 2"} && host.keys.empty(),
+           "a stale release still settles held input");
+
+    // A message that began to arrive while a repair was underway is stale even if no other repair follows.
+    host.keys.down = {true};
+    expect(host.panel.repair([&] {
+        host.placing = host.panel.changing();
+        host.arrive(key(3, 1), quiet);
+        host.arrive(key(0, 0), quiet);
+        return true;
+    }), "the repair returns");
+    host.placing = host.panel.changing();
+    host.gate.settle(host.placing, [&] { host.release(); });
+    expect(host.log.back() == "up 0" && host.keys.empty() && !host.gate.pending(),
+           "inside the repair the press is dropped, and the owed up releases after it");
+
+    host.arrive(Packet{PacketType::stop}, repaired);
+    const auto stopped = host.log.size();
+    host.arrive(key(4, 1), quiet);
+    host.arrive(Packet{PacketType::frame}, quiet);
+    expect(host.first.cause() == StopCause::page_stop && host.log.size() == stopped && host.log.back() == "stopped",
+           "a stale Stop stops at once, and nothing is served afterward");
+}
+
+// The one frame demand that waited at the gate during an ordinary placement. A repair after it began to
+// arrive, before the drain or during the drain's earlier work, makes it stale: it gets idle once, never
+// a capture. A demand admitted again meanwhile is the same obligation, and nothing answers after a stop.
+void deferred_frame() {
+    using namespace frontera::managed;
+    using Log = std::vector<std::string>;
+    const auto waiting = [](SyntheticRepair& host, const std::function<void()>& meanwhile) {
+        expect(host.panel.update([&] {
+            host.placing = host.panel.changing();
+            host.deliver(Packet{PacketType::frame});
+            meanwhile();
+            return true;
+        }), "the placement returns");
+        host.placing = host.panel.changing();
+        expect(host.gate.pending(), "the demand waits for the drain");
+    };
+    const auto repair = [](SyntheticRepair& host) {
+        expect(host.panel.repair([] { return true; }), "a fleeting failure is repaired");
+    };
+
+    SyntheticRepair fresh;
+    waiting(fresh, [] {});
+    fresh.drain();
+    expect(fresh.log == Log{"capture"} && !fresh.gate.pending(), "without a repair the demand is captured once");
+
+    SyntheticRepair before;
+    waiting(before, [] {});
+    repair(before);
+    before.drain();
+    expect(before.log == Log{"idle"} && !before.gate.pending(), "a repair before the drain makes the demand idle once");
+
+    SyntheticRepair nested;
+    waiting(nested, [&] { repair(nested); });
+    nested.drain();
+    expect(nested.log == Log{"idle"}, "a repair later in the same placement makes the demand idle once");
+
+    SyntheticRepair inside;
+    expect(inside.panel.repair([&] {
+        inside.placing = inside.panel.changing();
+        inside.deliver(Packet{PacketType::frame});
+        return true;
+    }), "the repair returns");
+    inside.placing = inside.panel.changing();
+    inside.drain();
+    expect(inside.log == Log{"idle"} && !inside.gate.pending(), "a demand that arrived inside a repair is idle once");
+
+    SyntheticRepair taken;
+    waiting(taken, [] {});
+    taken.earlier = [&] {
+        repair(taken);
+        taken.deliver(Packet{PacketType::frame});
+    };
+    taken.drain();
+    expect(taken.log == Log{"idle"} && !taken.gate.pending(),
+           "a repair in the drain's earlier work, after the take, makes the demand idle once, and the same demand "
+           "admitted again meanwhile gets no second answer");
+
+    SyntheticRepair repeated;
+    waiting(repeated, [] {});
+    repeated.earlier = [&] { repeated.deliver(Packet{PacketType::frame}); };
+    repeated.drain();
+    expect(repeated.log == Log{"capture"} && !repeated.gate.pending(), "a demand admitted again during the drain is answered once");
+
+    SyntheticRepair expired;
+    waiting(expired, [] {});
+    repair(expired);
+    expired.access.linked = false;
+    expired.drain();
+    expect(expired.first.cause() == StopCause::link_ended &&
+           std::find(expired.log.begin(), expired.log.end(), "idle") == expired.log.end(),
+           "a stale demand whose link ended gets no idle: the access check stops the session first");
+
+    SyntheticRepair ended;
+    waiting(ended, [] {});
+    expect(!ended.panel.repair([&] {
+        ended.stop(StopCause::indicator_occluded);
+        return false;
+    }), "a persistent cover ends the repair");
+    ended.drain();
+    expect(ended.log == Log{"revoked", "shown", "no intent", "stopped"}, "after a stop the demand gets neither idle nor pixels");
+}
+
+// The page keeps one frame demand outstanding, and each gets exactly one answer. The first claims it with its
+// snapshot, through any deferral, the checks and a capture. A repeat is ignored until the answer begins,
+// directly before its pixels or idle are posted, so the page's next demand can arrive inside that post.
+// Stop clears the claim, and no idle or pixels are posted after it.
+void frame_demand() {
+    using namespace frontera::managed;
+    using Log = std::vector<std::string>;
+    const Packet demand{PacketType::frame};
+    const auto repair = [](SyntheticRepair& host) {
+        expect(host.panel.repair([] { return true; }), "a fleeting failure is repaired");
+    };
+
+    InlineGate gate;
+    const Ingress first{}, later{1, false};
+    expect(gate.admit(demand, 1'000, first) == Inline::defer && gate.admit(demand, 1'000, later) == Inline::defer,
+           "an inline demand claims the page's one demand, and a repeat is the same demand");
+    const auto owed = gate.take(false);
+    expect(owed && owed->frame == first && !gate.pending(), "the claimed demand drains once, with the first snapshot");
+    expect(!gate.claim_frame(later) && gate.admit(demand, 1'000, later) == Inline::defer && !gate.pending(),
+           "until its answer begins, a drained demand stays claimed and a repeat is ignored");
+    gate.answer_frame();
+    expect(gate.claim_frame(later) && !gate.claim_frame(first), "once the answer begins, the next demand is claimed");
+    gate.clear();
+    expect(gate.claim_frame(first), "Stop clears the claim");
+
+    SyntheticRepair repeated;
+    repeated.failing = true;
+    repeated.during = [&] { repeated.deliver(demand); };
+    repeated.deliver(demand);
+    expect(repeated.log == Log{"idle"} && !repeated.gate.pending(),
+           "a repeat inside the repair of the demand's own checks is not deferred, and the demand is idle once");
+    repeated.drain();
+    repeated.deliver(demand);
+    expect(repeated.log == Log{"idle", "capture"}, "the drain answers nothing more, and the next demand is served");
+
+    SyntheticRepair deferred;
+    expect(deferred.panel.update([&] {
+        deferred.placing = deferred.panel.changing();
+        deferred.deliver(demand);
+        return deferred.panel.repair([] { return true; });
+    }), "the placement and its repair return");
+    deferred.placing = deferred.panel.changing();
+    deferred.deliver(demand);
+    expect(deferred.log.empty() && deferred.gate.pending(), "a repeat after the placement but before the drain is ignored");
+    deferred.drain();
+    expect(deferred.log == Log{"idle"} && !deferred.gate.pending(), "the deferred stale demand is answered once, with idle");
+
+    SyntheticRepair prepared;
+    prepared.deliver(demand);
+    prepared.preparing = [&] { prepared.deliver(demand); };
+    prepared.capture();
+    prepared.deliver(demand);
+    expect(prepared.log == Log{"capture", "copied", "pixels", "released", "cleared", "capture"},
+           "a repeat while the buffer is prepared gets no answer, and the next demand after the pixels is served");
+
+    SyntheticRepair pixels;
+    pixels.deliver(demand);
+    pixels.posting = [&] { pixels.deliver(demand); };
+    pixels.capture();
+    expect(pixels.log == Log{"capture", "copied", "pixels", "capture", "released", "cleared"} && pixels.capturing,
+           "the next demand inside the pixel post is served, and the buffer is still released after the post");
+    pixels.capture();
+    expect(pixels.log == Log{"capture", "copied", "pixels", "capture", "released", "cleared", "copied", "pixels", "released",
+                             "cleared"}, "each demand gets its own pixels once");
+
+    SyntheticRepair idled;
+    idled.posting = [&] { idled.deliver(demand); };
+    idled.arrive(demand, [&] { repair(idled); });
+    expect(idled.log == Log{"idle"} && idled.gate.pending(), "the next demand inside the idle post is claimed and deferred");
+    idled.drain();
+    expect(idled.log == Log{"idle", "capture"} && !idled.gate.pending(), "and it is then served once");
+
+    SyntheticRepair refused;
+    refused.deliver(demand);
+    refused.preparing = [&] { repair(refused); };
+    refused.viewing = [&] { refused.deliver(demand); };
+    refused.capture();
+    refused.drain();
+    expect(refused.log == Log{"capture", "released", "idle", "cleared"} && !refused.gate.pending(),
+           "pixels refused by a repair keep the demand until the idle that answers it, and a repeat before it gets nothing");
+
+    SyntheticRepair viewed;
+    expect(viewed.order.post_ticket([] { return true; }), "the ticket is delivered before any frame");
+    viewed.viewing = [&] { viewed.stop(StopCause::local_stop); };
+    viewed.arrive(demand, [&] { repair(viewed); });
+    viewed.deliver(demand);
+    expect(viewed.first.cause() == StopCause::local_stop && viewed.log == Log{"revoked", "shown", "local-stop", "stopped"} &&
+           viewed.gate.claim_frame({}), "a Stop inside the check before an idle clears the claim, and no idle is posted");
+
+    SyntheticRepair unlinked;
+    unlinked.viewing = [&] { unlinked.access.linked = false; };
+    unlinked.arrive(demand, [&] { repair(unlinked); });
+    expect(unlinked.first.cause() == StopCause::link_ended &&
+           std::find(unlinked.log.begin(), unlinked.log.end(), "idle") == unlinked.log.end(),
+           "a link that ends inside the check before an idle stops with its own cause, and no idle is posted");
+
+    SyntheticRepair fallback;
+    expect(fallback.order.post_ticket([] { return true; }), "the ticket is delivered before any frame");
+    fallback.deliver(demand);
+    fallback.keys.down = {true};
+    fallback.preparing = [&] { repair(fallback); };
+    fallback.viewing = [&] { fallback.stop(StopCause::local_stop); };
+    fallback.capture();
+    expect(fallback.first.cause() == StopCause::local_stop &&
+           fallback.log == Log{"capture", "released", "revoked", "up 0", "shown", "cleared", "local-stop", "stopped"},
+           "a Stop inside the check before the idle for refused pixels posts neither, releases held input at once, "
+           "and the receipt follows the buffer release and the wipe");
+}
+
+// A pixel demand's claim ends only on the post itself, directly before the buffer is posted. Neither permission
+// check ends it, before or after the copy, so a repeat through preparation and copy is ignored, and refused
+// pixels keep it through the wipe and the release until their idle or a stop.
+void frame_claim_boundary() {
+    using namespace frontera::managed;
+    using Log = std::vector<std::string>;
+    const Packet demand{PacketType::frame};
+    const auto repair = [](SyntheticRepair& host) {
+        expect(host.panel.repair([] { return true; }), "a fleeting failure is repaired");
+    };
+    const auto before = [](const Log& log, const char* earlier, const char* later) {
+        const auto found = std::find(log.begin(), log.end(), earlier);
+        return found != log.end() && std::find(found, log.end(), later) != log.end();
+    };
+
+    SyntheticRepair copied;
+    copied.deliver(demand);
+    copied.preparing = [&] { copied.deliver(demand); };
+    copied.copying = [&] {
+        expect(!copied.gate.claim_frame({}), "the check before the copy leaves the demand claimed");
+        copied.deliver(demand);
+    };
+    copied.capture();
+    expect(copied.log == Log{"capture", "copied", "pixels", "released", "cleared"} && !copied.capturing,
+           "a repeat while the buffer is prepared or copied gets no answer and requests no capture");
+    copied.deliver(demand);
+    expect(copied.log == Log{"capture", "copied", "pixels", "released", "cleared", "capture"},
+           "the post ended the claim, so the page's next demand is served");
+
+    SyntheticRepair wiped;
+    wiped.deliver(demand);
+    wiped.copying = [&] {
+        repair(wiped);
+        wiped.deliver(demand);
+    };
+    wiped.releasing = [&] { wiped.deliver(demand); };
+    wiped.capture();
+    expect(wiped.log == Log{"capture", "copied", "wiped", "released", "idle", "cleared"} && !wiped.stopping &&
+           !wiped.capturing, "pixels refused after the copy are wiped and keep the claim through the release, so "
+           "repeats get no answer, and one idle answers the demand");
+    wiped.deliver(demand);
+    expect(wiped.log.back() == "capture", "the idle ended the claim, so the page's next demand is served");
+
+    SyntheticRepair rejected;
+    expect(rejected.order.post_ticket([] { return true; }), "the ticket is delivered before any frame");
+    rejected.deliver(demand);
+    rejected.rejecting = true;
+    rejected.capture();
+    rejected.deliver(demand);
+    expect(rejected.first.cause() == StopCause::media && rejected.log.size() >= 5 &&
+           Log(rejected.log.begin(), rejected.log.begin() + 5) == Log{"capture", "copied", "pixels", "wiped", "revoked"} &&
+           before(rejected.log, "revoked", "released") && std::count(rejected.log.begin(), rejected.log.end(), "capture") == 1 &&
+           std::find(rejected.log.begin(), rejected.log.end(), "idle") == rejected.log.end(),
+           "a post that fails after the claim ended wipes the copy and stops with the media cause before the buffer "
+           "is released, and nothing answers afterward");
+}
+
+// A managed idle is held, after the view's own check, to the production decision for the access it began with.
+// Each loss below leaves the link and the desktop live, so the ticket alone would still allow the idle: a session
+// lease that ran out, a shorter worker lease that ran out, and a worker that ended. Each suppresses the idle with
+// its own first cause, for a demand's own idle and for both capture fallbacks, and a Stop inside the check wins.
+// A session before its first lease has no worker, and it still answers on its ticket.
+void idle_after_trust() {
+    using namespace frontera::managed;
+    using Log = std::vector<std::string>;
+    const Packet demand{PacketType::frame};
+    const auto repair = [](SyntheticRepair& host) {
+        expect(host.panel.repair([] { return true; }), "a fleeting failure is repaired");
+    };
+    const auto idled = [](const Log& log) { return std::find(log.begin(), log.end(), "idle") != log.end(); };
+    const auto before = [](const Log& log, const char* earlier, const char* later) {
+        const auto found = std::find(log.begin(), log.end(), earlier);
+        return found != log.end() && std::find(found, log.end(), later) != log.end();
+    };
+
+    SyntheticAccess early;
+    early.worker.reset();
+    early.session = Session{};
+    expect(early.session.request(early.now) && early.session.approve(early.now) && early.idle(nullptr),
+           "a granted session before its first lease has no worker, and its idle needs only the ticket");
+    early.linked = false;
+    expect(!early.idle(nullptr) && early.last == Access::link_ended, "that ticket must still be live");
+
+    SyntheticAccess vanished;
+    const auto* destroyed = vanished.worker.get();
+    vanished.worker.reset();
+    expect(vanished.ticket() && !vanished.idle(destroyed) && vanished.last == Access::gone,
+           "an idle that began with a worker that is gone is refused, never answered on the ticket, and the worker is not used");
+    SyntheticAccess replaced;
+    const auto* original = replaced.worker.get();
+    const auto kept = std::exchange(replaced.worker, std::make_unique<SyntheticWorker>(60'000));
+    expect(kept.get() == original && !replaced.idle(original) && replaced.last == Access::gone,
+           "another worker cannot answer for the one the idle began with");
+    SyntheticAccess appeared;
+    expect(!appeared.idle(nullptr) && appeared.last == Access::gone, "nor can a worker that was not there as the idle began");
+
+    using Loss = std::function<void(SyntheticAccess&)>;
+    const struct { Loss end; StopCause cause; } losses[] = {
+        {[](SyntheticAccess& target) { target.now = 8'000; }, StopCause::session_expired},
+        {[](SyntheticAccess& target) {
+            expect(target.worker->state.renew(5'000, target.now), "the worker lease can be shorter than the session lease");
+            target.now = 5'000;
+        }, StopCause::worker_expired},
+        {[](SyntheticAccess& target) { target.worker->state.end(CaptureEnd::duplication_read); }, StopCause::duplication_read},
+    };
+    for (const auto& loss : losses) {
+        const auto lose_inside = [&](SyntheticRepair& target) {
+            loss.end(target.access);
+            expect(target.access.ticket(), "the link and the desktop stay live, so the ticket alone would allow idle");
+        };
+
+        SyntheticRepair answered;
+        expect(answered.order.post_ticket([] { return true; }), "the ticket is delivered before any frame");
+        answered.viewing = [&] { lose_inside(answered); };
+        answered.arrive(demand, [&] { repair(answered); });
+        expect(answered.first.cause() == loss.cause && !idled(answered.log) && answered.gate.claim_frame({}),
+               "a demand's own idle is refused after the view's check with the loss's own cause, and the stop ends the claim");
+
+        SyntheticRepair unanswered;
+        expect(unanswered.order.post_ticket([] { return true; }), "the ticket is delivered before any frame");
+        unanswered.deliver(demand);
+        repair(unanswered);
+        unanswered.viewing = [&] { lose_inside(unanswered); };
+        unanswered.capture();
+        expect(unanswered.first.cause() == loss.cause && !idled(unanswered.log) && before(unanswered.log, "revoked", "cleared"),
+               "the idle for a capture refused before its buffer is refused with the loss's own cause");
+
+        SyntheticRepair fallback;
+        expect(fallback.order.post_ticket([] { return true; }), "the ticket is delivered before any frame");
+        fallback.deliver(demand);
+        fallback.preparing = [&] { repair(fallback); };
+        fallback.releasing = [&] { fallback.deliver(demand); };
+        fallback.viewing = [&] { lose_inside(fallback); };
+        fallback.capture();
+        expect(fallback.first.cause() == loss.cause && !idled(fallback.log) && before(fallback.log, "released", "revoked") &&
+               std::count(fallback.log.begin(), fallback.log.end(), "capture") == 1,
+               "the idle after refused pixels' buffer release is refused with the loss's own cause, and a repeat during "
+               "the release got nothing");
+
+        SyntheticRepair stopped;
+        stopped.viewing = [&] {
+            stopped.stop(StopCause::local_stop);
+            lose_inside(stopped);
+        };
+        stopped.arrive(demand, [&] { repair(stopped); });
+        expect(stopped.first.cause() == StopCause::local_stop && !idled(stopped.log),
+               "a Stop inside the view's check stays the first cause over a later loss, and no idle is posted");
+    }
+
+    SyntheticRepair both;
+    both.viewing = [&] {
+        both.access.now = 8'000;
+        both.access.worker->state.end(CaptureEnd::duplication_read);
+    };
+    both.arrive(demand, [&] { repair(both); });
+    expect(both.first.cause() == StopCause::duplication_read && !idled(both.log),
+           "a worker that ended keeps its own cause over a session lease that ran out with it");
+
+    SyntheticRepair granted;
+    granted.access.worker.reset();
+    granted.access.session = Session{};
+    expect(granted.access.session.request(granted.access.now) && granted.access.session.approve(granted.access.now),
+           "the session is granted, before its first lease");
+    granted.viewing = [&] { expect(granted.access.ticket(), "the ticket stays live through the view's check"); };
+    granted.deliver(demand);
+    expect(granted.log == Log{"idle"} && !granted.stopping && granted.gate.claim_frame({}),
+           "a demand before the first lease is still answered with idle on the ticket alone, which ends its claim");
+}
+
 } // namespace
 
 int main() {
@@ -1556,9 +2855,22 @@ int main() {
     owed_release_order();
     nested_settlement();
     stop_publication();
+    panel_inspection();
+    panel_walk();
+    panel_recovery();
+    repair_transaction();
+    repaired_input();
+    repaired_frame();
+    stale_ingress();
+    deferred_frame();
+    frame_demand();
+    frame_claim_boundary();
+    idle_after_trust();
     std::cout << "Frontera protocol, leases, coordinates, and managed panel boundaries passed.\n";
     std::cout << "Managed stop causes and inline placement obligations passed.\n";
     std::cout << "Held input release, reentrant access, stop order, link loss before a post, frame loss before a release, "
                  "deferred link and lease, and publication retries passed.\n";
     std::cout << "View loss causes, closed views, and releases nested in a frame, packet, settlement or cleanup passed.\n";
+    std::cout << "Panel inspection results, the walk to a confirmed top, scan limits, the one recheck on unchanged ground, "
+                 "and input and frames around a repair or a stale message passed.\n";
 }

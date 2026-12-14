@@ -90,6 +90,14 @@ private:
     std::optional<std::uint64_t> completed_at_;
 };
 
+// What the host knew as one page message began to arrive, read before any WebView2 call for it could
+// run a callback: how many panel repairs had begun, and whether one was still underway.
+struct Ingress {
+    std::uint64_t repairs = 0;
+    bool repairing = false;
+    constexpr bool operator==(const Ingress&) const = default;
+};
+
 class RequestPresentation {
 public:
     template <class Verify>
@@ -98,9 +106,30 @@ public:
     template <class Verify>
     bool update(Verify verify) { return shown_ && apply(verify); }
 
+    // A visibility failure gets one more check: in place inside the placement that found it, or as its
+    // own update. Either way access stays suspended until it returns. The count moves first, so work
+    // that began before the repair can tell, and is dropped instead of replayed.
+    template <class Verify>
+    bool repair(Verify verify) {
+        if (stopped_ || (!changing_ && !shown_)) return false;
+        ++repairs_;
+        const bool outer = std::exchange(repairing_, true);
+        const bool clear = changing_ ? verify() : apply(verify);
+        repairing_ = outer;
+        return clear;
+    }
+
     void stop() { stopped_ = true; }
     bool changing() const { return changing_; }
     bool may_start() const { return shown_ && !changing_ && !stopped_; }
+    std::uint64_t repairs() const { return repairs_; }
+
+    // Only reads this state, so the view can call it before anything else for a message.
+    constexpr Ingress ingress() const { return {repairs_, repairing_}; }
+
+    // A message that began to arrive during a repair, or before one that began since, is stale. Its
+    // movement, presses and frame demand are never served, but an up still releases and Stop still stops.
+    constexpr bool stale(const Ingress& seen) const { return seen.repairing || seen.repairs != repairs_; }
 
 private:
     template <class Verify>
@@ -117,6 +146,8 @@ private:
     bool shown_ = false;
     bool changing_ = false;
     bool stopped_ = false;
+    bool repairing_ = false;
+    std::uint64_t repairs_ = 0;
 };
 
 enum class Release { settled, desktop_lost, blocked, busy };
@@ -186,6 +217,17 @@ Access managed_access(bool blocked, const Worker* expected, const Worker* curren
     return ticket_access(false, on_shared_desktop, link_current);
 }
 
+// The access behind a managed idle, read directly before it is posted. An idle that began with a worker is
+// held to that worker's whole access, which compares it by identity before using it, so an active session
+// is never answered on its ticket alone, even once its worker is gone. Only an idle that began before any
+// worker, and still has none, answers on its ticket.
+template <class Worker, class Desktop, class Link>
+Access idle_access(bool blocked, const Worker* expected, const Worker* current, Session& session,
+                   std::uint64_t now, Desktop on_shared_desktop, Link link_current) {
+    if (!expected && !current) return ticket_access(blocked, on_shared_desktop, link_current);
+    return managed_access(blocked, expected, current, session, now, on_shared_desktop, link_current);
+}
+
 // Panel and WebView validation can run callbacks, so a fact checked before it is checked again after it.
 template <class Check, class Validate>
 bool valid_through(Check check, Validate validate) { return check() && validate() && check(); }
@@ -216,6 +258,14 @@ bool deliver_frame(Permitted permitted, Copy copy, Post post, Wipe wipe) {
     if (permitted() && post()) return true;
     wipe();
     return false;
+}
+
+// Posts the idle that answers a managed frame demand. The view's check calls WebView2, which can run a
+// Stop or outlast access, so the page and `permitted` are read after it, directly before the post.
+// `permitted` ends the demand's claim when it allows the post. Nothing is retried.
+template <class Check, class Permitted, class Post>
+bool deliver_idle(const Page& page, Check check, Permitted permitted, Post post) {
+    return check() && page == Page::delivered && permitted() && post();
 }
 
 // Takes one frame from the preparation of its shared buffer to the release of that buffer. Closing or
@@ -272,26 +322,33 @@ enum class Inline { handle, defer, drop };
 // Stop is handled there. Presses and movement are dropped and never queued. A release or any up
 // becomes one release of all held input. It completes as soon as the outermost placement or
 // packet returns: after the press that started the placement, and before any other input. The
-// page sends each lease once, so the newest one is kept with its original deadline. A frame
-// demand, a verified offer and a link notification each become one obligation. Those and the
-// lease drain from a posted message after the panel is verified again. Stop clears everything,
-// and final cleanup then releases held input.
+// page sends each lease once, so the newest one is kept with its original deadline. A verified
+// offer and a link notification each become one obligation. The page keeps one frame demand
+// outstanding: the first one claims it here, inline or not, and keeps what the host knew as it
+// began to arrive until its answer begins. A claim made inline is one more obligation. Those and
+// the lease drain from a posted message after the panel is verified again. Stop clears everything,
+// with the claim, and final cleanup then releases held input.
 class InlineGate {
 public:
     struct Drain {
         bool release = false;
         bool link = false;
         bool consent = false;
-        bool frame = false;
+        std::optional<Ingress> frame;
         std::optional<LeaseGrant> lease;
     };
 
     constexpr bool busy(bool placing) const { return placing || running_; }
 
-    constexpr Inline admit(const Packet& packet, std::uint64_t now) {
+    constexpr Inline admit(const Packet& packet, std::uint64_t now, const Ingress& seen = {}) {
         if (packet.type == PacketType::stop) return Inline::handle;
         if (releases_input(packet)) return owe(release_);
-        if (packet.type == PacketType::frame) return owe(frame_);
+        if (packet.type == PacketType::frame) {
+            // A repeat while a demand is claimed is ignored. The older snapshot stays, so a demand that
+            // began before or during a repair stays stale, and no demand is answered twice.
+            if (claim_frame(seen)) frame_owed_ = true;
+            return Inline::defer;
+        }
         if (packet.type == PacketType::consent) return owe(consent_);
         if (packet.type != PacketType::lease || (lease_ && packet.first <= lease_->sequence)) return Inline::drop;
         lease_ = received_lease(packet, now);
@@ -326,18 +383,36 @@ public:
         running_ = release_ = false;
     }
 
-    constexpr bool pending() const { return release_ || link_ || consent_ || frame_ || lease_; }
+    constexpr bool pending() const { return release_ || link_ || consent_ || frame_owed_ || lease_; }
 
     // Nothing drains inside a later placement or packet. It posts the drain again when it returns.
+    // A drained frame demand stays claimed, so a repeat during the drain's work is ignored.
     constexpr std::optional<Drain> take(bool placing) {
         if (busy(placing) || !pending()) return std::nullopt;
-        const Drain drain{release_, link_, consent_, frame_, lease_};
-        clear();
+        const Drain drain{release_, link_, consent_, frame_owed_ ? frame_ : std::optional<Ingress>{}, lease_};
+        release_ = link_ = consent_ = frame_owed_ = false;
+        lease_.reset();
         return drain;
     }
 
+    // Claims the page's one outstanding frame demand with what the host knew as it began to arrive. That
+    // snapshot answers it through any deferral, the checks and a capture. False for a repeat.
+    constexpr bool claim_frame(const Ingress& seen) {
+        if (frame_) return false;
+        frame_ = seen;
+        return true;
+    }
+
+    // The answer begins: directly before its pixels or idle are posted, after every call that can run a
+    // callback. The page's next demand can arrive inside that post, so the claim cannot end after it.
+    constexpr void answer_frame() {
+        frame_owed_ = false;
+        frame_.reset();
+    }
+
     constexpr void clear() {
-        release_ = link_ = consent_ = frame_ = false;
+        release_ = link_ = consent_ = frame_owed_ = false;
+        frame_.reset();
         lease_.reset();
     }
 
@@ -351,7 +426,8 @@ private:
     bool release_ = false;
     bool link_ = false;
     bool consent_ = false;
-    bool frame_ = false;
+    bool frame_owed_ = false;
+    std::optional<Ingress> frame_;
     std::optional<LeaseGrant> lease_;
 };
 

@@ -33,6 +33,34 @@ inline void withdraw_stop(HWND panel, managed::StopPublication& publication) {
     RemovePropW(panel, managed::stop_tick_property);
 }
 
+// Reads the windows above our topmost panel for walk_above: the z-order, visibility and rectangle here,
+// and the visible frame and cloaking through `frame` and `cloaked`, which the host reads from DWM only
+// for a window whose rectangle touches a protected area. Nothing else of another window is read and
+// nothing is changed. The top is known only from GW_HWNDFIRST of a valid topmost panel, and the walk
+// ends only on that window once the same query still returns it and nothing is above it. A step that
+// finds no window before then, including one from a window that no longer exists, is a failed step.
+template <class Frame, class Cloaked>
+Scan scan_windows_above(HWND panel, const Protected& areas, Frame frame, Cloaked cloaked) {
+    const auto topmost = [panel] {
+        return IsWindow(panel) && (GetWindowLongPtrW(panel, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    };
+    return walk_above(panel, areas,
+        [&] { return topmost() ? GetWindow(panel, GW_HWNDFIRST) : HWND{}; },
+        [](HWND window) { return GetWindow(window, GW_HWNDPREV); },
+        [&](HWND top) {
+            return GetWindow(panel, GW_HWNDFIRST) == top && !GetWindow(top, GW_HWNDPREV) && IsWindow(top) && topmost();
+        },
+        [&](HWND window) {
+            return read_above(areas, [window] { return IsWindowVisible(window) && !IsIconic(window); },
+                [window]() -> std::optional<Rect> {
+                    RECT rect{};
+                    if (!GetWindowRect(window, &rect)) return std::nullopt;
+                    return Rect{rect.left, rect.top, rect.right, rect.bottom};
+                },
+                [&] { return frame(window); }, [&] { return cloaked(window); });
+        });
+}
+
 inline HFONT create_font(unsigned dpi) {
     return dpi ? CreateFontW(-static_cast<int>(scale(15, dpi)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, FF_DONTCARE, L"Segoe UI") : nullptr;

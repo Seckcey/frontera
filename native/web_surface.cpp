@@ -374,7 +374,11 @@ bool WebSurface::lock_features() {
 }
 
 void WebSurface::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
-    if (closed_ || failed_ || !navigating_ || (!managed_ && !loaded_) || !trusted()) return;
+    if (closed_ || failed_ || !navigating_ || (!managed_ && !loaded_)) return;
+    // The host's snapshot comes first. The trust check and the getters below call WebView2, which can run
+    // a whole panel repair before this message reaches the host, and the host must be able to tell.
+    const auto seen = managed_ && events_.ingress ? events_.ingress() : managed::Ingress{};
+    if (!trusted()) return;
     OutString source;
     OutString json;
     if (FAILED(args->get_Source(&source.value)) || source.get() != managed::top_page(managed_) ||
@@ -415,7 +419,7 @@ void WebSurface::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
     const auto packet = parse_packet({json.value + 1, length - 2});
     if (!packet || (managed_ && !managed::permits_packet(managed_page_, packet->type))) return;
     if (managed_ && packet->type == PacketType::stop) end_managed();
-    events_.packet(*packet);
+    events_.packet(*packet, seen);
 }
 
 // A WebView2 call can run a callback that fails this view, or closes it and resets its interfaces. This
@@ -484,8 +488,15 @@ bool WebSurface::send_managed_begin(const wchar_t* packet, const std::function<b
 
 void WebSurface::end_managed() { managed_page_ = managed::Page::ended; }
 
+bool WebSurface::send_managed_idle(const std::function<bool()>& permitted) {
+    // trusted() calls WebView2, which can run a Stop. The page state and access are read after it.
+    const auto web = web_;
+    return managed_ && !smoke_ && !failed_ && loaded_ && managed::deliver_idle(managed_page_,
+        [this] { return trusted(); }, permitted, [&] { return SUCCEEDED(web->PostWebMessageAsString(L"idle")); });
+}
+
 bool WebSurface::send_frame(std::span<const std::uint8_t> pixels, const std::function<bool()>& permitted,
-                            const std::function<void()>& refused) {
+                            const std::function<void()>& refused, const std::function<void()>& posting) {
     const auto web = web_;
     const auto page_open = [this] { return open() && (!managed_ || smoke_ || managed_page_ == managed::Page::delivered); };
     if (!current() || !page_open() || pixels.empty() || pixels.size() > max_frame_bytes) return false;
@@ -499,6 +510,8 @@ bool WebSurface::send_frame(std::span<const std::uint8_t> pixels, const std::fun
         return managed::deliver_frame([&] { return page_open() && (!permitted || permitted()); },
             [&] { memcpy(memory, pixels.data(), pixels.size()); },
             [&] {
+                // Only the post is announced, after both checks and the copy.
+                if (posting) posting();
                 return SUCCEEDED(web->PostSharedBufferToScript(buffer.Get(), COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, nullptr));
             },
             [&] { SecureZeroMemory(memory, pixels.size()); });

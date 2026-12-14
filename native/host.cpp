@@ -116,6 +116,19 @@ bool controls_unobscured(HWND banner, const indicator::Rect& stop, const indicat
     return false;
 }
 
+// The managed scan reads only these two DWM attributes of another window. A failed read stays empty.
+std::optional<indicator::Rect> dwm_frame(HWND window) {
+    RECT visible{};
+    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &visible, sizeof(visible)))) return std::nullopt;
+    return indicator_rect(visible);
+}
+
+std::optional<bool> dwm_cloaked(HWND window) {
+    DWORD cloaked = 0;
+    if (FAILED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) return std::nullopt;
+    return cloaked != 0;
+}
+
 bool unelevated() {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
@@ -173,8 +186,8 @@ public:
         }
         if (!may_start_web()) return 0;
 
-        web_ = std::make_unique<WebSurface>(route_ ? panel_viewport_ : window_, bundled_ui(), WebSurface::Events{
-            [this](Packet packet) { receive(packet); },
+        WebSurface::Events events{
+            [this](Packet packet, managed::Ingress seen) { receive(packet, seen); },
             [this] { web_ready(); },
             [this] {
                 stop(managed::StopCause::transport, L"The Frontera web view closed or became unavailable.",
@@ -182,7 +195,11 @@ public:
                 PostMessageW(window_, close_faulted_view, 0, 0);
             },
             {}
-        }, false, 0, route_);
+        };
+        // The view reads this as each managed message begins to arrive. It only reads the presentation.
+        events.ingress = [this] { return presentation_.ingress(); };
+        web_ = std::make_unique<WebSurface>(route_ ? panel_viewport_ : window_, bundled_ui(), std::move(events),
+                                            false, 0, route_);
 
         layout();
         if (!may_start_web()) return 0;
@@ -266,8 +283,7 @@ private:
         return true;
     }
 
-    bool place_panel(managed_panel::Stage stage, bool collapsed, bool first) {
-        panel_occluded_ = false;
+    bool place_panel(managed_panel::Stage stage, bool collapsed, bool first, managed_panel::Check& failure) {
         RECT work{};
         const auto dpi = GetDpiForWindow(window_);
         if (!dpi || !screen_ || MonitorFromWindow(window_, MONITOR_DEFAULTTONULL) != screen_->monitor ||
@@ -304,14 +320,20 @@ private:
         panel_layout_ = plan;
         panel_work_ = work;
         if (web_) layout();
-        return !stopping_ && panel_usable();
+        if (stopping_) return false;
+        // A visibility failure is inspected once more inside this placement. A structural one is final.
+        failure = panel_check();
+        return failure == managed_panel::Check::clear ||
+               (managed_panel::occluded(failure) && presentation_.repair([&] { return reinspect_panel(failure); }));
     }
 
-    bool panel_usable() const {
-        panel_occluded_ = false;
+    // One fresh inspection of the placed panel. Structure is checked first. Both center hits and the
+    // scan of the windows above always run, so each result is complete.
+    managed_panel::Check panel_check() const {
+        using managed_panel::Check;
         if (!panel_layout_ || !screen_ || !request_window::panel_identity(window_, panel_class, this) ||
             !visible_window(window_) || GetDpiForWindow(window_) != panel_dpi_ ||
-            MonitorFromWindow(window_, MONITOR_DEFAULTTONULL) != screen_->monitor) return false;
+            MonitorFromWindow(window_, MONITOR_DEFAULTTONULL) != screen_->monitor) return Check::structural;
         managed_panel::Layout actual{};
         const auto bounds = [](HWND window, indicator::Rect& result) {
             RECT rect{};
@@ -322,10 +344,10 @@ private:
         RECT client{};
         if (!GetClientRect(window_, &client) || !bounds(window_, actual.window) ||
             !bounds(title_, actual.title) || !bounds(status_, actual.status) || !bounds(stop_button_, actual.stop) ||
-            !bounds(panel_toggle_, actual.toggle) || !bounds(panel_viewport_, actual.viewport)) return false;
+            !bounds(panel_toggle_, actual.toggle) || !bounds(panel_viewport_, actual.viewport)) return Check::structural;
         POINT origin{client.left, client.top};
         POINT end{client.right, client.bottom};
-        if (!ClientToScreen(window_, &origin) || !ClientToScreen(window_, &end)) return false;
+        if (!ClientToScreen(window_, &origin) || !ClientToScreen(window_, &end)) return Check::structural;
         actual.client = {origin.x, origin.y, end.x, end.y};
         const auto hit = [](HWND window, const indicator::Rect& rect) {
             const auto middle = indicator::center(rect);
@@ -337,25 +359,23 @@ private:
             IsWindowVisible(panel_viewport_) && (GetWindowLongPtrW(panel_viewport_, GWL_STYLE) & viewport_style) == viewport_style;
         const indicator::Rect text{actual.title.left, actual.title.top, actual.status.right, actual.status.bottom};
         const auto captions = managed_panel::captions(panel_stage_);
-        const managed_panel::Presence presence{
+        managed_panel::Presence presence{
             true,
             indicator_control(title_, window_, panel_title_id, L"Static", captions.title, panel_font_),
             indicator_control(status_, window_, panel_status_id, L"Static", captions.status, panel_font_),
             indicator_control(panel_toggle_, window_, panel_toggle_id, L"Button", toggle_label(), panel_font_),
             indicator_control(stop_button_, window_, stop_id, L"Button", stop_label, panel_font_),
-            viewport, hit(stop_button_, actual.stop), hit(panel_toggle_, actual.toggle),
-            controls_unobscured(window_, actual.stop, text, actual.toggle),
+            viewport, hit(stop_button_, actual.stop), hit(panel_toggle_, actual.toggle), false,
         };
-        if (managed_panel::usable(*panel_layout_, actual, presence)) return true;
-        // Classify occlusion only when placement and every control are intact but covered.
-        auto intact = presence;
-        intact.stop_hit = intact.toggle_hit = intact.unobscured = true;
-        panel_occluded_ = managed_panel::usable(*panel_layout_, actual, intact);
-        return false;
+        const auto scan = managed_panel::scan_windows_above(window_, {text, actual.toggle, actual.stop}, dwm_frame, dwm_cloaked);
+        presence.unobscured = scan == managed_panel::Scan::clear;
+        return managed_panel::classify(*panel_layout_, actual, presence, scan);
     }
 
-    void stop_indicator() {
-        stop(panel_occluded_ ? managed::StopCause::indicator_occluded : managed::StopCause::indicator_unusable,
+    // A visibility failure stops as an occlusion. Anything else, including a failed repair that turned
+    // structural, stops as an unusable panel.
+    void stop_indicator(managed_panel::Check check = managed_panel::Check::structural) {
+        stop(managed_panel::occluded(check) ? managed::StopCause::indicator_occluded : managed::StopCause::indicator_unusable,
              L"The visible Frontera Stop became unavailable.", L"indicator", L"Stop unavailable");
     }
 
@@ -364,10 +384,55 @@ private:
              L"Desktop unavailable");
     }
 
+    void stop_display() {
+        stop(managed::StopCause::display_changed, L"The primary monitor changed.", L"primary-screen", L"Display changed");
+    }
+
+    // The ground of a repair, read afresh: the desktop, the primary monitor with its bounds, and the work
+    // area that the panel was placed in, which place_panel records for both the first placement and every
+    // update. A lost desktop or display stops here with its own cause and is never repaired. A work area
+    // that only changed stops nothing here, but a repair cannot recover on it.
+    bool placed_ground() {
+        if (stopping_) return false;
+        if (!desktop_available(console_session_)) {
+            stop_desktop();
+            return false;
+        }
+        RECT work{};
+        if (!panel_work_area(work)) {
+            stop_display();
+            return false;
+        }
+        return EqualRect(&work, &panel_work_) != FALSE;
+    }
+
+    // Runs inside the placement transaction after a visibility failure, with access suspended: exactly
+    // one complete, fresh inspection, on the ground read directly before and after it. Only a clear
+    // result there, with no stop, recovers. Nothing is raised, moved or retried.
+    bool reinspect_panel(managed_panel::Check& failure) {
+        return managed_panel::recover(failure, [this] { return placed_ground(); }, [this] { return panel_check(); },
+                                      [this] { return stopping_; });
+    }
+
+    // A visibility failure outside placement is inspected once more in its own update, so access stays
+    // suspended until it returns. What it deferred settles afterward, as after any placement.
+    bool repair_panel(managed_panel::Check found) {
+        auto failure = found;
+        const bool ok = presentation_.repair([&] { return reinspect_panel(failure); });
+        return settle_panel(ok, failure);
+    }
+
     bool change_panel(managed_panel::Stage stage, bool collapsed, bool first = false) {
-        const auto verify = [&] { return place_panel(stage, collapsed, first); };
+        auto failure = managed_panel::Check::structural;
+        const auto verify = [&] { return place_panel(stage, collapsed, first, failure); };
         const bool ok = first ? presentation_.present(verify) : presentation_.update(verify);
-        if (!ok && !stopping_) stop_indicator();
+        return settle_panel(ok, failure);
+    }
+
+    // Ends one placement transaction. A failure stops with the cause of the last inspection, and a stop
+    // that began inside can finish now.
+    bool settle_panel(bool ok, managed_panel::Check failure) {
+        if (!ok && !stopping_) stop_indicator(failure);
         if (stopping_ && IsWindow(window_)) finish_stop();
         if (!ok) return false;
         if (capture_deferred_) {
@@ -400,14 +465,20 @@ private:
         }
         RECT work{};
         if (!panel_work_area(work)) {
-            stop(managed::StopCause::display_changed, L"The primary monitor changed.", L"primary-screen", L"Display changed");
+            stop_display();
             return false;
         }
-        if (!panel_usable()) {
-            stop_indicator();
+        const auto check = panel_check();
+        if (check == managed_panel::Check::clear)
+            return !stopping_ && (EqualRect(&work, &panel_work_) || change_panel(panel_stage_, panel_collapsed_));
+        // A visibility failure is inspected once more before it ends access. A structural one is final.
+        if (!managed_panel::occluded(check)) {
+            stop_indicator(check);
             return false;
         }
-        return EqualRect(&work, &panel_work_) || change_panel(panel_stage_, panel_collapsed_);
+        // The repair reads the work area again and recovers only on the one the panel was placed in. The
+        // reading above is older, so it cannot move the panel after the repair or let it pass.
+        return repair_panel(check);
     }
 
     void collapse_panel(bool collapsed) {
@@ -693,7 +764,7 @@ private:
         return false;
     }
 
-    // The next two read access at this moment. They call neither WebView2 nor anything else that can
+    // The next three read access at this moment. They call neither WebView2 nor anything else that can
     // run a callback, so the caller can post or inject directly after them. current() on the link
     // does not take its lock, so this is also safe while the link dispatches a command.
     managed::Access ticket_access() const {
@@ -704,6 +775,13 @@ private:
     // A worker that a callback finished is never touched.
     managed::Access media_access(const CaptureWorker* worker) {
         return managed::managed_access(stopping_ || presentation_.changing(), worker, worker_.get(), session_,
+            GetTickCount64(), [this] { return desktop_available(console_session_); },
+            [this] { return link_ && link_->current(); });
+    }
+
+    // An idle that began with `worker` needs that worker's whole access. One that began without any needs the ticket.
+    managed::Access idle_access(const CaptureWorker* worker) {
+        return managed::idle_access(stopping_ || presentation_.changing(), worker, worker_.get(), session_,
             GetTickCount64(), [this] { return desktop_available(console_session_); },
             [this] { return link_ && link_->current(); });
     }
@@ -748,7 +826,10 @@ private:
         if (stopping_ || presentation_.changing() || session_.phase() != Phase::active || !worker_) return false;
         if (route_) {
             const auto* worker = worker_.get();
-            return managed::valid_through([&] { return managed_live(worker); }, [this] { return require_managed(); });
+            // A repair inside these checks suspended access. What waited on them is dropped, never replayed.
+            const auto repairs = presentation_.repairs();
+            return managed::valid_through([&] { return managed_live(worker); }, [this] { return require_managed(); }) &&
+                   repairs == presentation_.repairs();
         }
         const auto now = GetTickCount64();
         if (!session_.active(now) || !worker_->permitted(now) || !screen_ || !screen_unchanged(*screen_) || !local_desktop()) {
@@ -790,19 +871,43 @@ private:
         }
     }
 
-    void send_idle() {
-        if (!web_->send(L"idle")) {
-            stop(managed::StopCause::transport, L"Lost the connection to the Frontera web view.",
-                 route_ ? L"transport" : nullptr, L"Connection ended");
-        }
+    // A managed idle answers the page's one outstanding frame demand. The view's own check can run a Stop,
+    // outlast the link, or end the session's lease or worker, so the page and access are read after it,
+    // directly before the post, and the demand's claim ends there. The worker this idle began with is
+    // kept by identity only, and holds the idle to its whole access. `latest` keeps what was read.
+    bool post_idle(managed::Access& latest) {
+        if (!route_) return web_->send(L"idle");
+        const auto* worker = worker_.get();
+        return web_->send_managed_idle([&] {
+            latest = idle_access(worker);
+            if (latest != managed::Access::live) return false;
+            inline_.answer_frame();
+            return true;
+        });
     }
 
+    void send_idle() {
+        auto latest = managed::Access::live;
+        if (post_idle(latest)) return;
+        stop_access(latest);
+        stop(managed::StopCause::transport, L"Lost the connection to the Frontera web view.",
+             route_ ? L"transport" : nullptr, L"Connection ended");
+    }
+
+    // Whether a managed page message began to arrive during a repair, or before one that began since.
+    // Only the presentation is read.
+    bool stale(const managed::Ingress& seen) const { return route_ && presentation_.stale(seen); }
+
     // The page keeps one frame demand outstanding. Answer every demand, with idle when
-    // capture is not live, so the page cannot wait indefinitely.
-    void serve_frame() {
+    // capture is not live, so the page cannot wait indefinitely. A stale managed demand is
+    // answered with idle once while the session is still live, never with a fresh capture.
+    // A managed demand arrives here claimed, and a capture keeps that claim until it is answered.
+    void serve_frame(const managed::Ingress& seen) {
         if (frame_pending_) return;
-        if (!active()) {
-            if (!stopping_) send_idle();
+        const bool live = active();
+        if (stopping_) return;
+        if (!live || stale(seen)) {
+            send_idle();
             return;
         }
         const auto now = GetTickCount64();
@@ -810,6 +915,7 @@ private:
             send_idle();
         } else {
             frame_pending_ = true;
+            frame_repairs_ = presentation_.repairs();
             next_frame_ = now + 33;
             worker_->request_frame();
         }
@@ -821,19 +927,22 @@ private:
         inline_.run([&] {
             if (drain->release) release_inputs();
             if (drain->link) serve_link();
-            if (drain->consent) handle_packet(Packet{PacketType::consent}, GetTickCount64());
+            if (drain->consent) handle_packet(Packet{PacketType::consent}, GetTickCount64(), presentation_.ingress());
             if (drain->lease && !stopping_) accept_lease(*drain->lease);
-            if (drain->frame && !stopping_) serve_frame();
+            // The work above can repair the panel, which makes the demand stale. A repeat meanwhile was
+            // ignored, because the demand stays claimed until its answer begins.
+            if (drain->frame && !stopping_) serve_frame(*drain->frame);
         }, [this] { release_inputs(); });
         settle_inline();
     }
 
-    void receive(const Packet& packet) {
+    // `seen` is what the view read as this message began to arrive, before its own WebView2 calls.
+    void receive(const Packet& packet, const managed::Ingress& seen) {
         if (stopping_) return;
         const auto received = GetTickCount64();
         // Placement, or the checks for another managed packet, can deliver WebView messages inline.
         // Only Stop is handled there. Everything else is dropped, or settled when that call returns.
-        if (inline_.busy(presentation_.changing()) && inline_.admit(packet, received) != managed::Inline::handle) return;
+        if (inline_.busy(presentation_.changing()) && inline_.admit(packet, received, seen) != managed::Inline::handle) return;
         if (packet.type == PacketType::stop) {
             stop(managed::StopCause::page_stop, route_ && !worker_ ? L"Connection cancelled locally." : L"Session stopped.",
                  nullptr, L"Connection ended");
@@ -841,14 +950,14 @@ private:
         }
         if (!ready_) return;
         if (!route_) {
-            handle_packet(packet, received);
+            handle_packet(packet, received, seen);
             return;
         }
-        inline_.run([&] { handle_packet(packet, received); }, [this] { release_inputs(); });
+        inline_.run([&] { handle_packet(packet, received, seen); }, [this] { release_inputs(); });
         settle_inline();
     }
 
-    void handle_packet(const Packet& packet, std::uint64_t received) {
+    void handle_packet(const Packet& packet, std::uint64_t received, const managed::Ingress& seen) {
         if (stopping_) return;
         if (packet.type == PacketType::release) {
             release_inputs();
@@ -871,11 +980,13 @@ private:
             return;
         }
         if (packet.type == PacketType::frame) {
-            serve_frame();
+            // A managed demand is served only when it claims the page's one outstanding demand.
+            if (!route_ || inline_.claim_frame(seen)) serve_frame(seen);
             return;
         }
-        if (!active()) {
-            // Remote input is never queued or replayed. An up that cannot be injected releases all held input.
+        if (stale(seen) || !active()) {
+            // Remote input is never queued or replayed, and stale input is never injected. An up that
+            // cannot be injected releases all held input.
             if (!stopping_ && managed::releases_input(packet)) release_inputs();
             return;
         }
@@ -992,22 +1103,36 @@ private:
             // A managed frame that is refused there stops the session inside the send: after its copy
             // is wiped and before its buffer is released, because that release can run a click or
             // WM_CLOSE. The call after the send then changes nothing. An attended frame stops only there.
+            // A panel repair since the frame was requested refuses only its pixels. Any copy is wiped,
+            // the buffer is released, and then idle answers the demand. That alone stops nothing.
             const auto* worker = worker_.get();
-            const bool live = active();
+            const auto requested = frame_repairs_;
+            const auto unrepaired = [&] { return requested == presentation_.repairs(); };
+            const bool live = active() && unrepaired();
             if (!stopping_) {
                 frame_pending_ = false;
                 const bool send_pixels = live && result == CaptureWorker::Result::pixels;
                 auto latest = managed::Access::live;
+                bool repaired = false;
                 const auto permitted = [&] {
                     if (route_) latest = media_access(worker);
-                    return latest == managed::Access::live;
+                    repaired = !unrepaired();
+                    return latest == managed::Access::live && !repaired;
+                };
+                // Only the post itself ends the claim, not either check above, so refused pixels keep it until
+                // idle or a stop. A demand that arrives inside the post is the page's next one.
+                const auto posting = [&] {
+                    if (route_) inline_.answer_frame();
                 };
                 const auto refused = [&] {
+                    if (repaired && latest == managed::Access::live) return;
                     stop_access(latest);
                     stop(send_pixels ? managed::StopCause::media : managed::StopCause::transport,
                          L"The Frontera frame could not be delivered.", route_ ? L"transport" : L"capture", L"Connection ended");
                 };
-                if (!(send_pixels ? web_->send_frame(pixels, permitted, refused) : web_->send(L"idle"))) refused();
+                // A refused frame keeps the demand claimed until the idle below answers it.
+                if (!(send_pixels ? web_->send_frame(pixels, permitted, refused, posting) : post_idle(latest))) refused();
+                if (repaired && latest == managed::Access::live && !stopping_) send_idle();
             }
         }
         if (!pixels.empty()) SecureZeroMemory(pixels.data(), pixels.size());
@@ -1296,7 +1421,6 @@ private:
     std::optional<managed_panel::Layout> panel_layout_;
     managed_panel::Stage panel_stage_ = managed_panel::Stage::waiting;
     bool panel_collapsed_ = false;
-    mutable bool panel_occluded_ = false;
     managed::FirstCause first_cause_;
     managed::StopPublication publication_;
     managed::StopOrder stop_order_;
@@ -1321,6 +1445,7 @@ private:
     bool capture_deferred_ = false;
     std::uint64_t closing_deadline_ = 0;
     std::uint64_t next_frame_ = 0;
+    std::uint64_t frame_repairs_ = 0;
     Session session_;
     HeldInput input_;
     managed::ReleaseGuard release_guard_;

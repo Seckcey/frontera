@@ -1,8 +1,10 @@
 #include "managed_panel_win32.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -22,6 +24,7 @@ struct Fixture {
     unsigned hidden = 0;
     unsigned iconic = 0;
     unsigned stops = 0;
+    unsigned activations = 0;
     managed::FirstCause first;
     managed::StopPublication publication;
     unsigned refused_ticks = 0;
@@ -83,6 +86,7 @@ LRESULT CALLBACK proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         fixture->withdrawn = !GetPropW(window, managed::stop_cause_property) &&
             !GetPropW(window, managed::stop_tick_property);
     }
+    if (fixture && message == WM_ACTIVATE && LOWORD(wparam) != WA_INACTIVE) ++fixture->activations;
     if (fixture && message == WM_MOUSEACTIVATE) return wp::managed_mouse_activate;
     return DefWindowProcW(window, message, wparam, lparam);
 }
@@ -166,6 +170,166 @@ bool managed_fixture(HINSTANCE instance) {
     const bool iconic = IsIconic(window) && fixture.iconic == 1;
     return DestroyWindow(window) && shown && keeps_click && collapses && restores &&
         fixture.stops == 1 && hidden && iconic;
+}
+
+// The windows from the top of the z-order down to `window`, read with GetWindow only.
+std::vector<HWND> z_order(HWND window) {
+    std::vector<HWND> order;
+    for (auto current = GetWindow(window, GW_HWNDFIRST); current && order.size() < 64;
+         current = GetWindow(current, GW_HWNDNEXT)) {
+        order.push_back(current);
+        if (current == window) break;
+    }
+    return order;
+}
+
+// What a recheck must leave unchanged: both rectangles, the whole z-order above the panel, activation
+// and focus.
+struct Scene {
+    RECT panel{}, cover{};
+    std::vector<HWND> order;
+    HWND active = nullptr;
+    HWND focus = nullptr;
+
+    bool operator==(const Scene& other) const {
+        return EqualRect(&panel, &other.panel) && EqualRect(&cover, &other.cover) && order == other.order &&
+               active == other.active && focus == other.focus;
+    }
+};
+
+Scene scene(HWND window, HWND cover) {
+    Scene seen;
+    if (!GetWindowRect(window, &seen.panel) || !GetWindowRect(cover, &seen.cover)) return {};
+    seen.order = z_order(window);
+    seen.active = GetActiveWindow();
+    seen.focus = GetFocus();
+    return seen;
+}
+
+// The cover is above the panel when the walk down from the top meets it before the panel.
+bool cover_above(const Scene& seen, HWND window, HWND cover) {
+    return !seen.order.empty() && seen.order.back() == window &&
+           std::find(seen.order.begin(), seen.order.end(), cover) != seen.order.end();
+}
+
+// Windows above an inert panel on the isolated desktop. DWM does not compose this desktop, so the visible
+// frame and cloaking come from synthetic readers, which count what they are asked. The z-order walk,
+// rectangles and visibility are real. The host's one recheck only reads, so a persistent cover stays.
+bool cover_fixture(HINSTANCE instance) {
+    Fixture fixture;
+    const auto window = wp::create_host(instance, test_class, L"Frontera inert cover test", true, &fixture);
+    if (!window) return false;
+    const auto dpi = GetDpiForWindow(window);
+    RECT frame{};
+    const bool adjusted = dpi && AdjustWindowRectExForDpi(&frame, wp::managed_style, FALSE, wp::managed_ex_style, dpi);
+    const panel::Insets insets{-frame.left, -frame.top, frame.right, frame.bottom};
+    unsigned frames_read = 0;
+    unsigned cloaks_read = 0;
+    const auto bounds = [&](HWND target) -> std::optional<panel::Rect> {
+        ++frames_read;
+        RECT rect{};
+        if (!GetWindowRect(target, &rect)) return std::nullopt;
+        return panel::Rect{rect.left, rect.top, rect.right, rect.bottom};
+    };
+    const auto uncloaked = [&](HWND) -> std::optional<bool> {
+        ++cloaks_read;
+        return false;
+    };
+    const auto cloaked = [](HWND) -> std::optional<bool> { return true; };
+    const auto unread_frame = [](HWND) -> std::optional<panel::Rect> { return std::nullopt; };
+    const auto unread_cloak = [](HWND) -> std::optional<bool> { return std::nullopt; };
+    // Nothing of DWM was asked since the last reset.
+    const auto unasked = [&] {
+        const bool none = frames_read == 0 && cloaks_read == 0;
+        frames_read = cloaks_read = 0;
+        return none;
+    };
+    const auto place_at = [](HWND target, const panel::Rect& rect) {
+        return SetWindowPos(target, nullptr, static_cast<int>(rect.left), static_cast<int>(rect.top),
+            static_cast<int>(rect.width()), static_cast<int>(rect.height()), wp::managed_move_flags) != FALSE;
+    };
+    const auto lift = [](HWND target, UINT extra) {
+        return SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | extra) != FALSE;
+    };
+    const panel::Presence intact{true, true, true, true, true, true, true, true, true};
+    bool passed = adjusted && SetWindowPos(window, nullptr, 0, 0, 0, 0, wp::managed_show_flags);
+    for (const bool collapsed : {false, true}) {
+        const auto layout = adjusted ? panel::dock({0, 0, 1600, 900}, dpi, collapsed, insets) : std::nullopt;
+        if (!passed || !layout || !place_at(window, layout->window)) {
+            passed = false;
+            break;
+        }
+        const panel::Protected areas{{layout->title.left, layout->title.top, layout->status.right, layout->status.bottom},
+                                     layout->toggle, layout->stop};
+        const auto scan = [&](auto frame_of, auto cloak_of) {
+            return panel::scan_windows_above(window, areas, frame_of, cloak_of);
+        };
+        // The host's one recheck of a visibility failure on unchanged ground, classified by the host's rule
+        // with every control in place. It recovers only on a clear scan, and it only reads.
+        const auto recheck = [&] {
+            auto failure = panel::Check::covered;
+            const bool recovered = panel::recover(failure, [] { return true; }, [&] {
+                const auto found = scan(bounds, uncloaked);
+                auto known = intact;
+                known.unobscured = found == panel::Scan::clear;
+                return panel::classify(*layout, *layout, known, found);
+            }, [] { return false; });
+            return recovered ? panel::Check::clear : failure;
+        };
+        // Without a cover the walk ends at the top that GW_HWNDFIRST reported, and DWM is not asked.
+        unasked();
+        const bool alone = scan(bounds, uncloaked) == panel::Scan::clear && unasked();
+        const auto& button = layout->stop;
+        const panel::Rect corner{button.right - 1, button.bottom - 1, button.right + 30, button.bottom + 30};
+        const panel::Rect beside{button.right, button.top, button.right + 30, button.bottom};
+        const auto cover = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, test_class, L"Inert cover",
+            WS_POPUP, static_cast<int>(corner.left), static_cast<int>(corner.top), static_cast<int>(corner.width()),
+            static_cast<int>(corner.height()), nullptr, nullptr, instance, nullptr);
+        const bool partial = cover && lift(cover, SWP_SHOWWINDOW) && IsWindowVisible(cover) &&
+            scan(bounds, uncloaked) == panel::Scan::covered;
+        // A persistent partial cover, and the same cover disabled, stay covered through the recheck. It
+        // changes no rectangle, z-order, activation or focus, and the cover stays above the panel.
+        const auto before = scene(window, cover);
+        const bool kept = partial && cover_above(before, window, cover) && recheck() == panel::Check::covered &&
+            scene(window, cover) == before;
+        EnableWindow(cover, FALSE);
+        const bool disabled = !IsWindowEnabled(cover) && scan(bounds, uncloaked) == panel::Scan::covered &&
+            recheck() == panel::Check::covered && scene(window, cover) == before;
+        EnableWindow(cover, TRUE);
+        const bool untouched = kept && disabled && cover_above(scene(window, cover), window, cover) &&
+            IsWindowVisible(cover) && IsWindowVisible(window) && !IsIconic(window) && fixture.activations == 0 &&
+            fixture.hidden == 0 && fixture.iconic == 0 && wp::panel_identity(window, test_class, &fixture);
+        const bool unknown = scan(unread_frame, uncloaked) == panel::Scan::uncertain &&
+            scan(bounds, unread_cloak) == panel::Scan::uncertain && scan(bounds, cloaked) == panel::Scan::clear;
+        const bool captions = place_at(cover, {areas.text.left, areas.text.top, areas.text.left + 2, areas.text.top + 2}) &&
+            scan(bounds, uncloaked) == panel::Scan::covered && recheck() == panel::Check::covered &&
+            place_at(cover, {areas.toggle.left, areas.toggle.top, areas.toggle.left + 2, areas.toggle.top + 2}) &&
+            scan(bounds, uncloaked) == panel::Scan::covered && recheck() == panel::Check::covered;
+        // A window beside the protected areas is clear without asking DWM, and the recheck recovers.
+        unasked();
+        const bool adjacent = place_at(cover, beside) && scan(bounds, uncloaked) == panel::Scan::clear && unasked() &&
+            recheck() == panel::Check::clear;
+        const bool moved_back = place_at(cover, corner);
+        ShowWindow(cover, SW_HIDE);
+        unasked();
+        const bool hidden = moved_back && !IsWindowVisible(cover) && scan(bounds, uncloaked) == panel::Scan::clear &&
+            unasked();
+        // A cover that comes back is found again.
+        const bool returned = lift(cover, SWP_SHOWWINDOW) && scan(bounds, uncloaked) == panel::Scan::covered;
+        const bool gone = cover && DestroyWindow(cover) && scan(bounds, uncloaked) == panel::Scan::clear;
+        passed = passed && alone && partial && untouched && unknown && captions && adjacent && hidden && returned && gone;
+    }
+    // A window that is not topmost has no known top for the walk, so its scan is uncertain. A step from a
+    // window that no longer exists is a failed step, never the top.
+    const auto plain = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, test_class, L"Inert plain", WS_POPUP | WS_BORDER,
+        0, 0, 40, 40, nullptr, nullptr, instance, nullptr);
+    const bool unknown_top = plain && !(GetWindowLongPtrW(plain, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
+        panel::scan_windows_above(plain, {}, bounds, uncloaked) == panel::Scan::uncertain;
+    if (plain) DestroyWindow(plain);
+    const auto stale = CreateWindowExW(0, test_class, L"Inert stale", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
+    const bool ended = stale && DestroyWindow(stale) &&
+        panel::scan_windows_above(stale, {}, bounds, uncloaked) == panel::Scan::uncertain;
+    return DestroyWindow(window) && passed && unknown_top && ended;
 }
 
 struct Observed {
@@ -289,7 +453,7 @@ int main() {
         window.hInstance = instance;
         window.lpszClassName = test_class;
         if (!RegisterClassW(&window)) return;
-        passed = hidden_attended(instance) && managed_fixture(instance) &&
+        passed = hidden_attended(instance) && managed_fixture(instance) && cover_fixture(instance) &&
             first_cause_observed(instance, desktop, StopCause::local_stop) &&
             first_cause_observed(instance, desktop, StopCause::indicator_hidden) &&
             failed_publication_observed(instance, desktop, true) &&
@@ -303,6 +467,9 @@ int main() {
     }
     std::puts("GDI text fit passed all 80 live-stage, panel-size and DPI combinations.");
     std::puts("Isolated Win32 panel identity, placement, focus, collapse, restore, Stop, hide and minimize passed.");
+    std::puts("Isolated scan of partial, caption, toggle and disabled covers, hidden and adjacent windows, unread DWM "
+              "state, a panel without a known top and a stale step passed. The one recheck left persistent covers above "
+              "the panel with unchanged position, z-order, activation and focus, and DWM was asked only about overlaps.");
     std::puts("A read-only observer saw one unchanged first cause and time for a native Stop and for a hidden panel.");
     std::puts("A refused property write recovered to the same first pair, or stayed uncommitted until the panel closed.");
     return EXIT_SUCCESS;
