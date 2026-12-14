@@ -1,5 +1,19 @@
 # Private Windows pilot preparation
 
+## Current status, 14 December 2026 at 15:30 UTC
+
+Private source candidate `5e4d7a61` is based on `647f46bc`. Gemini 4 Carbon High corrected the Opus candidate after the coding switch, and Astra approved the corrected revision. It has not been deployed. Signed helper 0.1.4 remains installed.
+
+The original shaped-window regression failed five of five before the fix and passed five of five with it. Extended tests passed five of five. A one-pixel obstruction still blocks, the coordinate regression rejected the earlier wrong limit, and smoke checks passed. The shaped-window tests used real Windows regions with simulated DWM geometry and center hits. There is no proof the geometry bug caused the earlier laptop disconnect.
+
+The approved separate local tower trial failed. It ended early after 155.5 seconds and 2,448 expanded samples, with zero recoveries. Windows reported overlap on the toggle and Stop twice while both button centers remained reachable. No sample showed that the shape check helped. The trial closed, no helper was running and RustDesk was still running. Stability remains failed and real deliberate Stop proof remains open.
+
+Two later no-sharing diagnostic trials reached the planned 178-second end with 2,799 and 2,805 expanded samples, no recoveries, no observed use of the shape correction and no recurrence captured. The results are inconclusive.
+
+A local **No sharing** test checks visibility without a remote connection or screen sharing. The pilot depends on the foreground private pilot terminal. The normal Milepost route does not serve the pilot viewer, so a separate Chrome profile directs the laptop to the private route without changing system-wide DNS. Incognito is not required. This arrangement is temporary until the managed service and normal viewer access are qualified. There is no release date.
+
+## Historical checkpoint, 14 December 2026 at 11:44 UTC
+
 This guide covers a supervised private pilot. As of 14 December 2026 at 11:44 UTC, the signed core and separate helper 0.1.3 remain installed on the approved desktop. Real sessions showed a picture and typing. Two unexpected endings and a conflicting Stop receipt remain under investigation. A later session shared for over 102 seconds with Stop visible and enabled in compact and expanded layouts. The operator confirmed clicking the tower panel Stop through RustDesk. Device observation recorded cause 10 and the viewer reported computer confirmation. The helper exited and Ready returned. Milepost recorded this Stop as unconfirmed, conflicting with the viewer. The live discrepancy's cause remains unproven. The independently approved server correction at `cf21942dc46a511a0dff8745e7f50ea11710d6ea` is source only and passed isolated regression checks. One successful session does not establish stability. Customer distribution and rollout remain unverified. The noninstallable core and Frontera helper review MSIs are for inspection. They cannot serve as the signed installation media.
 
 Private helper source commit `22021447e78acdad1f645f4844a935fec6d8e67e` is independently approved but not installed. It suspends work on a managed visibility failure for one immediate full fresh check and resumes only if clear with unchanged desktop, display and work area. Persistent or uncertain blockage ends access. Stop takes priority, stale input and frames are dropped, and owed releases are honored. It does not automatically raise the window, delay or replay work. Isolated desktop qualification used simulated DWM geometry and visibility readings. Live behavior remains unverified. Human acceptance needs a later approved build, a real stability retest and agreement between portal and viewer.
@@ -12,7 +26,7 @@ The private candidate contains Agent `1.31.1`, Companion `0.1.24` and a separate
 
 Those earlier offline candidate checks alone did not establish distribution approval, deployment, installation, customer activity or a real Milepost laptop test. Later review must preserve the existing service, enrollment and RustDesk path.
 
-That candidate is the earlier snapshot. The private desktop now has Agent `1.31.1`, Companion `0.1.24` and helper `0.1.3`. Helper `0.1.1` was installed and checked earlier. Preserve the `0.1.0` and `0.1.1` evidence. Do not perform an unreviewed downgrade.
+That candidate is the earlier snapshot. At that checkpoint the private desktop had Agent `1.31.1`, Companion `0.1.24` and helper `0.1.3`. Helper `0.1.1` was installed and checked earlier. Preserve the `0.1.0` and `0.1.1` evidence. Do not perform an unreviewed downgrade.
 
 Select **Full screen** in the managed viewer. **Controls > Fit** preserves proportions, while **Fill** can stretch the picture. **Move to bottom** and **Move to top** move the controls. **Exit** or **Esc** leaves fullscreen without disconnecting. In the current pilot, the operator confirmed Full screen, Esc, Fill, Fit and monitor focus and return. The helper and usable Stop must remain visible throughout sharing.
 
