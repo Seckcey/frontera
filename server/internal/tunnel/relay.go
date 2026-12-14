@@ -1358,7 +1358,11 @@ func (s *Session) mediaWriteBudget() (time.Duration, bool) {
 	if s.state != StateActive || !s.allLanesAdmittedLocked() || !s.viewer.hasLease || !s.host.hasLease {
 		return 0, false
 	}
-	rem := minTime(s.hardExpiry, minTime(s.viewer.leaseExpiry, s.host.leaseExpiry)).Sub(now)
+	deadline := minTime(s.hardExpiry, minTime(s.viewer.leaseExpiry, s.host.leaseExpiry))
+	if s.hasGrantBound {
+		deadline = minTime(deadline, s.grantExpiry)
+	}
+	rem := deadline.Sub(now)
 	if rem <= 0 {
 		return 0, false
 	}
@@ -1393,6 +1397,9 @@ func (s *Session) ctrlWriteBudget(kind ctrlFrameKind) (time.Duration, bool) {
 		return 0, false
 	}
 	deadline := s.hardExpiry
+	if s.hasGrantBound {
+		deadline = minTime(deadline, s.grantExpiry)
+	}
 	if !s.bothLeasesIssuedLocked() {
 		deadline = minTime(deadline, s.joinDeadline)
 	}

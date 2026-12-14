@@ -155,6 +155,10 @@ type EndedNotice struct {
 
 // SessionConfig defines the immutable scope required to open a new Session.
 // If SessionID is all-zero, a cryptographically random 16-byte ID is generated.
+// If GrantExpiry is non-zero, the session is grant-managed and bounded by a
+// renewable broker-supplied device grant deadline conservatively floored to Unix
+// milliseconds (never rounded up, strictly future, and at most HardExpiry); a zero
+// GrantExpiry leaves the session standalone and bounded by HardExpiry.
 type SessionConfig struct {
 	SessionID    [16]byte
 	Binding      [32]byte
@@ -162,6 +166,7 @@ type SessionConfig struct {
 	ViewerOrigin string
 	HostOrigin   string
 	HardExpiry   time.Time
+	GrantExpiry  time.Time
 }
 
 // Tickets holds the single-use raw base64url WSS admission tickets for a role.
@@ -280,12 +285,14 @@ type Session struct {
 	createdAt     time.Time
 	hardExpiry    time.Time
 	joinDeadline  time.Time
+	hasGrantBound bool
 	resCh         chan bool
 
 	mu                sync.Mutex
 	anchorWall        time.Time
 	anchorMono        time.Duration
 	maxNow            time.Time
+	grantExpiry       time.Time
 	state             State
 	reason            string
 	viewer            roleState
@@ -334,6 +341,18 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 	if hardExpiry.UnixMilli() <= effCreate.UnixMilli() {
 		return nil, ErrInvalidScope
 	}
+	var (
+		hasGrantBound bool
+		grantExpiry   time.Time
+	)
+	if !cfg.GrantExpiry.IsZero() {
+		var err error
+		grantExpiry, err = validateGrantDeadline(cfg.GrantExpiry, effCreate, hardExpiry)
+		if err != nil {
+			return nil, err
+		}
+		hasGrantBound = true
+	}
 	if isZero(cfg.Binding[:]) {
 		return nil, ErrInvalidScope
 	}
@@ -377,10 +396,12 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 		createdAt:     callerWall,
 		hardExpiry:    hardExpiry,
 		joinDeadline:  joinDeadline,
+		hasGrantBound: hasGrantBound,
 		resCh:         make(chan bool, 1),
 		anchorWall:    effCreate,
 		anchorMono:    0,
 		maxNow:        effCreate,
+		grantExpiry:   grantExpiry,
 		state:         StateJoining,
 	}, nil
 }
@@ -745,6 +766,64 @@ func (s *Session) RefreshProgress(now time.Time) error {
 	return nil
 }
 
+// ExtendGrant is the trusted broker method that advances a grant-managed session's
+// device-grant deadline after enrolled device renewal. Deadlines are conservatively
+// floored to Unix milliseconds (never rounded up), must be nondecreasing, strictly
+// in the future against trusted and caller time, and at most HardExpiry. Session
+// deadlines are advanced under lock before any extension attempt, standalone
+// sessions always refuse, ended or stopping sessions are never revived, and
+// HardExpiry, signed manifests, join, progress, and existing leases are unchanged.
+func (s *Session) ExtendGrant(deadline, now time.Time) error {
+	callerWall, ok := validateCallerTime(now, s.createdAt)
+	if !ok {
+		s.mu.Lock()
+		s.advanceLocked(s.observeTrustedLocked())
+		s.mu.Unlock()
+		return ErrInvalidTime
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	effNow := s.observeTimeLocked(callerWall)
+	s.advanceLocked(effNow)
+
+	if !s.hasGrantBound {
+		return ErrInvalidScope
+	}
+	if s.state != StateJoining && s.state != StateActive {
+		return ErrSessionEnded
+	}
+
+	floored, err := validateGrantDeadline(deadline, effNow, s.hardExpiry)
+	if err != nil {
+		return err
+	}
+	if floored.Before(s.grantExpiry) {
+		return ErrInvalidScope
+	}
+	s.grantExpiry = floored
+	return nil
+}
+
+// validateGrantDeadline checks epoch validity, enforces raw <= hardExpiry, floors
+// conservatively to Unix milliseconds without rounding up, and requires the floored
+// deadline to remain strictly after effNow.
+func validateGrantDeadline(raw, effNow, hardExpiry time.Time) (time.Time, error) {
+	if !isValidEpochTime(raw) {
+		return time.Time{}, ErrInvalidScope
+	}
+	d := stripMonoUTC(raw)
+	if d.After(hardExpiry) {
+		return time.Time{}, ErrInvalidScope
+	}
+	floored := time.UnixMilli(d.UnixMilli()).UTC()
+	if !floored.After(effNow) {
+		return time.Time{}, ErrInvalidScope
+	}
+	return floored, nil
+}
+
 // IssueChallenge generates a fresh single-use 32-byte random control-lane nonce
 // for the given role on an active, unexpired session, superseding any prior nonce
 // for that role.
@@ -788,7 +867,8 @@ func (s *Session) IssueChallenge(role Role, now time.Time) (string, error) {
 
 // IssueLease authenticates a role-signed frontera-challenge-v2 envelope on an
 // active, unexpired session and returns an authority-signed frontera-lease-v2
-// JSON envelope bounded by MaxLeaseTTL, broker progress, and hard expiry.
+// JSON envelope bounded by MaxLeaseTTL, broker progress, optional device grant,
+// and hard expiry.
 func (s *Session) IssueLease(role Role, signedChallenge []byte, now time.Time) ([]byte, error) {
 	callerWall, ok := validateCallerTime(now, s.createdAt)
 	if !ok {
@@ -842,6 +922,9 @@ func (s *Session) IssueLease(role Role, signedChallenge []byte, now time.Time) (
 	}
 
 	bound := minTime(effNow.Add(MaxLeaseTTL), minTime(s.progressDeadline, s.hardExpiry))
+	if s.hasGrantBound {
+		bound = minTime(bound, s.grantExpiry)
+	}
 	expiresMs := bound.UnixMilli()
 	leaseExpiry := time.UnixMilli(expiresMs).UTC()
 	remaining := leaseExpiry.Sub(effNow)
@@ -1174,6 +1257,9 @@ func (s *Session) advanceLocked(now time.Time) {
 	}
 
 	consider(s.hardExpiry, ReasonHardExpiry)
+	if s.hasGrantBound {
+		consider(s.grantExpiry, ReasonLeaseExpired)
+	}
 	if !s.bothLeasesIssuedLocked() {
 		consider(s.joinDeadline, ReasonJoinTimeout)
 	}
@@ -1193,10 +1279,16 @@ func (s *Session) advanceLocked(now time.Time) {
 }
 
 func (s *Session) nearestBoundReasonLocked() string {
-	if !s.progressDeadline.Before(s.hardExpiry) {
-		return ReasonHardExpiry
+	bound := s.hardExpiry
+	reason := ReasonHardExpiry
+	if s.hasGrantBound && s.grantExpiry.Before(bound) {
+		bound = s.grantExpiry
+		reason = ReasonLeaseExpired
 	}
-	return ReasonProgressTimeout
+	if s.progressDeadline.Before(bound) {
+		reason = ReasonProgressTimeout
+	}
+	return reason
 }
 
 func (s *Session) expireLocked(reason string, endedAt time.Time) {
