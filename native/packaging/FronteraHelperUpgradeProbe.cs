@@ -215,6 +215,16 @@ namespace Frontera.Packaging
                 bool destination = (i & 1) != 0;
                 if (destination && entries[i].Length == 0) continue;
                 string path = DosPath(entries[i], destination);
+                // Windows can prefix a queued deletion source with a literal *1 or *2. Assign neither a meaning: beside an
+                // empty destination, check only an exact DOS path inside the root's own drive. Other forms still hold.
+                if (path == null && !destination && entries[i + 1].Length == 0 &&
+                    (entries[i].StartsWith(@"*1\??\", StringComparison.Ordinal) ||
+                     entries[i].StartsWith(@"*2\??\", StringComparison.Ordinal)))
+                {
+                    string marked = entries[i].Substring(6); // After the marker and \??\.
+                    if (marked.Length > 3 && marked[0] == root[0] &&
+                        string.Equals(DosPath(marked, false), marked, StringComparison.Ordinal)) path = marked;
+                }
                 if (path != null && Touches(path, root)) return HelperUpgradeState.PendingHelperOperation;
                 if (path != null && resolve != null) path = resolve(path);
                 if (path == null) uncertain = true;

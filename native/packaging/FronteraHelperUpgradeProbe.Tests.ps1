@@ -63,6 +63,139 @@ Check ($probe::InspectPendingBuffer([byte[]]::new(1MB + 2), $synthetic) -eq $sta
 $tooManyPairs = [Text.Encoding]::Unicode.GetBytes("$unrelated$lose$lose" * 2049)
 Check ($probe::InspectPendingBuffer($tooManyPairs, $synthetic) -eq $state::PendingIndeterminate) 'Excess rename pairs are indeterminate.'
 
+# Windows can prefix a queued deletion source with a literal *1 or *2. Only an exact path inside the checked
+# root's drive beside an empty destination is read; every other marked form still holds.
+function Get-PendingState([string]$Data, [string]$Root = $synthetic) {
+    $probe::InspectPendingBuffer([Text.Encoding]::Unicode.GetBytes($Data), $Root)
+}
+$staleOne = 'D:\Synthetic Pilot\Other\stale-1.tmp'
+$staleTwo = 'D:\Synthetic Pilot\Other\stale-2.tmp'
+$unknownPair = "\Device\NestedVolume\unrelated.exe$lose$lose"
+$markedCases = @(
+    @{ name = '*1 unrelated deletion'; data = "*1\??\$staleOne$lose$lose"; outcome = $state::Clear }
+    @{ name = '*2 unrelated deletion'; data = "*2\??\$staleTwo$lose$lose"; outcome = $state::Clear }
+    @{ name = '*1 deletion with extra MULTI_SZ terminator'; data = "*1\??\$staleOne$lose$lose$lose"; outcome = $state::Clear }
+    @{ name = '*2 deletion with extra MULTI_SZ terminator'; data = "*2\??\$staleTwo$lose$lose$lose"; outcome = $state::Clear }
+    @{ name = 'marked deletions among ordinary pairs'; data = "$unrelated$lose$lose*1\??\$staleOne$lose$lose$unrelated$lose\??\$staleTwo$lose*2\??\$staleTwo$lose$lose"; outcome = $state::Clear }
+    @{ name = '*1 deletion of the helper root'; data = "*1\??\$synthetic$lose$lose"; outcome = $state::PendingHelperOperation }
+    @{ name = '*2 deletion of the helper root with extra terminator'; data = "*2\??\$synthetic$lose$lose$lose"; outcome = $state::PendingHelperOperation }
+    @{ name = '*1 deletion of a mixed-case descendant'; data = "*1\??\D:\SYNTHETIC PILOT\agent\Frontera\UI\Main.JS$lose$lose"; outcome = $state::PendingHelperOperation }
+    @{ name = '*2 deletion of a mixed-case descendant'; data = "*2\??\D:\synthetic pilot\Agent\FRONTERA\ui$lose$lose"; outcome = $state::PendingHelperOperation }
+    @{ name = '*1 deletion of a mixed-case ancestor'; data = "*1\??\D:\Synthetic Pilot\AGENT$lose$lose"; outcome = $state::PendingHelperOperation }
+    @{ name = '*2 deletion of a mixed-case ancestor'; data = "*2\??\D:\synthetic pilot$lose$lose"; outcome = $state::PendingHelperOperation }
+    @{ name = 'unknown pair before a marked hit'; data = "$unknownPair*2\??\$synthetic\ui\index.html$lose$lose"; outcome = $state::PendingHelperOperation }
+    @{ name = 'marked hit before an unknown pair'; data = "*1\??\$synthetic\ui\style.css$lose$lose$unknownPair"; outcome = $state::PendingHelperOperation }
+    @{ name = 'held marked form before a marked hit'; data = "*2\??\d:\Synthetic Pilot\Other\held.tmp$lose$lose*1\??\$synthetic\Frontera.exe$lose$lose"; outcome = $state::PendingHelperOperation }
+)
+foreach ($case in $markedCases) { Check ((Get-PendingState $case.data) -eq $case.outcome) $case.name }
+$otherDriveRoot = 'e:\Synthetic Pilot\Agent\Frontera'
+Check ((Get-PendingState "*2\??\E:\Synthetic Pilot\Other\stale-2.tmp$lose$lose" $otherDriveRoot) -eq $state::Clear -and
+    (Get-PendingState "*2\??\$staleTwo$lose$lose" $otherDriveRoot) -eq $state::PendingIndeterminate) (
+    'Marked deletions are read only on the checked root''s own canonical drive.')
+
+# Each held form differs from an exact *1 deletion that clears, so the hold comes from the named detail.
+$exactMarked = Get-PendingState "*1\??\$staleOne$lose$lose"
+$markedHolds = @(
+    @{ name = 'lower-case marked drive'; data = "*1\??\d:\Synthetic Pilot\Other\stale-1.tmp$lose$lose" }
+    @{ name = 'marked path on another drive'; data = "*2\??\E:\Synthetic Pilot\Other\stale-2.tmp$lose$lose" }
+    @{ name = 'marked drive root'; data = "*1\??\D:\$lose$lose" }
+    @{ name = 'marked trailing separator'; data = "*2\??\D:\Synthetic Pilot\Other\$lose$lose" }
+    @{ name = 'marked traversal'; data = "*1\??\D:\Synthetic Pilot\Other\..\Agent\Frontera$lose$lose" }
+    @{ name = 'marked doubled separator'; data = "*2\??\D:\Synthetic Pilot\\Other\stale-2.tmp$lose$lose" }
+    @{ name = 'marked alternate data stream'; data = "*1\??\D:\Synthetic Pilot\Agent\Frontera:synthetic$lose$lose" }
+    @{ name = 'marked UNC path'; data = "*2\??\UNC\Synthetic Server\Share\stale-2.tmp$lose$lose" }
+    @{ name = 'marked control character'; data = "*1\??\D:\Synthetic Pilot\Other\stale$([char]9)1.tmp$lose$lose" }
+    @{ name = 'marked short name'; data = "*2\??\D:\SYNTHE~1\Agent\Frontera$lose$lose" }
+    @{ name = 'marked reserved name'; data = "*1\??\D:\Synthetic Pilot\Other\CON.tmp$lose$lose" }
+    @{ name = 'other marker'; data = "*3\??\$staleOne$lose$lose" }
+    @{ name = 'longer marker'; data = "*12\??\$staleOne$lose$lose" }
+    @{ name = 'spaced marker'; data = "*1 \??\$staleOne$lose$lose" }
+    @{ name = 'nested marker'; data = "*1\??\*2\??\$staleOne$lose$lose" }
+    @{ name = 'marker before a repeated NT prefix'; data = "*2\??\\??\$staleTwo$lose$lose" }
+    @{ name = 'marker with an extended prefix'; data = "*1\\?\$staleOne$lose$lose" }
+    @{ name = 'replacement-decorated marker'; data = "!*2\??\$staleTwo$lose$lose" }
+    @{ name = 'marker in a destination'; data = "$unrelated$lose*1\??\$staleOne$lose" }
+    @{ name = 'replacement marker in a destination'; data = "$unrelated$lose!*2\??\$staleTwo$lose" }
+    @{ name = 'marked source with a destination'; data = "*1\??\$staleOne$lose$staleTwo$lose" }
+    @{ name = 'unterminated marked pair'; data = "*2\??\$staleTwo$lose" }
+    @{ name = 'marked destination without a source'; data = "$lose*1\??\$staleOne$lose$lose" }
+)
+foreach ($case in $markedHolds) {
+    Check ($exactMarked -eq $state::Clear -and (Get-PendingState $case.data) -eq $state::PendingIndeterminate) $case.name
+}
+
+# Nine unrelated deletions with each marker, among ordinary and unknown pairs, keep the existing precedence.
+$markedMix = -join (1..9 | ForEach-Object {
+    "*1\??\D:\Synthetic Pilot\Other\first-$_.tmp$lose$lose$unrelated$lose$lose*2\??\D:\Synthetic Pilot\Other\second-$_.tmp$lose$lose"
+})
+Check ((Get-PendingState $markedMix) -eq $state::Clear -and
+    (Get-PendingState "$markedMix$unknownPair") -eq $state::PendingIndeterminate -and
+    (Get-PendingState "*1\??\d:\Synthetic Pilot\Other\held.tmp$lose$lose$markedMix") -eq $state::PendingIndeterminate) (
+    'Nine unrelated deletions with each marker clear only when no other pair is unknown.')
+$laterFirst = Get-PendingState "$markedMix$unknownPair$markedMix*1\??\$synthetic\ui$lose$lose"
+$laterSecond = Get-PendingState "*2\??\E:\Synthetic Pilot\held.tmp$lose$lose$markedMix*2\??\D:\Synthetic Pilot\Agent$lose$lose$markedMix"
+Check ($laterFirst -eq $state::PendingHelperOperation -and $laterSecond -eq $state::PendingHelperOperation) (
+    'A later marked touch blocks after nine of each marker and unknown pairs.')
+
+# Drive the existing private resolver overload with fixed synthetic answers. Nothing is opened or resolved locally.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+
+namespace Frontera.Packaging.Tests
+{
+    public sealed class SyntheticPendingResolver
+    {
+        public readonly List<string> Seen = new List<string>();
+        public readonly List<string> Unverified = new List<string>();
+        public readonly Dictionary<string, string> Moves = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        public Func<string, string> Callback() { return Resolve; }
+
+        // Like the local resolver, null means unverified; otherwise return the same or another verified path.
+        private string Resolve(string path)
+        {
+            Seen.Add(path);
+            string moved;
+            if (Unverified.Contains(path)) return null;
+            return Moves.TryGetValue(path, out moved) ? moved : path;
+        }
+    }
+}
+'@
+$inspectResolved = $probe.GetMethod('InspectPendingBuffer', [Reflection.BindingFlags]'NonPublic, Static', $null,
+    [Type[]]@([byte[]], [string], [Func[string, string]]), $null)
+function Get-ResolvedPendingState([string]$Data, $Resolver) {
+    $inspectResolved.Invoke($null, @([Text.Encoding]::Unicode.GetBytes($Data), $synthetic, $Resolver.Callback()))
+}
+
+$resolver = [Frontera.Packaging.Tests.SyntheticPendingResolver]::new()
+$outcome = Get-ResolvedPendingState ("*1\??\$staleOne$lose$lose*2\??\d:\Synthetic Pilot\Other\held.tmp$lose$lose" +
+    "*2\??\D:\Synthetic Pilot\OTHER\Stale-2.TMP$lose$lose") $resolver
+Check ($outcome -eq $state::PendingIndeterminate -and ($resolver.Seen -join '|') -ceq "$staleOne|D:\Synthetic Pilot\OTHER\Stale-2.TMP") (
+    'Both markers pass exact normalized paths to the resolver, and a held form never reaches it.')
+
+$resolver = [Frontera.Packaging.Tests.SyntheticPendingResolver]::new()
+$resolver.Unverified.Add($staleOne)
+$resolver.Unverified.Add($staleTwo)
+$outcome = Get-ResolvedPendingState "*1\??\$staleOne$lose$lose*2\??\$staleTwo$lose$lose" $resolver
+Check ($outcome -eq $state::PendingIndeterminate -and ($resolver.Seen -join '|') -ceq "$staleOne|$staleTwo") (
+    'An unverified resolution of either marker holds.')
+
+$resolver = [Frontera.Packaging.Tests.SyntheticPendingResolver]::new()
+$resolver.Unverified.Add($staleOne)
+$resolver.Moves['D:\Synthetic Alias\Frontera'] = $synthetic
+$resolver.Moves['D:\Synthetic Alias\ui'] = "$synthetic\ui"
+$movedFirst = Get-ResolvedPendingState "*1\??\$staleOne$lose$lose*1\??\D:\Synthetic Alias\Frontera$lose$lose" $resolver
+$movedSecond = Get-ResolvedPendingState "*2\??\$staleOne$lose$lose*2\??\D:\Synthetic Alias\ui$lose$lose" $resolver
+Check ($movedFirst -eq $state::PendingHelperOperation -and $movedSecond -eq $state::PendingHelperOperation) (
+    'Either marker blocks after an unverified pair when its path resolves into the helper root.')
+
+$resolver = [Frontera.Packaging.Tests.SyntheticPendingResolver]::new()
+$resolver.Unverified.Add("$synthetic\ui\main.js")
+Check ((Get-ResolvedPendingState "*2\??\$synthetic\ui\main.js$lose$lose" $resolver) -eq $state::PendingHelperOperation) (
+    'A marked touch blocks before resolution even when the resolver cannot verify it.')
+
 $product = '{7EDC6AB9-22FB-4033-937D-4275BC552901}'
 $other = '{BC3E21BA-AA4A-4F14-A670-D48ECE74CA45}'
 Check ($probe::InspectRegistration(@($product), @('0.1.1'), $product.ToLowerInvariant(), '0.1.1') -eq $state::Clear) (
