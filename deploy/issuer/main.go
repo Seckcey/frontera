@@ -20,10 +20,13 @@ import (
 )
 
 const usage = "usage: frontera-issuer gateway <absolute-request-dir> <admin-server-PEM-sha256> <staff-server-PEM-sha256> <employee-server-PEM-sha256>\n" +
-	"       frontera-issuer milepost <absolute-request-dir> <admin-client-PEM-sha256> <staff-client-PEM-sha256>"
+	"       frontera-issuer milepost <absolute-request-dir> <admin-client-PEM-sha256> <staff-client-PEM-sha256>\n" +
+	"       frontera-issuer gateway-staff <absolute-request-dir> <admin-server-PEM-sha256> <staff-server-PEM-sha256>\n" +
+	"       frontera-issuer milepost-staff <absolute-request-dir> <admin-client-PEM-sha256> <staff-client-PEM-sha256>"
 
 const maxCSRBytes = 16 << 10
 const lifetime = 72 * time.Hour
+const serviceLifetime = 90 * 24 * time.Hour
 
 var (
 	errDirectory = errors.New("expected a dedicated local directory with exactly the required public CSR files")
@@ -152,7 +155,38 @@ func keyIdentifier(key *ecdsa.PublicKey) []byte {
 	return sum[:20]
 }
 
+func modeSpec(mode string) ([]role, time.Duration, bool) {
+	switch mode {
+	case "gateway":
+		return []role{
+			{"admin-server", "admin.frontera.internal"},
+			{"staff-server", "staff.frontera.internal"},
+			{"employee-server", "employee.frontera.internal"},
+		}, lifetime, true
+	case "milepost":
+		return []role{{stem: "admin-client"}, {stem: "staff-client"}}, lifetime, true
+	case "gateway-staff":
+		return []role{
+			{"admin-server", "admin.frontera.internal"},
+			{"staff-server", "staff.frontera.internal"},
+		}, serviceLifetime, true
+	case "milepost-staff":
+		return []role{{stem: "admin-client"}, {stem: "staff-client"}}, serviceLifetime, true
+	default:
+		return nil, 0, false
+	}
+}
+
 func issue(mode string, roles []role, keys []*ecdsa.PublicKey, now time.Time) (*batchReceipt, error) {
+	expected, ttl, ok := modeSpec(mode)
+	if !ok || len(roles) != len(expected) || len(keys) != len(expected) {
+		return nil, errIssue
+	}
+	for i := range expected {
+		if roles[i] != expected[i] || keys[i] == nil {
+			return nil, errIssue
+		}
+	}
 	issuerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, errIssue
@@ -160,7 +194,7 @@ func issue(mode string, roles []role, keys []*ecdsa.PublicKey, now time.Time) (*
 	start := now.UTC().Truncate(time.Second)
 	common := x509.Certificate{
 		NotBefore:             start,
-		NotAfter:              start.Add(lifetime),
+		NotAfter:              start.Add(ttl),
 		SignatureAlgorithm:    x509.ECDSAWithSHA256,
 		BasicConstraintsValid: true,
 		ExtKeyUsage:           []x509.ExtKeyUsage{roles[0].purpose()},
@@ -182,6 +216,7 @@ func issue(mode string, roles []role, keys []*ecdsa.PublicKey, now time.Time) (*
 		leaf := common
 		leaf.Subject = pkix.Name{CommonName: r.stem}
 		leaf.KeyUsage = x509.KeyUsageDigitalSignature
+		leaf.ExtKeyUsage = []x509.ExtKeyUsage{r.purpose()}
 		leaf.SubjectKeyId = keyIdentifier(keys[i])
 		leaf.AuthorityKeyId = root.SubjectKeyId
 		if r.dns != "" {
@@ -200,14 +235,8 @@ func run(args []string, out io.Writer) error {
 	if len(args) < 2 {
 		return errors.New(usage)
 	}
-	var roles []role
-	switch args[0] {
-	case "gateway":
-		roles = []role{{"admin-server", "admin.frontera.internal"}, {"staff-server", "staff.frontera.internal"},
-			{"employee-server", "employee.frontera.internal"}}
-	case "milepost":
-		roles = []role{{stem: "admin-client"}, {stem: "staff-client"}}
-	default:
+	roles, _, ok := modeSpec(args[0])
+	if !ok {
 		return errors.New(usage)
 	}
 	pins := args[2:]

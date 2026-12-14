@@ -192,6 +192,12 @@ Each run creates a separate in-memory issuer key for that batch and does not exp
 
 Plan renewal and cutover before expiry. A new batch creates a new root, so review the affected peer trust and pins together. Keep the prior working version until an authorized cutover, retain a reviewed backout and clean up only task-owned temporary files. These local steps do not activate a route.
 
+### Offline staff-only issuer modes
+
+The staged issuer adds `gateway-staff` and `milepost-staff` modes for offline staff-only batches. Each takes an absolute dedicated request directory containing exactly two public CSR files and their independently approved lowercase SHA-256 hashes of the complete CSR PEM files, in admin then staff order. For `gateway-staff`, use `admin-server.csr` and `staff-server.csr`. For `milepost-staff`, use `admin-client.csr` and `staff-client.csr`. The gateway names remain `admin.frontera.internal` and `staff.frontera.internal`.
+
+Each batch creates a separate in-memory issuer key and returns public certificates and DER pins. Its root and leaves have a fixed 90-day lifetime. The CSR input hashes and certificate output pins are different. Protect and independently verify the output before staging. Plan rotation across all affected trusted links before expiry, including peer roots and leaf pins. Retain the prior working version and a reviewed rollback for any later authorized cutover. These offline modes do not establish live adoption or automatic renewal.
+
 For supplemental checks, use the isolated non-root Linux container with networking set to none and disposable `/tmp`. Mount the reviewed scripts, tests, templates and `deploy/apache/test_portal.py` under `/kit`. These tests do not activate a route.
 
 ```sh
