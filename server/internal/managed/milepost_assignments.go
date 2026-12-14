@@ -165,11 +165,15 @@ func (h *milepostHandler) applyAssignment(ctx context.Context, online *milepostR
 			authority: request.authority, expiresAt: expiry, challenge: challenge,
 			freshUntil: now.Add(assignmentFreshness), pendingUntil: now.Add(ticketLifetime), hardUntil: now.Add(sessionLifetime),
 		}}
+		online.receipt = milepostReceipt{}
 		h.scheduleAssignment(online)
 		return milepostResponse{State: "pending", Attempt: hex.EncodeToString(id[:])}, nil
 	}
 
 	if assignment == nil || subtle.ConstantTimeCompare(assignment.authority[:], request.authority[:]) != 1 {
+		if request.op == "wfh_stop" {
+			return h.claimStopReceipt(online, request)
+		}
 		return unavailable, nil
 	}
 	switch request.op {
@@ -191,7 +195,7 @@ func (h *milepostHandler) applyAssignment(ctx context.Context, online *milepostR
 			return milepostResponse{State: "authorized", Session: attempt.mediaID, ViewerKey: key}, nil
 		}
 		if attempt.mediaID != "" && !h.media.RefreshManagedMedia(attempt.mediaID) {
-			h.stop(online)
+			h.retireEndedMedia(ctx, online, assignmentDeadline(online))
 			return unavailable, nil
 		}
 		if !h.refreshAssignment(ctx, online) {
@@ -294,8 +298,11 @@ func (h *milepostHandler) applyAssignmentProof(ctx context.Context, online *mile
 
 	registrationDue := now.Add(milepostOnlineLifetime)
 	deadline := earlier(registrationDue, grantCap)
-	if !h.media.ExtendManagedMedia(attempt.mediaID, deadline) ||
-		ctx.Err() != nil || !h.now().Before(assignmentDeadline(online)) {
+	if !h.media.ExtendManagedMedia(attempt.mediaID, deadline) {
+		h.retireEndedMedia(ctx, online, assignmentDeadline(online))
+		return unavailable
+	}
+	if ctx.Err() != nil || !h.now().Before(assignmentDeadline(online)) {
 		h.stop(online)
 		return unavailable
 	}

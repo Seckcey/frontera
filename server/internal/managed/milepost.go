@@ -68,6 +68,7 @@ type milepostRegistration struct {
 	assignmentKeyUntil time.Time
 	superseded         bool
 	attempt            milepostAttempt
+	receipt            milepostReceipt
 }
 
 type milepostHandler struct {
@@ -263,6 +264,7 @@ func (h *milepostHandler) applyLocked(ctx context.Context, request milepostReque
 			return unavailable, nil
 		}
 		*attempt = milepostAttempt{id: id, actor: request.actor, role: request.role, ticket: ticket}
+		online.receipt = milepostReceipt{}
 		return milepostResponse{State: "pending", Attempt: hex.EncodeToString(id[:])}, nil
 	case "prove", "prove_media":
 		media := request.op == "prove_media"
@@ -307,6 +309,9 @@ func (h *milepostHandler) applyLocked(ctx context.Context, request milepostReque
 	case "progress", "stop", "viewer":
 		if attempt.actor != request.actor || attempt.id != request.attempt ||
 			(attempt.mediaID != "" && attempt.role != request.role) {
+			if request.op == "stop" {
+				return h.claimStopReceipt(online, request)
+			}
 			return unavailable, nil
 		}
 		if request.op == "stop" {
@@ -332,7 +337,7 @@ func (h *milepostHandler) applyLocked(ctx context.Context, request milepostReque
 		}
 		if attempt.mediaID != "" {
 			if !h.media.RefreshManagedMedia(attempt.mediaID) {
-				h.stop(online)
+				h.retireEndedMedia(ctx, online, earlier(online.expiresAt, attempt.authorizedUntil))
 				return unavailable, nil
 			}
 		}
@@ -366,8 +371,12 @@ func (h *milepostHandler) applyMediaRenewal(ctx context.Context, online *milepos
 	registrationDeadline := now.Add(milepostOnlineLifetime)
 	deviceDeadline := earlier(registrationDeadline, grant.ExpiresAt)
 	if audit.Outcome != Allowed || ctx.Err() != nil || !now.Before(online.expiresAt) ||
-		!now.Before(attempt.authorizedUntil) || !h.media.ExtendManagedMedia(attempt.mediaID, deviceDeadline) {
+		!now.Before(attempt.authorizedUntil) {
 		h.stop(online)
+		return unavailable
+	}
+	if !h.media.ExtendManagedMedia(attempt.mediaID, deviceDeadline) {
+		h.retireEndedMedia(ctx, online, earlier(online.expiresAt, attempt.authorizedUntil))
 		return unavailable
 	}
 	online.expiresAt = registrationDeadline
@@ -382,6 +391,9 @@ func (h *milepostHandler) expire(now time.Time) {
 			h.stop(online)
 			delete(h.online, dest)
 			continue
+		}
+		if online.receipt.result != nil && !now.Before(online.receipt.until) {
+			online.receipt = milepostReceipt{}
 		}
 		attempt := online.attempt
 		if (attempt.assignment != nil && !now.Before(assignmentDeadline(online))) ||
@@ -404,4 +416,5 @@ func (h *milepostHandler) stop(online *milepostRegistration) {
 		attempt.assignment.timer.Stop()
 	}
 	*attempt = milepostAttempt{}
+	online.receipt = milepostReceipt{}
 }

@@ -456,8 +456,10 @@ func TestManagedMediaStopInvalidatesBothDirections(t *testing.T) {
 					t.Fatalf("stop reason %q, want %q", stop.Reason, reason)
 				}
 			}
-			// A progress read can retire a finished local attempt. Observe the host's
-			// receipt first when Stop was initiated on the signaling socket.
+			// Stop-first: reads while the host acknowledgment is pending cannot take
+			// this request's receipt. Socket-initiated orderings in which progress
+			// sees the ended media first are covered by
+			// TestManagedMediaStopKeepsHostReceiptAfterProgressSeesEndedMedia.
 			if done != nil {
 				h.wantState(t, "challenge_media", "unavailable", map[string]any{"session": id})
 				h.wantState(t, "renew_media", "unavailable", req)
@@ -483,6 +485,82 @@ func TestManagedMediaStopInvalidatesBothDirections(t *testing.T) {
 			h.wantState(t, "renew_media", "unavailable", req)
 			h.wantState(t, "progress", "unavailable", scope)
 			h.wantState(t, "viewer", "unavailable", scope)
+		})
+	}
+}
+
+// TestManagedMediaStopKeepsHostReceiptAfterProgressSeesEndedMedia is a
+// regression for progress observing socket-ended media before the portal Stop
+// for that same attempt. Progress still revokes at once, but the matching Stop
+// must report the host's own receipt and never infer one from the viewer or a
+// local event. Stop-first keeps its exclusive receipt.
+func TestManagedMediaStopKeepsHostReceiptAfterProgressSeesEndedMedia(t *testing.T) {
+	for _, tc := range []struct {
+		name, initiator, order, want string
+	}{
+		{"viewer_before_ack", "viewer", "before_ack", "stop_confirmed"},
+		{"viewer_after_ack", "viewer", "after_ack", "stop_confirmed"},
+		{"host_before_ack", "host", "before_ack", "stop_confirmed"},
+		{"host_after_ack", "host", "after_ack", "stop_confirmed"},
+		{"viewer_without_host_ack", "viewer", "host_lost", "stop_unconfirmed"},
+		{"stop_first", "portal", "before_ack", "stop_confirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newManagedTestLab(t)
+			id, scope, host, viewer := h.pairMedia(t)
+			renewal := map[string]any{"session": id, "signature": h.signChallenge(t, h.renewalChallenge(t, id))}
+			reason := "authorization_ended"
+			var done <-chan managedStopResult
+			switch tc.initiator {
+			case "portal":
+				done = h.stopAsync(t, scope)
+			case "viewer":
+				reason = "viewer_stopped"
+				send(t, viewer, map[string]string{"type": "stop"})
+			case "host":
+				reason = "host_stopped"
+				send(t, host, map[string]string{"type": "stop"})
+			}
+			for _, peer := range []*websocket.Conn{host, viewer} {
+				if stop := receive(t, peer, "stop"); stop.Reason != reason {
+					t.Fatalf("stop reason %q, want %q", stop.Reason, reason)
+				}
+			}
+			if tc.order == "after_ack" {
+				send(t, host, map[string]string{"type": "stopped"})
+				verifyEnded(t, host, true, reason)
+				verifyEnded(t, viewer, true, reason)
+			}
+			h.wantState(t, "progress", "unavailable", scope)
+			h.wantState(t, "progress", "unavailable", scope)
+			h.wantState(t, "viewer", "unavailable", scope)
+			h.wantState(t, "challenge_media", "unavailable", map[string]any{"session": id})
+			h.wantState(t, "renew_media", "unavailable", renewal)
+			for _, mismatch := range []map[string]any{
+				{"attempt": strings.Repeat("a1", 16)}, {"user_id": 41}, {"role": "admin"}, {"binding": strings.Repeat("b1", 32)},
+			} {
+				fields := map[string]any{"attempt": scope["attempt"]}
+				for key, value := range mismatch {
+					fields[key] = value
+				}
+				h.wantState(t, "stop", "unavailable", fields)
+			}
+			h.wantState(t, "poll", "registered", nil)
+			if done == nil {
+				done = h.stopAsync(t, scope)
+			}
+			switch tc.order {
+			case "before_ack":
+				send(t, host, map[string]string{"type": "stopped"})
+				verifyEnded(t, host, true, reason)
+				verifyEnded(t, viewer, true, reason)
+			case "host_lost":
+				_ = host.CloseNow()
+				verifyEnded(t, viewer, false, reason)
+			}
+			wantManagedStop(t, done, tc.want)
+			h.wantState(t, "stop", "unavailable", scope)
+			h.wantState(t, "progress", "unavailable", scope)
 		})
 	}
 }
