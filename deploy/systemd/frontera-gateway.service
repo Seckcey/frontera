@@ -1,0 +1,32 @@
+[Unit]
+Description=Frontera v2 Gateway Service
+After=network-online.target frontera-gwlink.service
+Wants=network-online.target frontera-gwlink.service
+StartLimitIntervalSec=300s
+StartLimitBurst=30
+
+[Service]
+Type=exec
+User=frontera-gateway
+Group=frontera-gateway
+DynamicUser=no
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitCORE=0
+ExecStartPre=/usr/local/libexec/frontera-v2/frontera-gateway -config /etc/frontera-v2/gateway/gateway.json
+ExecStart=/usr/local/libexec/frontera-v2/frontera-gateway -config /etc/frontera-v2/gateway/gateway.json -serve
+ExecStartPost=/usr/bin/python3 -IB /usr/local/libexec/frontera-v2/check_gateway_ready.py -config /etc/frontera-v2/gateway/gateway.json
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStartSec=15s
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

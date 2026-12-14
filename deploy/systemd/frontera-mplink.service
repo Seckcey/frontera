@@ -1,0 +1,34 @@
+[Unit]
+Description=Frontera v2 MP Link HAProxy Service
+After=network-online.target
+Wants=network-online.target
+# Permit sustained retries at the service's five-second restart cadence.
+StartLimitIntervalSec=300s
+StartLimitBurst=65
+
+[Service]
+Type=exec
+User=frontera-mplink
+Group=frontera-mplink
+DynamicUser=no
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitCORE=0
+ExecStartPre=/usr/sbin/haproxy -c -dW -f /etc/frontera-v2/mplink/haproxy.cfg
+ExecStart=/usr/sbin/haproxy -W -db -f /etc/frontera-v2/mplink/haproxy.cfg
+ExecReload=/usr/sbin/haproxy -c -dW -f /etc/frontera-v2/mplink/haproxy.cfg
+ExecReload=/bin/kill -USR2 $MAINPID
+KillMode=mixed
+KillSignal=SIGUSR1
+SuccessExitStatus=SIGUSR1
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
