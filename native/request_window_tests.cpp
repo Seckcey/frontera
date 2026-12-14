@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -332,6 +334,557 @@ bool cover_fixture(HINSTANCE instance) {
     return DestroyWindow(window) && passed && unknown_top && ended;
 }
 
+// Owns a region the test built until SetWindowRgn takes it. Windows owns a region only after a successful
+// call and deletes it with the window, so it is then released and never used again. After a failed call
+// it is still the test's own object, and it is deleted here.
+class OwnedRegion {
+public:
+    explicit OwnedRegion(HRGN owned = nullptr) : handle_(owned) {}
+    OwnedRegion(const OwnedRegion&) = delete;
+    OwnedRegion& operator=(const OwnedRegion&) = delete;
+    ~OwnedRegion() { if (handle_) DeleteObject(handle_); }
+    HRGN get() const { return handle_; }
+    HRGN release() { return std::exchange(handle_, nullptr); }
+
+private:
+    HRGN handle_;
+};
+
+// A window the test created on its private desktop, destroyed on every path.
+class TestWindow {
+public:
+    explicit TestWindow(HWND created = nullptr) : handle_(created) {}
+    TestWindow(const TestWindow&) = delete;
+    TestWindow& operator=(const TestWindow&) = delete;
+    ~TestWindow() { close(); }
+    HWND get() const { return handle_; }
+    bool close() {
+        const auto owned = std::exchange(handle_, nullptr);
+        return owned && DestroyWindow(owned);
+    }
+
+private:
+    HWND handle_;
+};
+
+// A screen rectangle in coordinates relative to the upper-left corner of a window rectangle, the space
+// of SetWindowRgn and GetWindowRgn (not the client area).
+RECT relative(const RECT& placed, const panel::Rect& screen) {
+    return {static_cast<LONG>(screen.left - placed.left), static_cast<LONG>(screen.top - placed.top),
+            static_cast<LONG>(screen.right - placed.left), static_cast<LONG>(screen.bottom - placed.top)};
+}
+
+// The popup's whole window rectangle minus the three protected areas, which leaves strips around them
+// and seams in the gaps between them, plus at most one restored pixel. Nullptr if any GDI call failed;
+// every intermediate region is deleted either way.
+HRGN surrounding_region(const RECT& placed, const panel::Protected& areas, const panel::Rect* restored) {
+    OwnedRegion whole(CreateRectRgn(0, 0, placed.right - placed.left, placed.bottom - placed.top));
+    if (!whole.get()) return nullptr;
+    for (const auto& area : {areas.text, areas.toggle, areas.stop}) {
+        const auto hole = relative(placed, area);
+        OwnedRegion cut(CreateRectRgnIndirect(&hole));
+        if (!cut.get() || CombineRgn(whole.get(), whole.get(), cut.get(), RGN_DIFF) == ERROR) return nullptr;
+    }
+    if (restored) {
+        const auto dot = relative(placed, *restored);
+        OwnedRegion pixel(CreateRectRgnIndirect(&dot));
+        if (!pixel.get() || CombineRgn(whole.get(), whole.get(), pixel.get(), RGN_OR) == ERROR) return nullptr;
+    }
+    return whole.release();
+}
+
+// Installs a region the test built and reads it back with GetWindowRgn. The read copy must have the
+// same type and equal what was built. Ownership passes to Windows only on success.
+bool install(HWND target, OwnedRegion& made) {
+    if (!made.get()) return false;
+    OwnedRegion built(CreateRectRgn(0, 0, 0, 0));
+    const int kind = built.get() ? CombineRgn(built.get(), made.get(), nullptr, RGN_COPY) : ERROR;
+    if (kind == ERROR || !SetWindowRgn(target, made.get(), FALSE)) return false;
+    made.release();
+    OwnedRegion seen(CreateRectRgn(0, 0, 0, 0));
+    return seen.get() && GetWindowRgn(target, seen.get()) == kind && EqualRgn(seen.get(), built.get());
+}
+
+// The type of the part of `whole` (window-relative) inside one screen rectangle, and its box.
+int part_in(HRGN whole, const RECT& placed, const panel::Rect& screen, RECT& box) {
+    const auto area = relative(placed, screen);
+    OwnedRegion clip(CreateRectRgnIndirect(&area));
+    OwnedRegion part(CreateRectRgn(0, 0, 0, 0));
+    if (!clip.get() || !part.get()) return ERROR;
+    const int kind = CombineRgn(part.get(), whole, clip.get(), RGN_AND);
+    return kind != ERROR && GetRgnBox(part.get(), &box) ? kind : ERROR;
+}
+
+// Reads the popup's region fresh and checks it in window-relative coordinates: a complex region whose
+// box is exactly the window rectangle at (0, 0), which holds both seams in the gaps, and nothing of any
+// protected area except the one restored pixel, if any.
+bool verify_region(HWND popup, const panel::Protected& areas, const panel::Rect* restored) {
+    RECT placed{};
+    OwnedRegion seen(CreateRectRgn(0, 0, 0, 0));
+    if (!GetWindowRect(popup, &placed) || !seen.get() || GetWindowRgn(popup, seen.get()) != COMPLEXREGION) return false;
+    const RECT whole{0, 0, placed.right - placed.left, placed.bottom - placed.top};
+    RECT box{};
+    if (GetRgnBox(seen.get(), &box) != COMPLEXREGION || !EqualRect(&box, &whole)) return false;
+    const auto seam = [&](std::int64_t x, std::int64_t y) {
+        return !panel::touches(areas, {x, y, x + 1, y + 1}) &&
+            PtInRegion(seen.get(), static_cast<int>(x - placed.left), static_cast<int>(y - placed.top));
+    };
+    if (!seam(areas.text.right, areas.toggle.top) || !seam(areas.toggle.right, areas.stop.top)) return false;
+    for (const auto& area : {areas.text, areas.toggle, areas.stop}) {
+        const bool holds = restored && panel::contains(area, *restored);
+        RECT part{};
+        const int kind = part_in(seen.get(), placed, area, part);
+        const RECT expected = holds ? relative(placed, *restored) : RECT{};
+        if (kind != (holds ? SIMPLEREGION : NULLREGION) || (holds && !EqualRect(&part, &expected))) return false;
+    }
+    return true;
+}
+
+const char* named(panel::Scan scan) {
+    return scan == panel::Scan::clear ? "clear" : scan == panel::Scan::covered ? "covered" : "uncertain";
+}
+
+// A real topmost popup above the inert panel whose bounding rectangle, and so the synthetic DWM frame
+// read from it, spans the captions, toggle and Stop, while its real window region paints none of them.
+// Nothing of it is drawn there, so the scan must be clear. Each region is verified with GetWindowRgn on
+// its own. One restored pixel, a disabled or second higher cover and no region at all must still block.
+// Only test windows on the private desktop are read; DWM readers are synthetic as in cover_fixture.
+// SETUP FAILURE marks a fixture that could not be built, EXPECTED RED the blind spot on unchanged code,
+// and GUARD FAILURE a negative that must hold before and after any fix. No case stops another.
+bool region_fixture(HINSTANCE instance) {
+    bool setup = true;
+    bool red = false;
+    bool guards = true;
+    const auto report = [](const char* kind, const char* layout_name, const char* subject, const char* what) {
+        std::fprintf(stderr, "Region fixture %s (%s%s%s): %s.\n", kind, layout_name, *subject ? ", " : "", subject, what);
+    };
+
+    // A failed SetWindowRgn leaves the region with the caller, which can and must delete it.
+    {
+        TestWindow stale(CreateWindowExW(0, test_class, L"Inert region stale", WS_POPUP, 0, 0, 4, 4,
+            nullptr, nullptr, instance, nullptr));
+        const auto destroyed = stale.get();
+        OwnedRegion orphan(CreateRectRgn(0, 0, 2, 2));
+        bool kept = false;
+        if (destroyed && stale.close() && orphan.get()) {
+            // Taken unexpectedly: Windows owns it, so it is never touched again.
+            if (SetWindowRgn(destroyed, orphan.get(), FALSE)) orphan.release();
+            else kept = DeleteObject(orphan.release()) != FALSE;
+        }
+        if (!kept) {
+            report("SETUP FAILURE", "ownership", "", "a refused SetWindowRgn did not leave a deletable region with the test");
+            setup = false;
+        }
+    }
+
+    Fixture fixture;
+    TestWindow host(wp::create_host(instance, test_class, L"Frontera inert region test", true, &fixture));
+    const auto window = host.get();
+    const auto dpi = window ? GetDpiForWindow(window) : 0u;
+    RECT frame{};
+    const bool adjusted = dpi && AdjustWindowRectExForDpi(&frame, wp::managed_style, FALSE, wp::managed_ex_style, dpi);
+    if (!adjusted || !SetWindowPos(window, nullptr, 0, 0, 0, 0, wp::managed_show_flags) || !IsWindowVisible(window)) {
+        report("SETUP FAILURE", "panel", "", "the inert panel could not be shown on the private desktop");
+        return false;
+    }
+    const panel::Insets insets{-frame.left, -frame.top, frame.right, frame.bottom};
+    const auto bounds = [](HWND target) -> std::optional<panel::Rect> {
+        RECT rect{};
+        if (!GetWindowRect(target, &rect)) return std::nullopt;
+        return panel::Rect{rect.left, rect.top, rect.right, rect.bottom};
+    };
+    const auto uncloaked = [](HWND) -> std::optional<bool> { return false; };
+    const auto cloaked = [](HWND) -> std::optional<bool> { return true; };
+    const auto unread_frame = [](HWND) -> std::optional<panel::Rect> { return std::nullopt; };
+    const auto unread_cloak = [](HWND) -> std::optional<bool> { return std::nullopt; };
+    const auto place_at = [](HWND target, const panel::Rect& rect) {
+        return SetWindowPos(target, nullptr, static_cast<int>(rect.left), static_cast<int>(rect.top),
+            static_cast<int>(rect.width()), static_cast<int>(rect.height()), wp::managed_move_flags) != FALSE;
+    };
+    const auto lift = [](HWND target) {
+        return SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE && IsWindowVisible(target);
+    };
+    const panel::Presence intact{true, true, true, true, true, true, true, true, true};
+    constexpr DWORD inert = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+    for (const bool collapsed : {false, true}) {
+        const char* name = collapsed ? "collapsed layout" : "expanded layout";
+        const auto setup_failed = [&](const char* what) {
+            report("SETUP FAILURE", name, "", what);
+            setup = false;
+        };
+        const auto guard = [&](bool held, const char* subject, const char* what) {
+            if (held) return;
+            report("GUARD FAILURE", name, subject, what);
+            guards = false;
+        };
+        const auto layout = panel::dock({0, 0, 1600, 900}, dpi, collapsed, insets);
+        if (!layout || !place_at(window, layout->window) || bounds(window) != layout->window) {
+            setup_failed("the panel could not be placed");
+            continue;
+        }
+        const panel::Protected areas{{layout->title.left, layout->title.top, layout->status.right, layout->status.bottom},
+                                     layout->toggle, layout->stop};
+        const auto scan = [&](auto frame_of, auto cloak_of) {
+            return panel::scan_windows_above(window, areas, frame_of, cloak_of);
+        };
+        // The host's one recheck, as in cover_fixture: recovers only on a clear scan, and only reads.
+        const auto recheck = [&] {
+            auto failure = panel::Check::covered;
+            const bool recovered = panel::recover(failure, [] { return true; }, [&] {
+                const auto found = scan(bounds, uncloaked);
+                auto known = intact;
+                known.unobscured = found == panel::Scan::clear;
+                return panel::classify(*layout, *layout, known, found);
+            }, [] { return false; });
+            return recovered ? panel::Check::clear : failure;
+        };
+        // Classifies a real scan with the given center hits and every control in place.
+        const auto judged = [&](panel::Scan found, bool stop_hit, bool toggle_hit) {
+            auto known = intact;
+            known.stop_hit = stop_hit;
+            known.toggle_hit = toggle_hit;
+            known.unobscured = found == panel::Scan::clear;
+            return panel::classify(*layout, *layout, known, found);
+        };
+        const auto misses = [&](panel::Scan found) {
+            return judged(found, false, true) == panel::Check::missed && judged(found, true, false) == panel::Check::missed &&
+                judged(found, false, false) == panel::Check::missed && judged(found, true, true) == panel::Check::clear;
+        };
+        // Nothing but the fixture's own windows may decide any result below.
+        const auto alone = scan(bounds, uncloaked);
+        if (alone != panel::Scan::clear) {
+            setup_failed("the panel was not clear before the popup was shown");
+            continue;
+        }
+        guard(misses(alone), "no popup", "a center miss with a clear scan was not a miss");
+
+        const auto top = std::min({areas.text.top, areas.toggle.top, areas.stop.top}) - 8;
+        const auto bottom = std::max({areas.text.bottom, areas.toggle.bottom, areas.stop.bottom}) + 8;
+        const panel::Rect span{areas.text.left - 8, top, areas.stop.right + 8, bottom};
+        // WS_BORDER puts the client origin inside the window, so window- and client-relative differ.
+        TestWindow popup(CreateWindowExW(inert, test_class, L"Inert region popup", WS_POPUP | WS_BORDER,
+            static_cast<int>(span.left), static_cast<int>(span.top), static_cast<int>(span.width()),
+            static_cast<int>(span.height()), nullptr, nullptr, instance, nullptr));
+        RECT placed{};
+        POINT origin{};
+        const bool spanning = popup.get() && GetWindowRect(popup.get(), &placed) && bounds(popup.get()) == span &&
+            ClientToScreen(popup.get(), &origin) && (origin.x != placed.left || origin.y != placed.top) &&
+            panel::contains(span, areas.text) && panel::contains(span, areas.toggle) && panel::contains(span, areas.stop);
+        if (!spanning) {
+            setup_failed("the popup could not be created with bounds across captions, toggle and Stop");
+            continue;
+        }
+        const auto surround = [&](const panel::Rect* restored) {
+            OwnedRegion made(surrounding_region(placed, areas, restored));
+            return install(popup.get(), made) && verify_region(popup.get(), areas, restored);
+        };
+        if (!surround(nullptr)) {
+            setup_failed("the surrounding COMPLEXREGION was not installed and read back disjoint from all three areas");
+            continue;
+        }
+        if (!lift(popup.get())) {
+            setup_failed("the regioned popup could not be shown");
+            continue;
+        }
+        const auto before = scene(window, popup.get());
+        if (!cover_above(before, window, popup.get()) || !EqualRect(&before.cover, &placed) ||
+            !verify_region(popup.get(), areas, nullptr)) {
+            setup_failed("the shown popup was not above the panel with its verified region");
+            continue;
+        }
+
+        // The blind spot: the frame overlaps, the painted region does not.
+        const auto found = scan(bounds, uncloaked);
+        const auto again = recheck();
+        if (found != panel::Scan::clear) {
+            std::fprintf(stderr, "Region fixture EXPECTED RED (%s): scan_windows_above returned %s, not clear, for a "
+                "topmost popup whose verified window region paints none of captions, toggle and Stop.\n", name, named(found));
+            red = true;
+        } else {
+            guard(misses(found), "regioned popup", "a center miss with a clear scan was not a miss");
+        }
+        if (again != panel::Check::clear) {
+            std::fprintf(stderr, "Region fixture EXPECTED RED (%s): the one recheck did not recover beside that popup.\n", name);
+            red = true;
+        }
+        guard(scene(window, popup.get()) == before && verify_region(popup.get(), areas, nullptr), "regioned popup",
+            "scans changed a rectangle, the z-order, activation, focus or the region");
+
+        // A scan through synthetic DWM readers that count what they are asked: the expected result, with
+        // exactly that many frame and cloaking reads.
+        const auto counted_scan = [&](panel::Scan expected, unsigned frame_reads, unsigned cloak_reads) {
+            unsigned frames_read = 0;
+            unsigned cloaks_read = 0;
+            const auto result = scan(
+                [&](HWND target) {
+                    ++frames_read;
+                    return bounds(target);
+                },
+                [&](HWND) -> std::optional<bool> {
+                    ++cloaks_read;
+                    return false;
+                });
+            return result == expected && frames_read == frame_reads && cloaks_read == cloak_reads;
+        };
+
+        // GREEN guards. The region refines only this definite cover, through the scanner's own DWM readers,
+        // and only an unchanged, fully known proof clears it. Each case changes only the fixture's own popup
+        // or a twin of it, never another window, and the popup is put back at `span` with its region.
+        {
+            // Readers whose second call for the popup, made between its two region reads, answers `later`.
+            const auto frame_then = [bounds](std::optional<panel::Rect> later) {
+                return [bounds, later, calls = 0u](HWND target) mutable {
+                    return ++calls == 1u ? bounds(target) : later;
+                };
+            };
+            const auto cloak_then = [](std::optional<bool> later) {
+                return [later, calls = 0u](HWND) mutable { return ++calls == 1u ? std::optional<bool>{false} : later; };
+            };
+            // A frame reader that answers truthfully, and on call `when` then runs `action` on the popup.
+            const auto frame_on = [bounds](unsigned when, auto action) {
+                return [bounds, when, action, calls = 0u](HWND target) mutable {
+                    const auto seen = bounds(target);
+                    if (++calls == when) action();
+                    return seen;
+                };
+            };
+            const auto moved_to = [&](const panel::Rect& where) {
+                return place_at(popup.get(), where) && GetWindowRect(popup.get(), &placed) && bounds(popup.get()) == where &&
+                    surround(nullptr);
+            };
+            // Moves keep the z-order, so the popup is never raised again here.
+            const auto put_back = [&] { return moved_to(span); };
+            const auto install_local = [&](const RECT& local) {
+                OwnedRegion made(CreateRectRgnIndirect(&local));
+                return install(popup.get(), made);
+            };
+            const LONG width = placed.right - placed.left;
+            const LONG height = placed.bottom - placed.top;
+            constexpr auto covered = panel::Scan::covered;
+
+            guard(counted_scan(panel::Scan::clear, 2, 2), "regioned popup",
+                "the proven popup was not asked exactly once more for its frame and cloaking");
+            guard(scan(unread_frame, uncloaked) == panel::Scan::uncertain &&
+                scan(bounds, unread_cloak) == panel::Scan::uncertain, "regioned popup",
+                "a disjoint region cleared an unread frame or cloaking");
+            guard(scan(bounds, cloaked) == panel::Scan::clear, "regioned popup", "the cloaked popup was not clear");
+
+            // A second DWM read that is unread or different keeps the cover.
+            panel::Rect shifted = span;
+            ++shifted.left;
+            ++shifted.right;
+            guard(scan(frame_then(std::nullopt), uncloaked) == covered && scan(frame_then(shifted), uncloaked) == covered,
+                "second frame", "an unread or different second frame did not keep the cover");
+            guard(scan(bounds, cloak_then(std::nullopt)) == covered && scan(bounds, cloak_then(true)) == covered,
+                "second cloaking", "an unread or cloaked second cloaking read did not keep the cover");
+
+            // The popup moves by one pixel before the region reads, or between them.
+            for (const unsigned when : {1u, 2u}) {
+                bool nudged = false;
+                const auto found_moving = scan(frame_on(when, [&] { nudged = place_at(popup.get(), shifted); }), uncloaked);
+                if (!nudged) setup_failed("the popup could not be moved inside a frame read");
+                else guard(found_moving == covered, when == 1u ? "moved before" : "moved between", "a moving popup did not keep the cover");
+                if (!put_back()) setup_failed("the moved popup could not be put back");
+            }
+
+            // The region changes between its two reads to another disjoint region with an identical box. Once
+            // stable, that region alone is proven again.
+            bool notched = false;
+            const auto notch = [&] {
+                OwnedRegion made(surrounding_region(placed, areas, nullptr));
+                OwnedRegion hole(CreateRectRgn(1, 1, 2, 2));
+                RECT box{};
+                const RECT whole{0, 0, width, height};
+                notched = made.get() && hole.get() && CombineRgn(made.get(), made.get(), hole.get(), RGN_DIFF) == COMPLEXREGION &&
+                    GetRgnBox(made.get(), &box) == COMPLEXREGION && EqualRect(&box, &whole) && install(popup.get(), made);
+            };
+            const auto found_notched = scan(frame_on(2u, notch), uncloaked);
+            if (!notched) {
+                setup_failed("the notched region with the same box could not be installed between the region reads");
+            } else {
+                guard(found_notched == covered, "changed region", "a region that changed between its reads did not keep the cover");
+                guard(scan(bounds, uncloaked) == panel::Scan::clear, "changed region", "the stable notched region was not proven");
+            }
+
+            // An empty region, and regions whose box leaves the window, are unsupported.
+            struct Unsupported { RECT local; const char* label; };
+            const Unsupported unsupported[]{{{0, 0, 0, 0}, "empty region"}, {{-4, -4, 3, 3}, "region across the corner"},
+                                            {{width + 2, height + 2, width + 9, height + 9}, "region outside"}};
+            for (const auto& shape : unsupported) {
+                if (!install_local(shape.local)) setup_failed("an unsupported region could not be installed");
+                else guard(scan(bounds, uncloaked) == covered && recheck() == panel::Check::covered, shape.label,
+                    "an empty or out-of-window region did not keep the cover");
+            }
+            if (!put_back()) setup_failed("the popup's region could not be restored");
+
+            // This thread outside per-monitor v2 awareness proves nothing.
+            const auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+            const auto found_v1 = previous ? scan(bounds, uncloaked) : panel::Scan::clear;
+            if (!previous || !SetThreadDpiAwarenessContext(previous)) setup_failed("the thread's DPI awareness could not be switched");
+            else guard(found_v1 == covered, "per-monitor v1 caller", "a caller outside per-monitor v2 proved a region");
+
+            // Twins of the popup, verified the same way. A per-monitor v2 twin is proven like the popup, then
+            // kept covered once mirrored. A per-monitor v1 twin is never proven.
+            const auto twin = [&](DPI_AWARENESS_CONTEXT context) -> HWND {
+                const auto prior = SetThreadDpiAwarenessContext(context);
+                if (!prior) return nullptr;
+                const auto made = CreateWindowExW(inert, test_class, L"Inert region twin", WS_POPUP | WS_BORDER,
+                    static_cast<int>(span.left), static_cast<int>(span.top), static_cast<int>(span.width()),
+                    static_cast<int>(span.height()), nullptr, nullptr, instance, nullptr);
+                const bool restored = SetThreadDpiAwarenessContext(prior) != nullptr;
+                if (!restored && made) DestroyWindow(made);
+                return restored ? made : nullptr;
+            };
+            const auto regioned = [&](HWND target) {
+                RECT twin_rect{};
+                if (!target || !GetWindowRect(target, &twin_rect) || bounds(target) != span) return false;
+                OwnedRegion made(surrounding_region(twin_rect, areas, nullptr));
+                return install(target, made) && verify_region(target, areas, nullptr) && lift(target);
+            };
+            {
+                TestWindow aware(twin(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+                if (!regioned(aware.get())) {
+                    setup_failed("the per-monitor v2 twin could not be built");
+                } else {
+                    const auto pinned_twin = scene(window, aware.get());
+                    guard(cover_above(pinned_twin, window, aware.get()) && scan(bounds, uncloaked) == panel::Scan::clear &&
+                        scene(window, aware.get()) == pinned_twin, "v2 twin",
+                        "two proven popups were not clear, or the scan changed a rectangle, the z-order, activation or focus");
+                    const auto style = GetWindowLongPtrW(aware.get(), GWL_EXSTYLE);
+                    SetWindowLongPtrW(aware.get(), GWL_EXSTYLE, style | WS_EX_LAYOUTRTL);
+                    if ((GetWindowLongPtrW(aware.get(), GWL_EXSTYLE) & WS_EX_LAYOUTRTL) == 0) setup_failed("the twin could not be mirrored");
+                    else guard(scan(bounds, uncloaked) == covered, "mirrored twin", "a mirrored window proved a region");
+                }
+                if (!aware.close()) setup_failed("the per-monitor v2 twin could not be destroyed");
+            }
+            {
+                TestWindow unaware(twin(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE));
+                if (!regioned(unaware.get())) setup_failed("the per-monitor v1 twin could not be built");
+                else guard(scan(bounds, uncloaked) == covered, "v1 twin", "a per-monitor v1 window proved a region");
+                if (!unaware.close()) setup_failed("the per-monitor v1 twin could not be destroyed");
+            }
+
+            // A popup clipped at the middle of the captions, and one starting at negative screen coordinates:
+            // window coordinates start at its rectangle, and one pixel at the clipped edge still blocks.
+            const auto middle = frontera::indicator::center(areas.text);
+            struct Placement { panel::Rect at; const char* label; };
+            const Placement placements[]{{{middle.x, span.top, span.right, span.bottom}, "clipped popup"},
+                                         {{-37, -23, span.right, span.bottom}, "negative popup"}};
+            for (const auto& placement : placements) {
+                if (!moved_to(placement.at) || !verify_region(popup.get(), areas, nullptr)) {
+                    setup_failed("the popup could not be placed with its verified region");
+                    continue;
+                }
+                guard(counted_scan(panel::Scan::clear, 2, 2) && recheck() == panel::Check::clear, placement.label,
+                    "a disjoint region was not proven");
+                const auto edge = std::max(placement.at.left, areas.text.left);
+                const panel::Rect dot{edge, areas.text.top, edge + 1, areas.text.top + 1};
+                if (!surround(&dot)) setup_failed("the edge pixel could not be installed");
+                else guard(scan(bounds, uncloaked) == covered && recheck() == panel::Check::covered, placement.label,
+                    "one pixel at the clipped edge did not block");
+            }
+            if (!put_back() || !verify_region(popup.get(), areas, nullptr)) {
+                setup_failed("the popup could not be put back after the green guards");
+                continue;
+            }
+            // Twins came and went, so only rectangles, activation, focus and the popup above the panel compare.
+            const auto after = scene(window, popup.get());
+            guard(scan(bounds, uncloaked) == panel::Scan::clear && cover_above(after, window, popup.get()) &&
+                EqualRect(&after.panel, &before.panel) && EqualRect(&after.cover, &before.cover) &&
+                after.active == before.active && after.focus == before.focus, "regioned popup",
+                "the green guards did not leave the popup and panel as they were");
+        }
+
+        // One restored pixel of any protected area blocks again, also from a disabled cover.
+        struct Restore { panel::Rect area; const char* label; };
+        const Restore restores[]{{areas.text, "captions pixel"}, {areas.toggle, "toggle pixel"}, {areas.stop, "Stop pixel"}};
+        for (const auto& restore : restores) {
+            const auto middle = frontera::indicator::center(restore.area);
+            const panel::Rect pixel{middle.x, middle.y, middle.x + 1, middle.y + 1};
+            if (!surround(&pixel)) {
+                report("SETUP FAILURE", name, restore.label, "the one-pixel region was not installed and verified");
+                setup = false;
+                continue;
+            }
+            const auto pinned = scene(window, popup.get());
+            guard(cover_above(pinned, window, popup.get()) && scan(bounds, uncloaked) == panel::Scan::covered &&
+                recheck() == panel::Check::covered, restore.label, "one restored pixel did not block");
+            guard(counted_scan(panel::Scan::covered, 1, 1), restore.label,
+                "a region holding a protected pixel was asked about DWM again");
+            EnableWindow(popup.get(), FALSE);
+            guard(!IsWindowEnabled(popup.get()) && scan(bounds, uncloaked) == panel::Scan::covered &&
+                recheck() == panel::Check::covered, restore.label, "the disabled cover did not block");
+            EnableWindow(popup.get(), TRUE);
+            guard(scan(unread_frame, uncloaked) == panel::Scan::uncertain &&
+                scan(bounds, unread_cloak) == panel::Scan::uncertain, restore.label, "an unknown frame or cloak was not uncertain");
+            guard(scan(bounds, cloaked) == panel::Scan::clear, restore.label, "the cloaked cover was not clear");
+            guard(IsWindowEnabled(popup.get()) && scene(window, popup.get()) == pinned &&
+                verify_region(popup.get(), areas, &pixel), restore.label,
+                "scans changed a rectangle, the z-order, activation, focus or the region");
+        }
+
+        // A second, independently higher real cover decides covered above the regioned popup.
+        if (!surround(nullptr)) {
+            setup_failed("the surrounding region could not be restored for the second cover");
+            continue;
+        }
+        const auto& button = areas.stop;
+        TestWindow second(CreateWindowExW(inert, test_class, L"Inert second cover", WS_POPUP,
+            static_cast<int>(button.right - 1), static_cast<int>(button.bottom - 1), 31, 31, nullptr, nullptr, instance, nullptr));
+        RECT second_rect{};
+        const auto order = second.get() && lift(second.get()) && GetWindowRect(second.get(), &second_rect) ?
+            z_order(window) : std::vector<HWND>{};
+        const auto at = [&](HWND target) { return std::find(order.begin(), order.end(), target) - order.begin(); };
+        const auto last = static_cast<std::ptrdiff_t>(order.size()) - 1;
+        if (order.empty() || order.back() != window || at(second.get()) >= at(popup.get()) || at(popup.get()) >= last) {
+            setup_failed("the second cover was not above the regioned popup above the panel");
+            continue;
+        }
+        const auto stacked = scene(window, popup.get());
+        guard(scan(bounds, uncloaked) == panel::Scan::covered && recheck() == panel::Check::covered, "second cover",
+            "a higher real cover above the regioned popup did not decide covered");
+        RECT second_after{};
+        guard(scene(window, popup.get()) == stacked && GetWindowRect(second.get(), &second_after) &&
+            EqualRect(&second_rect, &second_after) && verify_region(popup.get(), areas, nullptr), "second cover",
+            "scans changed a rectangle, the z-order, activation, focus or the region");
+        if (!second.close()) setup_failed("the second cover could not be destroyed");
+
+        // The same overlapping popup without any region stays covered.
+        OwnedRegion none(CreateRectRgn(0, 0, 0, 0));
+        if (!SetWindowRgn(popup.get(), nullptr, FALSE) || !none.get() || GetWindowRgn(popup.get(), none.get()) != ERROR) {
+            setup_failed("the popup's region could not be removed");
+            continue;
+        }
+        const auto plain = scene(window, popup.get());
+        guard(scan(bounds, uncloaked) == panel::Scan::covered && recheck() == panel::Check::covered, "no region",
+            "an overlapping popup without a region did not block");
+        guard(counted_scan(panel::Scan::covered, 1, 1), "no region",
+            "a popup without a region was asked about DWM again");
+        guard(scan(unread_frame, uncloaked) == panel::Scan::uncertain &&
+            scan(bounds, unread_cloak) == panel::Scan::uncertain && scan(bounds, cloaked) == panel::Scan::clear, "no region",
+            "an unknown frame or cloak was not uncertain, or the cloaked popup was not clear");
+        guard(cover_above(plain, window, popup.get()) && scene(window, popup.get()) == plain, "no region",
+            "scans changed a rectangle, the z-order, activation or focus");
+
+        const bool closed = popup.close();
+        guard(closed && scan(bounds, uncloaked) == panel::Scan::clear, "", "the panel was not clear after the popup closed");
+        guard(counted_scan(panel::Scan::clear, 0, 0), "",
+            "a clear panel without any window above was asked about DWM");
+        guard(IsWindowVisible(window) && !IsIconic(window) && fixture.activations == 0 && fixture.hidden == 0 &&
+            fixture.iconic == 0 && wp::panel_identity(window, test_class, &fixture), "",
+            "the panel was activated, hidden, minimized or lost its identity");
+    }
+    if (!host.close()) {
+        report("SETUP FAILURE", "panel", "", "the inert panel could not be destroyed");
+        setup = false;
+    }
+    if (red && setup && guards)
+        std::fputs("Region fixture: the expected RED reproduced; every region setup and every guard held.\n", stderr);
+    return setup && guards && !red;
+}
+
 struct Observed {
     std::uint64_t cause = 0;
     std::uint64_t tick = 0;
@@ -453,11 +1006,16 @@ int main() {
         window.hInstance = instance;
         window.lpszClassName = test_class;
         if (!RegisterClassW(&window)) return;
-        passed = hidden_attended(instance) && managed_fixture(instance) && cover_fixture(instance) &&
+        const bool prior = hidden_attended(instance) && managed_fixture(instance) && cover_fixture(instance) &&
             first_cause_observed(instance, desktop, StopCause::local_stop) &&
             first_cause_observed(instance, desktop, StopCause::indicator_hidden) &&
             failed_publication_observed(instance, desktop, true) &&
             failed_publication_observed(instance, desktop, false);
+        // Runs regardless, so its own result is always reported.
+        const bool regions = region_fixture(instance);
+        if (prior && !regions)
+            std::fputs("Every prior isolated panel fixture passed; only the window-region fixture failed.\n", stderr);
+        passed = prior && regions;
         UnregisterClassW(test_class, instance);
     });
     window_thread.join();
@@ -472,5 +1030,13 @@ int main() {
               "the panel with unchanged position, z-order, activation and focus, and DWM was asked only about overlaps.");
     std::puts("A read-only observer saw one unchanged first cause and time for a native Stop and for a hidden panel.");
     std::puts("A refused property write recovered to the same first pair, or stayed uncommitted until the panel closed.");
+    std::puts("In both layouts a topmost popup spanning captions, toggle and Stop, with a verified window region painting "
+              "none of them, scanned clear. One restored pixel, a disabled or second higher cover and no region still "
+              "blocked, unread DWM state stayed uncertain, cloaking clear and a center miss a miss, with unchanged "
+              "position, z-order, activation and focus.");
+    std::puts("The region proof asked DWM again only for a disjoint candidate. Unread or changed second frame or "
+              "cloaking, a move, a region changed with the same box, empty or out-of-window regions, a mirrored "
+              "or per-monitor v1 window and a per-monitor v1 caller all kept the cover; clipped and negative "
+              "placements were proven, and one pixel at the clipped edge still blocked.");
     return EXIT_SUCCESS;
 }

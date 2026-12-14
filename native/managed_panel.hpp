@@ -114,11 +114,13 @@ struct Above {
     std::optional<Rect> bounds;  // window rectangle
     std::optional<Rect> frame;   // visible DWM frame
     std::optional<bool> cloaked; // DWM cloaking
+    bool region_disjoint = false; // proven: the window's explicit region misses every protected area
 };
 
 // A hidden or cloaked window, or one whose rectangle or visible frame misses every protected area, is
 // clear. Only a window whose visible frame was read, overlaps and is known to be uncloaked covers the
-// panel. Anything else is uncertain. Pass and fail match the attended scan.
+// panel, unless its explicit window region was proven to miss every protected area. Anything else is
+// uncertain. Without that proof, pass and fail match the attended scan.
 constexpr Scan judge(const Above& above, const Protected& areas) {
     if (!above.shown) return Scan::clear;
     if (!above.bounds) return Scan::uncertain;
@@ -126,7 +128,51 @@ constexpr Scan judge(const Above& above, const Protected& areas) {
     if (above.frame && !touches(areas, *above.frame)) return Scan::clear;
     if (!above.cloaked) return Scan::uncertain;
     if (*above.cloaked) return Scan::clear;
-    return above.frame ? Scan::covered : Scan::uncertain;
+    if (!above.frame) return Scan::uncertain;
+    return above.region_disjoint ? Scan::clear : Scan::covered;
+}
+
+// GDI keeps region coordinates in a signed 27-bit range. Every endpoint, including the exclusive right
+// and bottom, must lie inside it.
+inline constexpr std::int64_t gdi_min = -(std::int64_t{1} << 26);
+inline constexpr std::int64_t gdi_max = (std::int64_t{1} << 26) - 1;
+
+constexpr bool gdi_point(std::int64_t x, std::int64_t y) {
+    return x >= gdi_min && x <= gdi_max && y >= gdi_min && y <= gdi_max;
+}
+
+constexpr bool long_value(std::int64_t value) {
+    return value >= -std::int64_t{2147483647} - 1 && value <= std::int64_t{2147483647};
+}
+
+// A nonempty rectangle whose coordinates are all Win32 LONG values, checked before any arithmetic.
+constexpr bool long_rect(const Rect& rect) {
+    return long_value(rect.left) && long_value(rect.top) && long_value(rect.right) && long_value(rect.bottom) &&
+           rect.left < rect.right && rect.top < rect.bottom;
+}
+
+// A window rectangle in its own coordinates, origin at its upper-left corner, as GetWindowRgn reports a
+// region. Empty if the window is not a nonempty Win32 rectangle or does not fit GDI coordinates.
+constexpr std::optional<Rect> window_local(const Rect& window) {
+    if (!long_rect(window)) return std::nullopt;
+    const Rect local{0, 0, window.right - window.left, window.bottom - window.top};
+    if (!gdi_point(local.right, local.bottom)) return std::nullopt;
+    return local;
+}
+
+// The part of the protected screen rectangle `area` inside the screen rectangle `window`, clipped to the
+// window and then translated to its local coordinates. An empty Rect{} means it misses the window.
+// Empty optional if either rectangle is unusable or any endpoint leaves GDI coordinates.
+constexpr std::optional<Rect> window_part(const Rect& window, const Rect& area) {
+    if (!window_local(window) || !long_rect(area)) return std::nullopt;
+    const Rect clipped{area.left > window.left ? area.left : window.left, area.top > window.top ? area.top : window.top,
+                       area.right < window.right ? area.right : window.right,
+                       area.bottom < window.bottom ? area.bottom : window.bottom};
+    if (clipped.left >= clipped.right || clipped.top >= clipped.bottom) return Rect{};
+    const Rect part{clipped.left - window.left, clipped.top - window.top,
+                    clipped.right - window.left, clipped.bottom - window.top};
+    if (!gdi_point(part.left, part.top) || !gdi_point(part.right, part.bottom)) return std::nullopt;
+    return part;
 }
 
 // Reads one window above the panel for judge(), in its order. DWM is asked for the visible frame only

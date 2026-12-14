@@ -1776,6 +1776,131 @@ void panel_walk() {
            "an overlapping window is asked for its visible frame and cloaking");
 }
 
+// A proven disjoint window region clears only an otherwise definite cover, and the geometry that proves
+// it clips, translates and bounds every rectangle before any GDI call.
+void panel_region() {
+    using namespace frontera::managed_panel;
+    const auto placed = dock({0, 0, 1920, 1038}, 96, false, {1, 1, 1, 1});
+    expect(placed.has_value(), "the panel docks");
+    const Protected areas{{placed->title.left, placed->title.top, placed->status.right, placed->status.bottom},
+                          placed->toggle, placed->stop};
+    const auto& button = placed->stop;
+    const Rect corner{button.right - 1, button.bottom - 1, button.right + 40, button.bottom + 40};
+    const Rect beside{button.right, button.top, button.right + 40, button.bottom};
+
+    // The trailing fact defaults to false, so every existing reading keeps its verdict.
+    expect(!Above{true, corner, corner, false}.region_disjoint && judge(Above{true, corner, corner, false}, areas) == Scan::covered,
+           "an Above without the region fact is unchanged");
+    expect(judge(Above{true, corner, corner, false, true}, areas) == Scan::clear,
+           "a proven disjoint region clears a definite cover");
+    expect(judge(Above{true, corner, corner, std::nullopt, true}, areas) == Scan::uncertain &&
+           judge(Above{true, corner, std::nullopt, false, true}, areas) == Scan::uncertain &&
+           judge(Above{true, corner, std::nullopt, std::nullopt, true}, areas) == Scan::uncertain &&
+           judge(Above{true, std::nullopt, corner, false, true}, areas) == Scan::uncertain,
+           "a region fact never clears an unread rectangle, frame or cloaking");
+    expect(judge(Above{false, corner, corner, false, true}, areas) == Scan::clear &&
+           judge(Above{true, corner, corner, true, true}, areas) == Scan::clear &&
+           judge(Above{true, corner, beside, false, true}, areas) == Scan::clear &&
+           judge(Above{true, beside, beside, false, true}, areas) == Scan::clear,
+           "hidden, cloaked and missing windows stay clear");
+    const auto generic = read_above(areas, [] { return true; }, [&] { return std::optional<Rect>{corner}; },
+        [&] { return std::optional<Rect>{corner}; }, [] { return std::optional<bool>{false}; });
+    expect(!generic.region_disjoint && judge(generic, areas) == Scan::covered, "the generic reader never proves a region");
+
+    // Only the proven window is cleared. Another cover or any uncertainty still decides the scan.
+    const auto scanned = [&](const std::vector<Above>& stack) {
+        std::size_t index = 0;
+        return scan_above(areas, [&](Above& above) {
+            if (index >= stack.size()) return Walk::top;
+            above = stack[index++];
+            return Walk::window;
+        });
+    };
+    const Above proven{true, corner, corner, false, true};
+    const Above cover{true, corner, corner, false};
+    const Above unread{true, corner, corner, std::nullopt, true};
+    expect(scanned({proven}) == Scan::clear && scanned({proven, proven}) == Scan::clear, "proven windows alone are clear");
+    expect(scanned({proven, cover}) == Scan::covered && scanned({cover, proven}) == Scan::covered,
+           "another cover still covers beside a proven window");
+    expect(scanned({proven, unread}) == Scan::uncertain && scanned({unread, cover}) == Scan::uncertain,
+           "uncertainty still decides beside a proven window");
+
+    // Clipping to the window, then translating from the window rectangle's own origin.
+    static_assert(gdi_min == -67108864 && gdi_max == 67108863, "GDI region coordinates are signed 27-bit");
+    expect(gdi_min == -67108864 && gdi_max == 67108863, "GDI coordinates are signed 27-bit");
+    expect(gdi_point(-67108864, -67108864) && gdi_point(67108863, 67108863) &&
+           gdi_point(-67108864, 67108863) && gdi_point(67108863, -67108864) && gdi_point(0, 0),
+           "GDI coordinates accept -67108864 through 67108863 on both axes");
+    expect(!gdi_point(-67108865, 0) && !gdi_point(0, -67108865) &&
+           !gdi_point(-67108865, -67108864) && !gdi_point(-67108864, -67108865) &&
+           !gdi_point(67108864, 0) && !gdi_point(0, 67108864) &&
+           !gdi_point(67108864, 67108863) && !gdi_point(67108863, 67108864),
+           "points just outside -67108864 through 67108863 on either axis are rejected");
+    const Rect window{100, 200, 300, 260};
+    expect(window_local(window) == Rect{0, 0, 200, 60}, "a window's own rectangle starts at its upper-left corner");
+    expect(window_part(window, {150, 210, 160, 220}) == Rect{50, 10, 60, 20}, "an inner area is translated");
+    expect(window_part(window, {50, 190, 120, 205}) == Rect{0, 0, 20, 5} &&
+           window_part(window, {290, 250, 400, 400}) == Rect{190, 50, 200, 60} &&
+           window_part(window, {0, 0, 1000, 1000}) == Rect{0, 0, 200, 60},
+           "an area beyond any edge is clipped to the window first");
+    expect(window_part(window, {300, 200, 310, 260}) == Rect{} && window_part(window, {100, 260, 300, 270}) == Rect{} &&
+           window_part(window, {0, 0, 100, 200}) == Rect{},
+           "an adjacent area misses the window and leaves nothing to check");
+    const Rect negative{-500, -300, -100, -50};
+    expect(window_part(negative, {-120, -60, 50, 50}) == Rect{380, 240, 400, 250} &&
+           window_part(negative, {-600, -400, -499, -299}) == Rect{0, 0, 1, 1},
+           "negative screen coordinates translate from the window origin");
+    const auto pixel = window_part(window, {299, 259, 300, 260});
+    expect(pixel == Rect{199, 59, 200, 60}, "a single edge pixel is kept, not rounded away");
+
+    // Empty, inverted and unrepresentable rectangles are unusable and never reach arithmetic.
+    const auto int_min = static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::min());
+    const auto int_max = static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max());
+    const auto huge = std::numeric_limits<std::int64_t>::max();
+    const auto tiny = std::numeric_limits<std::int64_t>::min();
+    expect(!window_part(window, {150, 210, 150, 220}) && !window_part(window, {150, 220, 160, 210}) &&
+           !window_part({100, 200, 100, 260}, {150, 210, 160, 220}) && !window_local({100, 260, 300, 200}),
+           "an empty or inverted rectangle is unusable");
+    expect(!window_part(window, {150, 210, int_max + 1, 220}) && !window_part(window, {int_min - 1, 210, 160, 220}) &&
+           !window_part(window, {tiny, tiny, huge, huge}) && !window_local({tiny, tiny, huge, huge}) &&
+           !window_local({int_min, 0, int_max, 1}),
+           "values outside LONG, and a window wider than GDI coordinates, are unusable without overflow");
+    static_assert(!window_part({100, 200, 300, 260}, {std::numeric_limits<std::int64_t>::min(), 0,
+                                                       std::numeric_limits<std::int64_t>::max(), 1}),
+                  "the extremes are rejected in constant evaluation, so no arithmetic overflowed");
+    expect(window_local({int_min, int_max - 1, int_min + 1, int_max}) == Rect{0, 0, 1, 1},
+           "a window at the LONG limits is usable when its own size fits");
+
+    // The exact GDI limit is usable, one beyond is not, including the exclusive right and bottom.
+    const auto max_local = window_local({-7, -9, 67108856, 67108854});
+    expect(window_local({0, 0, 67108863, 1}) == Rect{0, 0, 67108863, 1} &&
+           window_local({0, 0, 1, 67108863}) == Rect{0, 0, 1, 67108863} &&
+           window_local({-67108864, -67108864, -1, -1}) == Rect{0, 0, 67108863, 67108863} &&
+           max_local == Rect{0, 0, 67108863, 67108863} &&
+           max_local->width() == 67108863 && max_local->height() == 67108863,
+           "a window with exact 67108863 width, height and exclusive right and bottom endpoints is usable");
+    expect(!window_local({0, 0, 67108864, 1}) && !window_local({0, 0, 1, 67108864}) &&
+           !window_local({-7, 0, 67108857, 1}) && !window_local({0, -9, 1, 67108855}) &&
+           !window_local({-67108864, 0, 0, 1}) && !window_local({0, -67108864, 1, 0}) &&
+           !window_local({-67108865, 0, -1, 1}) && !window_local({0, -67108865, 1, -1}),
+           "a window with 67108864 width, height or exclusive right or bottom endpoint is unusable");
+    const auto max_part = window_part({-7, -9, 67108856, 67108854}, {-7, -9, 67108856, 67108854});
+    expect(window_part({0, 0, 67108863, 1}, {67108862, 0, 67108863, 1}) == Rect{67108862, 0, 67108863, 1} &&
+           window_part({0, 0, 1, 67108863}, {0, 67108862, 1, 67108863}) == Rect{0, 67108862, 1, 67108863} &&
+           window_part({0, 0, 67108863, 1}, {67108862, 0, int_max, 1}) == Rect{67108862, 0, 67108863, 1} &&
+           window_part({0, 0, 1, 67108863}, {0, 67108862, 1, int_max}) == Rect{0, 67108862, 1, 67108863} &&
+           max_part == Rect{0, 0, 67108863, 67108863} &&
+           max_part->width() == 67108863 && max_part->height() == 67108863 &&
+           window_part({int_min, 0, int_min + 67108863, 1}, {int_min, 0, int_min + 1, 1}) == Rect{0, 0, 1, 1} &&
+           window_part({0, int_min, 1, int_min + 67108863}, {0, int_min, 1, int_min + 1}) == Rect{0, 0, 1, 1},
+           "a part ending at 67108863, and screen coordinates beyond GDI, translate into range");
+    expect(!window_part({0, 0, 67108864, 1}, {0, 0, 1, 1}) &&
+           !window_part({0, 0, 1, 67108864}, {0, 0, 1, 1}) &&
+           !window_part({0, 0, 67108864, 1}, {67108863, 0, 67108864, 1}) &&
+           !window_part({0, 0, 1, 67108864}, {0, 67108863, 1, 67108864}),
+           "no part is checked in a window with a 67108864 endpoint, even one near its origin");
+}
+
 // One repair with the production recovery: exactly one fresh inspection, on the ground read directly
 // before and after it. The ground is the desktop, primary monitor and work area that the panel was
 // placed in. `inside` runs within the inspection, like a callback or another process.
@@ -2857,6 +2982,7 @@ int main() {
     stop_publication();
     panel_inspection();
     panel_walk();
+    panel_region();
     panel_recovery();
     repair_transaction();
     repaired_input();

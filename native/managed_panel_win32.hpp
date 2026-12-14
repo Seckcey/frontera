@@ -33,12 +33,129 @@ inline void withdraw_stop(HWND panel, managed::StopPublication& publication) {
     RemovePropW(panel, managed::stop_tick_property);
 }
 
+// A region this code created itself, deleted on every path. No other GDI object is ever deleted here.
+class RegionScratch {
+public:
+    RegionScratch() : handle_(CreateRectRgn(0, 0, 0, 0)) {}
+    // Only for a rectangle already checked against GDI coordinates.
+    explicit RegionScratch(const Rect& rect)
+        : handle_(CreateRectRgn(static_cast<int>(rect.left), static_cast<int>(rect.top),
+                                static_cast<int>(rect.right), static_cast<int>(rect.bottom))) {}
+    RegionScratch(const RegionScratch&) = delete;
+    RegionScratch& operator=(const RegionScratch&) = delete;
+    ~RegionScratch() {
+        if (handle_) DeleteObject(handle_);
+    }
+    HRGN get() const { return handle_; }
+
+private:
+    HRGN handle_;
+};
+
+// What must hold, unchanged, directly before and after the region reads of one window above the panel:
+// the same live top-level window beside the panel, of the same thread and process, shown, not minimized,
+// not a child and not mirrored, per-monitor v2 aware like the panel and this thread, at the panel's
+// nonzero DPI, with the same rectangle. It is only compared, never kept or reported.
+struct RegionFacts {
+    DWORD thread = 0;
+    DWORD process = 0;
+    LONG_PTR style = 0;
+    LONG_PTR ex_style = 0;
+    UINT dpi = 0;
+    Rect bounds{};
+    bool operator==(const RegionFacts&) const = default;
+};
+
+inline std::optional<RegionFacts> region_facts(HWND panel, HWND window) {
+    const auto aware = [](DPI_AWARENESS_CONTEXT context) {
+        return context && AreDpiAwarenessContextsEqual(context, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    };
+    const HWND parent = IsWindow(panel) ? GetAncestor(panel, GA_PARENT) : nullptr;
+    if (!parent || !window || window == panel || !IsWindow(window) || GetAncestor(window, GA_ROOT) != window ||
+        GetAncestor(window, GA_PARENT) != parent || !IsWindowVisible(window) || IsIconic(window) ||
+        !aware(GetThreadDpiAwarenessContext()) || !aware(GetWindowDpiAwarenessContext(panel)) ||
+        !aware(GetWindowDpiAwarenessContext(window))) return std::nullopt;
+    RegionFacts facts;
+    facts.thread = GetWindowThreadProcessId(window, &facts.process);
+    // A zero style read is ambiguous, so it never passes: a shown window has WS_VISIBLE, and every
+    // window above the topmost panel is itself topmost.
+    facts.style = GetWindowLongPtrW(window, GWL_STYLE);
+    facts.ex_style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    facts.dpi = GetDpiForWindow(window);
+    RECT rect{};
+    if (!facts.thread || !facts.process || (facts.style & WS_VISIBLE) == 0 || (facts.style & (WS_CHILD | WS_MINIMIZE)) != 0 ||
+        (facts.ex_style & WS_EX_TOPMOST) == 0 || (facts.ex_style & WS_EX_LAYOUTRTL) != 0 ||
+        !facts.dpi || facts.dpi != GetDpiForWindow(panel) || !GetWindowRect(window, &rect)) return std::nullopt;
+    facts.bounds = {rect.left, rect.top, rect.right, rect.bottom};
+    if (!window_local(facts.bounds)) return std::nullopt;
+    return facts;
+}
+
+// One read of the window's explicit region, in its window coordinates, into `into`. Only a simple or
+// complex region that GetRgnBox reports with the same type, with a box inside the window, is accepted.
+// Anything else, including no region and an empty one, is ERROR.
+inline int window_region(HWND window, const Rect& local, HRGN into, Rect& box) {
+    const int kind = GetWindowRgn(window, into);
+    RECT extent{};
+    if ((kind != SIMPLEREGION && kind != COMPLEXREGION) || GetRgnBox(into, &extent) != kind) return ERROR;
+    box = {extent.left, extent.top, extent.right, extent.bottom};
+    return contains(local, box) ? kind : ERROR;
+}
+
+// Whether `region`, in the coordinates of the screen rectangle `window`, holds no pixel of any protected
+// area. Each area is clipped to the window, then translated. An area that misses the window has nothing
+// to check, but at least one must be checked, and only an exact NULLREGION intersection counts.
+inline bool region_misses(HRGN region, const Rect& window, const Protected& areas) {
+    const Rect all[]{areas.text, areas.toggle, areas.stop};
+    bool checked = false;
+    for (const auto& area : all) {
+        const auto part = window_part(window, area);
+        if (!part) return false;
+        if (!part->nonempty()) continue;
+        RegionScratch clip(*part);
+        RegionScratch overlap;
+        if (!clip.get() || !overlap.get() || CombineRgn(overlap.get(), region, clip.get(), RGN_AND) != NULLREGION)
+            return false;
+        checked = true;
+    }
+    return checked;
+}
+
+// Refines only an otherwise definite cover. Its explicit window region proves it clear only when two
+// independent reads of the region are exactly equal and miss every protected area, the visible frame
+// and the uncloaked state read through the same readers between them match the first reads, and the
+// facts directly before and after match the rectangle read first. Any failed, unknown, changed or
+// unsupported read keeps the cover. Two samples narrow a race; they are not atomic. Nothing of the
+// window is changed, kept or reported, and only this code's own regions are created and deleted.
+template <class Frame, class Cloaked>
+bool region_proves_clear(HWND panel, HWND window, const Protected& areas, const Above& above,
+                         Frame& frame, Cloaked& cloaked) {
+    if (judge(above, areas) != Scan::covered) return false;
+    const auto before = region_facts(panel, window);
+    if (!before || before->bounds != *above.bounds) return false;
+    const auto local = window_local(before->bounds);
+    RegionScratch first;
+    RegionScratch second;
+    Rect first_box{};
+    Rect second_box{};
+    if (!local || !first.get() || !second.get()) return false;
+    const int kind = window_region(window, *local, first.get(), first_box);
+    if (kind == ERROR || !region_misses(first.get(), before->bounds, areas)) return false;
+    const auto frame_again = frame(window);
+    const auto cloaked_again = cloaked(window);
+    if (!frame_again || frame_again != above.frame || !cloaked_again || *cloaked_again) return false;
+    if (window_region(window, *local, second.get(), second_box) != kind || second_box != first_box ||
+        !EqualRgn(first.get(), second.get())) return false;
+    return region_facts(panel, window) == before;
+}
+
 // Reads the windows above our topmost panel for walk_above: the z-order, visibility and rectangle here,
 // and the visible frame and cloaking through `frame` and `cloaked`, which the host reads from DWM only
-// for a window whose rectangle touches a protected area. Nothing else of another window is read and
-// nothing is changed. The top is known only from GW_HWNDFIRST of a valid topmost panel, and the walk
-// ends only on that window once the same query still returns it and nothing is above it. A step that
-// finds no window before then, including one from a window that no longer exists, is a failed step.
+// for a window whose rectangle touches a protected area. Only a window that would otherwise cover the
+// panel is read further, for region_proves_clear. Nothing is changed. The top is known only from
+// GW_HWNDFIRST of a valid topmost panel, and the walk ends only on that window once the same query
+// still returns it and nothing is above it. A step that finds no window before then, including one from
+// a window that no longer exists, is a failed step.
 template <class Frame, class Cloaked>
 Scan scan_windows_above(HWND panel, const Protected& areas, Frame frame, Cloaked cloaked) {
     const auto topmost = [panel] {
@@ -51,13 +168,15 @@ Scan scan_windows_above(HWND panel, const Protected& areas, Frame frame, Cloaked
             return GetWindow(panel, GW_HWNDFIRST) == top && !GetWindow(top, GW_HWNDPREV) && IsWindow(top) && topmost();
         },
         [&](HWND window) {
-            return read_above(areas, [window] { return IsWindowVisible(window) && !IsIconic(window); },
+            auto above = read_above(areas, [window] { return IsWindowVisible(window) && !IsIconic(window); },
                 [window]() -> std::optional<Rect> {
                     RECT rect{};
                     if (!GetWindowRect(window, &rect)) return std::nullopt;
                     return Rect{rect.left, rect.top, rect.right, rect.bottom};
                 },
                 [&] { return frame(window); }, [&] { return cloaked(window); });
+            above.region_disjoint = region_proves_clear(panel, window, areas, above, frame, cloaked);
+            return above;
         });
 }
 
