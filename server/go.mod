@@ -3,6 +3,7 @@ module github.com/Seckcey/frontera/server
 go 1.27.5
 
 require (
+	filippo.io/edwards25519 v1.2.0
 	github.com/coder/websocket v1.8.16
 	github.com/pion/logging v0.2.4
 	github.com/pion/turn/v5 v5.1.4
