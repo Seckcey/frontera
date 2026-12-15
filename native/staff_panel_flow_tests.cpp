@@ -60,6 +60,7 @@ struct Scenario {
     unsigned step = 0;
     ULONGLONG limit = GetTickCount64() + 4500;
     const std::string run{kRun}, drain{make_nonce(77)};
+    const std::string second_grant = " GRANT " + std::string(kAttempt) + " " + run + " " + std::string(kBeginNonce) + " 2 ";
     Time expiry = 0;
     std::optional<Clocks> clock() { return pipe->current_clock(); }
     auto link(LinkConfig config, WakeCallback) {
@@ -161,7 +162,7 @@ struct Scenario {
         case 11: if (worker && worker->request_count == 1) {
             worker->stage_pixels(std::vector<std::uint8_t>(16 * 12 * 4, 100));
             capture = true;
-            step = nested ? 19 : 12;
+            step = nested ? 21 : 12;
         } break;
         case 12: if (posted("H2 PIXELS ")) {
             release();
@@ -185,28 +186,39 @@ struct Scenario {
         } break;
         case 16: if (worker && worker->renew_count) {
             pipe->advance_clock(970);
-            grant(2);
-            step = 17;
+            deliver("H2 FRAME " + run + " 1 3");
+            ++step;
         } break;
-        case 17: if (has(" GRANT " + std::string(kAttempt) + " " + run + " " + std::string(kBeginNonce) + " 2 ")) {
+        case 17: if (worker && worker->request_count == 3) {
+            grant(2);
+            send(fg::encode(fg::Kind::check, make_nonce(8)));
+        } break;
+        case 18: if (has(make_nonce(8))) {
+            check(!has(second_grant), "service cannot replace a grant mid-capture");
+            worker->stage_idle();
+            capture = true;
+            ++step;
+        } break;
+        case 19: if (has(second_grant)) {
+            check(posted("H2 IDLE " + run + " 1 3"), "settle existing frame before renewal");
             send(make_active_wire(kAttempt, kRun, kBeginNonce, 5, *clock(), 2, 2450, expiry));
         } break;
-        case 18: if (worker && worker->renew_count == 2) {
+        case 20: if (worker && worker->renew_count == 2) {
             if (peer) {
                 cleanup_message("H2 DRAIN " + run + " " + drain);
-                step = 20;
+                step = 22;
                 break;
             }
             stop = true;
             ++step;
         } break;
-        case 19: if (posted("H2 STOP ")) {
+        case 21: if (posted("H2 STOP ")) {
             check(revoked && input->empty() && worker && worker->stopped, "shutdown before drain");
             cleanup_message("H2 EVIDENCE " + run + " STOP Yg");
             cleanup_message("H2 DRAIN " + run + " " + drain);
             ++step;
         } break;
-        case 20: if (posted("H2 DRAINED ") && has(" SETTLED ")) {
+        case 22: if (posted("H2 DRAINED ") && has(" SETTLED ")) {
             if (peer) {
                 check(!posted("H2 STOP ") && input->empty(), "peer drain releases input without duplicate Stop");
                 cleanup_message("H2 EVIDENCE " + run + " STOP Yg");
@@ -216,7 +228,7 @@ struct Scenario {
             cleanup_message("H2 ENDED " + run + " 1");
             ++step;
         } break;
-        case 21:
+        case 23:
             if (delayed) pipe->release_stalled_write();
             delayed = true;
             break;
@@ -230,7 +242,7 @@ struct Scenario {
             [this]{ return visible = true; }, [this]{ return visible; }, [this]{ return allowed; },
             [this]{ return stop; }, [this]{ visible = false; }};
         const int result = std::make_shared<sp::Session<Scenario>>(*this, cfg, controls)->run();
-        check(result == 0 && step == 21 && closed && !visible, "session finish at step " + std::to_string(step));
+        check(result == 0 && step == 23 && closed && !visible, "session finish at step " + std::to_string(step));
         check(delayed && has(" STOP Yg") && has(" ENDED Yw") && has(" SETTLED ") && has(" 1 1 1\n"), "cleanup records");
         check(factory->latest()->joined_cleanly && input->empty(), "worker joined and input released");
     }

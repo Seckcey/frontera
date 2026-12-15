@@ -73,6 +73,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     desk::PaintedFrameState paint_{};
     std::optional<web::BufferClosed> close_notice_;
     std::optional<ConnectedEvent> connected_;
+    std::optional<media::GrantMessage> renewal_;
     std::optional<std::uint64_t> posting_;
     std::uint64_t pixel_ = 0;
     Time request_ = 0, prepare_anchor_ = 0, visible_until_ = 0;
@@ -100,6 +101,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         bad_ |= failed;
         if (stopping_) return;
         stopping_ = true;
+        renewal_.reset();
         finish_by_ = GetTickCount64() + 2500;
         if (!state_.revoked()) state_.request_stop(observe());
         link_->revoke_local();
@@ -200,7 +202,16 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         }
         case K::grant: {
             const auto grant = state_.accept_grant(wire, sample);
-            if (grant ? !link_->send_media_grant(*grant) : !state_.has_deferred_begin_grant()) stop(true);
+            if (!grant) {
+                if (!state_.has_deferred_begin_grant()) stop(true);
+                break;
+            }
+            // An echo rotates the adapter immediately. Finish the current
+            // capture on its original grant before asking for that echo.
+            // Both deadlines continue to run while the renewal waits.
+            const auto frame = state_.pending_frame_info();
+            if (frame && !frame->is_early && !frame->post_succeeded) renewal_ = *grant;
+            else if (!link_->send_media_grant(*grant)) stop(true);
             break;
         }
         case K::frame:
@@ -470,6 +481,13 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             complete_close();
         }
         const auto frame = state_.pending_frame_info();
+        if (renewal_ && live() && (!frame || frame->is_early || frame->post_succeeded)) {
+            if (!state_.poll(observe()) || !live() || !link_->send_media_grant(*renewal_)) {
+                stop(true);
+                return;
+            }
+            renewal_.reset();
+        }
         if (!live() || !frame || frame->is_early || frame->stage != media::FrameStage::requested || request_) return;
         request_ = frame->frame_id;
         if (!state_.begin_frame_capture(request_, observe()) ||
