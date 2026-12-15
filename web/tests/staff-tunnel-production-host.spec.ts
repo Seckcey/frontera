@@ -21,7 +21,8 @@ import type {
   TunnelSession,
   TunnelState,
 } from '../src/tunnel-client';
-import { HOST_ORIGIN, HOST_PAGE, HOST_PAGE_PATH } from '../src/staff-tunnel-host-core-protocol';
+import { HOST_ORIGIN, HOST_PAGE, HOST_PAGE_PATH, parseIdle } from '../src/staff-tunnel-host-core-protocol';
+import { StaffTunnelHost } from '../src/staff-tunnel-host-machine';
 import { HOST_SOCKET_META, parseHostCommand } from '../src/staff-tunnel-host-protocol';
 import {
   createProductionHostPolicy,
@@ -336,6 +337,8 @@ function createRuntimeHarness(options: RuntimeHarnessOptions = {}) {
     get stops() { return stops; },
     get stopResult() { return stopResult; },
     firstFrameReady: () => { firstFrameReady = true; },
+    setBackpressure: (active: boolean) => { canSendFrame = !active; },
+    moveWall: (delta: number) => { wallOffset += delta; },
     skipNextSend: () => { skipSend = true; },
     acknowledge: (seq: number) => {
       firstFrameReady = true;
@@ -973,6 +976,410 @@ test('forwards the exact bounded evidence after local revocation for both Stop i
     expect(fx.evidence('MANIFEST', rawText)).toBe(false);
     expect(await fx.stopResult).toBe(false);
     expect(fx.messages.some((msg) => msg.startsWith('H2 EVIDENCE '))).toBe(false);
+  }
+});
+
+test('clears matching production idle pending frame and reschedules at 100ms without buffer, RELEASED, paint, or input', async () => {
+  const fx = createRuntimeHarness();
+  await fx.begin();
+  fx.grant(1, 1_500);
+  fx.advance(100);
+  expect(fx.messages.at(-1)).toBe(`H2 FRAME ${RUN} 1 1`);
+
+  fx.advance(25);
+  fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+  expect(fx.releases).toEqual([]);
+  expect(fx.encodes).toHaveLength(0);
+  expect(fx.frames).toEqual([]);
+  expect(fx.messages.some((msg) => /^H2 (RELEASED|PAINTED|INPUT) /.test(msg))).toBe(false);
+  expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+
+  // Idle never grants input privilege, even if transport reports firstFrameReady.
+  fx.firstFrameReady();
+  fx.input({ type: 'release' });
+  expect(fx.messages.some((msg) => msg.startsWith('H2 INPUT '))).toBe(false);
+
+  // Stale replay during the 100ms gap does not alter the reschedule deadline.
+  fx.advance(50);
+  fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+  fx.advance(49);
+  expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+  fx.advance(1);
+  expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([
+    `H2 FRAME ${RUN} 1 1`,
+    `H2 FRAME ${RUN} 1 2`,
+  ]);
+
+  // Stale frame-1 idle or pixels cannot clear newer frame 2 or trigger RELEASED/encode.
+  fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+  const staleBuf = Uint8Array.of(1, 2, 3, 255).buffer;
+  fx.dispatchPixels(1, 1, WALL + 1_000, staleBuf);
+  expect(fx.releases).toEqual([staleBuf]);
+  expect(fx.encodes).toHaveLength(0);
+  expect(fx.messages.some((msg) => msg.startsWith('H2 RELEASED '))).toBe(false);
+  fx.advance(200);
+  expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([
+    `H2 FRAME ${RUN} 1 1`,
+    `H2 FRAME ${RUN} 1 2`,
+  ]);
+
+  // Another idle reschedules frame 3; real encrypted paint + ACK is still required for input.
+  fx.dispatchMessage(`H2 IDLE ${RUN} 1 2`);
+  fx.advance(100);
+  expect(fx.messages.at(-1)).toBe(`H2 FRAME ${RUN} 1 3`);
+  fx.input({ type: 'release' });
+  expect(fx.messages.some((msg) => msg.startsWith('H2 INPUT '))).toBe(false);
+
+  const liveBuf = Uint8Array.of(25, 50, 75, 255).buffer;
+  fx.dispatchPixels(3, 1, WALL + 1_200, liveBuf);
+  expect(fx.releases).toEqual([staleBuf, liveBuf]);
+  expect(fx.messages.at(-1)).toBe(`H2 RELEASED ${RUN} 3`);
+  fx.encodes[0]!.result.resolve(Uint8Array.of(1, 2));
+  await settleCallbacks();
+  expect(fx.frames).toEqual([[1, 2]]);
+  expect(fx.acknowledge(1)).toBe(true);
+  expect(fx.messages.at(-1)).toBe(`H2 PAINTED ${RUN} 1 3 1`);
+  fx.input({ type: 'release' });
+  expect(fx.messages.at(-1)).toBe(`H2 INPUT ${RUN} 1 release`);
+
+  // A paint ACK after idle with no encrypted frame sent fails closed.
+  const ackAfterIdle = createRuntimeHarness();
+  await ackAfterIdle.begin();
+  ackAfterIdle.grant(1, 1_500);
+  ackAfterIdle.advance(100);
+  ackAfterIdle.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+  expect(ackAfterIdle.acknowledge(1)).toBe(false);
+  expect(ackAfterIdle.stops).toBe(1);
+  expect(await ackAfterIdle.stopResult).toBe(false);
+  expect(ackAfterIdle.messages.some((msg) => /^H2 (RELEASED|PAINTED|INPUT) /.test(msg))).toBe(false);
+});
+
+test('enforces live current grant and original deadlines on production H2 IDLE across renewals and backpressure', async () => {
+  // 1. Live lease renewal before original grant deadline accepts matching original grant idle and schedules next frame under renewed grant.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 500);
+    fx.advance(100);
+    fx.advance(200);
+    fx.grant(2, 1_500);
+    fx.advance(50);
+    fx.dispatchMessage(`H2 IDLE ${RUN} 2 1`);
+    fx.advance(100);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+    fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+    fx.advance(100);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([
+      `H2 FRAME ${RUN} 1 1`,
+      `H2 FRAME ${RUN} 2 2`,
+    ]);
+  }
+
+  // 2. Lease renewal cannot revive an idle past the original grant monotonic deadline.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 500);
+    fx.advance(100);
+    fx.advance(200);
+    fx.grant(2, 1_500);
+    fx.advance(200);
+    fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+    fx.advance(300);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+  }
+
+  // 3. Lease renewal cannot revive an idle past the original grant wall-clock deadline.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 500);
+    fx.advance(100);
+    fx.advance(200);
+    fx.grant(2, 1_500);
+    fx.moveWall(200);
+    fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+    fx.advance(300);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+  }
+
+  // 4. Expired current grant without renewal rejects idle.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 500);
+    fx.advance(100);
+    fx.advance(400);
+    fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+    fx.advance(300);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+  }
+
+  // 5. Backpressure during idle clears pending demand and defers the next H2 FRAME until backpressure clears.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 1_500);
+    fx.advance(100);
+    fx.setBackpressure(true);
+    fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+    fx.advance(100);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+    fx.setBackpressure(false);
+    fx.advance(100);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([
+      `H2 FRAME ${RUN} 1 1`,
+      `H2 FRAME ${RUN} 1 2`,
+    ]);
+  }
+});
+
+test('rejects malformed, non-canonical, wrong-identity, foreign-bridge, legacy, and non-productionProof H2 IDLE', async () => {
+  expect(parseIdle(`H2 IDLE ${RUN} 1 1`)).toEqual({ run: RUN, grant: 1, frame: 1 });
+  expect(parseIdle(`H2 IDLE ${RUN} ${Number.MAX_SAFE_INTEGER} ${Number.MAX_SAFE_INTEGER}`)).toEqual({
+    run: RUN,
+    grant: Number.MAX_SAFE_INTEGER,
+    frame: Number.MAX_SAFE_INTEGER,
+  });
+  expect(parseHostCommand(`H2 IDLE ${RUN} 1 1`, LOOPBACK_SOCKET, WALL)).toBeNull();
+  expect(parseProductionHostCommand(`H2 IDLE ${RUN} 1 1`, PINS, WALL)).toBeNull();
+
+  const invalidIdleMessages: unknown[] = [
+    null,
+    undefined,
+    123,
+    { data: `H2 IDLE ${RUN} 1 1` },
+    '',
+    ` H2 IDLE ${RUN} 1 1`,
+    `H2 IDLE ${RUN} 1 1 `,
+    `H2 IDLE ${RUN} 1 1\n`,
+    `H2 IDLE ${RUN} 1 1\r\n`,
+    `H2  IDLE ${RUN} 1 1`,
+    `H2 IDLE  ${RUN} 1 1`,
+    `H2 IDLE ${RUN}  1 1`,
+    `H2 IDLE ${RUN} 1  1`,
+    `H2\tIDLE ${RUN} 1 1`,
+    `H2\u00A0IDLE ${RUN} 1 1`,
+    `H2 IDLE ${RUN} 1 1\u0000`,
+    `H2 IDLE ${RUN} 1`,
+    `H2 IDLE ${RUN} 1 1 extra`,
+    `H2 IDLE ${RUN} 1 1 1`,
+    `H2 IDLE ${RUN} 1 ${'1'.repeat(4_096)}`,
+    `H2 IDLE ${RUN} 1 ${'1'.repeat(100)}`,
+    `H2 IDLE ${RUN} 9007199254740992 1`,
+    `H2 IDLE ${RUN} 1 9007199254740992`,
+    `H2 IDLE ${RUN} 0 1`,
+    `H2 IDLE ${RUN} 1 0`,
+    `H2 IDLE ${RUN} 01 1`,
+    `H2 IDLE ${RUN} 1 01`,
+    `H2 IDLE ${RUN} +1 1`,
+    `H2 IDLE ${RUN} -1 1`,
+    `H2 IDLE ${RUN} 1.0 1`,
+    `H2 IDLE ${'0'.repeat(32)} 1 1`,
+    `H2 IDLE ${RUN.toUpperCase()} 1 1`,
+    `H2 idle ${RUN} 1 1`,
+    `h2 IDLE ${RUN} 1 1`,
+    `H1 IDLE ${RUN} 1 1`,
+  ];
+  for (const candidate of invalidIdleMessages) {
+    expect(parseIdle(candidate)).toBeNull();
+  }
+
+  const fx = createRuntimeHarness();
+  await fx.begin();
+  fx.grant(1, 2_000);
+  fx.advance(100);
+  for (const candidate of [
+    ...invalidIdleMessages,
+    `H2 IDLE ${ATTEMPT} 1 1`,
+    `H2 IDLE ${RUN} 2 1`,
+    `H2 IDLE ${RUN} 1 2`,
+  ]) {
+    fx.dispatchMessage(candidate);
+  }
+  fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`, { source: {} });
+  fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`, { origin: VIEWER_PIN });
+  fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`, { origin: 'null' });
+  fx.advance(300);
+  expect(fx.stops).toBe(0);
+  expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+
+  fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+  fx.advance(100);
+  expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([
+    `H2 FRAME ${RUN} 1 1`,
+    `H2 FRAME ${RUN} 1 2`,
+  ]);
+
+  // StaffTunnelHost without productionProof never accepts H2 IDLE.
+  {
+    let mono = 0;
+    let timerSeq = 0;
+    let callbacks: TunnelCallbacks | undefined;
+    const timers = new Map<number, { due: number; callback: () => void }>();
+    const messages: string[] = [];
+    const prepared = deferred<PreparedTunnel>();
+    const session: TunnelSession = {
+      role: 'host',
+      state: 'active',
+      getSnapshot: () => ({
+        role: 'host',
+        state: 'active',
+        manifestDigest: null,
+        localLeaseSeq: 1,
+        peerLeaseSeq: 1,
+        localLeaseRemainingMs: 1,
+        peerLeaseRemainingMs: 1,
+        firstFrameReady: false,
+        canSendFrame: true,
+        canSendInput: false,
+        end: null,
+      }),
+      sendFrame: () => true,
+      sendInput: () => false,
+      present: () => false,
+      stop: () => {
+        callbacks?.onCleanup?.();
+      },
+    };
+    const host = new StaffTunnelHost({
+      policy: createProductionHostPolicy(PINS),
+      trusted: () => true,
+      post: (message) => { messages.push(message); },
+      release: () => {},
+      prepare: () => prepared.promise,
+      encode: async () => null,
+      clock: () => ({ mono, wall: WALL + mono }),
+      setTimer: (callback, delayMs) => {
+        timers.set(++timerSeq, { due: mono + delayMs, callback });
+        return timerSeq;
+      },
+      clearTimer: (timer) => { timers.delete(timer); },
+      createNonce: () => DRAIN,
+    });
+    const advance = (milliseconds: number): void => {
+      const goal = mono + milliseconds;
+      for (;;) {
+        const next = [...timers.entries()].sort((a, b) => a[1].due - b[1].due)[0];
+        if (!next || next[1].due > goal) break;
+        timers.delete(next[0]);
+        mono = next[1].due;
+        next[1].callback();
+      }
+      mono = goal;
+    };
+
+    host.announce();
+    expect(messages).toEqual(['H2 READY']);
+    host.receive(PREPARE);
+    prepared.resolve({
+      kx: token(6),
+      sign: token(7),
+      dispose: () => {},
+      start: (_bootstrap, supplied) => {
+        callbacks = supplied;
+        return session;
+      },
+    });
+    await settleCallbacks();
+    host.receive(BEGIN);
+    callbacks?.onGrant?.(1, 1_500);
+    advance(100);
+    expect(messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+    host.receive(`H2 IDLE ${RUN} 1 1`);
+    advance(300);
+    expect(messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+  }
+});
+
+test('never clears an active encode, stopped run, untrusted page, or rolled-back clock on H2 IDLE', async () => {
+  // 1. Active encode cannot be cleared or superseded by H2 IDLE.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 1_500);
+    fx.advance(100);
+    fx.dispatchPixels(1, 1, WALL + 1_200);
+    expect(fx.encodes).toHaveLength(1);
+    fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+    fx.advance(300);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+    expect(fx.encodes[0]!.current()).toBe(true);
+    fx.encodes[0]!.result.resolve(Uint8Array.of(1, 2));
+    await settleCallbacks();
+    expect(fx.frames).toEqual([[1, 2]]);
+    expect(fx.acknowledge(1)).toBe(true);
+    expect(fx.messages.at(-1)).toBe(`H2 PAINTED ${RUN} 1 1 1`);
+    fx.advance(100);
+    expect(fx.messages.at(-1)).toBe(`H2 FRAME ${RUN} 1 2`);
+  }
+
+  // 2. Stopped run (host or viewer Stop) never treats H2 IDLE as live or schedules another frame.
+  for (const initiator of ['host', 'viewer'] as const) {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 1_500);
+    fx.advance(100);
+    const done = initiator === 'host' ? (fx.dispatchMessage(STOP), fx.stopResult) : fx.viewerStop();
+    fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+    fx.advance(300);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+    if (initiator === 'viewer') {
+      // Pending frame was not cleared by H2 IDLE during stop, so a late buffer still releases cleanly.
+      fx.dispatchPixels(1, 1, WALL + 2_000);
+      expect(fx.messages.at(-1)).toBe(`H2 RELEASED ${RUN} 1`);
+      expect(fx.encodes).toHaveLength(0);
+    } else {
+      expect(fx.releases).toHaveLength(0);
+    }
+    fx.dispatchMessage(DRAINED);
+    await expect(Promise.resolve(done)).resolves.toBe(true);
+    fx.end(true);
+    expect(fx.messages.at(-1)).toBe(`H2 ENDED ${RUN} 1`);
+  }
+
+  // 3. Stop after an accepted idle cancels the pending 100ms reschedule timer and confirms cleanly.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 1_500);
+    fx.advance(100);
+    fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+    fx.dispatchMessage(STOP);
+    fx.advance(300);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+    fx.dispatchMessage(DRAINED);
+    await expect(Promise.resolve(fx.stopResult)).resolves.toBe(true);
+    fx.end(true);
+    expect(fx.messages.at(-1)).toBe(`H2 ENDED ${RUN} 1`);
+  }
+
+  // 4. Untrusted page on H2 IDLE fails closed and revokes the active session.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 1_500);
+    fx.advance(100);
+    fx.win.isSecureContext = false;
+    fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+    expect(fx.stops).toBe(1);
+    await expect(Promise.resolve(fx.stopResult)).resolves.toBe(false);
+    fx.advance(300);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
+  }
+
+  // 5. Clock rollback observed on H2 IDLE fails closed and revokes the active session.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 1_500);
+    fx.advance(100);
+    fx.moveWall(-500);
+    fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+    expect(fx.stops).toBe(1);
+    await expect(Promise.resolve(fx.stopResult)).resolves.toBe(false);
+    fx.advance(300);
+    expect(fx.messages.filter((msg) => msg.startsWith('H2 FRAME '))).toEqual([`H2 FRAME ${RUN} 1 1`]);
   }
 });
 

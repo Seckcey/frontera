@@ -32,6 +32,12 @@ export interface Pixels {
   readonly notAfterUnixMs: number;
 }
 
+export interface Idle {
+  readonly run: string;
+  readonly grant: number;
+  readonly frame: number;
+}
+
 export function validNonce(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value) && /[1-9a-f]/.test(value) && value.length === 32;
 }
@@ -147,4 +153,16 @@ export function parsePixels(value: unknown): Pixels | null {
     width === null || width > 1920 || height === null || height > 1080 || notAfterUnixMs === null
   ) return null;
   return { run, grant, frame, width, height, notAfterUnixMs };
+}
+
+export function parseIdle(value: unknown): Idle | null {
+  const tokens = fields(value);
+  if (!tokens || tokens.length !== 5) return null;
+  const [version, kind, run, grantText, frameText] = tokens;
+  const grant = positiveInteger(grantText);
+  const frame = positiveInteger(frameText);
+  if (version !== 'H2' || kind !== 'IDLE' || !validNonce(run) || grant === null || frame === null) {
+    return null;
+  }
+  return { run, grant, frame };
 }

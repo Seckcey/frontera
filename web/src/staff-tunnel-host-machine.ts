@@ -7,10 +7,12 @@ import {
   MAX_GRANT_MS,
   MAX_HOST_JPEG_BYTES,
   parseHostCommandWithPolicy,
+  parseIdle,
   parsePixels,
   validNonce,
   validPublicKeys,
   type HostCommandPolicy,
+  type Idle,
 } from './staff-tunnel-host-core-protocol';
 
 const FRAME_INTERVAL_MS = 100;
@@ -116,7 +118,13 @@ export class StaffTunnelHost {
     const now = this.time();
     if (!now) return;
     const command = parseHostCommandWithPolicy(value, this.dependencies.policy, now.wall);
-    if (!command) return;
+    if (!command) {
+      if (this.dependencies.productionProof === true) {
+        const idle = parseIdle(value);
+        if (idle) this.acceptIdle(idle, now);
+      }
+      return;
+    }
     if (command.kind === 'prepare') {
       if (this.phase === 'idle') void this.prepare(command.run, now);
       return;
@@ -384,6 +392,38 @@ export class StaffTunnelHost {
     const id = this.nextFrame++;
     this.frame = { id, grant, awaitingPixels: true };
     if (!this.post(`H2 FRAME ${this.run} ${grant.sequence} ${id}`)) this.fail();
+  }
+
+  private acceptIdle(idle: Idle, now: HostTime): void {
+    if (
+      this.dependencies.productionProof !== true ||
+      !this.dependencies.policy.validPins() ||
+      this.phase !== 'running' ||
+      !this.session ||
+      !this.hardUntil ||
+      this.unsafeCleanup ||
+      this.ended ||
+      this.drain !== null ||
+      this.encoding
+    ) {
+      return;
+    }
+    const frame = this.frame;
+    if (
+      !frame ||
+      !frame.awaitingPixels ||
+      idle.run !== this.run ||
+      idle.grant !== frame.grant.sequence ||
+      idle.frame !== frame.id ||
+      !before(now, this.hardUntil) ||
+      !this.liveGrant(now) ||
+      !before(now, frame.grant.until)
+    ) {
+      return;
+    }
+    frame.awaitingPixels = false;
+    this.frame = null;
+    this.scheduleFrame();
   }
 
   private canEncode(frame: FrameRequest, now: HostTime): boolean {
