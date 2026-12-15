@@ -21,6 +21,7 @@ using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::Make;
 using tunnel_web::Kind;
+using tunnel_web::PixelPost;
 
 constexpr std::wstring_view page = L"https://frontera-host.invalid/staff-tunnel-host.html";
 constexpr std::wstring_view script = L"https://frontera-host.invalid/staff-tunnel-host.js";
@@ -35,6 +36,33 @@ struct OutString {
     wchar_t* value = nullptr;
     ~OutString() { CoTaskMemFree(value); }
     std::wstring_view view() const { return value ? std::wstring_view(value) : std::wstring_view{}; }
+};
+
+class SurfaceBuffer final : public tunnel_web::SyntheticBuffer {
+public:
+    SurfaceBuffer(const void* owner, ComPtr<ICoreWebView2SharedBuffer> buffer) : owner_(owner), buffer_(std::move(buffer)) {}
+
+    std::span<std::uint8_t> writable_bytes() override {
+        UINT64 size = 0;
+        BYTE* data = nullptr;
+        const auto buffer = buffer_;
+        if (!buffer || FAILED(buffer->get_Size(&size)) || size != tunnel_web::synthetic_bytes ||
+            FAILED(buffer->get_Buffer(&data)) || !data || !buffer_) return {};
+        return {data, tunnel_web::synthetic_bytes};
+    }
+
+    bool close() override {
+        auto buffer = std::move(buffer_);
+        return buffer && SUCCEEDED(buffer->Close());
+    }
+
+    ComPtr<ICoreWebView2SharedBuffer> for_post(const void* owner) const {
+        return owner == owner_ ? buffer_ : ComPtr<ICoreWebView2SharedBuffer>{};
+    }
+
+private:
+    const void* owner_;
+    ComPtr<ICoreWebView2SharedBuffer> buffer_;
 };
 
 enum class SpkiComparison { unavailable, equal, mismatch };
@@ -191,9 +219,42 @@ public:
         return posted;
     }
 
+    bool set_media_cleanup_handler(std::function<void(std::string_view)> handler) {
+        if (!pin_ || closed_) return false;
+        media_cleanup_ = std::move(handler);
+        return true;
+    }
+
+    std::unique_ptr<tunnel_web::SyntheticBuffer> allocate_synthetic_buffer() {
+        const auto environment = environment_;
+        const auto trusted = current();
+        if (!pin_ || !trusted || !trusted->completed || !handshake_posted_ || !environment) return {};
+        ComPtr<ICoreWebView2SharedBuffer> buffer;
+        if (FAILED(environment->CreateSharedBuffer(tunnel_web::synthetic_bytes, &buffer)) || !buffer) return {};
+        return std::make_unique<SurfaceBuffer>(this, std::move(buffer));
+    }
+
+    PixelPost post_synthetic_pixels(tunnel_web::SyntheticBuffer& target, const tunnel_web::AuthorizeMediaPost& authorize) {
+        const auto view = view_;
+        const auto trusted = current();
+        const auto wrapped = dynamic_cast<SurfaceBuffer*>(&target);
+        const auto buffer = wrapped ? wrapped->for_post(this) : ComPtr<ICoreWebView2SharedBuffer>{};
+        if (!pin_ || !view || !trusted || !trusted->completed || !handshake_posted_ || !buffer) return PixelPost::not_posted;
+        const auto wire = authorize();
+        const auto parsed = tunnel_web::decode(wire, tunnel_web::Sender::native);
+        if (!parsed || parsed->kind != Kind::pixels || parsed->numbers[2] != tunnel_web::synthetic_width ||
+            parsed->numbers[3] != tunnel_web::synthetic_height || !open() || !handshake_posted_) return PixelPost::not_posted;
+        // Canonical H2 PIXELS contains only fixed ASCII tokens, decimal numbers and the hex run.
+        auto json = std::wstring(1, L'"');
+        json.append(wire.begin(), wire.end()).push_back(L'"');
+        return SUCCEEDED(view->PostSharedBufferToScript(buffer.Get(), COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, json.c_str()))
+            ? PixelPost::posted : PixelPost::unknown;
+    }
+
     bool shutdown() {
         if (closed_) return removed_;
         closed_ = true;
+        media_cleanup_ = {};
         if (controller_) controller_->Close();
         view_.Reset();
         controller_.Reset();
@@ -507,7 +568,13 @@ private:
         if (FAILED(args->get_Source(&source.value)) || source.view() != page ||
             FAILED(args->get_WebMessageAsJson(&json.value))) return;
         auto wire = unquote(json.value);
-        if (!wire || !tunnel_web::decode(*wire, tunnel_web::Sender::web) || !current()) return;
+        const auto parsed = wire ? tunnel_web::decode(*wire, tunnel_web::Sender::web) : std::nullopt;
+        if (!parsed || !current()) return;
+        if (media_cleanup_ && (parsed->kind == Kind::released || parsed->kind == Kind::drain || parsed->kind == Kind::ended)) {
+            const auto handler = media_cleanup_;
+            handler(*wire);
+            return;
+        }
         if (messages_.size() >= 16) {
             fail("WebView2 bridge queue limit");
             return;
@@ -523,6 +590,7 @@ private:
     ProfileDirectory profile_;
     std::span<const BYTE> bundle_;
     std::deque<std::string> messages_;
+    std::function<void(std::string_view)> media_cleanup_;
     const char* failure_ = nullptr;
     bool environment_pending_ = false, controller_requested_ = false, controller_pending_ = false;
     bool watching_ = false, loaded_ = false, html_served_ = false, script_served_ = false;
@@ -551,6 +619,19 @@ std::optional<std::string> TunnelWebSurface::take_message() { return state_->tak
 const char* TunnelWebSurface::failure() const { return state_->failure(); }
 
 bool TunnelWebSurface::post(Kind kind, const std::function<std::string(Page)>& authorize) { return state_->post(kind, authorize); }
+
+bool TunnelWebSurface::set_media_cleanup_handler(std::function<void(std::string_view)> handler) {
+    return state_->set_media_cleanup_handler(std::move(handler));
+}
+
+std::unique_ptr<tunnel_web::SyntheticBuffer> TunnelWebSurface::allocate_synthetic_buffer() {
+    return state_->allocate_synthetic_buffer();
+}
+
+PixelPost TunnelWebSurface::post_synthetic_pixels(tunnel_web::SyntheticBuffer& target,
+    const tunnel_web::AuthorizeMediaPost& authorize) {
+    return state_->post_synthetic_pixels(target, authorize);
+}
 
 bool TunnelWebSurface::shutdown() { return state_->shutdown(); }
 

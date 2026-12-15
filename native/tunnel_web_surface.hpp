@@ -1,7 +1,7 @@
 #pragma once
 
 #include "tunnel_smoke_profile.hpp"
-#include "tunnel_web_protocol.hpp"
+#include "tunnel_web_media.hpp"
 
 #include <functional>
 #include <memory>
@@ -28,6 +28,11 @@ public:
     std::optional<std::string> take_message();
     const char* failure() const;
     bool post(tunnel_web::Kind kind, const std::function<std::string(Page)>& authorize);
+    // Media cleanup ingress is authenticated by the surface before invoking the observer on this STA.
+    bool set_media_cleanup_handler(std::function<void(std::string_view)> handler);
+    std::unique_ptr<tunnel_web::SyntheticBuffer> allocate_synthetic_buffer();
+    tunnel_web::PixelPost post_synthetic_pixels(tunnel_web::SyntheticBuffer& target,
+        const tunnel_web::AuthorizeMediaPost& authorize);
     bool shutdown();
 
 private:
