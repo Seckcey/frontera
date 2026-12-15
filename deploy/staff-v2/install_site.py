@@ -2947,6 +2947,19 @@ def _scan_user_systemd_dir_readonly(adapter: Any, search_dir: str, *, require_ro
         raise InstallError(f"cannot inspect user systemd directory {search_dir} (unknown pilot state)") from None
 
 
+def frontera_unit_files(adapter: Any, uid: int | None = None) -> CmdResult:
+    # systemd 255 returns status 1 for list-unit-files PATTERN with no
+    # matches. An empty installation is normal, but a failed query is not.
+    # Ask for the unfiltered inventory and match the unit name locally.
+    args = ["list-unit-files", "--no-legend", "--no-pager", "--plain"]
+    result = adapter.run_systemctl(args) if uid is None else adapter.run_user_systemctl(uid, args)
+    if result.returncode:
+        return result
+    matches = [line for line in result.stdout.splitlines() if line.lstrip().startswith(b"frontera")]
+    require(all(len(line.split()) >= 2 for line in matches), "unparseable frontera unit file entry")
+    return CmdResult(0, b"\n".join(matches), result.stderr)
+
+
 def verify_local_pilot_retired_readonly(
     adapter: Any,
     side: str,
@@ -2971,7 +2984,7 @@ def verify_local_pilot_retired_readonly(
         require(lu.returncode == 0, f"unable to inspect user@{uid} systemd units (unknown pilot state)")
         require(not lu.stdout.strip(), f"loaded or active frontera* user unit found under uid {uid}")
 
-        luf = adapter.run_user_systemctl(uid, ["list-unit-files", "--no-legend", "--no-pager", "frontera*"])
+        luf = frontera_unit_files(adapter, uid)
         require(luf.returncode == 0, f"unable to inspect user@{uid} systemd unit files (unknown pilot state)")
         require(not luf.stdout.strip(), f"frontera* user unit file found under uid {uid}")
 
@@ -3097,7 +3110,7 @@ def check_clean_first_install_conflicts(
     lu = adapter.run_systemctl(["list-units", "--all", "--no-legend", "--no-pager", "--plain", "frontera*"])
     require(lu.returncode == 0 and not lu.stdout.strip(), "existing loaded or active frontera* systemd units found")
 
-    luf = adapter.run_systemctl(["list-unit-files", "--no-legend", "--no-pager", "frontera*"])
+    luf = frontera_unit_files(adapter)
     require(luf.returncode == 0 and not luf.stdout.strip(), "existing frontera* systemd unit files found")
 
     lt = adapter.run_systemctl(["list-timers", "--all", "--no-legend", "--no-pager", "frontera*"])
@@ -4129,7 +4142,7 @@ def verify_systemd_disabled(adapter: Any, side: str) -> None:
     _scan_systemd_filesystem(adapter, allowed_etc_units=set(expected_unit_files))
 
     # list-unit-files must match exact allowlist & states
-    luf = adapter.run_systemctl(["list-unit-files", "--no-legend", "--no-pager", "frontera*"])
+    luf = frontera_unit_files(adapter)
     require(luf.returncode == 0, "systemctl list-unit-files failed")
     seen_unit_files: dict[str, str] = {}
     for line in luf.stdout.decode("utf-8", errors="replace").splitlines():
@@ -5003,7 +5016,7 @@ def _verify_rollback_safe_preconditions(
     expected_unit_files = expected_installed_unit_files(side)
     _scan_systemd_filesystem(adapter, allowed_etc_units=set(expected_unit_files))
 
-    luf = adapter.run_systemctl(["list-unit-files", "--no-legend", "--no-pager", "frontera*"])
+    luf = frontera_unit_files(adapter)
     require(luf.returncode == 0, "systemctl list-unit-files failed; refusing rollback in unknown state")
     for raw_line in luf.stdout.decode("utf-8", errors="replace").splitlines():
         cols = raw_line.split()

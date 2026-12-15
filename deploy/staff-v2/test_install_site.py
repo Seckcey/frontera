@@ -1628,6 +1628,27 @@ class InstallSiteTests(unittest.TestCase):
 
     # --- Pilot retirement, conflicts, host/runtime checks ---
 
+    def test_systemd_255_empty_match_and_unrelated_inventory(self) -> None:
+        adapter, staged, host = self.make_env("gwlink")
+        adapter.extra_unit_files["other-frontera.service"] = "enabled"
+        adapter.user_managers[1000] = {"list_unit_files": b"unrelated.service enabled enabled\n"}
+        for action in ("plan", "install-disabled", "verify-disabled", "rollback"):
+            MOD.execute(parse_args(action, "gwlink", host, staged), adapter)
+        for kind, call in adapter.calls:
+            if kind not in ("systemctl", "user_systemctl"):
+                continue
+            args = call if kind == "systemctl" else call[1]
+            if args[0] == "list-unit-files":
+                self.assertNotIn("frontera*", args)
+        adapter.systemctl_returncode_overrides["list-unit-files"] = 1
+        with self.assertRaises(InstallError):
+            MOD.execute(parse_args("plan", "gwlink", host, staged), adapter)
+        adapter.systemctl_returncode_overrides.clear()
+        for row in (b"frontera-other.service enabled enabled", b"  frontera-other.service"):
+            adapter.user_managers[1000]["list_unit_files"] = row
+            with self.assertRaises(InstallError):
+                MOD.execute(parse_args("plan", "gwlink", host, staged), adapter)
+
     def test_pilot_retirement_and_conflict_checks_before_mutation(self) -> None:
         # Missing separate relay or milepost operator confirmations
         adapter, staged, host = self.make_env("gwlink")
