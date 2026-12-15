@@ -91,4 +91,23 @@ The broker-only fixture used a Windows CNG key with isolated synthetic PHP, MySQ
 
 A separate WebView2 fixture issued a dummy synthetic BEGIN and tested certificate pinning. With the matching SPKI, both WebSocket lanes were admitted. With the wrong pin, neither lane was admitted. The smoke regressions also passed and their disposable profile directories were empty. These runs did not establish a grant, media delivery or signed Stop.
 
-The six private pipe modes passed twice. The Stop-proof Go tests and synthetic .NET checks passed. The portable media suite passed five times with GCC, once with address and undefined-behavior sanitizers, and on Windows with MSVC. These results apply to the reviewed fixture revisions and their separate test conditions. The joint Windows native host and Chrome viewer runner is still source-only at this checkpoint. No end-to-end Windows native host session, production deployment or provider acceptance is established by these results.
+The six private pipe modes passed twice. The Stop-proof Go tests and synthetic .NET checks passed. The portable media suite passed five times with GCC, once with address and undefined-behavior sanitizers, and on Windows with MSVC. These results apply to the reviewed fixture revisions and their separate test conditions.
+
+## Integrated Windows synthetic fixture
+
+The integrated child build uses the exact reviewed host bundle, MSVC, the cached WebView2 SDK, and a new ordinary output directory under `LOCALAPPDATA`. The parent requires .NET Framework 4.8 reference assemblies restored in advance. With `$serviceRoot`, `$agentRoot`, `$bundlePath` and a fresh `$integratedBuild` set, build and run the offline protocol self-test:
+
+```powershell
+& "$serviceRoot\native\build-tunnel-integrated.ps1" -BuildDirectory $integratedBuild -HostBundle $bundlePath
+dotnet build "$agentRoot\agent\FronteraTunnel.IntegratedFixture\FronteraTunnel.IntegratedFixture.csproj" -c Release --no-restore
+if ($LASTEXITCODE -ne 0) { throw 'Integrated parent build failed' }
+$parent = Join-Path $agentRoot 'agent\FronteraTunnel.IntegratedFixture\bin\Release\net48\FronteraTunnel.IntegratedFixture.exe'
+& $parent --self-test
+if ($LASTEXITCODE -ne 0) { throw 'Integrated protocol self-test failed' }
+```
+
+Expect `PASS integrated fixture protocol checks`. The full integrated run also requires the coordinated synthetic portal, relay, Chrome viewer and local verifier fixtures. It is not started by the self-test. Prepare these in a fresh isolated lab copy with separate synthetic data, loopback listeners and task-owned resources. Verify the reviewed source and executable hashes before a run, then verify the task's browser profiles, processes and containers are cleaned up.
+
+Four integrated Windows runs passed with the reviewed fixture. In all four, Chrome painted native memory-only pixels and the host observed synthetic input. The host, viewer and withheld-proof runs sustained streaming for at least 62 seconds, including two renewals and a fresh canvas repaint. Host and viewer Stop each produced the local receipt and drain with independently verified Ended, a PHP Stop and a cleared viewer canvas. The host case required the isolated native Stop button's nonce echo and matching acknowledgment. With the Stop proof withheld, the owner kept receipt and drain unconfirmed while PHP and the browser independently confirmed Stop. Interrupting host control revoked sharing and reported `0 0 0 0` for local, receipt, drain and Ended. The four gateway upgrades and isolated teardown passed in each run. The task's profile and temporary directories were empty, and its containers, launcher and child were gone after cleanup.
+
+These are synthetic fixture results. They do not establish real endpoint behavior, desktop capture, OS input, production deployment or provider acceptance.
