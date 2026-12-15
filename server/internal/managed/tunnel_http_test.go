@@ -104,6 +104,8 @@ func newStaffTunnelFixtures(t *testing.T) staffTunnelFixtures {
 	}
 }
 
+func (f staffTunnelFixtures) publicHashHex() string { return hex.EncodeToString(f.publicHash[:]) }
+
 func (f staffTunnelFixtures) validFields(op string) map[string]any {
 	fields := map[string]any{
 		"protocol":   staffTunnelProtocol,
@@ -113,13 +115,21 @@ func (f staffTunnelFixtures) validFields(op string) map[string]any {
 		"agent_id":   f.dest.AgentID,
 		"generation": int64(f.generation),
 	}
-	if op != "poll" {
+	if !staffTunnelLeaseDeviceOp(op) {
 		fields["user_id"] = int64(f.actor)
 		fields["role"] = string(RoleTech)
 	}
 	switch op {
 	case "poll":
 		fields["public_key"] = f.publicKeyHex
+		fields["lease"] = f.bindingHex
+	case "registration_open", "registration_status":
+		fields["public_key"] = f.publicKeyHex
+		fields["nonce"] = f.publicHashHex()
+		if op == "registration_status" {
+			fields["lease"] = f.bindingHex
+			fields["retired_generation"] = int64(f.generation - 1)
+		}
 	case "status":
 	case "connect":
 		fields["binding"] = f.bindingHex
@@ -256,7 +266,7 @@ func TestStaffTunnelHTTPValidOperations(t *testing.T) {
 			},
 			publicKey: f.publicKey,
 		}
-		if op != "poll" {
+		if !staffTunnelLeaseDeviceOp(op) {
 			req.actor = f.actor
 			req.role = role
 		}
@@ -292,7 +302,7 @@ func TestStaffTunnelHTTPValidOperations(t *testing.T) {
 		{
 			name:    "poll",
 			op:      "poll",
-			wantReq: staffTunnelRequest{milepostRequest: baseDevice("poll", "")},
+			wantReq: staffTunnelRequest{milepostRequest: baseDevice("poll", ""), lease: f.binding},
 			stubResp: staffTunnelResponse{
 				State:     "launch",
 				Attempt:   f.attemptHex,
@@ -301,6 +311,28 @@ func TestStaffTunnelHTTPValidOperations(t *testing.T) {
 				Challenge: f.challengeHex,
 			},
 			wantKeys: []string{"protocol", "state", "attempt", "user_id", "role", "challenge"},
+		},
+		{
+			name:    "registration_open",
+			op:      "registration_open",
+			wantReq: staffTunnelRequest{milepostRequest: baseDevice("registration_open", ""), nonce: f.publicHash},
+			stubResp: staffTunnelResponse{
+				State: "opened", Binding: f.publicHashHex(), Lease: f.bindingHex, Nonce: f.publicHashHex(), Generation: f.generation,
+			},
+			wantKeys: []string{"protocol", "state", "binding", "lease", "nonce", "generation"},
+		},
+		{
+			name: "registration_status",
+			op:   "registration_status",
+			wantReq: staffTunnelRequest{
+				milepostRequest: baseDevice("registration_status", ""), nonce: f.publicHash, lease: f.binding,
+				retiredGeneration: f.generation - 1,
+			},
+			stubResp: staffTunnelResponse{
+				State: "expired", Binding: f.publicHashHex(), Lease: f.bindingHex, Nonce: f.publicHashHex(),
+				Generation: f.generation, RetiredGeneration: f.generation - 1,
+			},
+			wantKeys: []string{"protocol", "state", "binding", "lease", "nonce", "generation", "retired_generation"},
 		},
 		{
 			name:      "status",
@@ -801,6 +833,14 @@ func TestStaffTunnelHTTPSchemaRejections(t *testing.T) {
 		{"poll_with_user_id", mutateOp("poll", func(m map[string]any) { m["user_id"] = 42 })},
 		{"poll_with_role", mutateOp("poll", func(m map[string]any) { m["role"] = "tech" })},
 		{"poll_with_user_and_role", mutateOp("poll", func(m map[string]any) { m["user_id"] = 42; m["role"] = "tech" })},
+		{"unleased_poll", mutateOp("poll", func(m map[string]any) { delete(m, "lease") })},
+		{"open_with_supplied_lease", mutateOp("registration_open", func(m map[string]any) { m["lease"] = f.bindingHex })},
+		{"open_without_nonce", mutateOp("registration_open", func(m map[string]any) { delete(m, "nonce") })},
+		{"status_lease_zero", mutateOp("registration_status", func(m map[string]any) { m["lease"] = strings.Repeat("00", staffTunnelKeyBytes) })},
+		{"status_nonce_uppercase", mutateOp("registration_status", func(m map[string]any) { m["nonce"] = strings.ToUpper(f.publicHashHex()) })},
+		{"status_missing_retired_generation", mutateOp("registration_status", func(m map[string]any) { delete(m, "retired_generation") })},
+		{"status_retired_generation_out_of_range", mutateOp("registration_status", func(m map[string]any) { m["retired_generation"] = (1 << 60) + 1 })},
+		{"registration_status_with_staff", mutateOp("registration_status", func(m map[string]any) { m["user_id"] = 42; m["role"] = "tech" })},
 		{"status_missing_user_id", mutateOp("status", func(m map[string]any) { delete(m, "user_id") })},
 		{"status_missing_role", mutateOp("status", func(m map[string]any) { delete(m, "role") })},
 		{"role_viewer_invalid", mutateOp("status", func(m map[string]any) { m["role"] = "viewer" })},

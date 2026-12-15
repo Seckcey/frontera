@@ -47,7 +47,7 @@ type StaffTunnelConfig struct {
 }
 
 type staffTunnelOnline struct {
-	enrollment Enrollment
+	staffTunnelAdmission
 	expiresAt  time.Time
 	superseded bool
 }
@@ -168,6 +168,9 @@ type StaffTunnelHandler struct {
 	mu              sync.Mutex
 	closed          bool
 	online          *staffTunnelOnline
+	pendingLease    *staffTunnelPendingLease
+	retiredLease    staffTunnelAdmission
+	pendingOutcomes int
 	attempt         *staffTunnelAttempt
 	receipt         *staffTunnelReceipt
 	reservations    int
@@ -271,6 +274,8 @@ func (h *StaffTunnelHandler) Shutdown(ctx context.Context) error {
 	h.closed = true
 	now := h.now()
 	h.online = nil
+	h.pendingLease = nil
+	h.retiredLease = staffTunnelAdmission{}
 	work := h.detachAttemptLocked(now, false)
 	destinationIdle := h.destinationIdle
 	var pendingOutcome *staffTunnelOutcome
@@ -409,7 +414,12 @@ func (h *StaffTunnelHandler) expireTimestampsLocked(now time.Time) staffTunnelRe
 	if h.receipt != nil && !now.Before(h.receipt.until) {
 		h.receipt = nil
 	}
+	if h.pendingLease != nil && !now.Before(h.pendingLease.until) {
+		h.retiredLease = h.pendingLease.staffTunnelAdmission
+		h.pendingLease = nil
+	}
 	if h.online != nil && !now.Before(h.online.expiresAt) {
+		h.retiredLease = h.online.staffTunnelAdmission
 		h.online = nil
 		return h.detachAttemptLocked(now, true)
 	}
@@ -513,9 +523,15 @@ func (h *StaffTunnelHandler) retireSpecificAttempt(target *staffTunnelAttempt) {
 }
 
 func (h *StaffTunnelHandler) startOutcomeReaderLocked(outcome *staffTunnelOutcome) {
+	h.pendingOutcomes++
 	h.outcomeWG.Add(1)
 	go func() {
 		defer h.outcomeWG.Done()
+		defer func() {
+			h.mu.Lock()
+			h.pendingOutcomes--
+			h.mu.Unlock()
+		}()
 		select {
 		case confirmed, ok := <-outcome.sess.Result():
 			st := outcome.sess.Status(h.now())
@@ -549,7 +565,7 @@ func (h *StaffTunnelHandler) dispatch(ctx context.Context, req staffTunnelReques
 		return unavailable
 	}
 	if req.enrollment.Destination != h.scope.Destination ||
-		(req.op != "poll" && req.actor != h.scope.StaffID) {
+		(!staffTunnelLeaseDeviceOp(req.op) && req.actor != h.scope.StaffID) {
 		return unavailable
 	}
 
@@ -557,7 +573,11 @@ func (h *StaffTunnelHandler) dispatch(ctx context.Context, req staffTunnelReques
 
 	switch req.op {
 	case "poll":
-		return h.applyPoll(req)
+		return h.applyPoll(ctx, req)
+	case "registration_open":
+		return h.applyRegistrationOpen(ctx, req)
+	case "registration_status":
+		return h.applyRegistrationStatus(ctx, req)
 	case "status":
 		return h.applyStatus(req)
 	case "connect":
@@ -592,29 +612,33 @@ func (h *StaffTunnelHandler) checkOnlineGenerationLocked(now time.Time, gen uint
 	return true, staffTunnelRetireWork{}
 }
 
-func (h *StaffTunnelHandler) applyPoll(req staffTunnelRequest) staffTunnelResponse {
+func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelRequest) staffTunnelResponse {
 	unavailable := staffTunnelResponse{State: staffTunnelUnavailableState}
 	h.mu.Lock()
-	if h.closed {
+	if h.closed || ctx.Err() != nil {
 		h.mu.Unlock()
 		return unavailable
 	}
 	now := h.now()
 	work := h.expireTimestampsLocked(now)
 	if h.online == nil {
-		h.online = &staffTunnelOnline{
-			enrollment: req.enrollment,
-			expiresAt:  now.Add(milepostOnlineLifetime),
+		if h.pendingLease == nil || !h.pendingLease.matches(req.enrollment, req.lease) || h.registrationSettlingLocked() {
+			h.mu.Unlock()
+			h.runRetireWork(work)
+			return unavailable
 		}
+		h.online = &staffTunnelOnline{
+			staffTunnelAdmission: h.pendingLease.staffTunnelAdmission,
+			expiresAt:            now.Add(milepostOnlineLifetime),
+		}
+		h.pendingLease = nil
 		h.mu.Unlock()
 		h.runRetireWork(work)
 		return staffTunnelResponse{State: "registered"}
 	}
-	genOK, genWork := h.checkOnlineGenerationLocked(now, req.enrollment.Generation)
-	if !genOK || req.enrollment != h.online.enrollment {
+	if h.online.superseded || !h.online.matches(req.enrollment, req.lease) {
 		h.mu.Unlock()
 		h.runRetireWork(work)
-		h.runRetireWork(genWork)
 		return unavailable
 	}
 	h.online.expiresAt = now.Add(milepostOnlineLifetime)
@@ -1514,6 +1538,12 @@ func (h *StaffTunnelHandler) sanitizeResponse(req staffTunnelRequest, resp staff
 		State:    staffTunnelUnavailableState,
 	}
 	if resp.State == "" || resp.State == staffTunnelUnavailableState {
+		return unavailable
+	}
+	if req.op == "registration_open" || req.op == "registration_status" {
+		return sanitizeStaffTunnelLeaseResponse(req, resp, unavailable)
+	}
+	if resp.Lease != "" || resp.Nonce != "" || resp.Generation != 0 || resp.RetiredGeneration != 0 {
 		return unavailable
 	}
 

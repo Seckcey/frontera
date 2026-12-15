@@ -318,11 +318,36 @@ func baseOpPayload(scope MilepostScope, generation int64, op string, role Role) 
 		"agent_id":   scope.Destination.AgentID,
 		"generation": generation,
 	}
-	if op != "poll" {
+	if !staffTunnelLeaseDeviceOp(op) {
 		m["user_id"] = int64(scope.StaffID)
 		m["role"] = string(role)
 	}
 	return m
+}
+
+func openTestStaffTunnelLease(t *testing.T, h *StaffTunnelHandler, scope MilepostScope, generation int64, dev testDeviceIdentity) staffTunnelResponse {
+	t.Helper()
+	nonce := make([]byte, staffTunnelKeyBytes)
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatal(err)
+	}
+	payload := baseOpPayload(scope, generation, "registration_open", "")
+	payload["public_key"] = dev.pubHex
+	payload["nonce"] = hex.EncodeToString(nonce)
+	resp, _ := postStaffTunnel(t, h, payload)
+	return resp
+}
+
+func testStaffTunnelPoll(t *testing.T, h *StaffTunnelHandler, scope MilepostScope, generation int64, dev testDeviceIdentity) map[string]any {
+	t.Helper()
+	opened := openTestStaffTunnelLease(t, h, scope, generation, dev)
+	if opened.State != "opened" {
+		t.Fatalf("expected registration open, got %s", opened.State)
+	}
+	payload := baseOpPayload(scope, generation, "poll", "")
+	payload["public_key"] = dev.pubHex
+	payload["lease"] = opened.Lease
+	return payload
 }
 
 func assertExactJSONKeys(t *testing.T, raw map[string]any, wantKeys ...string) {
@@ -639,8 +664,7 @@ func TestStaffTunnelFullLifecycleRenewAndConfirmedStop(t *testing.T) {
 	assertExactJSONKeys(t, raw, "protocol", "state")
 
 	// 2. idle poll -> registered
-	pollPayload := baseOpPayload(cfg.Scope, gen, "poll", "")
-	pollPayload["public_key"] = dev.pubHex
+	pollPayload := testStaffTunnelPoll(t, h, cfg.Scope, gen, dev)
 	resp, raw = postStaffTunnel(t, h, pollPayload)
 	if resp.State != "registered" {
 		t.Fatalf("poll = %q, want registered", resp.State)
@@ -957,6 +981,7 @@ func TestStaffTunnelScopeIdentityMismatchFailedProofAndReplay(t *testing.T) {
 	badTenantPoll := baseOpPayload(cfg.Scope, gen, "poll", "")
 	badTenantPoll["tenant_id"] = cfg.Scope.Destination.TenantID + 1
 	badTenantPoll["public_key"] = dev.pubHex
+	badTenantPoll["lease"] = strings.Repeat("2b", staffTunnelKeyBytes)
 	if r, _ := postStaffTunnel(t, h, badTenantPoll); r.State != staffTunnelUnavailableState {
 		t.Fatalf("bad tenant poll = %+v", r)
 	}
@@ -967,8 +992,7 @@ func TestStaffTunnelScopeIdentityMismatchFailedProofAndReplay(t *testing.T) {
 	}
 
 	// Bind legitimate device.
-	pollPayload := baseOpPayload(cfg.Scope, gen, "poll", "")
-	pollPayload["public_key"] = dev.pubHex
+	pollPayload := testStaffTunnelPoll(t, h, cfg.Scope, gen, dev)
 	if r, _ := postStaffTunnel(t, h, pollPayload); r.State != "registered" {
 		t.Fatalf("poll = %+v", r)
 	}
@@ -976,6 +1000,7 @@ func TestStaffTunnelScopeIdentityMismatchFailedProofAndReplay(t *testing.T) {
 	// Key substitution on same generation rejected without rebinding.
 	substPoll := baseOpPayload(cfg.Scope, gen, "poll", "")
 	substPoll["public_key"] = otherDev.pubHex
+	substPoll["lease"] = pollPayload["lease"]
 	if r, _ := postStaffTunnel(t, h, substPoll); r.State != staffTunnelUnavailableState {
 		t.Fatalf("key substitution poll = %+v, want unavailable", r)
 	}
@@ -1161,11 +1186,25 @@ func TestStaffTunnelExpiriesGenerationRevocationAndCrossAttemptStop(t *testing.T
 	dev := newTestDeviceIdentity(t)
 	gen := int64(1)
 
+	periodLeases := make(map[int64]string)
 	poll := func(g int64, d testDeviceIdentity) staffTunnelResponse {
-		p := baseOpPayload(cfg.Scope, g, "poll", "")
-		p["public_key"] = d.pubHex
-		r, _ := postStaffTunnel(t, h, p)
-		return r
+		payload := baseOpPayload(cfg.Scope, g, "poll", "")
+		payload["public_key"] = d.pubHex
+		if lease := periodLeases[g]; lease != "" {
+			payload["lease"] = lease
+			reply, _ := postStaffTunnel(t, h, payload)
+			if reply.State != staffTunnelUnavailableState {
+				return reply
+			}
+		}
+		opened := openTestStaffTunnelLease(t, h, cfg.Scope, g, d)
+		if opened.State != "opened" {
+			return opened
+		}
+		periodLeases[g] = opened.Lease
+		payload["lease"] = opened.Lease
+		reply, _ := postStaffTunnel(t, h, payload)
+		return reply
 	}
 	status := func(g int64) staffTunnelResponse {
 		r, _ := postStaffTunnel(t, h, baseOpPayload(cfg.Scope, g, "status", RoleAdmin))
@@ -1453,11 +1492,18 @@ func TestStaffTunnelExpiriesGenerationRevocationAndCrossAttemptStop(t *testing.T
 		t.Fatalf("A3 progress after cross-attempt stops = %+v, want authorized", r)
 	}
 
-	// F. Opaque enrollment generation change immediately revokes A3 and holds old pin until original 45s expiry.
+	// F. A new device cannot supersede an incumbent by opening or polling. Staff's
+	// authenticated current generation revokes A3 and holds the old pin through its deadline.
 	dev2 := newTestDeviceIdentity(t)
 	gen2 := int64(2)
 	if r := poll(gen2, dev2); r.State != staffTunnelUnavailableState {
 		t.Fatalf("generation change poll = %+v, want unavailable", r)
+	}
+	if r, _ := postStaffTunnel(t, h, prog3); r.State != "authorized" {
+		t.Fatalf("unissued replacement affected incumbent A3: %+v", r)
+	}
+	if r := status(gen2); r.State != staffTunnelUnavailableState {
+		t.Fatalf("status at changed generation = %+v, want unavailable", r)
 	}
 	if r, _ := postStaffTunnel(t, h, prog3); r.State != staffTunnelUnavailableState {
 		t.Fatalf("A3 progress after generation change = %+v, want unavailable", r)
@@ -1473,11 +1519,16 @@ func TestStaffTunnelExpiriesGenerationRevocationAndCrossAttemptStop(t *testing.T
 	if r := status(gen2); r.State != staffTunnelUnavailableState {
 		t.Fatalf("status during superseded hold = %+v, want unavailable", r)
 	}
-	// Advance past original 45s online deadline -> status returns waiting, new generation binds cleanly.
+	// Advance past the online deadline and let the detached session result reach
+	// the handler before opening the replacement.
 	clock.Advance(40 * time.Second)
 	if r := status(gen2); r.State != "waiting" {
 		t.Fatalf("status after hold expiry = %+v, want waiting", r)
 	}
+	if state := cs3.sess.Status(clock.Now()).State; state != tunnel.StateStopped && state != tunnel.StateExpired {
+		t.Fatalf("superseded session still live after hold expiry: %s", state)
+	}
+	h.outcomeWG.Wait()
 	if r := poll(gen2, dev2); r.State != "registered" {
 		t.Fatalf("new gen poll after hold expiry = %+v, want registered", r)
 	}
@@ -1530,8 +1581,7 @@ func TestStaffTunnelIdleSweeperAndCleanShutdown(t *testing.T) {
 		t.Fatalf("newStaffTunnelHandler: %v", err)
 	}
 	dev1 := newTestDeviceIdentity(t)
-	poll1 := baseOpPayload(cfg1.Scope, 1, "poll", "")
-	poll1["public_key"] = dev1.pubHex
+	poll1 := testStaffTunnelPoll(t, h1, cfg1.Scope, 1, dev1)
 	_, _ = postStaffTunnel(t, h1, poll1)
 	conn1 := baseOpPayload(cfg1.Scope, 1, "connect", RoleAdmin)
 	conn1["binding"] = dev1.bindingHex
@@ -1570,8 +1620,7 @@ func TestStaffTunnelIdleSweeperAndCleanShutdown(t *testing.T) {
 		t.Fatalf("NewStaffTunnelHandler: %v", err)
 	}
 	dev2 := newTestDeviceIdentity(t)
-	poll2 := baseOpPayload(cfg2.Scope, 1, "poll", "")
-	poll2["public_key"] = dev2.pubHex
+	poll2 := testStaffTunnelPoll(t, h2, cfg2.Scope, 1, dev2)
 	_, _ = postStaffTunnel(t, h2, poll2)
 
 	conn2 := baseOpPayload(cfg2.Scope, 1, "connect", RoleAdmin)
@@ -1672,17 +1721,6 @@ func TestStaffTunnelIdleSweeperAndCleanShutdown(t *testing.T) {
 	}
 }
 
-type staffTunnelWaitContext struct {
-	context.Context
-	waiting chan struct{}
-	once    sync.Once
-}
-
-func (c *staffTunnelWaitContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.waiting) })
-	return c.Context.Done()
-}
-
 func TestStaffTunnelLateConnectCleanupPreservesReplacement(t *testing.T) {
 	cfg, _ := defaultTestConfig(t)
 	clock := newTestTunnelClock()
@@ -1693,19 +1731,12 @@ func TestStaffTunnelLateConnectCleanupPreservesReplacement(t *testing.T) {
 	t.Cleanup(func() { _ = h.Shutdown(context.Background()) })
 	oldDevice, newDevice := newTestDeviceIdentity(t), newTestDeviceIdentity(t)
 
-	poll := func(gen int64, dev testDeviceIdentity) staffTunnelResponse {
-		payload := baseOpPayload(cfg.Scope, gen, "poll", "")
-		payload["public_key"] = dev.pubHex
-		resp, _ := postStaffTunnel(t, h, payload)
-		return resp
-	}
 	oldStarted, releaseOld := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(releaseOld) }) }
 	defer unblock()
 
 	oldFinished := make(chan Audit, 1)
-	replacementStarted := make(chan struct{}, 1)
 	h.connectBroker = func(ctx context.Context, actor StaffID, dest Destination) (LaunchTicket, Audit) {
 		access := ctx.Value(milepostAccessKey{}).(milepostAccess)
 		if access.enrollment.Generation == 1 {
@@ -1715,11 +1746,11 @@ func TestStaffTunnelLateConnectCleanupPreservesReplacement(t *testing.T) {
 			oldFinished <- audit
 			return ticket, audit
 		}
-		replacementStarted <- struct{}{}
 		return h.broker.Connect(ctx, actor, dest)
 	}
 
-	if got := poll(1, oldDevice); got.State != "registered" {
+	oldPoll := testStaffTunnelPoll(t, h, cfg.Scope, 1, oldDevice)
+	if got, _ := postStaffTunnel(t, h, oldPoll); got.State != "registered" {
 		t.Fatalf("old poll = %+v", got)
 	}
 	oldConnect := baseOpPayload(cfg.Scope, 1, "connect", RoleAdmin)
@@ -1731,23 +1762,19 @@ func TestStaffTunnelLateConnectCleanupPreservesReplacement(t *testing.T) {
 	}
 
 	clock.Advance(milepostOnlineLifetime)
-	if got := poll(2, newDevice); got.State != "registered" {
-		t.Fatalf("replacement poll = %+v", got)
+	oldStatus := baseOpPayload(cfg.Scope, 2, "registration_status", "")
+	oldStatus["public_key"], oldStatus["lease"] = oldDevice.pubHex, oldPoll["lease"]
+	oldStatus["nonce"], oldStatus["retired_generation"] = strings.Repeat("8b", staffTunnelKeyBytes), 1
+	if got, _ := postStaffTunnel(t, h, oldStatus); got.State != "pending" {
+		t.Fatalf("old registration behind destination barrier = %+v", got)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	waitContext := &staffTunnelWaitContext{Context: ctx, waiting: make(chan struct{})}
+	if got := openTestStaffTunnelLease(t, h, cfg.Scope, 2, newDevice); got.State != staffTunnelUnavailableState {
+		t.Fatalf("replacement Open bypassed retirement barrier: %+v", got)
+	}
 	replacement := baseOpPayload(cfg.Scope, 2, "connect", RoleAdmin)
 	replacement["binding"] = newDevice.bindingHex
-	replacementPost := startStaffTunnelPost(t, waitContext, h, replacement)
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
-	select {
-	case <-waitContext.waiting:
-	case <-replacementStarted:
-		t.Fatal("replacement reached Broker.Connect while old Connect could still clean up")
-	case <-timer.C:
-		t.Fatal("replacement did not reach the destination barrier")
+	if got, _ := postStaffTunnel(t, h, replacement); got.State != staffTunnelUnavailableState {
+		t.Fatalf("replacement Connect bypassed retirement barrier: %+v", got)
 	}
 
 	unblock()
@@ -1757,8 +1784,16 @@ func TestStaffTunnelLateConnectCleanupPreservesReplacement(t *testing.T) {
 	if got, _ := awaitStaffTunnelPost(t, oldPost, "old Connect cleanup"); got.State != staffTunnelUnavailableState {
 		t.Fatalf("old Connect exposed a pending attempt: %+v", got)
 	}
-	connected, _ := awaitStaffTunnelPost(t, replacementPost, "replacement Connect")
-	launch := poll(2, newDevice)
+	oldStatus["nonce"] = strings.Repeat("8c", staffTunnelKeyBytes)
+	if got, _ := postStaffTunnel(t, h, oldStatus); got.State != "expired" {
+		t.Fatalf("old registration after settled destination barrier = %+v", got)
+	}
+	replacementPoll := testStaffTunnelPoll(t, h, cfg.Scope, 2, newDevice)
+	if got, _ := postStaffTunnel(t, h, replacementPoll); got.State != "registered" {
+		t.Fatalf("replacement poll = %+v", got)
+	}
+	connected, _ := postStaffTunnel(t, h, replacement)
+	launch, _ := postStaffTunnel(t, h, replacementPoll)
 	if connected.State != "pending" || launch.State != "launch" || launch.Attempt != connected.Attempt {
 		t.Fatalf("replacement lost its launch after old cleanup: Connect=%+v poll=%+v", connected, launch)
 	}
@@ -1799,8 +1834,7 @@ func TestStaffTunnelCreationRaces(t *testing.T) {
 			}
 
 			dev := newTestDeviceIdentity(t)
-			poll := baseOpPayload(cfg.Scope, 1, "poll", "")
-			poll["public_key"] = dev.pubHex
+			poll := testStaffTunnelPoll(t, h, cfg.Scope, 1, dev)
 			if got, _ := postStaffTunnel(t, h, poll); got.State != "registered" {
 				t.Fatalf("initial poll = %+v", got)
 			}
@@ -1829,7 +1863,16 @@ func TestStaffTunnelCreationRaces(t *testing.T) {
 					t.Fatalf("Stop during creation = %+v, want stop_unconfirmed", got)
 				}
 			} else {
-				clock.Advance(staffTunnelRegistrationLifetime)
+				clock.Advance(milepostOnlineLifetime)
+				status := baseOpPayload(cfg.Scope, 1, "registration_status", "")
+				status["public_key"], status["lease"] = dev.pubHex, poll["lease"]
+				status["nonce"], status["retired_generation"] = strings.Repeat("94", staffTunnelKeyBytes), 1
+				if got, _ := postStaffTunnel(t, h, status); got.State != "pending" {
+					t.Fatalf("expiry proof while session creation was still running = %+v", got)
+				}
+				if got := openTestStaffTunnelLease(t, h, cfg.Scope, 1, dev); got.State != staffTunnelUnavailableState {
+					t.Fatalf("replacement Open bypassed pending session creation: %+v", got)
+				}
 			}
 
 			unblock()
@@ -1867,8 +1910,7 @@ func TestStaffTunnelStaleOperationsPreserveReplacementEnrollment(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = h.Shutdown(context.Background()) })
 	oldDevice, newDevice := newTestDeviceIdentity(t), newTestDeviceIdentity(t)
-	oldPoll := baseOpPayload(cfg.Scope, 1, "poll", "")
-	oldPoll["public_key"] = oldDevice.pubHex
+	oldPoll := testStaffTunnelPoll(t, h, cfg.Scope, 1, oldDevice)
 	if got, _ := postStaffTunnel(t, h, oldPoll); got.State != "registered" {
 		t.Fatalf("old poll = %+v", got)
 	}
@@ -1880,8 +1922,7 @@ func TestStaffTunnelStaleOperationsPreserveReplacementEnrollment(t *testing.T) {
 	}
 
 	clock.Advance(ticketLifetime)
-	newPoll := baseOpPayload(cfg.Scope, 2, "poll", "")
-	newPoll["public_key"] = newDevice.pubHex
+	newPoll := testStaffTunnelPoll(t, h, cfg.Scope, 2, newDevice)
 	if got, _ := postStaffTunnel(t, h, newPoll); got.State != "registered" {
 		t.Fatalf("replacement poll = %+v", got)
 	}

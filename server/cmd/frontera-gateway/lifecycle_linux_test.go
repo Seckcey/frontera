@@ -52,6 +52,9 @@ type lifecycleReply struct {
 	Session      string                 `json:"session"`
 	Registration *lifecycleRegistration `json:"registration"`
 	Bootstrap    *lifecycleBootstrap    `json:"bootstrap"`
+	Lease        string                 `json:"lease"`
+	Nonce        string                 `json:"nonce"`
+	Generation   uint64                 `json:"generation"`
 }
 
 type lifecycleRegistration struct {
@@ -286,7 +289,7 @@ func lifecyclePostRequest(ctx context.Context, addr, op string, fields map[strin
 		"protocol": lifecycleProtocol, "op": op, "generation": 7,
 		"tenant_id": 101, "client_id": 202, "agent_id": 303,
 	}
-	if op != "poll" {
+	if op != "poll" && op != "registration_open" && op != "registration_status" {
 		payload["user_id"], payload["role"] = lifecycleStaffID, managed.RoleTech
 	}
 	for key, value := range fields {
@@ -377,7 +380,12 @@ func registerLifecycleSession(t *testing.T, ctx context.Context, client *http.Cl
 	deviceHex := hex.EncodeToString(devicePublic)
 	deviceHash := sha256.Sum256(devicePublic)
 	deviceBinding := hex.EncodeToString(deviceHash[:])
-	pollFields := map[string]any{"public_key": deviceHex}
+	openNonce := strings.Repeat("7e", 32)
+	opened := call("registration_open", "opened", map[string]any{"public_key": deviceHex, "nonce": openNonce})
+	if opened.Binding != deviceBinding || opened.Nonce != openNonce || opened.Generation != 7 || len(opened.Lease) != 64 {
+		t.Fatal("open did not return the exact registration lease envelope")
+	}
+	pollFields := map[string]any{"public_key": deviceHex, "lease": opened.Lease}
 	call("poll", "registered", pollFields)
 	status := call("status", "ready", nil)
 	if status.Binding != deviceBinding {

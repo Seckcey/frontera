@@ -24,21 +24,32 @@ const (
 
 type staffTunnelRequest struct {
 	milepostRequest
-	kx   [staffTunnelKeyBytes]byte
-	sign [staffTunnelKeyBytes]byte
+	kx                [staffTunnelKeyBytes]byte
+	sign              [staffTunnelKeyBytes]byte
+	lease             [staffTunnelKeyBytes]byte
+	nonce             [staffTunnelKeyBytes]byte
+	retiredGeneration uint64
 }
 
 type staffTunnelResponse struct {
-	Protocol     string                           `json:"protocol"`
-	State        string                           `json:"state"`
-	Binding      string                           `json:"binding,omitempty"`
-	Attempt      string                           `json:"attempt,omitempty"`
-	StaffID      StaffID                          `json:"user_id,omitempty"`
-	Role         Role                             `json:"role,omitempty"`
-	Challenge    string                           `json:"challenge,omitempty"`
-	Session      string                           `json:"session,omitempty"`
-	Registration *staffTunnelRegistrationResponse `json:"registration,omitempty"`
-	Bootstrap    *staffTunnelBootstrap            `json:"bootstrap,omitempty"`
+	Protocol          string                           `json:"protocol"`
+	State             string                           `json:"state"`
+	Binding           string                           `json:"binding,omitempty"`
+	Attempt           string                           `json:"attempt,omitempty"`
+	StaffID           StaffID                          `json:"user_id,omitempty"`
+	Role              Role                             `json:"role,omitempty"`
+	Challenge         string                           `json:"challenge,omitempty"`
+	Session           string                           `json:"session,omitempty"`
+	Registration      *staffTunnelRegistrationResponse `json:"registration,omitempty"`
+	Bootstrap         *staffTunnelBootstrap            `json:"bootstrap,omitempty"`
+	Lease             string                           `json:"lease,omitempty"`
+	Nonce             string                           `json:"nonce,omitempty"`
+	Generation        uint64                           `json:"generation,omitempty"`
+	RetiredGeneration uint64                           `json:"retired_generation,omitempty"`
+}
+
+func staffTunnelLeaseDeviceOp(op string) bool {
+	return op == "poll" || op == "registration_open" || op == "registration_status"
 }
 
 type staffTunnelRegistrationResponse struct {
@@ -249,12 +260,13 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 		AgentID:  positiveMilepostID(fields["agent_id"]),
 	}
 	request.enrollment.Generation = uint64(positiveMilepostID(fields["generation"]))
-	if !request.enrollment.Destination.valid() || request.enrollment.Generation == 0 {
+	if !request.enrollment.Destination.valid() || request.enrollment.Generation == 0 ||
+		(staffTunnelLeaseDeviceOp(request.op) && request.enrollment.Generation > 1<<60) {
 		return staffTunnelRequest{}, false
 	}
 
 	fieldCount := 6
-	if request.op != "poll" {
+	if !staffTunnelLeaseDeviceOp(request.op) {
 		request.actor = StaffID(positiveMilepostID(fields["user_id"]))
 		var role string
 		if request.actor == 0 || !unmarshalStaffTunnelString(fields["role"], &role) {
@@ -269,10 +281,25 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 
 	switch request.op {
 	case "poll":
-		if !request.parsePublicKey(fields["public_key"]) {
+		if !request.parsePublicKey(fields["public_key"]) ||
+			!unmarshalStaffTunnelHexNonzero(fields["lease"], request.lease[:]) {
 			return staffTunnelRequest{}, false
 		}
-		fieldCount++
+		fieldCount += 2
+	case "registration_open", "registration_status":
+		if !request.parsePublicKey(fields["public_key"]) ||
+			!unmarshalStaffTunnelHexNonzero(fields["nonce"], request.nonce[:]) {
+			return staffTunnelRequest{}, false
+		}
+		fieldCount += 2
+		if request.op == "registration_status" {
+			request.retiredGeneration = uint64(positiveMilepostID(fields["retired_generation"]))
+			if request.retiredGeneration == 0 || request.retiredGeneration > 1<<60 ||
+				!unmarshalStaffTunnelHexNonzero(fields["lease"], request.lease[:]) {
+				return staffTunnelRequest{}, false
+			}
+			fieldCount += 2
+		}
 	case "status":
 	case "connect":
 		if !unmarshalStaffTunnelHexNonzero(fields["binding"], request.enrollment.DeviceKeyHash[:]) {
