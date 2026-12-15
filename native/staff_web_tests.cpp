@@ -101,6 +101,217 @@ void policy() {
           "WebAssembly CSP appears only when explicitly requested");
 }
 
+void proof() {
+    const auto evidence_wire = [](std::string_view run_id, std::string_view subtype, std::string_view payload) {
+        return "H2 EVIDENCE " + std::string(run_id) + " " + std::string(subtype) + " " + std::string(payload);
+    };
+    const auto painted_wire = [](std::string_view run_id, std::string_view grant, std::string_view frame, std::string_view seq) {
+        return "H2 PAINTED " + std::string(run_id) + " " + std::string(grant) + " " + std::string(frame) + " " + std::string(seq);
+    };
+    const auto expect_evidence = [&](std::string_view run_id, std::string_view subtype, std::string_view payload,
+                                     ProofKind expected_kind, const char* label) {
+        const auto text = evidence_wire(run_id, subtype, payload);
+        const auto parsed = decode_proof(text);
+        const auto expected_run_pos = std::size_t{12};
+        const auto expected_encoded_pos = expected_run_pos + run_id.size() + 1 + subtype.size() + 1;
+        check(parsed && parsed->kind == expected_kind && parsed->run == run_id && parsed->encoded == payload &&
+              parsed->run.data() == text.data() + expected_run_pos &&
+              parsed->encoded.data() == text.data() + expected_encoded_pos &&
+              parsed->capture_grant == 0 && parsed->native_frame == 0 && parsed->wire_frame_sequence == 0, label);
+    };
+    const auto expect_painted = [&](std::string_view run_id, std::string_view grant, std::string_view frame,
+                                    std::string_view seq, Time expected_grant, Time expected_frame, Time expected_seq,
+                                    const char* label) {
+        const auto text = painted_wire(run_id, grant, frame, seq);
+        const auto parsed = decode_proof(text);
+        check(parsed && parsed->kind == ProofKind::painted && parsed->run == run_id &&
+              parsed->run.data() == text.data() + 11 && parsed->encoded.empty() &&
+              parsed->capture_grant == expected_grant && parsed->native_frame == expected_frame &&
+              parsed->wire_frame_sequence == expected_seq, label);
+    };
+
+    const std::string_view ready_text = "H2 READY PROOF1";
+    const auto ready_parsed = decode_proof(ready_text);
+    check(ready_parsed && ready_parsed->kind == ProofKind::ready && ready_parsed->run.empty() &&
+          ready_parsed->encoded.empty() && ready_parsed->capture_grant == 0 &&
+          ready_parsed->native_frame == 0 && ready_parsed->wire_frame_sequence == 0, "canonical proof ready");
+
+    expect_evidence(run, "MANIFEST", "AA", ProofKind::manifest, "1-byte all-zero opaque manifest envelope");
+    expect_evidence(run, "MANIFEST", "AQ", ProofKind::manifest, "1-byte manifest envelope sextet Q");
+    expect_evidence(run, "MANIFEST", "Ag", ProofKind::manifest, "1-byte manifest envelope sextet g");
+    expect_evidence(run, "MANIFEST", "_w", ProofKind::manifest, "1-byte manifest envelope sextet w");
+    expect_evidence(run, "STOP", "AAA", ProofKind::stop, "2-byte all-zero stop envelope");
+    expect_evidence(run, "STOP", "AAE", ProofKind::stop, "2-byte stop envelope sextet E");
+    expect_evidence(run, "STOP", "-_8", ProofKind::stop, "2-byte stop envelope base64url symbols");
+    expect_evidence(run, "ENDED", "AAAA", ProofKind::ended, "3-byte all-zero ended envelope");
+    expect_evidence(run, "ENDED", "a-_9", ProofKind::ended, "3-byte ended envelope full alphabet");
+    expect_evidence(run, "ENDED", "Az0_", ProofKind::ended, "3-byte ended envelope trailing underscore");
+    expect_evidence(run, "ENDED", "Az0-", ProofKind::ended, "3-byte ended envelope trailing hyphen");
+    expect_evidence("00000000000000000000000000000001", "MANIFEST", "AQ", ProofKind::manifest, "lowest nonzero run");
+    expect_evidence("0123456789abcdef0123456789abcdef", "STOP", "AAE", ProofKind::stop, "all lowercase hex digits run");
+    expect_evidence("ffffffffffffffffffffffffffffffff", "ENDED", "a-_9", ProofKind::ended, "highest lowercase hex run");
+
+    const auto max_2046 = std::string(2727, 'A') + "_";
+    const auto max_2047 = std::string(2729, 'a') + "w";
+    const auto max_2048 = std::string(2730, 'A') + "8";
+    expect_evidence(run, "MANIFEST", max_2046, ProofKind::manifest, "2046-byte envelope");
+    expect_evidence(run, "STOP", max_2047, ProofKind::stop, "2047-byte envelope");
+    expect_evidence(run, "ENDED", max_2048, ProofKind::ended, "exact 2048-byte max envelope");
+
+    expect_painted(run, "1", "1", "1", 1, 1, 1, "minimum positive painted fields");
+    expect_painted(run, "7", "42", "19", 7, 42, 19, "distinct painted field order");
+    expect_painted(run, "9007199254740991", "9007199254740991", "9007199254740991",
+                   wire::maximum_wire_integer, wire::maximum_wire_integer, wire::maximum_wire_integer,
+                   "maximum JS-safe painted integers");
+    expect_painted("0123456789abcdef0123456789abcdef", "1", "9007199254740991", "2",
+                   1, wire::maximum_wire_integer, 2, "mixed painted bounds");
+
+    check(!decode_proof(""), "empty wire rejected");
+    const auto wire_4096 = evidence_wire(run, "MANIFEST", std::string(4042, 'A'));
+    const auto wire_4097 = evidence_wire(run, "MANIFEST", std::string(4043, 'A'));
+    const auto ready_4097 = std::string("H2 READY PROOF1 ") + std::string(4081, 'A');
+    check(wire_4096.size() == wire::maximum_message && !decode_proof(wire_4096), "4096-byte wire oversized envelope rejected");
+    check(wire_4097.size() == wire::maximum_message + 1 && !decode_proof(wire_4097), "4097-byte wire rejected");
+    check(ready_4097.size() == wire::maximum_message + 1 && !decode_proof(ready_4097), "4097-byte ready wire rejected");
+
+    const std::string bad_envelopes[] = {
+        "A", "AAAAA", std::string(2729, 'A'),
+        std::string(2732, 'A'), std::string(2734, 'A'),
+        "AB", "AC", "AE", "AI", "AP", "AR", "A-", "A_",
+        "AAB", "AAC", "AAD", "AA9", "AA-", "AA_",
+        std::string(2729, 'A') + "B", std::string(2729, 'A') + "x",
+        std::string(2730, 'A') + "B", std::string(2730, 'A') + "C", std::string(2730, 'A') + "9", std::string(2730, 'A') + "_",
+        "=", "A=", "AA=", "AA==", "AAA=", "AAAA=", "====",
+        std::string(2730, 'A') + "=", std::string(2731, 'A') + "=",
+        "AA+A", "AA/A", "+AAA", "/AAA", "AAA+", "AAA/",
+        "{}", "AA.A", "AA:A", "AA%A", "AA~A",
+    };
+    for (const auto& bad_envelope : bad_envelopes) {
+        const auto text = evidence_wire(run, "MANIFEST", bad_envelope);
+        check(!decode_proof(text), "invalid evidence envelope rejected");
+    }
+    const auto stop_over = evidence_wire(run, "STOP", std::string(2732, 'A'));
+    const auto ended_over = evidence_wire(run, "ENDED", std::string(2732, 'A'));
+    check(!decode_proof(stop_over) && !decode_proof(ended_over), "2049-byte envelope rejected for STOP and ENDED");
+
+    const std::string_view bad_numbers[] = {
+        "0", "01", "00", "0007", "-1", "-0", "+1",
+        "9007199254740992", "9223372036854775807", "9223372036854775808", "999999999999999999999999999",
+        "1.0", "1e1", "0x1", "1a", "a", "1_0",
+    };
+    for (const auto bad_number : bad_numbers) {
+        const auto bad_grant = painted_wire(run, bad_number, "1", "1");
+        const auto bad_frame = painted_wire(run, "1", bad_number, "1");
+        const auto bad_seq = painted_wire(run, "1", "1", bad_number);
+        check(!decode_proof(bad_grant) && !decode_proof(bad_frame) && !decode_proof(bad_seq),
+              "invalid painted integer rejected in all three positions");
+    }
+
+    const std::string_view bad_runs[] = {
+        "00000000000000000000000000000000",
+        "1111111111111111111111111111111",
+        "111111111111111111111111111111111",
+        "1111111111111111111111111111111A",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "1111111111111111111111111111111g",
+        "11111111-1111-1111-1111-11111111",
+    };
+    for (const auto bad_run : bad_runs) {
+        const auto bad_ev = evidence_wire(bad_run, "MANIFEST", "AA");
+        const auto bad_pt = painted_wire(bad_run, "1", "2", "3");
+        check(!decode_proof(bad_ev) && !decode_proof(bad_pt), "invalid run rejected");
+    }
+
+    const std::string bad_messages[] = {
+        "H1 READY PROOF1", "H3 READY PROOF1", "h2 READY PROOF1", "H20 READY PROOF1", "FRONTERA-TUNNEL-2 READY PROOF1",
+        "H2 READY PROOF0", "H2 READY PROOF2", "H2 READY PROOF10", "H2 READY proof1", "H2 READY PROOF", "H2 READY 1",
+        "H1 EVIDENCE " + std::string(run) + " MANIFEST AA",
+        "H3 PAINTED " + std::string(run) + " 1 2 3",
+        "H2 READY " + std::string(run) + " PROOF1",
+        "H2 READY PROOF1 " + std::string(run),
+        "H2 READY PROOF1 extra",
+        "H2 ready PROOF1",
+        "H2 evidence " + std::string(run) + " MANIFEST AA",
+        "H2 painted " + std::string(run) + " 1 2 3",
+        "H2 EVIDENCE " + std::string(run) + " MANIFEST",
+        "H2 EVIDENCE " + std::string(run) + " MANIFEST AA extra",
+        "H2 EVIDENCE MANIFEST AA",
+        "H2 EVIDENCE " + std::string(run) + " manifest AA",
+        "H2 EVIDENCE " + std::string(run) + " stop AA",
+        "H2 EVIDENCE " + std::string(run) + " ended AA",
+        "H2 EVIDENCE " + std::string(run) + " READY AA",
+        "H2 EVIDENCE " + std::string(run) + " PAINTED AA",
+        "H2 EVIDENCE " + std::string(run) + " BEGIN AA",
+        "H2 EVIDENCE " + std::string(run) + " UNKNOWN AA",
+        "H2 PAINTED " + std::string(run) + " 1 2",
+        "H2 PAINTED " + std::string(run) + " 1 2 3 4",
+        "H2 PAINTED " + std::string(run) + " 1 2 3 extra",
+        "H2 PAINTED 1 2 3",
+        "H2 UNKNOWN " + std::string(run) + " AA",
+        "H2 READY",
+        "H2 PREPARED " + std::string(run) + " " + key1 + " " + key2,
+        "H2 GRANT " + std::string(run) + " 1 0 1000000 3000",
+        "H2 FRAME " + std::string(run) + " 1 1",
+        "H2 RELEASED " + std::string(run) + " 1",
+        "H2 INPUT " + std::string(run) + " 1 RELEASE",
+        "H2 DRAIN " + std::string(run) + " " + attempt,
+        "H2 ENDED " + std::string(run) + " 1",
+        "H2 PREPARE " + std::string(run) + " " + socket,
+        "H2 BEGIN " + std::string(run) + " HOST " + attempt + " " + sid + " " + key1 + " " + key2 +
+            " 1000000 " + viewer + " " + socket + " " + key1 + " " + key3,
+        "H2 PIXELS " + std::string(run) + " 1 1 640 480 1000000",
+        "H2 STOP " + std::string(run),
+        "H2 DRAINED " + std::string(run) + " " + attempt,
+        "FRONTERA-TUNNEL-2 HELLO " + std::string(run) + "\n",
+        " H2 READY PROOF1", "H2 READY PROOF1 ", "H2  READY PROOF1", "H2 READY  PROOF1",
+        " H2 EVIDENCE " + std::string(run) + " MANIFEST AA",
+        "H2 EVIDENCE " + std::string(run) + " MANIFEST AA ",
+        "H2 EVIDENCE  " + std::string(run) + " MANIFEST AA",
+        "H2 EVIDENCE " + std::string(run) + "  MANIFEST AA",
+        "H2 EVIDENCE " + std::string(run) + " MANIFEST  AA",
+        "H2 EVIDENCE " + std::string(run) + " MANIFEST ",
+        " H2 PAINTED " + std::string(run) + " 1 2 3",
+        "H2 PAINTED " + std::string(run) + " 1 2 3 ",
+        "H2 PAINTED  " + std::string(run) + " 1 2 3",
+        "H2 PAINTED " + std::string(run) + " 1  2 3",
+        "H2 PAINTED " + std::string(run) + " 1 2  3",
+        "H2\tREADY PROOF1", "H2 READY\tPROOF1", "H2\vREADY PROOF1", "H2\fREADY PROOF1",
+        "H2\nREADY PROOF1", "H2\rREADY PROOF1", "H2 READY PROOF1\n", "H2 READY PROOF1\r", "H2 READY PROOF1\r\n",
+        "H2 EVIDENCE\t" + std::string(run) + " MANIFEST AA",
+        "H2 EVIDENCE " + std::string(run) + " MANIFEST AA\n",
+        "H2 EVIDENCE " + std::string(run) + " MANIFEST AA\r\n",
+        "H2 PAINTED " + std::string(run) + " 1\t2 3",
+        "H2 PAINTED " + std::string(run) + " 1 2 3\n",
+        "H2 PAINTED " + std::string(run) + " 1 2 3\r\n",
+        "H2\xc2\xa0" "READY PROOF1", "H2 READY PROOF1\x7f", "H2 READY PROOF1\x1f",
+        evidence_wire(run, "MANIFEST", "AA") + "\xc2\xa0",
+    };
+    for (const auto& bad_message : bad_messages) {
+        check(!decode_proof(bad_message), "wrong version, field, direction, legacy verb, or whitespace rejected");
+    }
+
+    auto nul_ready = std::string("H2 READY PROOF1");
+    nul_ready.push_back('\0');
+    auto nul_evidence = evidence_wire(run, "MANIFEST", "AA");
+    nul_evidence.push_back('\0');
+    auto nul_painted = painted_wire(run, "1", "2", "3");
+    nul_painted.push_back('\0');
+    auto embedded_nul = std::string("H2 READY");
+    embedded_nul.push_back('\0');
+    embedded_nul.append("PROOF1");
+    check(!decode_proof(nul_ready) && !decode_proof(nul_evidence) &&
+          !decode_proof(nul_painted) && !decode_proof(embedded_nul), "NUL terminators and embedded NUL rejected");
+
+    const auto package = parse_manifest(manifest());
+    const auto manifest_sample = evidence_wire(run, "MANIFEST", "AA");
+    const auto painted_sample = painted_wire(run, "1", "2", "3");
+    check(package && decode("H2 READY", Sender::web, *package).has_value() &&
+          !decode(ready_text, Sender::web, *package) && !decode(ready_text, Sender::native, *package) &&
+          !decode(manifest_sample, Sender::web, *package) && !decode(manifest_sample, Sender::native, *package) &&
+          !decode(painted_sample, Sender::web, *package) && !decode(painted_sample, Sender::native, *package) &&
+          !wire::decode(ready_text, Sender::web), "existing bridge decode remains unchanged and disjoint from proof messages");
+}
+
 void identity() {
     const auto object = Microsoft::WRL::Make<IdentityProbe>();
     const auto other = Microsoft::WRL::Make<IdentityProbe>();
@@ -166,6 +377,7 @@ void profile() {
 int wmain(int argc, const wchar_t* const* argv) {
     check(argc == 3 && (std::wstring_view(argv[2]) == L"present" || std::wstring_view(argv[2]) == L"absent"), "test arguments");
     policy();
+    proof();
     identity();
     buffers();
     embedded(argv[1], std::wstring_view(argv[2]) == L"present");

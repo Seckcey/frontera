@@ -83,6 +83,90 @@ inline std::optional<tunnel_web::Message> decode(std::string_view wire, Sender s
         [&](auto viewer, auto socket) { return viewer == package.viewer && socket == package.socket; });
 }
 
+enum class ProofKind { ready, manifest, stop, ended, painted };
+
+struct ProofMessage {
+    ProofKind kind;
+    std::string_view run{};
+    std::string_view encoded{};
+    Time capture_grant = 0;
+    Time native_frame = 0;
+    Time wire_frame_sequence = 0;
+};
+
+namespace detail {
+
+inline constexpr std::size_t minimum_proof_envelope_bytes = 1;
+inline constexpr std::size_t maximum_proof_envelope_bytes = 2048;
+
+inline std::optional<unsigned> base64url_sextet(char c) {
+    if (c >= 'A' && c <= 'Z') return static_cast<unsigned>(c - 'A');
+    if (c >= 'a' && c <= 'z') return static_cast<unsigned>(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return static_cast<unsigned>(c - '0' + 52);
+    if (c == '-') return 62u;
+    if (c == '_') return 63u;
+    return std::nullopt;
+}
+
+inline bool canonical_proof_envelope(std::string_view value) {
+    constexpr std::size_t maximum_encoded_length = (maximum_proof_envelope_bytes * 8 + 5) / 6;
+    const auto remainder = value.size() % 4;
+    if (value.size() < 2 || value.size() > maximum_encoded_length || remainder == 1) return false;
+    const auto decoded_bytes = (value.size() / 4) * 3 + (remainder == 0 ? std::size_t{0} : remainder - 1);
+    if (decoded_bytes < minimum_proof_envelope_bytes || decoded_bytes > maximum_proof_envelope_bytes) return false;
+    unsigned last = 0;
+    for (const char c : value) {
+        const auto sextet = base64url_sextet(c);
+        if (!sextet) return false;
+        last = *sextet;
+    }
+    const unsigned mask = remainder == 2 ? 0x0fu : remainder == 3 ? 0x03u : 0x00u;
+    return (last & mask) == 0u;
+}
+
+} // namespace detail
+
+// Pure supplementary production web-to-native proof decoder.
+// Evidence envelopes are opaque here and convey no authority.
+inline std::optional<ProofMessage> decode_proof(std::string_view wire) {
+    if (wire.empty() || wire.size() > tunnel_web::maximum_message || !std::all_of(wire.begin(), wire.end(), [](char c) {
+        return c >= ' ' && c <= '~';
+    })) return std::nullopt;
+    std::array<std::string_view, 6> tokens{};
+    std::size_t count = 0;
+    for (;;) {
+        const auto space = wire.find(' ');
+        if (count == tokens.size() || wire.empty() || space == 0) return std::nullopt;
+        tokens[count++] = wire.substr(0, space);
+        if (space == wire.npos) break;
+        wire.remove_prefix(space + 1);
+    }
+    if (count < 3 || tokens[0] != "H2") return std::nullopt;
+    if (tokens[1] == "READY") {
+        if (count != 3 || tokens[2] != "PROOF1") return std::nullopt;
+        return ProofMessage{ProofKind::ready};
+    }
+    if (tokens[1] == "EVIDENCE") {
+        if (count != 5 || !tunnel_foreground::nonce_valid(tokens[2])) return std::nullopt;
+        ProofKind kind = ProofKind::manifest;
+        if (tokens[3] == "MANIFEST") kind = ProofKind::manifest;
+        else if (tokens[3] == "STOP") kind = ProofKind::stop;
+        else if (tokens[3] == "ENDED") kind = ProofKind::ended;
+        else return std::nullopt;
+        if (!detail::canonical_proof_envelope(tokens[4])) return std::nullopt;
+        return ProofMessage{kind, tokens[2], tokens[4]};
+    }
+    if (tokens[1] == "PAINTED") {
+        if (count != 6 || !tunnel_foreground::nonce_valid(tokens[2])) return std::nullopt;
+        const auto capture_grant = tunnel_web::wire_number(tokens[3]);
+        const auto native_frame = tunnel_web::wire_number(tokens[4]);
+        const auto wire_frame_sequence = tunnel_web::wire_number(tokens[5]);
+        if (!capture_grant || !native_frame || !wire_frame_sequence) return std::nullopt;
+        return ProofMessage{ProofKind::painted, tokens[2], {}, *capture_grant, *native_frame, *wire_frame_sequence};
+    }
+    return std::nullopt;
+}
+
 inline std::optional<std::size_t> rgba_bytes(Time width, Time height) {
     if (width < 1 || width > tunnel_web::maximum_width || height < 1 || height > tunnel_web::maximum_height) return {};
     return static_cast<std::size_t>(width * height * 4);
