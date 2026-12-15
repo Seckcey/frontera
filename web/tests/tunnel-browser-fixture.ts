@@ -19,6 +19,7 @@ const JPEG_QUALITY = 0.72;
 const MAX_SYNTHETIC_JPEG_BYTES = 180_000;
 const MAX_GRANT_HISTORY = 24;
 const MAX_CALLBACK_MILESTONES = 16;
+const MAX_CHROME_TRACE_EVENTS = 32;
 const FIXTURE_CSRF_HEADER = 'X-Frontera-Fixture';
 const FIXTURE_CSRF_VALUE = '1';
 
@@ -134,6 +135,7 @@ export interface SyntheticFixtureOptions {
   readonly stallDraw?: boolean;
   readonly suppressProgress?: boolean;
   readonly frameIntervalMs?: number;
+  readonly traceChrome?: boolean;
 }
 
 export interface SyntheticFixtureToggles {
@@ -152,6 +154,8 @@ export interface SyntheticFixtureCounters {
   callbacksAfterCleanup: number;
   drawsAfterCleanup: number;
   hostDraws: number;
+  encodesStarted: number;
+  encodesCompleted: number;
   framesSent: number;
   framesReceived: number;
   framesPainted: number;
@@ -167,6 +171,34 @@ export interface SyntheticFixtureCounters {
   clicksReceived: number;
   progressOk: number;
   progressFailed: number;
+}
+
+interface PointerTraceEvent {
+  readonly type: 'pointermove' | 'pointerdown' | 'pointerup' | 'pointercancel' | 'click';
+  readonly atMs: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+interface LifecycleTraceEvent {
+  readonly type: 'start' | 'visibilitychange' | 'focus' | 'blur' | 'pagehide' | 'freeze';
+  readonly atMs: number;
+  readonly visibility: DocumentVisibilityState;
+  readonly focused: boolean;
+}
+
+interface HostInputTracePoint {
+  readonly atMs: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+interface ChromeFixtureTrace {
+  readonly lifecycle: readonly LifecycleTraceEvent[];
+  readonly pointers: readonly PointerTraceEvent[];
+  readonly latestMove: HostInputTracePoint | null;
+  readonly lastButtonDown: HostInputTracePoint | null;
+  readonly encodeInFlight: boolean;
 }
 
 export interface SyntheticFixtureReport {
@@ -189,6 +221,7 @@ export interface SyntheticFixtureReport {
   readonly counters: Readonly<SyntheticFixtureCounters>;
   readonly toggles: Readonly<SyntheticFixtureToggles>;
   readonly end: TunnelEndStatus | null;
+  readonly chromeTrace: ChromeFixtureTrace | null;
 }
 
 export interface SyntheticFixtureHandle {
@@ -221,6 +254,11 @@ function copyToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 function clampUnit(value: number): number {
   if (!Number.isFinite(value)) return 0.5;
   return Math.min(1, Math.max(0, value));
+}
+
+function appendTraceEvent<T>(events: T[], event: T): void {
+  if (events.length === MAX_CHROME_TRACE_EVENTS) events.shift();
+  events.push(event);
 }
 
 async function detectWebCodecsVp8Support(): Promise<boolean> {
@@ -275,6 +313,43 @@ async function bootSyntheticFixture(): Promise<void> {
 
   const role: Role | null =
     rawOpts && (rawOpts.role === 'viewer' || rawOpts.role === 'host') ? rawOpts.role : null;
+  const traceChrome = rawOpts?.traceChrome === true;
+  const lifecycleTrace: LifecycleTraceEvent[] = [];
+  const pointerTrace: PointerTraceEvent[] = [];
+  let latestMove: HostInputTracePoint | null = null;
+  let lastButtonDown: HostInputTracePoint | null = null;
+
+  if (traceChrome) {
+    const recordLifecycle = (type: LifecycleTraceEvent['type']): void => {
+      appendTraceEvent(lifecycleTrace, {
+        type,
+        atMs: Math.round(performance.now()),
+        visibility: document.visibilityState,
+        focused: document.hasFocus(),
+      });
+    };
+    recordLifecycle('start');
+    for (const type of ['visibilitychange', 'freeze'] as const) {
+      document.addEventListener(type, () => recordLifecycle(type));
+    }
+    for (const type of ['focus', 'blur', 'pagehide'] as const) {
+      window.addEventListener(type, () => recordLifecycle(type));
+    }
+    if (role === 'viewer' && canvas) {
+      for (const type of ['pointermove', 'pointerdown', 'pointerup', 'pointercancel', 'click'] as const) {
+        canvas.addEventListener(type, (event) => {
+          if (!event.isTrusted) return;
+          const rect = canvas.getBoundingClientRect();
+          appendTraceEvent(pointerTrace, {
+            type,
+            atMs: Math.round(event.timeStamp),
+            x: Math.round(event.clientX - rect.left),
+            y: Math.round(event.clientY - rect.top),
+          });
+        });
+      }
+    }
+  }
 
   const frameIntervalMs =
     typeof rawOpts?.frameIntervalMs === 'number' && Number.isFinite(rawOpts.frameIntervalMs)
@@ -297,6 +372,8 @@ async function bootSyntheticFixture(): Promise<void> {
     callbacksAfterCleanup: 0,
     drawsAfterCleanup: 0,
     hostDraws: 0,
+    encodesStarted: 0,
+    encodesCompleted: 0,
     framesSent: 0,
     framesReceived: 0,
     framesPainted: 0,
@@ -456,11 +533,13 @@ async function bootSyntheticFixture(): Promise<void> {
       return;
     }
     encodeInFlight = true;
+    counters.encodesStarted++;
     lastEncodeMonoMs = nowMono;
 
     try {
       canvas.toBlob(
         (blob) => {
+          counters.encodesCompleted++;
           void (async (): Promise<void> => {
             try {
               if (
@@ -678,6 +757,13 @@ async function bootSyntheticFixture(): Promise<void> {
         counters: Object.freeze({ ...counters }),
         toggles: Object.freeze({ ...toggles }),
         end: endResult ?? snap?.end ?? null,
+        chromeTrace: traceChrome ? {
+          lifecycle: [...lifecycleTrace],
+          pointers: [...pointerTrace],
+          latestMove,
+          lastButtonDown,
+          encodeInFlight,
+        } : null,
       });
     },
     setToggles: (patch: Partial<SyntheticFixtureToggles>): void => {
@@ -802,11 +888,17 @@ async function bootSyntheticFixture(): Promise<void> {
               counters.inputsReceived++;
               if (input.type === 'move') {
                 counters.movesReceived++;
+                if (traceChrome) {
+                  latestMove = { x: input.x, y: input.y, atMs: Math.round(performance.now()) };
+                }
                 cursorX = Math.round((input.x / 65_535) * (SCREEN_WIDTH - 1));
                 cursorY = Math.round((input.y / 65_535) * (SCREEN_HEIGHT - 1));
               } else if (input.type === 'button') {
                 if (input.down) {
                   counters.clicksReceived++;
+                  if (traceChrome && latestMove) {
+                    lastButtonDown = { ...latestMove, atMs: Math.round(performance.now()) };
+                  }
                 }
               }
             }

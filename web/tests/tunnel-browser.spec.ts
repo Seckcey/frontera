@@ -142,6 +142,8 @@ interface RoleTrafficObservation {
   plaintextLeakCount: number;
 }
 
+type FixtureChromeMode = 'baseline' | 'windows';
+
 function resolveTunnelBinaryPath(): string | null {
   const candidate = process.env['FRONTERA_TUNNEL_BINARY'] ?? '';
   if (candidate.length === 0 || !path.isAbsolute(candidate)) {
@@ -320,7 +322,12 @@ function extractInboundAuthorityControlMetadata(
   return null;
 }
 
-function observeRoleTraffic(page: Page, expectedOrigin: string, role: Role): RoleTrafficObservation {
+function observeRoleTraffic(
+  page: Page,
+  expectedOrigin: string,
+  role: Role,
+  onStopRequest?: (role: Role) => void,
+): RoleTrafficObservation {
   const outboundDir = role === 'viewer' ? StreamDirection.ViewerToHost : StreamDirection.HostToViewer;
   const inboundDir = role === 'viewer' ? StreamDirection.HostToViewer : StreamDirection.ViewerToHost;
   const outboundMax = role === 'host' ? MAX_HOST_MEDIA_BYTES : MAX_VIEWER_MEDIA_BYTES;
@@ -472,6 +479,7 @@ function observeRoleTraffic(page: Page, expectedOrigin: string, role: Role): Rol
           inspectTextForPlaintextMedia(payload);
           if (isExactStopControlRequest(payload)) {
             obs.stopRequestsSent++;
+            onStopRequest?.(role);
           } else if (isSignedStoppedControlEnvelope(payload)) {
             obs.stopConfirmationsSent++;
           }
@@ -705,6 +713,69 @@ async function getFixtureReport(page: Page): Promise<SyntheticFixtureReport> {
     }
     return handle.getReport();
   });
+}
+
+async function chromeRoleTrace(page: Page, traffic: RoleTrafficObservation) {
+  const report = await getFixtureReport(page).catch(() => null);
+  return {
+    state: report?.tunnelState,
+    endReason: report?.end?.reason,
+    counters: report?.counters,
+    browser: report?.chromeTrace,
+    wire: {
+      framesSent: traffic.mediaFramesSent,
+      framesReceived: traffic.mediaFramesReceived,
+      acksSent: traffic.mediaAcksSent,
+      acksReceived: traffic.mediaAcksReceived,
+      stopRequestsSent: traffic.stopRequestsSent,
+    },
+  };
+}
+
+async function positionFixtureChromeWindows(viewerPage: Page, hostPage: Page) {
+  const viewport = viewerPage.viewportSize();
+  expect(viewport).not.toBeNull();
+  expect(hostPage.viewportSize()).toEqual(viewport);
+  const width = viewport!.width + 64;
+  const height = viewport!.height + 128;
+  // The disposable 3200x1400 display leaves its initial pointer in the gap between windows.
+  const centerX = 1600;
+  const margin = 32;
+  const hostLeft = margin;
+  const viewerLeft = 2 * centerX - margin - width;
+  expect(hostLeft + width).toBeLessThan(centerX);
+  expect(viewerLeft).toBeGreaterThan(centerX);
+
+  async function position(page: Page, left: number) {
+    const cdp = await page.context().newCDPSession(page);
+    try {
+      const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
+      if (bounds.windowState !== 'normal') {
+        await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+      }
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds: { left, top: margin, width, height } });
+      const positioned = await cdp.send('Browser.getWindowBounds', { windowId });
+      expect(positioned.bounds).toMatchObject({ left, top: margin, width, height, windowState: 'normal' });
+      return { id: windowId, bounds: positioned.bounds };
+    } finally {
+      await cdp.detach();
+    }
+  }
+
+  const host = await position(hostPage, hostLeft);
+  const viewer = await position(viewerPage, viewerLeft);
+  expect(host.id).not.toBe(viewer.id);
+  await viewerPage.bringToFront();
+  return { host: host.bounds, viewer: viewer.bounds, viewport };
+}
+
+async function assertFixtureChromeForeground(viewerPage: Page, hostPage: Page): Promise<void> {
+  const [viewer, hostVisibility] = await Promise.all([
+    viewerPage.evaluate(() => ({ visibility: document.visibilityState, focused: document.hasFocus() })),
+    hostPage.evaluate(() => document.visibilityState),
+  ]);
+  expect(viewer).toEqual({ visibility: 'visible', focused: true });
+  expect(hostVisibility).toBe('visible');
 }
 
 async function waitForReport(
@@ -2255,8 +2326,10 @@ test.describe('Tunnel synthetic browser fixture E2E', () => {
       readonly hostPage: Page;
       readonly viewerTraffic: RoleTrafficObservation;
       readonly hostTraffic: RoleTrafficObservation;
+      readonly traceChrome?: (at: string) => Promise<void>;
     }) => Promise<void>,
     installViewerMediaDisconnectHook = false,
+    chromeMode?: FixtureChromeMode,
   ): Promise<void> {
     if (!binaryPath || !bundledAssetPath) {
       throw new Error('Fixture binary or bundled asset missing');
@@ -2265,6 +2338,11 @@ test.describe('Tunnel synthetic browser fixture E2E', () => {
     let viewerContext: BrowserContext | null = null;
     let hostContext: BrowserContext | null = null;
     let succeeded = false;
+    const traceStarted = performance.now();
+    const checkpoints: unknown[] = [];
+    let firstStop: { role: Role; elapsedMs: number } | null = null;
+    let windowLayout: Awaited<ReturnType<typeof positionFixtureChromeWindows>> | undefined;
+    let traceChrome: ((at: string) => Promise<void>) | undefined;
     try {
       const vSetup = await createIsolatedRoleContext(
         browser,
@@ -2284,13 +2362,33 @@ test.describe('Tunnel synthetic browser fixture E2E', () => {
       );
       hostContext = hSetup.context;
 
-      const viewerTraffic = observeRoleTraffic(vSetup.page, fixture.viewerOrigin, 'viewer');
-      const hostTraffic = observeRoleTraffic(hSetup.page, fixture.hostOrigin, 'host');
+      const onStopRequest = chromeMode ? (role: Role): void => {
+        firstStop ??= { role, elapsedMs: Math.round(performance.now() - traceStarted) };
+      } : undefined;
+      const viewerTraffic = observeRoleTraffic(vSetup.page, fixture.viewerOrigin, 'viewer', onStopRequest);
+      const hostTraffic = observeRoleTraffic(hSetup.page, fixture.hostOrigin, 'host', onStopRequest);
+      if (chromeMode) {
+        traceChrome = async (at) => {
+          const elapsedMs = Math.round(performance.now() - traceStarted);
+          const [viewer, host] = await Promise.all([
+            chromeRoleTrace(vSetup.page, viewerTraffic),
+            chromeRoleTrace(hSetup.page, hostTraffic),
+          ]);
+          checkpoints.push({ at, elapsedMs, viewer, host });
+        };
+      }
+      if (chromeMode === 'windows') {
+        windowLayout = await positionFixtureChromeWindows(vSetup.page, hSetup.page);
+        await assertFixtureChromeForeground(vSetup.page, hSetup.page);
+      }
 
       await Promise.all([
         vSetup.page.goto(`${fixture.viewerOrigin}/`),
         hSetup.page.goto(`${fixture.hostOrigin}/`),
       ]);
+      if (chromeMode === 'windows') {
+        await assertFixtureChromeForeground(vSetup.page, hSetup.page);
+      }
 
       await fn({
         fixture,
@@ -2298,9 +2396,14 @@ test.describe('Tunnel synthetic browser fixture E2E', () => {
         hostPage: hSetup.page,
         viewerTraffic,
         hostTraffic,
+        traceChrome,
       });
       succeeded = true;
     } finally {
+      if (chromeMode) {
+        await traceChrome?.('before-teardown');
+        console.log(`Frontera fixture Chrome trace ${JSON.stringify({ chromeMode, windowLayout, firstStop, checkpoints })}`);
+      }
       await Promise.allSettled([viewerContext?.close(), hostContext?.close()]);
       await fixture.shutdown(succeeded);
     }
@@ -2370,14 +2473,20 @@ test.describe('Tunnel synthetic browser fixture E2E', () => {
 
   test('proves TLS proxy + encrypted WSS traffic, pre-first-frame input block, painted motion/input pixel change, local & peer renewals, and viewer-initiated confirmed stop', async ({
     browser,
-  }) => {
+  }, testInfo) => {
     test.skip(!binaryPath, 'Set FRONTERA_TUNNEL_BINARY to an absolute precompiled Go test executable');
+    const selectedMode = process.env['FRONTERA_FIXTURE_CHROME_MODE'];
+    if (selectedMode !== undefined && selectedMode !== 'baseline' && selectedMode !== 'windows') {
+      throw new Error('FRONTERA_FIXTURE_CHROME_MODE must be baseline or windows');
+    }
+    const chromeMode = selectedMode ?? (testInfo.project.use.headless === false ? 'windows' : undefined);
+    const enableChromeTrace = chromeMode !== undefined;
 
     await runWithLiveFixture(
       browser,
-      { role: 'viewer' },
-      { role: 'host' },
-      async ({ fixture, viewerPage, hostPage, viewerTraffic, hostTraffic }) => {
+      { role: 'viewer', traceChrome: enableChromeTrace },
+      { role: 'host', traceChrome: enableChromeTrace },
+      async ({ fixture, viewerPage, hostPage, viewerTraffic, hostTraffic, traceChrome }) => {
         const vInitial = await waitForReport(
           viewerPage,
           (r) => r.firstFrameReady && r.counters.framesPainted >= 1,
@@ -2432,13 +2541,24 @@ test.describe('Tunnel synthetic browser fixture E2E', () => {
         expect(beforePixel[0]).toBeLessThan(80);
 
         // Real DOM click on viewer canvas sends synthetic move+click -> host shifts scene to crimson + yellow target.
+        await traceChrome?.('before-click');
+        if (chromeMode === 'windows') {
+          await assertFixtureChromeForeground(viewerPage, hostPage);
+        }
         await viewerPage.locator('#screen').click({ position: { x: 480, y: 200 } });
 
-        await waitForReport(
+        const afterHostInput = await waitForReport(
           hostPage,
           (r) => r.counters.clicksReceived >= 1 && r.counters.movesReceived >= 1,
           'host received synthetic move and click',
         );
+        await traceChrome?.('after-host-button');
+        if (chromeMode === 'windows') {
+          const button = afterHostInput.chromeTrace?.lastButtonDown;
+          expect(button).not.toBeNull();
+          expect(Math.abs(button!.x - 65_535 / 2)).toBeLessThan(65_535 / 960);
+          expect(Math.abs(button!.y - 65_535 / 3)).toBeLessThan(65_535 / 600);
+        }
         const paintedBeforeWait = (await getFixtureReport(viewerPage)).counters.framesPainted;
         await waitForReport(
           viewerPage,
@@ -2448,6 +2568,7 @@ test.describe('Tunnel synthetic browser fixture E2E', () => {
 
         const afterBgPixel = await readCanvasPixel(viewerPage, 120, 120);
         const afterCursorPixel = await readCanvasPixel(viewerPage, 480, 200);
+        await traceChrome?.('after-post-input-paints');
         expect(afterBgPixel[3]).toBe(255);
         expect(afterBgPixel[0]).toBeGreaterThan(150);
         expect(afterBgPixel[2]).toBeLessThan(80);
@@ -2546,6 +2667,8 @@ test.describe('Tunnel synthetic browser fixture E2E', () => {
         expect(viewerTraffic.plaintextLeakCount).toBe(0);
         expect(hostTraffic.plaintextLeakCount).toBe(0);
       },
+      false,
+      chromeMode,
     );
   });
 
