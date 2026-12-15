@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="8 West Frontera Staff v2 (Offline Review)" Manufacturer="8 West Ventures, LLC"
+           Version="0.0.1" ProductCode="{7E15A20A-34CC-462C-B09F-E898E9E1B93C}"
+           UpgradeCode="{A0C6A2CE-3F7D-495C-95F5-1A9DB9B1C6F2}" UpgradeStrategy="none"
+           Scope="perMachine" InstallerVersion="500" Compressed="yes">
+    <Media Id="1" Cabinet="frontera-staff-v2-review.cab" EmbedCab="yes" CompressionLevel="none" />
+    <Launch Condition="0" Message="This Frontera Staff v2 offline review package cannot be installed." />
+    <AdminUISequence>
+      <ExecuteAction Suppress="yes" />
+    </AdminUISequence>
+    <AdminExecuteSequence>
+      <InstallInitialize Suppress="yes" />
+      <InstallAdminPackage Suppress="yes" />
+      <InstallFiles Suppress="yes" />
+      <InstallFinalize Suppress="yes" />
+    </AdminExecuteSequence>
+    <AdvertiseExecuteSequence>
+      <InstallInitialize Suppress="yes" />
+      <PublishFeatures Suppress="yes" />
+      <PublishProduct Suppress="yes" />
+      <InstallFinalize Suppress="yes" />
+    </AdvertiseExecuteSequence>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="StaffV2Company" Name="8 West IT" ShortName="8WESTIT">
+        <Directory Id="StaffV2Agent" Name="Agent">
+          <Directory Id="StaffV2Home" Name="Frontera">
+            <Component Id="StaffV2Host" Guid="{13D6CB8C-61F2-4C0F-A7DB-3A65FAEBFB9F}" Bitness="always64">
+              <File Id="StaffV2Exe" Name="Frontera.exe" Source="!(bindpath.Payload)\Frontera.exe" KeyPath="yes" />
+            </Component>
+            <Component Id="StaffV2Crypto" Guid="{95A3893A-3266-4915-A052-C4A77B14D3BC}" Bitness="always64">
+              <File Id="StaffV2Dll" Name="BouncyCastle.Cryptography.dll" ShortName="BCCRYPT.DLL"
+                    Source="!(bindpath.Payload)\BouncyCastle.Cryptography.dll" KeyPath="yes" />
+            </Component>
+            <Directory Id="StaffV2Ui" Name="ui">
+              <Component Id="StaffV2Index" Guid="{BE1ACFC0-3603-4F4C-9E08-A0082F942744}" Bitness="always64">
+                <File Id="StaffV2IndexHtml" Name="index.html" ShortName="INDEX.HTM"
+                      Source="!(bindpath.Payload)\ui\index.html" KeyPath="yes" />
+              </Component>
+              <Component Id="StaffV2Main" Guid="{A310E7DC-B516-4B04-935E-6C044B61C28A}" Bitness="always64">
+                <File Id="StaffV2MainJs" Name="main.js" Source="!(bindpath.Payload)\ui\main.js" KeyPath="yes" />
+              </Component>
+              <Component Id="StaffV2Style" Guid="{A59FE4C2-7679-440D-A76C-EC89CAAF4BCB}" Bitness="always64">
+                <File Id="StaffV2StyleCss" Name="style.css" Source="!(bindpath.Payload)\ui\style.css" KeyPath="yes" />
+              </Component>
+            </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="StaffV2ReviewFeature" Title="Frontera Staff v2 Offline Review" Level="1" AllowAdvertise="no">
+      <ComponentRef Id="StaffV2Host" />
+      <ComponentRef Id="StaffV2Crypto" />
+      <ComponentRef Id="StaffV2Index" />
+      <ComponentRef Id="StaffV2Main" />
+      <ComponentRef Id="StaffV2Style" />
+    </Feature>
+  </Package>
+</Wix>
