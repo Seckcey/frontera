@@ -18,8 +18,8 @@ import tempfile
 import zipfile
 
 
-SOURCE_COMMIT = "432fc3dfb41b5d11806672601d284a8658ff43c2"
-GATEWAY_SHA256 = "079222a4512c31c88de3efa8b585178f6136db1be5a25a6ed590ffa920619653"
+SOURCE_COMMIT = "9d85816b551ad9deed426592aaeb96dcdaef1afa"
+GATEWAY_SHA256 = "6637f3b0ee0a7c30877001f858f5ec597a1d9e80bbc758965d226b2c8245eab1"
 GATEWAY = "bin/frontera-gateway"
 MANIFEST = "manifest.json"
 MODES = {
