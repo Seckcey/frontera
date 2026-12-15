@@ -1,0 +1,199 @@
+#pragma once
+
+#include "tunnel_web_media.hpp"
+
+#include <array>
+
+namespace frontera::tunnel_integrated {
+
+namespace h2 = tunnel_web;
+namespace n2 = tunnel_foreground;
+using n2::Time;
+
+inline constexpr std::string_view private_prefix = "FronteraPipe-";
+inline constexpr std::string_view channel = "FTP3";
+
+// Pipe records share the existing N2 maximum and canonical ASCII LF framing.
+class LineReader {
+public:
+    template<typename Deliver>
+    bool append(std::string_view bytes, Deliver&& deliver) {
+        for (const char byte : bytes) {
+            if ((byte != '\n' && (byte < ' ' || byte > '~')) || size_ == pending_.size()) return false;
+            pending_[size_++] = byte;
+            if (byte == '\n') {
+                if (size_ == 1 || !deliver(std::string_view(pending_.data(), size_))) return false;
+                size_ = 0;
+            } else if (size_ == pending_.size()) return false;
+        }
+        return true;
+    }
+
+    bool at_boundary() const { return size_ == 0; }
+
+private:
+    std::array<char, n2::maximum_frame> pending_{};
+    std::size_t size_ = 0;
+};
+
+template<std::size_t Count>
+std::optional<std::array<std::string_view, Count>> fields(std::string_view wire) {
+    if (wire.empty() || wire.size() > n2::maximum_frame || wire.back() != '\n') return {};
+    wire.remove_suffix(1);
+    if (!std::ranges::all_of(wire, [](char c) { return c >= ' ' && c <= '~'; })) return {};
+    std::array<std::string_view, Count> tokens{};
+    for (std::size_t i = 0; i < Count; ++i) {
+        const auto split = wire.find(' ');
+        if (wire.empty() || split == 0 || (split == wire.npos) != (i + 1 == Count)) return {};
+        tokens[i] = wire.substr(0, split);
+        if (split != wire.npos) wire.remove_prefix(split + 1);
+    }
+    return tokens;
+}
+
+using Spki = std::array<std::uint8_t, 32>;
+
+inline std::optional<Spki> parse_spki(std::string_view hex) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    Spki result{};
+    if (hex.size() != result.size() * 2 || hex.find_first_not_of('0') == hex.npos) return {};
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        const auto high = digits.find(hex[2 * i]), low = digits.find(hex[2 * i + 1]);
+        if (high == digits.npos || low == digits.npos) return {};
+        result[i] = static_cast<std::uint8_t>(high * 16 + low);
+    }
+    return result;
+}
+
+struct Startup {
+    std::string attempt, connection, viewer, socket;
+    std::wstring desktop;
+    std::uint32_t pid, session;
+    Time dispatched, present_by, launch_until;
+    Spki spki;
+};
+
+inline std::optional<Startup> parse_startup(std::string_view wire) {
+    const auto tokens = fields<13>(wire);
+    if (!tokens) return {};
+    const auto& [tag, kind, attempt, pid, session, connection, desktop, dispatch, present, expiry, viewer, host, raw_pin] = *tokens;
+    const auto process = h2::wire_number(pid), session_id = h2::wire_number(session), started = h2::wire_number(dispatch);
+    const auto present_by = h2::wire_number(present), until = h2::wire_number(expiry);
+    const auto pin = parse_spki(raw_pin);
+    const auto viewer_origin = std::string("https://127.0.0.1:").append(viewer);
+    const auto host_origin = std::string("wss://127.0.0.1:").append(host);
+    if (tag != channel || kind != "LAUNCH" || !n2::nonce_valid(attempt) || !n2::nonce_valid(connection) ||
+        !desktop.starts_with(private_prefix) || !n2::nonce_valid(desktop.substr(private_prefix.size())) || !pin ||
+        !process || *process > std::numeric_limits<std::uint32_t>::max() || !session_id ||
+        *session_id >= std::numeric_limits<std::uint32_t>::max() || !started || !present_by || !until ||
+        *present_by <= *started || *present_by > *until || *present_by - *started > n2::startup_ms ||
+        viewer == host || !h2::loopback(viewer_origin, "https://") || !h2::loopback(host_origin, "wss://")) return {};
+    return Startup{std::string(attempt), std::string(connection), viewer_origin, host_origin,
+        std::wstring(desktop.begin(), desktop.end()), static_cast<std::uint32_t>(*process), static_cast<std::uint32_t>(*session_id),
+        *started, *present_by, *until, *pin};
+}
+
+struct Snapshot {
+    std::string attempt, run, begin;
+    Time sequence;
+    h2::Clocks observed;
+    Time native, poll, offer, hard, visible, join, staging;
+    std::optional<h2::TransportDeadline> transport;
+
+    h2::ServiceUpdate update() const { return {attempt, run, sequence, observed, native, poll, offer, hard, visible, join, staging, transport}; }
+    Time stage_limit() const { return std::min({native, poll, offer, hard, visible, join, staging}); }
+};
+
+template<bool Active>
+std::optional<Snapshot> parse_snapshot(std::string_view wire) {
+    const auto tokens = fields<Active ? 17 : 15>(wire);
+    if (!tokens || (*tokens)[0] != channel || (*tokens)[1] != (Active ? "ACTIVE" : "STAGE") ||
+        !n2::nonce_valid((*tokens)[2]) || !n2::nonce_valid((*tokens)[3]) || !n2::nonce_valid((*tokens)[4])) return {};
+    std::array<Time, Active ? 12 : 10> numbers{};
+    for (std::size_t i = 0; i < numbers.size(); ++i) {
+        const auto value = h2::wire_number((*tokens)[i + 5], Active && i >= 9);
+        if (!value) return {};
+        numbers[i] = *value;
+    }
+    Snapshot value{std::string((*tokens)[2]), std::string((*tokens)[3]), std::string((*tokens)[4]), numbers[0],
+        {numbers[1], numbers[2]}, numbers[3], numbers[4], numbers[5], numbers[6], numbers[7], numbers[8], 0, {}};
+    if constexpr (Active) {
+        if (numbers[9] || numbers[10] || numbers[11]) {
+            if (!numbers[9] || !numbers[10] || !numbers[11]) return {};
+            value.transport = h2::TransportDeadline{numbers[9], {numbers[10], numbers[11]}};
+        }
+    } else {
+        value.staging = numbers[9];
+    }
+    return value;
+}
+
+enum class Instruction { paint, host_stop, revoke };
+
+struct OwnerInstruction {
+    Instruction kind;
+    std::string_view button_nonce{};
+};
+
+inline std::optional<OwnerInstruction> instruction(std::string_view wire, std::string_view attempt, std::string_view run) {
+    if (const auto tokens = fields<5>(wire); tokens && (*tokens)[0] == channel && (*tokens)[1] == "HOST_STOP") {
+        const auto& nonce = (*tokens)[4];
+        if ((*tokens)[2] == attempt && (*tokens)[3] == run && n2::nonce_valid(run) && n2::nonce_valid(nonce) && nonce != attempt &&
+            nonce != run) return OwnerInstruction{Instruction::host_stop, nonce};
+        return {};
+    }
+    const auto tokens = fields<4>(wire);
+    if (!tokens || (*tokens)[0] != channel || (*tokens)[2] != attempt || (*tokens)[3] != run || !n2::nonce_valid(run)) return {};
+    if ((*tokens)[1] == "PAINT") return OwnerInstruction{Instruction::paint};
+    if ((*tokens)[1] == "REVOKE") return OwnerInstruction{Instruction::revoke};
+    return {};
+}
+
+// The pipe serializes these transitions under its lock. Admission can revoke
+// media before the STA dispatches the button but cannot reserve a generic STOP
+// in that interval or expose the button nonce outside its handler.
+class HostStopOrder {
+public:
+    bool request(std::string_view nonce) {
+        if (order_ != Order::idle || vetoed_ || !n2::nonce_valid(nonce)) return false;
+        nonce_ = nonce;
+        order_ = Order::requested;
+        return true;
+    }
+
+    void veto_new_button() { vetoed_ = true; }
+
+    bool dispatch() {
+        if (order_ != Order::requested) return false;
+        order_ = Order::dispatched;
+        return true;
+    }
+
+    std::optional<std::string> button_handler() {
+        if (order_ != Order::dispatched) return {};
+        order_ = Order::button;
+        return std::move(nonce_);
+    }
+
+    bool claim_generic() {
+        if (order_ != Order::idle) return false;
+        order_ = Order::generic;
+        return true;
+    }
+
+private:
+    enum class Order { idle, requested, dispatched, button, generic };
+    Order order_ = Order::idle;
+    bool vetoed_ = false;
+    std::string nonce_;
+};
+
+enum class ClickState { pending, complete, invalid };
+
+inline ClickState click_state(unsigned moves, unsigned downs, unsigned ups, bool held, bool reported) {
+    if (downs > 1 || ups > downs) return ClickState::invalid;
+    if (moves && downs == 1 && ups == 1 && !held) return ClickState::complete;
+    return reported ? ClickState::invalid : ClickState::pending;
+}
+
+} // namespace frontera::tunnel_integrated
