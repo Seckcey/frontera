@@ -168,6 +168,35 @@ func (r *Relay) Refresh(sid [16]byte, now time.Time) error {
 	return err
 }
 
+// DrainTerminalControls gives attached control writers time to finish terminal
+// delivery after the caller has stopped admission and collected Stop outcomes.
+// The caller supplies one deadline for all hubs and still owns Close.
+func (r *Relay) DrainTerminalControls(ctx context.Context) {
+	r.mu.Lock()
+	hubs := make([]*sessionHub, 0, len(r.hubs))
+	for _, hub := range r.hubs {
+		hubs = append(hubs, hub)
+	}
+	r.mu.Unlock()
+
+	done := make(chan struct{}, len(hubs))
+	for _, hub := range hubs {
+		go func() {
+			hub.waitForTerminalControls(ctx)
+			done <- struct{}{}
+		}()
+	}
+	for range hubs {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		case <-r.ctx.Done():
+			return
+		}
+	}
+}
+
 func (r *Relay) Close() error {
 	if r == nil {
 		return nil
@@ -615,12 +644,20 @@ const (
 	ctrlFrameEnded
 )
 
+type laneSocket interface {
+	SetReadLimit(int64)
+	Read(context.Context) (websocket.MessageType, []byte, error)
+	Write(context.Context, websocket.MessageType, []byte) error
+	CloseNow() error
+}
+
 type laneConn struct {
-	conn            *websocket.Conn
+	conn            laneSocket
 	role            Role
 	lane            Lane
 	sendCh          chan []byte
 	wakeCh          chan struct{}
+	writerDone      chan struct{}
 	ordinary        [][]byte
 	manifestMsg     []byte
 	stopMsg         []byte
@@ -636,11 +673,12 @@ type laneConn struct {
 	faulted         bool
 }
 
-func newLaneConn(conn *websocket.Conn, role Role, lane Lane) *laneConn {
+func newLaneConn(conn laneSocket, role Role, lane Lane) *laneConn {
 	if lane == LaneControl {
 		return &laneConn{
 			conn: conn, role: role, lane: lane,
 			wakeCh:          make(chan struct{}, 1),
+			writerDone:      make(chan struct{}),
 			ordinary:        make([][]byte, 0, ctrlQueueDepth),
 			maxInFrameBytes: maxSignedEnvelopeBytes,
 		}
@@ -977,6 +1015,32 @@ func (h *sessionHub) syncState(now time.Time) {
 	}
 }
 
+func (h *sessionHub) waitForTerminalControls(ctx context.Context) {
+	if ctx.Err() != nil || !isSessionFinished(h.sess) {
+		return
+	}
+	// A Stop result can become visible before its socket handler queues Ended.
+	h.syncState(h.now())
+	h.mu.Lock()
+	var writers [2]<-chan struct{}
+	for role := range writers {
+		if lane := h.lanes[role][0]; lane != nil {
+			writers[role] = lane.writerDone
+		}
+	}
+	h.mu.Unlock()
+	for _, writer := range writers {
+		if writer == nil {
+			continue
+		}
+		select {
+		case <-writer:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 func (h *sessionHub) popCtrlFrame(lc *laneConn) ([]byte, ctrlFrameKind, bool, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1025,6 +1089,9 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 	writerWG.Add(1)
 	go func() {
 		defer writerWG.Done()
+		if isCtrl {
+			defer close(lc.writerDone)
+		}
 		if !isCtrl {
 			for msg := range lc.sendCh {
 				lc.queuedBytes.Add(-int64(len(msg)))
@@ -1063,7 +1130,7 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 					continue
 				}
 			}
-			rem, ok := h.sess.ctrlWriteBudget(kind)
+			rem, ok := h.sess.ctrlWriteBudget(kind, lc.role)
 			if !ok {
 				h.syncState(h.now())
 				continue
@@ -1284,7 +1351,7 @@ func (h *sessionHub) forwardMedia(srcRole Role, payload []byte) bool {
 	return true
 }
 
-func (h *sessionHub) writeWithTimeout(parent context.Context, conn *websocket.Conn, typ websocket.MessageType, payload []byte, timeout time.Duration) error {
+func (h *sessionHub) writeWithTimeout(parent context.Context, conn laneSocket, typ websocket.MessageType, payload []byte, timeout time.Duration) error {
 	if err := parent.Err(); err != nil {
 		return err
 	}
@@ -1369,7 +1436,7 @@ func (s *Session) mediaWriteBudget() (time.Duration, bool) {
 	return rem, true
 }
 
-func (s *Session) ctrlWriteBudget(kind ctrlFrameKind) (time.Duration, bool) {
+func (s *Session) ctrlWriteBudget(kind ctrlFrameKind, role Role) (time.Duration, bool) {
 	if kind == ctrlFrameEnded {
 		return terminalWriteTimeout, true
 	}
@@ -1379,6 +1446,15 @@ func (s *Session) ctrlWriteBudget(kind ctrlFrameKind) (time.Duration, bool) {
 	s.advanceLocked(now)
 	if kind == ctrlFrameManifest && (s.state == StateStopped || s.state == StateExpired) {
 		return terminalWriteTimeout, true
+	}
+	if kind == ctrlFrameStop && role == RoleViewer && s.state == StateStopped && s.stopConfirmed {
+		// The viewer may still have the matching signed Stop queued when the
+		// host confirms it. Preserve the original deadline and frame order.
+		rem := minTime(s.stopDeadline, s.hardExpiry).Sub(now)
+		if rem <= 0 {
+			return 0, false
+		}
+		return min(terminalWriteTimeout, rem), true
 	}
 	if kind == ctrlFrameStop || (kind == ctrlFrameManifest && s.state == StateStopping) {
 		if s.state != StateStopping {

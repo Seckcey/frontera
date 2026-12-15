@@ -705,7 +705,7 @@ func TestRelayControlPreemptionWriteDeadlinesAndSaturation(t *testing.T) {
 		if !ok || rem <= 0 || rem > 150*time.Millisecond {
 			t.Fatalf("expected mediaWriteBudget bounded by earlier viewer lease (<=150ms), got rem=%v ok=%v", rem, ok)
 		}
-		cRem, cOk := sess.ctrlWriteBudget(ctrlFrameOrdinary)
+		cRem, cOk := sess.ctrlWriteBudget(ctrlFrameOrdinary, RoleViewer)
 		if !cOk || cRem <= 0 || cRem > 150*time.Millisecond {
 			t.Fatalf("expected ordinary ctrlWriteBudget bounded by earlier viewer lease (<=150ms), got rem=%v ok=%v", cRem, cOk)
 		}

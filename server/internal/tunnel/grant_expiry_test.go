@@ -369,15 +369,15 @@ func TestGrantNearExpiryFinalSignedLeaseCapAndWriteBudgets(t *testing.T) {
 		if _, ok := sPre.mediaWriteBudget(); ok {
 			t.Fatalf("mediaWriteBudget must be false before leases exist")
 		}
-		cRemPre, cOkPre := sPre.ctrlWriteBudget(ctrlFrameOrdinary)
+		cRemPre, cOkPre := sPre.ctrlWriteBudget(ctrlFrameOrdinary, RoleViewer)
 		if !cOkPre || cRemPre <= 0 || cRemPre > 450*time.Millisecond {
 			t.Fatalf("expected pre-lease ordinary ctrlWriteBudget in (0,450ms], got rem=%v ok=%v", cRemPre, cOkPre)
 		}
 		clkPre.Set(nowPre.Add(450 * time.Millisecond))
-		if _, ok := sPre.ctrlWriteBudget(ctrlFrameOrdinary); ok {
+		if _, ok := sPre.ctrlWriteBudget(ctrlFrameOrdinary, RoleViewer); ok {
 			t.Fatalf("ordinary ctrlWriteBudget must reject at GrantExpiry")
 		}
-		if rem, ok := sPre.ctrlWriteBudget(ctrlFrameEnded); !ok || rem != terminalWriteTimeout {
+		if rem, ok := sPre.ctrlWriteBudget(ctrlFrameEnded, RoleViewer); !ok || rem != terminalWriteTimeout {
 			t.Fatalf("ctrlFrameEnded budget must remain %v after GrantExpiry, got %v ok=%v", terminalWriteTimeout, rem, ok)
 		}
 
@@ -391,7 +391,7 @@ func TestGrantNearExpiryFinalSignedLeaseCapAndWriteBudgets(t *testing.T) {
 		if !mOk || mRem != 150*time.Millisecond {
 			t.Fatalf("expected mediaWriteBudget=150ms, got rem=%v ok=%v", mRem, mOk)
 		}
-		cRem, cOk := sess.ctrlWriteBudget(ctrlFrameOrdinary)
+		cRem, cOk := sess.ctrlWriteBudget(ctrlFrameOrdinary, RoleViewer)
 		if !cOk || cRem != 150*time.Millisecond {
 			t.Fatalf("expected ordinary ctrlWriteBudget=150ms, got rem=%v ok=%v", cRem, cOk)
 		}
@@ -750,7 +750,7 @@ func TestGrantStopPreemptionTimelyReceiptAndRenewRace(t *testing.T) {
 		if sess.CanForward(tStop) {
 			t.Fatalf("Stop must immediately disable forwarding")
 		}
-		if _, ok := sess.ctrlWriteBudget(ctrlFrameOrdinary); ok {
+		if _, ok := sess.ctrlWriteBudget(ctrlFrameOrdinary, RoleViewer); ok {
 			t.Fatalf("ordinary ctrlWriteBudget must be disabled immediately on Stop")
 		}
 
@@ -777,7 +777,7 @@ func TestGrantStopPreemptionTimelyReceiptAndRenewRace(t *testing.T) {
 		if _, err := sess.IssueChallenge(RoleHost, tPastGrant); !errors.Is(err, ErrSessionEnded) {
 			t.Fatalf("IssueChallenge while stopping expected ErrSessionEnded, got %v", err)
 		}
-		if sRem, sOk := sess.ctrlWriteBudget(ctrlFrameStop); !sOk || sRem != 1500*time.Millisecond {
+		if sRem, sOk := sess.ctrlWriteBudget(ctrlFrameStop, RoleHost); !sOk || sRem != 1500*time.Millisecond {
 			t.Fatalf("expected ctrlFrameStop budget=1500ms past GrantExpiry while stopping, got rem=%v ok=%v", sRem, sOk)
 		}
 
@@ -861,7 +861,7 @@ func TestGrantStopPreemptionTimelyReceiptAndRenewRace(t *testing.T) {
 				<-startGate
 				_ = sess.CanForward(tRace)
 				_, _ = sess.mediaWriteBudget()
-				_, _ = sess.ctrlWriteBudget(ctrlFrameOrdinary)
+				_, _ = sess.ctrlWriteBudget(ctrlFrameOrdinary, RoleViewer)
 			}()
 			close(startGate)
 			wg.Wait()

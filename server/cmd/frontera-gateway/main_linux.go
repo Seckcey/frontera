@@ -29,17 +29,18 @@ import (
 )
 
 const (
-	fixedHostOrigin       = "https://frontera-host.invalid"
-	maxConfigFileBytes    = 8 << 10
-	maxSecretFileBytes    = 128
-	secretHexLen          = 64
-	httpMaxHeaderBytes    = 8 << 10
-	httpReadHeaderTimeout = 5 * time.Second
-	httpReadTimeout       = 10 * time.Second
-	httpWriteTimeout      = 10 * time.Second
-	httpIdleTimeout       = 30 * time.Second
-	shutdownStopTimeout   = 3500 * time.Millisecond
-	httpTerminateTimeout  = 500 * time.Millisecond
+	fixedHostOrigin        = "https://frontera-host.invalid"
+	maxConfigFileBytes     = 8 << 10
+	maxSecretFileBytes     = 128
+	secretHexLen           = 64
+	httpMaxHeaderBytes     = 8 << 10
+	httpReadHeaderTimeout  = 5 * time.Second
+	httpReadTimeout        = 10 * time.Second
+	httpWriteTimeout       = 10 * time.Second
+	httpIdleTimeout        = 30 * time.Second
+	shutdownStopTimeout    = 3500 * time.Millisecond
+	terminalControlTimeout = 1250 * time.Millisecond
+	httpTerminateTimeout   = 500 * time.Millisecond
 )
 
 var (
@@ -299,6 +300,10 @@ func runWithEnv(ctx context.Context, args []string, stderr io.Writer, env gatewa
 	stopCtx, cancelStop := context.WithTimeout(context.Background(), shutdownStopTimeout)
 	shutdownErr := staffHandler.Shutdown(stopCtx)
 	cancelStop()
+
+	controlDrainCtx, cancelControlDrain := context.WithTimeout(context.Background(), terminalControlTimeout)
+	relay.DrainTerminalControls(controlDrainCtx)
+	cancelControlDrain()
 
 	httpDrainCtx, cancelDrain := context.WithTimeout(context.Background(), httpTerminateTimeout)
 	var (

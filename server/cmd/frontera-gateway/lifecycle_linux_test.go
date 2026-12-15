@@ -38,7 +38,7 @@ const (
 	lifecycleViewer      = "https://viewer.frontera.example"
 	lifecycleHostTarget  = "wss://host.frontera.example"
 	lifecycleStaffID     = 404
-	lifecycleFrameWait   = 3 * time.Second
+	lifecycleFrameWait   = 4 * time.Second
 )
 
 type lifecycleReply struct {
@@ -115,11 +115,13 @@ func TestGatewayLifecycleChild(t *testing.T) {
 func TestGatewayLifecycle(t *testing.T) {
 	requireNonRoot(t)
 	for _, tc := range []struct {
-		name        string
-		pendingStop bool
+		name           string
+		pendingStop    bool
+		missingReceipt bool
 	}{
 		{name: "Signal"},
 		{name: "PendingStop", pendingStop: true},
+		{name: "MissingReceipt", pendingStop: true, missingReceipt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -130,17 +132,20 @@ func TestGatewayLifecycle(t *testing.T) {
 			client.Timeout = 5 * time.Second
 			lifecycleWaitReady(t, ctx, client, addrs[0], child, http.StatusOK)
 			session := registerLifecycleSession(t, ctx, client, addrs)
+			stopFields := map[string]any{"attempt": session.attempt, "binding": session.deviceHash}
+			wantHTTPState := "stop_confirmed"
+			if tc.missingReceipt {
+				wantHTTPState = "stop_unconfirmed"
+			}
 
 			var notice tunnel.StopNotice
 			var stopResult chan error
 			if tc.pendingStop {
 				stopResult = make(chan error, 1)
 				go func() {
-					reply, err := lifecyclePost(ctx, client, addrs[0], "stop", map[string]any{
-						"attempt": session.attempt, "binding": session.deviceHash,
-					})
-					if err == nil && reply.State != "stop_confirmed" {
-						err = fmt.Errorf("Stop state = %q, want stop_confirmed", reply.State)
+					reply, err := lifecyclePost(ctx, client, addrs[0], "stop", stopFields)
+					if err == nil && reply.State != wantHTTPState {
+						err = fmt.Errorf("Stop state = %q, want %q", reply.State, wantHTTPState)
 					}
 					stopResult <- err
 				}()
@@ -151,6 +156,7 @@ func TestGatewayLifecycle(t *testing.T) {
 				t.Fatalf("signal gateway child: %v", err)
 			}
 			lifecycleWaitReady(t, ctx, client, addrs[0], child, http.StatusServiceUnavailable)
+			lifecycleCheckDrainingStop(t, ctx, client, addrs[0], stopFields)
 
 			if tc.pendingStop {
 				select {
@@ -162,26 +168,27 @@ func TestGatewayLifecycle(t *testing.T) {
 				notice = lifecycleReadStop(t, ctx, session)
 			}
 
-			receiptCtx, cancelReceipt := context.WithDeadline(ctx, time.UnixMilli(notice.DeadlineMs))
-			defer cancelReceipt()
-			if err := receiptCtx.Err(); err != nil {
-				t.Fatalf("signed Stop deadline passed before replying: %v", err)
+			if !tc.missingReceipt {
+				receiptCtx, cancelReceipt := context.WithDeadline(ctx, time.UnixMilli(notice.DeadlineMs))
+				defer cancelReceipt()
+				if err := receiptCtx.Err(); err != nil {
+					t.Fatalf("signed Stop deadline passed before replying: %v", err)
+				}
+				lifecycleWriteSigned(t, receiptCtx, session.host, tunnel.StopConfirmation{
+					Type: tunnel.TypeStopped, Digest: session.digest, Challenge: notice.Challenge,
+				})
 			}
-			lifecycleWriteSigned(t, receiptCtx, session.host, tunnel.StopConfirmation{
-				Type: tunnel.TypeStopped, Digest: session.digest, Challenge: notice.Challenge,
-			})
+			lifecycleCheckEnded(t, ctx, session, notice, !tc.missingReceipt)
 
 			if tc.pendingStop {
 				select {
 				case err := <-stopResult:
 					if err != nil {
-						t.Fatalf("await confirmed HTTP Stop: %v", err)
+						t.Fatalf("await HTTP Stop %s: %v", wantHTTPState, err)
 					}
 				case <-ctx.Done():
-					t.Fatalf("await confirmed HTTP Stop: %v", ctx.Err())
+					t.Fatalf("await HTTP Stop %s: %v", wantHTTPState, ctx.Err())
 				}
-			} else {
-				lifecycleCheckEnded(t, ctx, session, notice)
 			}
 
 			select {
@@ -274,8 +281,7 @@ func lifecycleWaitReady(t *testing.T, ctx context.Context, client *http.Client, 
 	}
 }
 
-func lifecyclePost(ctx context.Context, client *http.Client, addr, op string, fields map[string]any) (lifecycleReply, error) {
-	var reply lifecycleReply
+func lifecyclePostRequest(ctx context.Context, addr, op string, fields map[string]any) (*http.Request, error) {
 	payload := map[string]any{
 		"protocol": lifecycleProtocol, "op": op, "generation": 7,
 		"tenant_id": 101, "client_id": 202, "agent_id": 303,
@@ -288,14 +294,23 @@ func lifecyclePost(ctx context.Context, client *http.Client, addr, op string, fi
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return reply, err
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v2/milepost", bytes.NewReader(body))
 	if err != nil {
-		return reply, err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+testBrokerSecret)
 	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
+
+func lifecyclePost(ctx context.Context, client *http.Client, addr, op string, fields map[string]any) (lifecycleReply, error) {
+	var reply lifecycleReply
+	req, err := lifecyclePostRequest(ctx, addr, op, fields)
+	if err != nil {
+		return reply, err
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return reply, err
@@ -318,6 +333,22 @@ func lifecyclePost(ctx context.Context, client *http.Client, addr, op string, fi
 		return reply, fmt.Errorf("%s returned unexpected protocol %q", op, reply.Protocol)
 	}
 	return reply, nil
+}
+
+func lifecycleCheckDrainingStop(t *testing.T, ctx context.Context, client *http.Client, addr string, fields map[string]any) {
+	t.Helper()
+	req, err := lifecyclePostRequest(ctx, addr, "stop", fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("send Stop while gateway is draining: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("new Stop while draining returned HTTP %d with Cache-Control %q", resp.StatusCode, resp.Header.Get("Cache-Control"))
+	}
 }
 
 func registerLifecycleSession(t *testing.T, ctx context.Context, client *http.Client, addrs [3]string) lifecycleSession {
@@ -654,16 +685,21 @@ func lifecycleReadStop(t *testing.T, ctx context.Context, session lifecycleSessi
 	return notice
 }
 
-func lifecycleCheckEnded(t *testing.T, ctx context.Context, session lifecycleSession, hostNotice tunnel.StopNotice) {
+func lifecycleCheckEnded(t *testing.T, ctx context.Context, session lifecycleSession, hostNotice tunnel.StopNotice, confirmed bool) {
 	t.Helper()
 	viewerNotice, _ := lifecycleReadSigned[tunnel.StopNotice](t, ctx, session.viewer.control, session.authority)
 	if viewerNotice != hostNotice {
 		t.Fatal("viewer and host received different signed Stop notices")
 	}
-	ended, _ := lifecycleReadSigned[tunnel.EndedNotice](t, ctx, session.viewer.control, session.authority)
-	if ended.Type != tunnel.TypeEnded || ended.Digest != session.digest ||
-		ended.Reason != tunnel.ReasonStopConfirmed || !ended.Confirmed || ended.EndedMs <= 0 ||
-		ended.EndedMs > hostNotice.DeadlineMs {
-		t.Fatal("viewer did not receive an authority-signed confirmed end for the active manifest")
+	viewerEnded, viewerBody := lifecycleReadSigned[tunnel.EndedNotice](t, ctx, session.viewer.control, session.authority)
+	_, hostBody := lifecycleReadSigned[tunnel.EndedNotice](t, ctx, session.host.control, session.authority)
+	wantReason := tunnel.ReasonStopConfirmed
+	if !confirmed {
+		wantReason = tunnel.ReasonStopUnconfirmed
+	}
+	if !bytes.Equal(viewerBody, hostBody) || viewerEnded.Type != tunnel.TypeEnded || viewerEnded.Digest != session.digest ||
+		viewerEnded.Reason != wantReason || viewerEnded.Confirmed != confirmed || viewerEnded.EndedMs <= 0 ||
+		viewerEnded.EndedMs > hostNotice.DeadlineMs || (!confirmed && viewerEnded.EndedMs != hostNotice.DeadlineMs) {
+		t.Fatalf("host and viewer did not receive matching signed Ended frames for outcome %q", wantReason)
 	}
 }
