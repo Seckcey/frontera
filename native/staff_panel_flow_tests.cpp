@@ -1,0 +1,251 @@
+#include "staff_panel_session_impl.hpp"
+#include "staff_panel_fake.hpp"
+#include "staff_desktop_fake.hpp"
+
+namespace {
+namespace sw = frontera::staff_web;
+namespace sd = frontera::staff_desktop;
+namespace sp = frontera::staff_panel;
+
+struct Scenario {
+    struct Surface {
+        Scenario& test;
+        bool start() {
+            check(test.allowed, "no browser before consent");
+            check(test.cb.authorize(sw::Action::startup, {1,false}, kAttempt), "startup");
+            test.deliver("H2 READY PROOF1");
+            return true;
+        }
+        const char* failure() const { return nullptr; }
+        std::string socket_origin() const { return "wss://media.example.com"; }
+        bool post(std::string_view cmd, bool* sent = nullptr) {
+            const auto kind = cmd.starts_with("H2 PREPARE ") ? sw::Action::prepare :
+                cmd.starts_with("H2 BEGIN ") ? sw::Action::begin :
+                cmd.starts_with("H2 STOP ") ? sw::Action::stop :
+                cmd.starts_with("H2 DRAINED ") ? sw::Action::drained : sw::Action::idle;
+            check(test.cb.authorize(kind, {1,true}, cmd), cmd);
+            if (sent) *sent = true;
+            test.posts.emplace_back(cmd);
+            if (kind == sw::Action::begin) {
+                check(test.step == 8 && test.has(" BEGUN "), "BEGIN only after BEGUN and ACTIVE");
+                check(test.cb.authorize(sw::Action::control_socket, {1,true}, {}), "control");
+                check(test.cb.authorize(sw::Action::media_socket, {1,true}, {}), "media");
+            }
+            return true;
+        }
+        tunnel_web::PixelPost post_pixels(std::string_view wire, std::shared_ptr<const std::vector<std::uint8_t>> bytes) {
+            check(test.cb.authorize(sw::Action::pixels, {1,true}, wire), "pixel authorization");
+            check(bytes && bytes->size() == 16 * 12 * 4, "pixel count");
+            test.posts.emplace_back(wire);
+            if (test.nested) {
+                test.stop = true;
+                test.release();
+            }
+            return tunnel_web::PixelPost::posted;
+        }
+        void revoke() { test.revoked = true; }
+        void close() { test.closed = true; }
+        sw::Cleanup poll_cleanup() { return sw::Cleanup::removed; }
+    };
+    std::shared_ptr<FakeTransportState> pipe = std::make_shared<FakeTransportState>();
+    std::shared_ptr<FakeCaptureFactoryState> factory = std::make_shared<FakeCaptureFactoryState>();
+    std::shared_ptr<FakeInputState> input = std::make_shared<FakeInputState>();
+    sw::Callbacks cb;
+    std::vector<std::string> posts;
+    bool allowed = false, visible = false, stop = false, revoked = false, closed = false;
+    bool nested = false;
+    bool peer = false;
+    bool delayed = false;
+    std::uint64_t ticks() { return static_cast<std::uint64_t>(clock()->mono); }
+    unsigned step = 0;
+    ULONGLONG limit = GetTickCount64() + 4500;
+    const std::string run{kRun}, drain{make_nonce(77)};
+    Time expiry = 0;
+    std::optional<Clocks> clock() { return pipe->current_clock(); }
+    auto link(LinkConfig config, WakeCallback) {
+        return StaffPanelLink::create_with_transport(config, [](auto, auto){}, std::make_unique<FakeTransport>(pipe));
+    }
+    auto surface(HWND, HWND, std::uint64_t generation, std::string attempt, sw::Callbacks callbacks) {
+        check(generation == 1 && attempt == kAttempt, "surface binding");
+        cb = std::move(callbacks);
+        return std::make_unique<Surface>(*this);
+    }
+    sd::Dependencies desktop(std::function<sd::OwnerSnapshot()> snapshot, std::unique_ptr<sd::FrameSink> sink) {
+        check(step == 10, "desktop starts only on matching grant");
+        sd::Dependencies deps;
+        auto time = std::make_shared<FakeClockState>();
+        time->on_read = [this, raw = time.get()] {
+            raw->current = {ticks(), static_cast<std::uint64_t>(clock()->unix_ms)};
+        };
+        deps.clock = std::make_unique<FakeClock>(time);
+        auto env = std::make_shared<FakeDesktopState>();
+        env->active_session = kConsoleSession;
+        deps.desktop = std::make_unique<FakeDesktopEnvironment>(env);
+        deps.input = std::make_unique<FakeInputBackend>(input);
+        factory->finish_on_stop_default = true;
+        deps.capture_factory = std::make_unique<FakeCaptureFactory>(factory);
+        deps.frame_sink = std::move(sink);
+        deps.owner_snapshot = std::move(snapshot);
+        return deps;
+    }
+    bool has(std::string_view sub) {
+        std::lock_guard lock(pipe->mutex);
+        for (const auto& line : pipe->completed_writes) if (line.find(sub) != std::string::npos) return true;
+        return false;
+    }
+    bool posted(std::string_view sub) {
+        for (const auto& line : posts) if (line.starts_with(sub)) return true;
+        return false;
+    }
+    void deliver(std::string wire, sw::Action kind = sw::Action::message) {
+        check(cb.authorize(kind, {1,true}, wire), wire);
+        cb.message({1,true}, wire);
+    }
+    void cleanup_message(std::string wire) { deliver(std::move(wire), sw::Action::cleanup); }
+    void release() {
+        cleanup_message("H2 RELEASED " + run + " 1");
+        cb.buffer_closed({{1,true},run,1,1,sw::BufferCloseDisposition::released_and_closed});
+    }
+    void grant(int seq) {
+        pipe->advance_clock(80);
+        expiry = clock()->unix_ms + 2500;
+        deliver("H2 GRANT " + run + " " + std::to_string(seq) + " " + std::to_string(seq == 1 ? 50 : 2100)
+            + " " + std::to_string(expiry) + " 2500");
+    }
+    void send(std::string wire) {
+        pipe->advance_clock(2);
+        pipe->push_bytes(std::move(wire));
+        ++step;
+    }
+    void pump(auto, bool& capture) {
+        if (GetTickCount64() >= limit) throw std::runtime_error("timed out at step " + std::to_string(step));
+        Sleep(1);
+        auto worker = factory->latest();
+        switch (step) {
+        case 0: if (visible && has("VISIBLE")) send(fg::encode(fg::Kind::hello, make_nonce(1))); break;
+        case 1: if (has(" HELLO_ACK ")) send(fg::encode(fg::Kind::check, make_nonce(2))); break;
+        case 2: if (has(make_nonce(2))) send(fg::encode(fg::Kind::prepare, kRun)); break;
+        case 3: if (has(" PREPARE_ACK ")) send(fg::encode(fg::Kind::check, make_nonce(3))); break;
+        case 4: if (has(" PENDING ")) {
+            check(!cb.message && !worker, "pending without consent");
+            allowed = true;
+            ++step;
+        } break;
+        case 5: if (posted("H2 PREPARE ")) {
+            deliver("H2 PREPARED " + run + " " + std::string(kKxKey) + " " + std::string(kSignKey));
+            send(fg::encode(fg::Kind::check, make_nonce(4)));
+        } break;
+        case 6: if (has(" PREPARED ")) {
+            auto begin = make_begin_wire(kBeginNonce, kAttempt, clock()->unix_ms + 60000);
+            begin.replace(begin.find("https://"), std::string("https://127.0.0.1:19443 wss://127.0.0.1:18443").size(),
+                          "https://viewer.example.com wss://media.example.com");
+            send(make_stage_wire(kAttempt, kRun, kBeginNonce, 1, *clock()) + begin);
+        } break;
+        case 7: if (has(" BEGUN ")) {
+            check(!posted("H2 BEGIN "), "no browser BEGIN on STAGE");
+            send(make_active_wire(kAttempt, kRun, kBeginNonce, 2, *clock()));
+        } break;
+        case 8: if (posted("H2 BEGIN ")) {
+            deliver("H2 EVIDENCE " + run + " MANIFEST YQ");
+            grant(1);
+            ++step;
+        } break;
+        case 9: if (has(" GRANT ") && has(" MANIFEST ")) {
+            check(!worker, "no desktop before approval");
+            send(make_active_wire(kAttempt, kRun, kBeginNonce, 3, *clock(), 1, 2450, expiry));
+        } break;
+        case 10: if (worker) {
+            deliver("H2 FRAME " + run + " 1 1");
+            ++step;
+        } break;
+        case 11: if (worker && worker->request_count == 1) {
+            worker->stage_pixels(std::vector<std::uint8_t>(16 * 12 * 4, 100));
+            capture = true;
+            step = nested ? 19 : 12;
+        } break;
+        case 12: if (posted("H2 PIXELS ")) {
+            release();
+            deliver("H2 PAINTED " + run + " 1 1 1");
+            deliver("H2 INPUT " + run + " 1 key 65 1");
+            check(input->keys[65], "paint and input in same pump as RELEASED");
+            deliver("H2 FRAME " + run + " 1 2");
+            ++step;
+        } break;
+        case 13: if (worker && worker->request_count == 2) {
+            worker->stage_idle();
+            capture = true;
+            ++step;
+        } break;
+        case 14: if (posted("H2 IDLE " + run + " 1 2")) {
+            pipe->advance_clock(1050);
+            send(fg::encode(fg::Kind::check, make_nonce(7)));
+        } break;
+        case 15: if (has(make_nonce(7))) {
+            send(make_active_wire(kAttempt, kRun, kBeginNonce, 4, *clock(), 1, 1350, expiry));
+        } break;
+        case 16: if (worker && worker->renew_count) {
+            pipe->advance_clock(970);
+            grant(2);
+            step = 17;
+        } break;
+        case 17: if (has(" GRANT " + std::string(kAttempt) + " " + run + " " + std::string(kBeginNonce) + " 2 ")) {
+            send(make_active_wire(kAttempt, kRun, kBeginNonce, 5, *clock(), 2, 2450, expiry));
+        } break;
+        case 18: if (worker && worker->renew_count == 2) {
+            if (peer) {
+                cleanup_message("H2 DRAIN " + run + " " + drain);
+                step = 20;
+                break;
+            }
+            stop = true;
+            ++step;
+        } break;
+        case 19: if (posted("H2 STOP ")) {
+            check(revoked && input->empty() && worker && worker->stopped, "shutdown before drain");
+            cleanup_message("H2 EVIDENCE " + run + " STOP Yg");
+            cleanup_message("H2 DRAIN " + run + " " + drain);
+            ++step;
+        } break;
+        case 20: if (posted("H2 DRAINED ") && has(" SETTLED ")) {
+            if (peer) {
+                check(!posted("H2 STOP ") && input->empty(), "peer drain releases input without duplicate Stop");
+                cleanup_message("H2 EVIDENCE " + run + " STOP Yg");
+            }
+            pipe->queue_write_policy({FakeWritePolicy::Mode::stall_until_cancel_or_release});
+            cleanup_message("H2 EVIDENCE " + run + " ENDED Yw");
+            cleanup_message("H2 ENDED " + run + " 1");
+            ++step;
+        } break;
+        case 21:
+            if (delayed) pipe->release_stalled_write();
+            delayed = true;
+            break;
+        }
+    }
+    void exercise(bool during_post, bool remote = false) {
+        peer = remote;
+        nested = during_post;
+        LinkConfig cfg{1, std::string(kAttempt), std::string(kRendezvous), kHelperProcess, kConsoleSession, 900};
+        sp::Controls controls{reinterpret_cast<HWND>(1), reinterpret_cast<HWND>(2),
+            [this]{ return visible = true; }, [this]{ return visible; }, [this]{ return allowed; },
+            [this]{ return stop; }, [this]{ visible = false; }};
+        const int result = std::make_shared<sp::Session<Scenario>>(*this, cfg, controls)->run();
+        check(result == 0 && step == 21 && closed && !visible, "session finish at step " + std::to_string(step));
+        check(delayed && has(" STOP Yg") && has(" ENDED Yw") && has(" SETTLED ") && has(" 1 1 1\n"), "cleanup records");
+        check(factory->latest()->joined_cleanly && input->empty(), "worker joined and input released");
+    }
+};
+} // namespace
+
+int main() try {
+    check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "STA");
+    Scenario{}.exercise(false);
+    Scenario{}.exercise(true);
+    Scenario{}.exercise(false, true);
+    CoUninitialize();
+    std::cout << "Staff session composition passed " << g_checks << " checks.\n";
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

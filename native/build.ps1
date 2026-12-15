@@ -232,6 +232,13 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
             if ($LASTEXITCODE -ne 0) { throw 'Staff panel session tests did not compile.' }
             & '.\staff_panel_session_tests.exe'
             if ($LASTEXITCODE -ne 0) { throw 'Staff panel session tests failed.' }
+            $flowSources = @('staff_panel_flow_tests.cpp', 'staff_panel_link.cpp', 'foreground_trust.cpp',
+                             'staff_desktop.cpp', 'desktop.cpp') | ForEach-Object { Join-Path $PSScriptRoot $_ }
+            & cl.exe @fronteraFlags @flowSources '/Festaff_panel_flow_tests.exe' /link user32.lib ole32.lib advapi32.lib `
+                d3d11.lib dxgi.lib gdi32.lib wtsapi32.lib dwmapi.lib shell32.lib wintrust.lib crypt32.lib uuid.lib powrprof.lib bcrypt.lib
+            if ($LASTEXITCODE -ne 0) { throw 'Staff panel flow tests did not compile.' }
+            & '.\staff_panel_flow_tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Staff panel flow tests failed.' }
         }
         & cl.exe @fronteraFlags (Join-Path $PSScriptRoot 'tunnel_panel_tests.cpp') '/Fetunnel_panel_tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Frontera tunnel panel test compilation failed.' }
