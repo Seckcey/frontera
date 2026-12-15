@@ -95,6 +95,16 @@ export interface TunnelEndStatus {
   readonly endedMs: number | null;
 }
 
+/* production-host:begin */
+export type HostEvidenceKind = 'MANIFEST' | 'STOP' | 'ENDED';
+
+interface HostProofCallbacks {
+  readonly onEvidence: (kind: HostEvidenceKind, rawText: string) => boolean;
+  readonly onFrameSent: (frameSeq: number) => boolean;
+  readonly onFrameAcknowledged: (frameSeq: number) => boolean;
+}
+/* production-host:end */
+
 export interface TunnelCallbacks {
   readonly onActive?: () => void;
   readonly onGrant?: (sequence: number, ttlRemainingMs: number) => void;
@@ -102,6 +112,9 @@ export interface TunnelCallbacks {
   readonly onInput?: (input: RemoteInput) => void;
   readonly onCleanup?: () => boolean | void | Promise<boolean | void>;
   readonly onEnd?: (status: TunnelEndStatus) => void;
+  /* production-host:begin */
+  readonly hostProof?: HostProofCallbacks;
+  /* production-host:end */
 }
 
 export interface TunnelSnapshot {
@@ -139,6 +152,9 @@ const MAX_CONTROL_BUFFERED_BYTES = 65_536;
 const MAX_HOST_BUFFERED_BYTES = 1_048_576;
 const MAX_VIEWER_BUFFERED_BYTES = 262_144;
 const MAX_UNACKED_HOST_FRAMES = 16;
+/* production-host:begin */
+export { MAX_UNACKED_HOST_FRAMES };
+/* production-host:end */
 const MAX_PRE_READY_PACKETS = 4;
 const MAX_PRE_READY_PACKET_BYTES = 2_048;
 const MAX_PRE_READY_TOTAL_BYTES = 4_096;
@@ -873,7 +889,25 @@ function runTunnelSession(
     }
   };
 
-  const finalizeTerminal = (status: TunnelEndStatus): void => {
+  /* production-host:begin */
+  const notifyHostProof = (notify: (proof: HostProofCallbacks) => boolean): boolean => {
+    const proof = role === 'host' ? callbacks.hostProof : undefined;
+    if (!proof) return true;
+    try {
+      if (notify(proof) === true) return true;
+    } catch {
+      // Proof delivery failed. Never include the envelope in an error or status.
+    }
+    cleanupFailed = true;
+    hostCleanupConfirmed = false;
+    zeroSignSecret();
+    if (!isStoppingOrTerminal()) enterStopping('callback_error', true);
+    else if (!isTerminal()) finalizeUnconfirmedNow('callback_error');
+    return false;
+  };
+  /* production-host:end */
+
+  const finalizeTerminal = (status: TunnelEndStatus/* production-host:begin */, rawEndedEvidence?: string/* production-host:end */): void => {
     if (terminal) return;
     terminal = true;
     revokeGeneration++;
@@ -904,6 +938,11 @@ function runTunnelSession(
 
     runCleanupOnce(false);
 
+    /* production-host:begin */
+    if (rawEndedEvidence !== undefined && !notifyHostProof((proof) => proof.onEvidence('ENDED', rawEndedEvidence))) {
+      endStatus = Object.freeze({ ...status, confirmed: false });
+    }
+    /* production-host:end */
     try {
       callbacks.onEnd?.(endStatus);
     } catch {
@@ -1850,6 +1889,9 @@ function runTunnelSession(
         firstFrameAckedMonoMs = ackMono;
         firstFrameTimer = clearTimer(firstFrameTimer);
       }
+      /* production-host:begin */
+      if (!notifyHostProof((proof) => proof.onFrameAcknowledged(ack.frameSeq))) return;
+      /* production-host:end */
       scheduleFrameLivenessTimer();
       return;
     }
@@ -2083,6 +2125,9 @@ function runTunnelSession(
       sharedTx = new Uint8Array(derived.sharedTx);
       sodium.memzero(derived.sharedRx);
       sodium.memzero(derived.sharedTx);
+      /* production-host:begin */
+      notifyHostProof((proof) => proof.onEvidence('MANIFEST', frame.rawText));
+      /* production-host:end */
       return;
     }
 
@@ -2275,6 +2320,9 @@ function runTunnelSession(
 
       const nowMono = performance.now();
       const nowWall = Date.now();
+      /* production-host:begin */
+      if (!notifyHostProof((proof) => proof.onEvidence('STOP', frame.rawText)) || isTerminal()) return;
+      /* production-host:end */
       const remWall = stopNotice.deadlineMs - nowWall;
       const remHard = hardRemainingMs(nowMono, nowWall);
       if (remWall > 0 && remHard > 0) {
@@ -2323,7 +2371,7 @@ function runTunnelSession(
         signedEnded: true,
         digest: manifest.digestB64,
         endedMs: ended.endedMs,
-      });
+      }/* production-host:begin */, frame.rawText/* production-host:end */);
       return;
     }
 
@@ -2415,6 +2463,9 @@ function runTunnelSession(
       nonce: encoded.frameNonce,
       sentMonoMs: performance.now(),
     });
+    /* production-host:begin */
+    if (!notifyHostProof((proof) => proof.onFrameSent(nextSeq))) return false;
+    /* production-host:end */
     if (hostFirstFrameAcked) {
       scheduleFrameLivenessTimer();
     }

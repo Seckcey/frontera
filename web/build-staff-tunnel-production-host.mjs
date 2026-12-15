@@ -28,6 +28,7 @@ const REQUIRED_MANIFEST_KEYS = [
 
 const FORBIDDEN_INPUT_PATTERNS = [
   /(?:^|\/)src\/staff-tunnel-host\.ts$/,
+  /(?:^|\/)src\/staff-tunnel-host-encoder\.ts$/,
   /(?:^|\/)src\/staff-tunnel-host-protocol\.ts$/,
   /(?:^|\/)src\/staff-tunnel-host-state\.ts$/,
   /(?:^|\/)tests\//,
@@ -140,7 +141,8 @@ export async function buildStaffTunnelProductionHost(outputDirectory = DEFAULT_P
   if (
     !bundle.text.includes(PRODUCTION_HOST_SOURCE_PAGE) ||
     !bundle.text.includes(PRODUCTION_VIEWER_ORIGIN_META) ||
-    !bundle.text.includes(PRODUCTION_HOST_SOCKET_META)
+    !bundle.text.includes(PRODUCTION_HOST_SOCKET_META) ||
+    !bundle.text.includes('H2 READY PROOF1')
   ) {
     throw new Error('Production staff tunnel host bundle is missing required production identifiers');
   }

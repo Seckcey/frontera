@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import sodium from 'libsodium-wrappers-sumo';
 import {
   buildStaffTunnelProductionHost,
   PRODUCTION_HOST_BUNDLE_NAME,
@@ -13,6 +14,7 @@ import {
 } from '../build-staff-tunnel-production-host.mjs';
 import type {
   PreparedTunnel,
+  HostEvidenceKind,
   TunnelBootstrap,
   TunnelCallbacks,
   TunnelEndStatus,
@@ -61,6 +63,7 @@ const PREPARE = `H2 PREPARE ${RUN} ${SOCKET_PIN}`;
 const BEGIN = `H2 BEGIN ${RUN} HOST ${ATTEMPT} ${sid} ${token(2)} ${token(3)} ${WALL + 60_000} ${VIEWER_PIN} ${SOCKET_PIN} ${token(4)} ${token(5)}`;
 const STOP = `H2 STOP ${RUN}`;
 const DRAINED = `H2 DRAINED ${RUN} ${DRAIN}`;
+const READY = 'H2 READY PROOF1';
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
@@ -113,6 +116,7 @@ interface RuntimeHarnessOptions {
   readonly parentIsSelf?: boolean;
   readonly windowOrigin?: string;
   readonly omitBridge?: boolean;
+  readonly failsPost?: (value: string) => boolean;
 }
 
 function createRuntimeHarness(options: RuntimeHarnessOptions = {}) {
@@ -126,6 +130,8 @@ function createRuntimeHarness(options: RuntimeHarnessOptions = {}) {
   let transportState: TunnelState = 'active';
   let firstFrameReady = false;
   let canSendFrame = true;
+  let lastWireFrame = 0;
+  let skipSend = false;
   let stopResult: ReturnType<NonNullable<TunnelCallbacks['onCleanup']>>;
   const scheduled = new Map<number, { due: number; callback: () => void }>();
   const preparations = deferred<PreparedTunnel>();
@@ -163,8 +169,12 @@ function createRuntimeHarness(options: RuntimeHarnessOptions = {}) {
       end: null,
     }),
     sendFrame(bytes) {
+      if (skipSend) {
+        skipSend = false;
+        return false;
+      }
       frames.push(Array.from(bytes));
-      return true;
+      return callbacks?.hostProof?.onFrameSent(++lastWireFrame) ?? true;
     },
     sendInput: () => false,
     present: () => false,
@@ -184,6 +194,7 @@ function createRuntimeHarness(options: RuntimeHarnessOptions = {}) {
       }
     },
     postMessage(value: string) {
+      if (options.failsPost?.(value)) throw new Error('Bridge post failed');
       messages.push(value);
     },
     releaseBuffer(buffer: ArrayBuffer) {
@@ -325,6 +336,12 @@ function createRuntimeHarness(options: RuntimeHarnessOptions = {}) {
     get stops() { return stops; },
     get stopResult() { return stopResult; },
     firstFrameReady: () => { firstFrameReady = true; },
+    skipNextSend: () => { skipSend = true; },
+    acknowledge: (seq: number) => {
+      firstFrameReady = true;
+      return callbacks?.hostProof?.onFrameAcknowledged(seq);
+    },
+    evidence: (kind: HostEvidenceKind, rawText: string) => callbacks?.hostProof?.onEvidence(kind, rawText),
     grant: (seq: number, ttl: number) => callbacks?.onGrant?.(seq, ttl),
     input: (input: Parameters<NonNullable<TunnelCallbacks['onInput']>>[0]) => callbacks?.onInput?.(input),
     viewerStop: () => { transportState = 'stopping'; return callbacks?.onCleanup?.(); },
@@ -655,7 +672,7 @@ test('refuses to boot on untrusted page identity, invalid/synthetic meta tags, o
 test('runs offline preparation with no access before approved BEGIN and drops foreign bridge events', async () => {
   const fx = createRuntimeHarness();
   expect(fx.host).not.toBeNull();
-  expect(fx.messages).toEqual(['H2 READY']);
+  expect(fx.messages).toEqual([READY]);
 
   // Foreign bridge source and foreign origin events are ignored.
   fx.dispatchMessage(PREPARE, { source: {} });
@@ -671,11 +688,11 @@ test('runs offline preparation with no access before approved BEGIN and drops fo
   fx.dispatchMessage(PREPARE, { origin: '' });
   expect(fx.prepareCount).toBe(1);
   expect(fx.bootstraps).toEqual([]);
-  expect(fx.messages).toEqual(['H2 READY']);
+  expect(fx.messages).toEqual([READY]);
 
   fx.finishPrepare();
   await settleCallbacks();
-  expect(fx.messages).toEqual(['H2 READY', `H2 PREPARED ${RUN} ${token(6)} ${token(7)}`]);
+  expect(fx.messages).toEqual([READY, `H2 PREPARED ${RUN} ${token(6)} ${token(7)}`]);
   expect(fx.bootstraps).toEqual([]);
 
   // Mismatched viewer pin on BEGIN is rejected while staying prepared.
@@ -724,7 +741,7 @@ test('rechecks stale page identity, bridge identity, and DOM pins on every callb
     fx.location.href = `${HOST_PAGE}#tampered`;
     fx.dispatchMessage(PREPARE);
     expect(fx.prepareCount).toBe(0);
-    expect(fx.messages).toEqual(['H2 READY']);
+    expect(fx.messages).toEqual([READY]);
   }
 
   // 2. Page identity goes stale while prepare() is pending -> disposes keys, never posts PREPARED.
@@ -735,7 +752,7 @@ test('rechecks stale page identity, bridge identity, and DOM pins on every callb
     fx.finishPrepare();
     await settleCallbacks();
     expect(fx.disposed).toBe(1);
-    expect(fx.messages).toEqual(['H2 READY']);
+    expect(fx.messages).toEqual([READY]);
     fx.dispatchMessage(BEGIN);
     expect(fx.bootstraps).toEqual([]);
   }
@@ -832,6 +849,133 @@ test('rechecks stale page identity, bridge identity, and DOM pins on every callb
   }
 });
 
+test('blocks input until a released and sent frame has an authenticated paint ACK', async () => {
+  const fx = createRuntimeHarness();
+  await fx.begin();
+  fx.grant(1, 1_500);
+  fx.firstFrameReady();
+  fx.input({ type: 'release' });
+  expect(fx.messages.some((msg) => msg.startsWith('H2 INPUT '))).toBe(false);
+
+  fx.advance(100);
+  fx.dispatchPixels(1, 1, WALL + 1_000);
+  expect(fx.messages.at(-1)).toBe(`H2 RELEASED ${RUN} 1`);
+  fx.encodes[0]!.result.resolve(null);
+  await settleCallbacks();
+  fx.advance(100);
+  fx.dispatchPixels(2, 1, WALL + 1_000);
+  fx.skipNextSend();
+  fx.encodes[1]!.result.resolve(Uint8Array.of(1, 2));
+  await settleCallbacks();
+
+  for (const frame of [3, 4]) {
+    fx.advance(100);
+    fx.dispatchPixels(frame, 1, WALL + 1_000);
+    fx.encodes[frame - 1]!.result.resolve(Uint8Array.of(1, 2));
+    await settleCallbacks();
+  }
+  expect(fx.frames).toHaveLength(2);
+  expect(fx.messages.some((msg) => msg.startsWith('H2 PAINTED '))).toBe(false);
+  expect(fx.acknowledge(2)).toBe(true);
+  expect(fx.messages.at(-1)).toBe(`H2 PAINTED ${RUN} 1 4 2`);
+  fx.input({ type: 'release' });
+  expect(fx.messages.at(-1)).toMatch(/^H2 INPUT /);
+  expect(fx.acknowledge(3)).toBe(true);
+  expect(fx.messages.filter((msg) => msg.startsWith('H2 PAINTED '))).toHaveLength(1);
+});
+
+test('retires a late first ACK without enabling input and accepts a later live ACK after renewal', async () => {
+  const fx = createRuntimeHarness();
+  await fx.begin();
+  fx.grant(1, 1_200);
+  fx.advance(100);
+  fx.dispatchPixels(1, 1, WALL + 175);
+  fx.encodes[0]!.result.resolve(Uint8Array.of(1, 2));
+  await settleCallbacks();
+  fx.advance(76);
+  fx.grant(2, 1_500);
+  expect(fx.acknowledge(1)).toBe(true);
+  fx.input({ type: 'release' });
+  expect(fx.messages.some((msg) => /^H2 (INPUT|PAINTED) /.test(msg))).toBe(false);
+  fx.advance(24);
+  fx.dispatchPixels(2, 2, WALL + 1_000);
+  fx.encodes[1]!.result.resolve(Uint8Array.of(1, 2));
+  await settleCallbacks();
+  fx.grant(3, 1_500);
+  expect(fx.acknowledge(2)).toBe(true);
+  expect(fx.messages.at(-1)).toBe(`H2 PAINTED ${RUN} 2 2 2`);
+  fx.input({ type: 'release' });
+  expect(fx.messages.at(-1)).toMatch(new RegExp(`^H2 INPUT ${RUN} 3 `));
+});
+
+test('failed paint delivery revokes and Stop during encoding waits for pixels to settle without a late send', async () => {
+  const fx = createRuntimeHarness({ failsPost: (value) => value.startsWith('H2 PAINTED ') });
+  await fx.begin();
+  fx.grant(1, 1_500);
+  fx.advance(100);
+  fx.dispatchPixels(1, 1, WALL + 1_000);
+  fx.encodes[0]!.result.resolve(Uint8Array.of(1, 2));
+  await settleCallbacks();
+  expect(fx.acknowledge(1)).toBe(false);
+  expect(fx.stops).toBe(1);
+  expect(await fx.stopResult).toBe(false);
+  fx.input({ type: 'release' });
+  expect(fx.messages.some((msg) => msg.startsWith('H2 INPUT '))).toBe(false);
+
+  const stopping = createRuntimeHarness();
+  await stopping.begin();
+  stopping.grant(1, 1_500);
+  stopping.advance(100);
+  stopping.dispatchPixels(1, 1, WALL + 1_000);
+  stopping.dispatchMessage(STOP);
+  stopping.dispatchMessage(DRAINED);
+  expect(stopping.encodes[0]!.current()).toBe(false);
+  const jpeg = Uint8Array.of(1, 2);
+  stopping.encodes[0]!.result.resolve(jpeg);
+  await settleCallbacks();
+  expect(await stopping.stopResult).toBe(true);
+  expect(stopping.frames).toHaveLength(0);
+  expect([...jpeg]).toEqual([0, 0]);
+  expect(stopping.messages.some((msg) => msg.startsWith('H2 PAINTED '))).toBe(false);
+});
+
+test('forwards the exact bounded evidence after local revocation for both Stop initiators', async () => {
+  await sodium.ready;
+  const envelope = ' { "signature":"sig", "body":"body" }\n';
+  const encoded = Buffer.from(envelope).toString('base64url');
+  for (const initiator of ['host', 'viewer'] as const) {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    expect(fx.evidence('MANIFEST', envelope)).toBe(true);
+    if (initiator === 'host') fx.dispatchMessage(STOP);
+    else fx.viewerStop();
+    expect(fx.evidence('STOP', envelope)).toBe(true);
+    fx.dispatchMessage(DRAINED);
+    expect(fx.evidence('ENDED', envelope)).toBe(true);
+    fx.end(true);
+    expect(fx.messages.slice(-5)).toEqual([
+      `H2 EVIDENCE ${RUN} MANIFEST ${encoded}`,
+      `H2 DRAIN ${RUN} ${DRAIN}`,
+      `H2 EVIDENCE ${RUN} STOP ${encoded}`,
+      `H2 EVIDENCE ${RUN} ENDED ${encoded}`,
+      `H2 ENDED ${RUN} 1`,
+    ]);
+  }
+
+  const exact = createRuntimeHarness();
+  await exact.begin();
+  expect(exact.evidence('MANIFEST', 'é'.repeat(1_024))).toBe(true);
+  expect(exact.messages.at(-1)).toBe(`H2 EVIDENCE ${RUN} MANIFEST ${Buffer.from('é'.repeat(1_024)).toString('base64url')}`);
+
+  for (const rawText of ['', 'é'.repeat(1_025), 'x'.repeat(2_049)]) {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    expect(fx.evidence('MANIFEST', rawText)).toBe(false);
+    expect(await fx.stopResult).toBe(false);
+    expect(fx.messages.some((msg) => msg.startsWith('H2 EVIDENCE '))).toBe(false);
+  }
+});
+
 test('builds self-contained production bundle and strict manifest without synthetic markers or sourcemaps', async () => {
   const tempDir = await mkdtemp(join(tmpdir(), 'frontera-prod-host-'));
   try {
@@ -864,6 +1008,7 @@ test('builds self-contained production bundle and strict manifest without synthe
     expect(jsText).toContain(HOST_PAGE);
     expect(jsText).toContain(PRODUCTION_VIEWER_ORIGIN_META);
     expect(jsText).toContain(PRODUCTION_HOST_SOCKET_META);
+    expect(jsText).toContain(READY);
     expect(jsText).not.toMatch(/sourceMappingURL=/i);
     expect(jsText).not.toContain(HOST_SOCKET_META);
     expect(jsText).not.toMatch(/synthetic-staff-tunnel-host/i);

@@ -1,5 +1,7 @@
 import { nativeCommand, type RemoteInput } from './input';
 import type { PreparedTunnel, TunnelBootstrap, TunnelEndStatus, TunnelSession } from './tunnel-client';
+import { MAX_UNACKED_HOST_FRAMES, type HostEvidenceKind } from './tunnel-client';
+import { encodeUtf8, isSafePositiveInt, toBase64Url } from './tunnel-records';
 import {
   DRAIN_TIMEOUT_MS,
   MAX_GRANT_MS,
@@ -31,6 +33,14 @@ interface FrameRequest {
   awaitingPixels: boolean;
 }
 
+const MAX_PROOF_ENVELOPE_BYTES = 2_048;
+
+interface ReleasedFrame {
+  readonly run: string;
+  readonly frame: FrameRequest;
+  readonly until: HostTime;
+}
+
 interface Drain {
   readonly promise: Promise<boolean>;
   readonly resolve: (ok: boolean) => void;
@@ -43,6 +53,7 @@ interface Drain {
 }
 
 export interface StaffTunnelHostDependencies {
+  readonly productionProof?: true;
   readonly policy: HostCommandPolicy;
   readonly trusted: () => boolean;
   readonly post: (message: string) => void;
@@ -83,10 +94,17 @@ export class StaffTunnelHost {
   private ended = false;
   private clockFailed = false;
   private unsafeCleanup = false;
+  private encodingFrame: ReleasedFrame | null = null;
+  private readonly awaitingPaint = new Map<number, ReleasedFrame>();
+  private productionPainted = false;
 
   constructor(private readonly dependencies: StaffTunnelHostDependencies) {}
 
   announce(): void {
+    if (this.dependencies.productionProof) {
+      if (this.dependencies.policy.validPins()) this.post('H2 READY PROOF1');
+      return;
+    }
     if (this.dependencies.policy.validPins()) this.post('H2 READY');
   }
 
@@ -258,6 +276,11 @@ export class StaffTunnelHost {
         onInput: (input) => this.acceptInput(input),
         onCleanup: () => this.cleanup(false),
         onEnd: (end) => this.reportEnd(end),
+        hostProof: this.dependencies.productionProof ? {
+          onEvidence: (kind, rawText) => this.publishEvidence(kind, rawText),
+          onFrameSent: (frameSeq) => this.recordSentFrame(frameSeq),
+          onFrameAcknowledged: (frameSeq) => this.acknowledgeFrame(frameSeq),
+        } : undefined,
       });
       if (this.phase === 'running') {
         this.session = session;
@@ -329,6 +352,7 @@ export class StaffTunnelHost {
     const grant = now && this.liveGrant(now);
     const snapshot = this.session?.getSnapshot();
     if (!grant || snapshot?.state !== 'active' || !snapshot.firstFrameReady) return;
+    if (this.dependencies.productionProof && !this.productionPainted) return;
     if (!this.post(`H2 INPUT ${this.run} ${grant.sequence} ${nativeCommand(input)}`)) this.fail();
   }
 
@@ -383,6 +407,7 @@ export class StaffTunnelHost {
       return !!now && before(now, until) && this.canEncode(frame, now);
     };
     this.encoding = true;
+    if (this.dependencies.productionProof && this.run) this.encodingFrame = { run: this.run, frame, until };
     let jpeg: Uint8Array | null = null;
     try {
       if (!current()) return;
@@ -393,6 +418,7 @@ export class StaffTunnelHost {
     } finally {
       jpeg?.fill(0);
       pixels.fill(0);
+      this.encodingFrame = null;
       this.encoding = false;
       if (this.frame === frame) this.frame = null;
       this.finishDrain();
@@ -400,11 +426,70 @@ export class StaffTunnelHost {
     }
   }
 
+  private publishEvidence(kind: HostEvidenceKind, rawText: string): boolean {
+    const phase = kind === 'MANIFEST' ? 'running' : 'stopping';
+    if (this.phase === phase && validNonce(this.run) && rawText.length <= MAX_PROOF_ENVELOPE_BYTES) {
+      const bytes = encodeUtf8(rawText);
+      try {
+        if (bytes.byteLength > 0 && bytes.byteLength <= MAX_PROOF_ENVELOPE_BYTES &&
+            this.post(`H2 EVIDENCE ${this.run} ${kind} ${toBase64Url(bytes)}`)) return true;
+      } catch {
+        // Proof delivery errors leave cleanup uncertain.
+      } finally {
+        bytes.fill(0);
+      }
+    }
+    this.fail();
+    return false;
+  }
+
+  private recordSentFrame(frameSeq: number): boolean {
+    if (this.productionPainted) return true;
+    const released = this.encodingFrame;
+    if (released && this.phase === 'running' && released.run === this.run && released.frame === this.frame &&
+        isSafePositiveInt(frameSeq) && !this.awaitingPaint.has(frameSeq) && this.awaitingPaint.size < MAX_UNACKED_HOST_FRAMES) {
+      this.awaitingPaint.set(frameSeq, released);
+      return true;
+    }
+    this.fail();
+    return false;
+  }
+
+  private acknowledgeFrame(frameSeq: number): boolean {
+    if (this.productionPainted) return true;
+    const released = this.awaitingPaint.get(frameSeq);
+    if (!released || this.phase !== 'running' || released.run !== this.run) {
+      this.fail();
+      return false;
+    }
+    for (const sequence of this.awaitingPaint.keys()) {
+      if (sequence <= frameSeq) this.awaitingPaint.delete(sequence);
+    }
+    if (!this.dependencies.trusted()) {
+      this.fail();
+      return false;
+    }
+    const now = this.time();
+    if (!now) return false;
+    if (!this.liveGrant(now) || !before(now, released.until)) return true;
+    const { frame, run } = released;
+    if (!this.post(`H2 PAINTED ${run} ${frame.grant.sequence} ${frame.id} ${frameSeq}`)) {
+      this.fail();
+      return false;
+    }
+    this.productionPainted = this.phase === 'running';
+    this.awaitingPaint.clear();
+    return true;
+  }
+
   private cleanup(stopSession: boolean): Promise<boolean> {
     if (this.drain) return this.drain.promise;
     if (!this.run) return Promise.resolve(false);
     this.phase = 'stopping';
     this.grant = null;
+    this.encodingFrame = null;
+    this.awaitingPaint.clear();
+    this.productionPainted = false;
     if (this.frameTimer !== undefined) this.dependencies.clearTimer(this.frameTimer);
     this.frameTimer = undefined;
 

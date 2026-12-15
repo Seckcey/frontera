@@ -1,5 +1,5 @@
 import { prepareTunnel, type PreparedTunnel } from './tunnel-client';
-import { encodeHostFrame } from './staff-tunnel-host-encoder';
+import { encodeHostFrame } from './staff-tunnel-host-production-encoder';
 import { HOST_ORIGIN, HOST_PAGE, HOST_PAGE_PATH, validNonce } from './staff-tunnel-host-core-protocol';
 import { StaffTunnelHost, type HostTime } from './staff-tunnel-host-machine';
 import {
@@ -136,6 +136,7 @@ export function bootProductionStaffTunnelHost(env: ProductionHostEnvironment): S
   };
 
   const host = new StaffTunnelHost({
+    productionProof: true,
     policy,
     trusted: isStillTrusted,
     post: (message) => bridge.postMessage(message),

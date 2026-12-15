@@ -4,6 +4,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { withoutProductionHostProof } from './build-without-production-host-proof.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 
@@ -28,6 +29,7 @@ export async function buildStaffTunnel() {
 
   await build({
     entryPoints: [jsEntry],
+    plugins: [withoutProductionHostProof],
     outfile: jsOut,
     bundle: true,
     platform: 'browser',

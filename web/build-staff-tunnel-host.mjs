@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { withoutProductionHostProof } from './build-without-production-host-proof.mjs';
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const maximumBundleBytes = 1024 * 1024;
@@ -11,6 +12,7 @@ const bundleName = 'staff-tunnel-host.js';
 export async function buildStaffTunnelHost(outputDirectory = join(scriptDirectory, 'dist', 'staff-tunnel-host')) {
   const { metafile, outputFiles } = await build({
     entryPoints: [join(scriptDirectory, 'src', 'staff-tunnel-host.ts')],
+    plugins: [withoutProductionHostProof],
     outfile: bundleName,
     bundle: true,
     platform: 'browser',
