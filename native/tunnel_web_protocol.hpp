@@ -65,7 +65,10 @@ struct Message {
     std::optional<Packet> input;
 };
 
-inline std::optional<Message> decode(std::string_view wire, Sender sender) {
+namespace detail {
+
+template<class PrepareTarget, class BeginTargets>
+std::optional<Message> decode_bridge(std::string_view wire, Sender sender, PrepareTarget prepare_target, BeginTargets begin_targets) {
     if (wire.size() > maximum_message || !std::all_of(wire.begin(), wire.end(), [](char c) {
         return c >= ' ' && c <= '~';
     })) return std::nullopt;
@@ -101,14 +104,13 @@ inline std::optional<Message> decode(std::string_view wire, Sender sender) {
     };
     switch (kind) {
         case Kind::prepare:
-            if (count != 4 || !loopback(f[0], "wss://")) return std::nullopt;
+            if (count != 4 || !prepare_target(f[0])) return std::nullopt;
             break;
         case Kind::prepared:
             if (count != 5 || !foreground::distinct_keys(f[0], f[1])) return std::nullopt;
             break;
         case Kind::begin:
-            if (count != 13 || !foreground::valid_begin(f) || !loopback(f[6], "https://") || !loopback(f[7], "wss://")
-                || !wire_number(f[5])) return std::nullopt;
+            if (count != 13 || !foreground::valid_begin(f) || !begin_targets(f[6], f[7]) || !wire_number(f[5])) return std::nullopt;
             message.numbers[0] = *wire_number(f[5]);
             break;
         case Kind::grant:
@@ -143,6 +145,13 @@ inline std::optional<Message> decode(std::string_view wire, Sender sender) {
             return std::nullopt;
     }
     return message;
+}
+
+} // namespace detail
+
+inline std::optional<Message> decode(std::string_view wire, Sender sender) {
+    return detail::decode_bridge(wire, sender, [](auto target) { return loopback(target, "wss://"); },
+        [](auto viewer, auto socket) { return loopback(viewer, "https://") && loopback(socket, "wss://"); });
 }
 
 inline std::string encode(Kind kind, Sender sender, std::string_view run = {}, std::string_view tail = {}) {

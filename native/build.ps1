@@ -8,10 +8,26 @@ param(
     [string] $BuildDirectory,
     [string] $ManagedSignalOrigin,
     [string] $ManagedRelayIPv4,
+    [string] $StaffHostBundleDirectory,
+    [string] $StaffHostViewerOrigin,
+    [string] $StaffHostSocketOrigin,
+    [string] $StaffHostReviewedSha256,
+    [switch] $StaffHostWebAssembly,
     [string] $VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools'
 )
 
 $ErrorActionPreference = 'Stop'
+
+$fronteraStaffInputs = @($StaffHostBundleDirectory, $StaffHostViewerOrigin, $StaffHostSocketOrigin, $StaffHostReviewedSha256 |
+    Where-Object { ![string]::IsNullOrEmpty($_) })
+$fronteraHasStaff = $fronteraStaffInputs.Count -ne 0 -or $StaffHostWebAssembly.IsPresent
+if ($fronteraHasStaff -and $fronteraStaffInputs.Count -ne 4) {
+    throw 'Staff host packaging requires its production bundle, both approved origins and the reviewed JS SHA-256.'
+}
+if ($fronteraHasStaff) {
+    $StaffHostBundleDirectory = [IO.Path]::GetFullPath($StaffHostBundleDirectory)
+    . (Join-Path $PSScriptRoot 'staff_web_build.ps1')
+}
 
 if (($Smoke -or $SmokeLoopback -or $SmokeManagedPanel) -and $CompileOnly) {
     throw 'Smoke testing requires the packaged web build.'
@@ -168,13 +184,19 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
     }
     & rc.exe /nologo /fo tunnel_panel.res (Join-Path $PSScriptRoot 'tunnel_panel.rc')
     if ($LASTEXITCODE -ne 0) { throw 'Frontera tunnel panel resource compilation failed.' }
+    $fronteraStaffResources = @()
+    if ($fronteraHasStaff) {
+        $fronteraStaffResources = @(New-FronteraStaffResource $StaffHostBundleDirectory $StaffHostViewerOrigin $StaffHostSocketOrigin `
+                                      $StaffHostReviewedSha256 $StaffHostWebAssembly.IsPresent (Join-Path $PSScriptRoot 'staff_web_bundle.rc'))
+    }
     $fronteraSources = @('host.cpp', 'foreground.cpp', 'foreground_trust.cpp', 'desktop.cpp', 'web_surface.cpp', 'ui_bundle.cpp',
-                         'session_link.cpp', 'tunnel_panel.cpp', 'tunnel_panel_link.cpp') | ForEach-Object {
+                         'session_link.cpp', 'tunnel_panel.cpp', 'tunnel_panel_link.cpp', 'staff_web_profile.cpp',
+                         'staff_web_resources.cpp', 'staff_web_surface.cpp') | ForEach-Object {
         Join-Path $PSScriptRoot $_
     }
     $fronteraWebLibraries = @($fronteraLoader, 'user32.lib', 'ole32.lib', 'oleaut32.lib', 'shlwapi.lib', 'version.lib', 'advapi32.lib')
     & cl.exe @fronteraFlags "/d1trimfile:$PSScriptRoot" "/I$fronteraHeaders" "/FI$fronteraPinsHeader" @fronteraSources "/Fe$fronteraOutput" /link /Brepro /INCREMENTAL:NO /SUBSYSTEM:WINDOWS `
-        .\tunnel_panel.res @fronteraEmbeddedAssets @fronteraWebLibraries d3d11.lib dxgi.lib gdi32.lib wtsapi32.lib dwmapi.lib `
+        .\tunnel_panel.res @fronteraStaffResources @fronteraEmbeddedAssets @fronteraWebLibraries d3d11.lib dxgi.lib gdi32.lib wtsapi32.lib dwmapi.lib `
         shell32.lib wintrust.lib crypt32.lib uuid.lib powrprof.lib bcrypt.lib
     if ($LASTEXITCODE -ne 0) { throw 'Frontera host compilation failed.' }
     $fronteraReleaseOutputs = @(Join-Path $fronteraBuild $fronteraOutput)
@@ -184,6 +206,14 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
     Assert-FronteraReleaseUnmarked $fronteraReleaseOutputs
 
     if ($Test) {
+        & (Join-Path $PSScriptRoot 'staff_web_build_tests.ps1') -BuildDirectory $fronteraBuild
+        & cl.exe @fronteraFlags (Join-Path $PSScriptRoot 'staff_web_tests.cpp') (Join-Path $PSScriptRoot 'staff_web_resources.cpp') `
+            (Join-Path $PSScriptRoot 'staff_web_profile.cpp') '/Festaff_web_tests.exe' /link bcrypt.lib crypt32.lib advapi32.lib shell32.lib ole32.lib uuid.lib
+        if ($LASTEXITCODE -ne 0) { throw 'Frontera staff host policy test compilation failed.' }
+        $fronteraStaffExpected = if ($fronteraHasStaff) { 'present' } else { 'absent' }
+        & '.\staff_web_tests.exe' (Join-Path $fronteraBuild $fronteraOutput) $fronteraStaffExpected
+        if ($LASTEXITCODE -ne 0) { throw 'Frontera staff host policy tests failed.' }
+
         & cl.exe @fronteraFlags (Join-Path $PSScriptRoot 'tunnel_panel_tests.cpp') '/Fetunnel_panel_tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Frontera tunnel panel test compilation failed.' }
         & '.\tunnel_panel_tests.exe' (Join-Path $fronteraBuild $fronteraOutput)
