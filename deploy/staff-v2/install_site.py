@@ -2142,7 +2142,8 @@ def acquire_host_lock(adapter: Any, stack: ExitStack) -> int:
 class FreezeTracker:
     """Non-recursive tracker that retires only exact tracked freeze copies and preserves unknown objects."""
 
-    def __init__(self, adapter: Any, lock_dir_fd: int, freeze_name: str) -> None:
+    def __init__(self, adapter: Any, lock_dir_fd: int, freeze_name: str, *, parent_path: str = RUN_LOCK_DIR) -> None:
+        self._parent_path = parent_path
         self._adapter = adapter
         self._lock_dir_fd = lock_dir_fd
         self._lock_dir_info = adapter.fstat(lock_dir_fd)
@@ -2195,7 +2196,7 @@ class FreezeTracker:
         for entry in reversed(self._entries):
             rel_parts: tuple[str, ...] = entry["rel_parts"]
             kind: str = entry["kind"]
-            path_label = f"{RUN_LOCK_DIR}/{'/'.join(rel_parts)}"
+            path_label = f"{self._parent_path}/{'/'.join(rel_parts)}"
             expected_info: StatInfo = entry["info"]
             expected_parent_id: tuple[int, int] = entry["parent_id"]
 
@@ -2575,9 +2576,6 @@ def freeze_and_verify_inputs(
     )
 
     return {
-        "freeze_name": freeze_name,
-        "freeze_dir_path": f"{RUN_LOCK_DIR}/{freeze_name}",
-        "freeze_fd": freeze_fd,
         "freeze_tracker": tracker,
         "program_zip_sha256": prog_sha,
         "prepared_manifest_sha256": args.prepared_manifest_sha256,
@@ -2704,36 +2702,42 @@ def check_dynamic_deps_output(side: str, result: CmdResult, expected_liblua_path
         require(saw_liblua, "gwlink haproxy did not resolve private liblua5.4.so.0")
 
 
-def check_side_dependencies(
-    adapter: Any,
-    side: str,
-    freeze_fd: int,
-    freeze_dir_path: str,
-    program_payload: dict[str, bytes],
-    tracker: FreezeTracker,
-    freeze_dir_name: str,
-) -> None:
+def check_side_dependencies(adapter: Any, side: str, program_payload: dict[str, bytes]) -> None:
     py_res = adapter.check_python_cryptography()
     require(py_res.returncode == 0, "/usr/bin/python3 -IB cryptography dependency check failed")
 
-    # Stage haproxy (and gwlink liblua) strictly inside root-only freeze dir to resolve dynamic deps
-    dep_dir_info = create_exclusive_dir(adapter, freeze_fd, "depcheck", 0, 0, 0o700)
-    tracker.record_dir((freeze_dir_name, "depcheck"), adapter.fstat(freeze_fd), dep_dir_info)
-    dep_fd = adapter.open_dir(freeze_fd, "depcheck")
-    try:
-        hap_info = write_exclusive_file(adapter, dep_fd, "haproxy", program_payload[HAPROXY_REL], 0, 0, 0o700)
-        tracker.record_file((freeze_dir_name, "depcheck", "haproxy"), adapter.fstat(dep_fd), hap_info)
-        ld_path: str | None = None
-        expected_liblua: str | None = None
+    # /run can be noexec. Keep inputs, keys and the lock there. Only the two
+    # verified program files need executable mappings on the installation volume.
+    parent = "/usr/local"
+    with ExitStack() as stack:
+        parent_fd, recheck = open_dir_chain(adapter, stack, canonical_parts(parent), require_root_ancestors=True)
+        name = f".frontera-deps-{adapter.random_token(12)}"
+        path = f"{parent}/{name}"
+        tracker = stack.enter_context(FreezeTracker(adapter, parent_fd, name, parent_path=parent))
+        info = create_exclusive_dir(adapter, parent_fd, name, 0, 0, 0o700)
+        tracker.record_dir((name,), adapter.fstat(parent_fd), info)
+        dep_fd = adapter.open_dir(parent_fd, name)
+        stack.callback(adapter.close_fd, dep_fd)
+
+        def check_dir() -> None:
+            recheck()
+            require(
+                dir_identity(adapter.fstat(dep_fd)) == dir_identity(info)
+                == dir_identity(adapter.lstat(parent_fd, name)),
+                "dependency check directory changed",
+            )
+
+        check_dir()
+        files = [("haproxy", HAPROXY_REL, 0o700)]
         if side == "gwlink":
-            lua_info = write_exclusive_file(adapter, dep_fd, "liblua5.4.so.0", program_payload[LIBLUA_REL], 0, 0, 0o600)
-            tracker.record_file((freeze_dir_name, "depcheck", "liblua5.4.so.0"), adapter.fstat(dep_fd), lua_info)
-            ld_path = f"{freeze_dir_path}/depcheck"
-            expected_liblua = f"{ld_path}/liblua5.4.so.0"
-        dep_res = adapter.check_dynamic_deps(f"{freeze_dir_path}/depcheck/haproxy", ld_path)
-        check_dynamic_deps_output(side, dep_res, expected_liblua)
-    finally:
-        adapter.close_fd(dep_fd)
+            files.append(("liblua5.4.so.0", LIBLUA_REL, 0o600))
+        for leaf, source, mode in files:
+            staged = write_exclusive_file(adapter, dep_fd, leaf, program_payload[source], 0, 0, mode)
+            tracker.record_file((name, leaf), info, staged)
+        check_dir()
+        result = adapter.check_dynamic_deps(f"{path}/haproxy", path if side == "gwlink" else None)
+        check_dir()
+        check_dynamic_deps_output(side, result, f"{path}/liblua5.4.so.0" if side == "gwlink" else None)
 
 
 def _listener_conflicts(listener: TcpListener, target_ip: str, target_port: int) -> bool:
@@ -4527,10 +4531,7 @@ def do_plan(adapter: Any, args: argparse.Namespace) -> dict[str, Any]:
             bundle = freeze_and_verify_inputs(
                 adapter, freeze_stack, lock_dir_fd, args, bootstrap_path, now, require_secret=True,
             )
-            check_side_dependencies(
-                adapter, args.side, bundle["freeze_fd"], bundle["freeze_dir_path"],
-                bundle["program_payload"], bundle["freeze_tracker"], bundle["freeze_name"],
-            )
+            check_side_dependencies(adapter, args.side, bundle["program_payload"])
         require(
             not bundle["freeze_tracker"].preserved,
             "incomplete freeze workspace cleanup; preserved unknown or unremovable entries remain",
@@ -4597,10 +4598,7 @@ def do_install_disabled(adapter: Any, args: argparse.Namespace) -> dict[str, Any
             bundle = freeze_and_verify_inputs(
                 adapter, freeze_stack, lock_dir_fd, args, bootstrap_path, now, require_secret=True,
             )
-            check_side_dependencies(
-                adapter, args.side, bundle["freeze_fd"], bundle["freeze_dir_path"],
-                bundle["program_payload"], bundle["freeze_tracker"], bundle["freeze_name"],
-            )
+            check_side_dependencies(adapter, args.side, bundle["program_payload"])
         require(
             not bundle["freeze_tracker"].preserved,
             "incomplete freeze workspace cleanup; preserved unknown or unremovable entries remain",

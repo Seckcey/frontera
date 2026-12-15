@@ -1281,6 +1281,32 @@ class InstallSiteTests(unittest.TestCase):
 
     # --- Full lifecycles for both sides ---
 
+    def test_loader_checks_only_program_files_outside_noexec_run(self) -> None:
+        for side in ("gwlink", "mplink"):
+            adapter, staged, host = self.make_env(side)
+            seen = []
+
+            def inspect_loader(binary: str, lua: str | None) -> CmdResult:
+                parent = binary.rsplit("/", 1)[0]
+                self.assertTrue(parent.startswith("/usr/local/.frontera-deps-"))
+                self.assertEqual(lua, parent if side == "gwlink" else None)
+                names = {"haproxy", "liblua5.4.so.0"} if lua else {"haproxy"}
+                self.assertEqual(set(os.listdir(adapter._to_real(parent))), names)
+                self.assertEqual(len(list(adapter._to_real(MOD.RUN_LOCK_DIR).glob("freeze-*"))), 1)
+                seen.append(parent)
+                adapter.dynamic_deps_override = None
+                return adapter.check_dynamic_deps(binary, lua)
+
+            adapter.dynamic_deps_override = inspect_loader
+            MOD.execute(parse_args("plan", side, host, staged), adapter)
+            self.assertEqual(len(seen), 1)
+            self.assertFalse(adapter._to_real(seen[0]).exists())
+            adapter.dynamic_deps_override = lambda *_: CmdResult(1, b"", b"linker refused")
+            with self.assertRaisesRegex(InstallError, "dynamic linker dependency resolution failed"):
+                MOD.execute(parse_args("install-disabled", side, host, staged), adapter)
+            self.assertFalse(list(adapter._to_real("/usr/local").glob(".frontera-deps-*")))
+            self.assertFalse(adapter._to_real(MOD.STATE_ROOT).exists())
+
     def test_gwlink_full_lifecycle_plan_install_verify_rollback(self) -> None:
         adapter, staged, host = self.make_env("gwlink")
 
@@ -2871,7 +2897,9 @@ class InstallSiteTests(unittest.TestCase):
 
         def drop_unknown_in_freeze(bin_path: str, ld_path: str | None) -> CmdResult:
             adapter.dynamic_deps_override = None
-            freeze_dir = bin_path.rsplit("/", 2)[0]
+            freeze_root = adapter._to_real(MOD.RUN_LOCK_DIR)
+            frozen, = freeze_root.glob("freeze-*")
+            freeze_dir = f"{MOD.RUN_LOCK_DIR}/{frozen.name}"
             unknown_vpath = f"{freeze_dir}/unknown-evidence.txt"
             adapter.put_file(unknown_vpath, b"do-not-delete\n", uid=0, gid=0, mode=0o600)
             dropped_paths.append(unknown_vpath)
