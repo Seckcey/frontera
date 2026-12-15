@@ -2932,6 +2932,8 @@ bool StaffPanelLink::normalize_config(LinkConfig& config) {
     return true;
 }
 
+std::optional<Clocks> local_clocks() { return read_win32_clocks(); }
+
 std::unique_ptr<StaffPanelLink> StaffPanelLink::create(LinkConfig config, WakeCallback wake) {
     return create_with_identity_probe(
         std::move(config),

@@ -13,6 +13,7 @@ param(
     [string] $StaffHostSocketOrigin,
     [string] $StaffHostReviewedSha256,
     [switch] $StaffHostWebAssembly,
+    [switch] $StaffMedia,
     [string] $VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools'
 )
 
@@ -21,6 +22,9 @@ $ErrorActionPreference = 'Stop'
 $fronteraStaffInputs = @($StaffHostBundleDirectory, $StaffHostViewerOrigin, $StaffHostSocketOrigin, $StaffHostReviewedSha256 |
     Where-Object { ![string]::IsNullOrEmpty($_) })
 $fronteraHasStaff = $fronteraStaffInputs.Count -ne 0 -or $StaffHostWebAssembly.IsPresent
+if ($StaffMedia -and (!$fronteraHasStaff -or $CompileOnly)) {
+    throw 'Staff media requires the pinned production host and a complete packaged build.'
+}
 if ($fronteraHasStaff -and $fronteraStaffInputs.Count -ne 4) {
     throw 'Staff host packaging requires its production bundle, both approved origins and the reviewed JS SHA-256.'
 }
@@ -182,7 +186,12 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
         if ($LASTEXITCODE -ne 0) { throw 'Frontera UI resource compilation failed.' }
         $fronteraEmbeddedAssets = @('.\ui_bundle.res')
     }
-    & rc.exe /nologo /fo tunnel_panel.res (Join-Path $PSScriptRoot 'tunnel_panel.rc')
+    $panelDefines = @()
+    if ($StaffMedia) {
+        $panelDefines = @('/d', 'FRONTERA_STAFF_MEDIA')
+        $fronteraFlags += '/DFRONTERA_STAFF_MEDIA'
+    }
+    & rc.exe /nologo @panelDefines /fo tunnel_panel.res (Join-Path $PSScriptRoot 'tunnel_panel.rc')
     if ($LASTEXITCODE -ne 0) { throw 'Frontera tunnel panel resource compilation failed.' }
     $fronteraStaffResources = @()
     if ($fronteraHasStaff) {
@@ -193,6 +202,10 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
                          'session_link.cpp', 'tunnel_panel.cpp', 'tunnel_panel_link.cpp', 'staff_web_profile.cpp',
                          'staff_web_resources.cpp', 'staff_web_surface.cpp') | ForEach-Object {
         Join-Path $PSScriptRoot $_
+    }
+    if ($StaffMedia) {
+        $fronteraSources += @('staff_panel_link.cpp', 'staff_desktop.cpp', 'staff_panel_session.cpp') |
+            ForEach-Object { Join-Path $PSScriptRoot $_ }
     }
     $fronteraWebLibraries = @($fronteraLoader, 'user32.lib', 'ole32.lib', 'oleaut32.lib', 'shlwapi.lib', 'version.lib', 'advapi32.lib')
     & cl.exe @fronteraFlags "/d1trimfile:$PSScriptRoot" "/I$fronteraHeaders" "/FI$fronteraPinsHeader" @fronteraSources "/Fe$fronteraOutput" /link /Brepro /INCREMENTAL:NO /SUBSYSTEM:WINDOWS `
@@ -214,6 +227,12 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
         & '.\staff_web_tests.exe' (Join-Path $fronteraBuild $fronteraOutput) $fronteraStaffExpected
         if ($LASTEXITCODE -ne 0) { throw 'Frontera staff host policy tests failed.' }
 
+        if ($StaffMedia) {
+            & cl.exe @fronteraFlags (Join-Path $PSScriptRoot 'staff_panel_session_tests.cpp') '/Festaff_panel_session_tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Staff panel session tests did not compile.' }
+            & '.\staff_panel_session_tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Staff panel session tests failed.' }
+        }
         & cl.exe @fronteraFlags (Join-Path $PSScriptRoot 'tunnel_panel_tests.cpp') '/Fetunnel_panel_tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Frontera tunnel panel test compilation failed.' }
         & '.\tunnel_panel_tests.exe' (Join-Path $fronteraBuild $fronteraOutput)

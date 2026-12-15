@@ -8,7 +8,11 @@ namespace frontera::tunnel_panel {
 inline constexpr std::wstring_view option = L"--frontera-tunnel-v2";
 inline constexpr std::wstring_view pipe_prefix = L"\\\\.\\pipe\\8WestIT.Frontera.Foreground.v2.";
 inline constexpr unsigned capability_resource = 42002;
+#ifdef FRONTERA_STAFF_MEDIA
+inline constexpr std::string_view capability = "FRONTERA-TUNNEL-2 STAFF-MEDIA 1";
+#else
 inline constexpr std::string_view capability = "FRONTERA-TUNNEL-2 PANEL-ONLY 1";
+#endif
 inline constexpr tunnel_foreground::Time offer_ms = 30'000;
 
 enum class Route { legacy, panel, refused };

@@ -109,7 +109,10 @@ public:
 
     const char* failure() const { return on_sta() ? failure_ : "wrong owner thread"; }
 
-    bool post(std::string_view wire) {
+    std::string socket_origin() const { return on_sta() ? package_.manifest.socket : std::string{}; }
+
+    bool post(std::string_view wire, bool* dispatched) {
+        if (dispatched) *dispatched = false;
         if (!on_sta()) return false;
         const auto cmd = decode_outgoing(wire, package_.manifest);
         if (!cmd) return false;
@@ -128,6 +131,7 @@ public:
         if (!open() || view_.Get() != view.Get() ||
             !proof_.begin_outgoing_post(*cmd, current_unix_ms())) return false;
         const auto result = view->PostWebMessageAsString(text.c_str());
+        if (dispatched) *dispatched = SUCCEEDED(result);
         const auto post_page = SUCCEEDED(result) ? current() : std::optional<Page>{};
         const bool com_ok = SUCCEEDED(result) && open() && post_page && post_page->completed;
         proof_.finish_outgoing_post(*cmd, com_ok, current_unix_ms());
@@ -723,7 +727,11 @@ Surface::~Surface() {
 bool Surface::start() { const auto state = state_; return state->start(); }
 std::optional<Page> Surface::current() const { const auto state = state_; return state->current(); }
 const char* Surface::failure() const { return state_->failure(); }
-bool Surface::post(std::string_view command) { const auto state = state_; return state->post(std::string(command)); }
+std::string Surface::socket_origin() const { return state_->socket_origin(); }
+bool Surface::post(std::string_view command, bool* dispatched) {
+    const auto state = state_;
+    return state->post(std::string(command), dispatched);
+}
 PixelPost Surface::post_pixels(std::string_view metadata, std::shared_ptr<const std::vector<std::uint8_t>> rgba) {
     const auto state = state_;
     return state->pixels(std::string(metadata), std::move(rgba));

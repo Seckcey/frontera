@@ -198,7 +198,10 @@ public:
     bool start();
     std::optional<Page> current() const;
     const char* failure() const;
-    bool post(std::string_view command);
+    // dispatched records the actual COM result even when a nested Stop
+    // invalidates the operation before the caller regains control.
+    bool post(std::string_view command, bool* dispatched = nullptr);
+    std::string socket_origin() const;
     tunnel_web::PixelPost post_pixels(std::string_view metadata, std::shared_ptr<const std::vector<std::uint8_t>> rgba);
     void revoke();
     void close();

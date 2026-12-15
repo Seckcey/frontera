@@ -16,7 +16,7 @@ inline constexpr int viewport_width = 320;
 inline constexpr int viewport_height = 180;
 inline constexpr int viewport_left = -viewport_width - 1;
 
-enum class Stage { waiting, staff_setup, assigned_setup, staff_sharing, assigned_sharing, tunnel_waiting };
+enum class Stage { waiting, staff_setup, assigned_setup, staff_sharing, assigned_sharing, tunnel_waiting, staff_consent };
 
 struct Captions { const wchar_t* title; const wchar_t* status; };
 
@@ -26,6 +26,7 @@ constexpr Captions captions(Stage stage) {
     case Stage::assigned_setup: return {L"Frontera \u00B7 Assigned", L"Connecting"};
     case Stage::staff_sharing: return {L"Frontera \u00B7 Staff", L"Sharing + control"};
     case Stage::assigned_sharing: return {L"Frontera \u00B7 Assigned", L"Sharing + control"};
+    case Stage::staff_consent: return {L"Frontera Support", L"Share + control?"};
     case Stage::tunnel_waiting: return {L"Frontera", L"No screen is shared"};
     default: return {L"Frontera", L"Waiting for link"};
     }

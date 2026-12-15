@@ -1,6 +1,9 @@
 #include "tunnel_panel.hpp"
 
 #include "managed_panel_win32.hpp"
+#ifdef FRONTERA_STAFF_MEDIA
+#include "staff_panel_session.hpp"
+#endif
 
 #include <WtsApi32.h>
 #include <cstring>
@@ -14,8 +17,10 @@ using tunnel_foreground::startup_ms;
 using tunnel_foreground::visibility_ms;
 
 constexpr auto panel_class = L"Frontera.TunnelPanel";
+#ifndef FRONTERA_STAFF_MEDIA
 constexpr auto pause_caption = managed_panel::tunnel_pause_caption;
 constexpr auto panel_stage = managed_panel::Stage::tunnel_waiting;
+#endif
 constexpr UINT_PTR watchdog_timer = 1;
 constexpr int title_id = 101, status_id = 102, pause_id = 103, stop_id = 104, viewport_id = 105;
 
@@ -51,8 +56,27 @@ public:
         notifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
         power_ = RegisterPowerSettingNotification(window_, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
         if (!notifications_ || !power_ || !SetTimer(window_, watchdog_timer, 100, nullptr)) return 22;
+#ifdef FRONTERA_STAFF_MEDIA
+        const auto start = staff_panel::local_clocks();
+        const auto elapsed = ticks() - dispatched;
+        if (!start || elapsed < 0 || elapsed >= startup_ms || start->mono <= elapsed) return 22;
+        staff_panel::LinkConfig config{};
+        config.generation = 1; // One STA and one launch per helper process.
+        config.attempt = args.attempt;
+        config.rendezvous = args.rendezvous;
+        config.process = process;
+        config.session = session_;
+        config.dispatched_at = start->mono - elapsed;
+        return staff_panel::run_session(std::move(config), {window_, controls_.viewport,
+            [this] { return display_ == Display::on && !shown_ && show(); },
+            [this] { return shown_ && visible(); },
+            [this] { return consent_ && !signals_->stopped(); },
+            [this] { return signals_->stopped(); },
+            [this] { stop(); }});
+#else
         std::thread(run_link, signals_, args, process, session_, dispatched).detach();
         return pump();
+#endif
     }
 
 private:
@@ -199,6 +223,21 @@ private:
             case observe_message: observe(static_cast<Notice>(wparam)); return 0;
             case WM_MOUSEACTIVATE: return request_window::managed_mouse_activate;
             case WM_COMMAND:
+#ifdef FRONTERA_STAFF_MEDIA
+                if (!consent_ && HIWORD(wparam) == BN_CLICKED && LOWORD(wparam) == pause_id &&
+                    reinterpret_cast<HWND>(lparam) == controls_.toggle) {
+                    if (!shown_ || !visible()) { stop(); return 0; }
+                    panel_stage = managed_panel::Stage::staff_sharing;
+                    pause_caption = managed_panel::tunnel_pause_caption;
+                    const auto text = managed_panel::captions(panel_stage);
+                    if (!SetWindowTextW(controls_.title, text.title) || !SetWindowTextW(controls_.status, text.status) ||
+                        !SetWindowTextW(controls_.toggle, pause_caption) ||
+                        !RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN) ||
+                        !visible()) stop();
+                    else consent_ = true;
+                    return 0;
+                }
+#endif
                 if (HIWORD(wparam) == BN_CLICKED &&
                     ((LOWORD(wparam) == stop_id && reinterpret_cast<HWND>(lparam) == controls_.stop) ||
                      (LOWORD(wparam) == pause_id && reinterpret_cast<HWND>(lparam) == controls_.toggle))) stop();
@@ -225,6 +264,11 @@ private:
         return DefWindowProcW(window_, message, wparam, lparam);
     }
 
+#ifdef FRONTERA_STAFF_MEDIA
+    bool consent_ = false;
+    managed_panel::Stage panel_stage = managed_panel::Stage::staff_consent;
+    const wchar_t* pause_caption = L"Allow";
+#endif
     enum class Display { unknown, on, off };
     const HINSTANCE instance_;
     HWND window_ = nullptr;

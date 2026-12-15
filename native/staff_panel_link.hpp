@@ -24,6 +24,7 @@ namespace frontera::staff_panel {
 using Time = staff_media::Time;
 using Clocks = staff_media::Clocks;
 using WriteCookie = std::uint64_t;
+std::optional<Clocks> local_clocks();
 
 inline constexpr std::size_t max_wire_bytes = staff_media::maximum_line_bytes;
 static_assert(max_wire_bytes == tunnel_foreground::maximum_frame,
