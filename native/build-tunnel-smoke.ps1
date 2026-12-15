@@ -58,7 +58,7 @@ try {
         ForEach-Object { Join-Path $PSScriptRoot $_ }
     & cl.exe @fronteraFlags "/d1trimfile:$PSScriptRoot" "/I$fronteraHeaders" @fronteraSmokeSources '/FeFronteraTunnelSmoke.exe' `
         /link /Brepro /INCREMENTAL:NO /SUBSYSTEM:CONSOLE '.\tunnel_smoke_bundle.res' $fronteraLoader user32.lib ole32.lib `
-        oleaut32.lib shlwapi.lib version.lib advapi32.lib bcrypt.lib uuid.lib
+        oleaut32.lib shlwapi.lib version.lib advapi32.lib bcrypt.lib crypt32.lib uuid.lib
     if ($LASTEXITCODE -ne 0) { throw 'Tunnel smoke build failed.' }
     Get-FileHash -LiteralPath (Join-Path $fronteraBuild 'FronteraTunnelSmoke.exe')
 } finally {

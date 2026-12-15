@@ -1,4 +1,5 @@
 #include "tunnel_panel_smoke.hpp"
+#include "tunnel_web_protocol.hpp"
 
 #include <objbase.h>
 
@@ -19,6 +20,7 @@ constexpr std::array scenarios{
     std::pair{std::wstring_view(L"prepared-stop"), Scenario::prepared_stop},
     std::pair{std::wstring_view(L"preparation-expiry"), Scenario::preparation_expiry},
     std::pair{std::wstring_view(L"watchdog"), Scenario::watchdog},
+    std::pair{std::wstring_view(L"websocket-handshake"), Scenario::websocket_handshake},
 };
 constexpr DWORD watchdog_exit = 0x7E57;
 constexpr DWORD child_timeout_ms = 29'000;
@@ -30,6 +32,55 @@ std::optional<Scenario> find_scenario(std::wstring_view name) {
         if (text == name) return scenario;
     }
     return {};
+}
+
+std::optional<WebSocketFixture> read_fixture() {
+    const auto input = GetStdHandle(STD_INPUT_HANDLE);
+    if (GetFileType(input) != FILE_TYPE_PIPE) return {};
+    std::array<char, 512> bytes{};
+    std::string_view frame;
+    DWORD size = 0;
+    const auto deadline = GetTickCount64() + 2'000;
+    while (GetTickCount64() < deadline) {
+        DWORD available = 0, read = 0;
+        if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr)) {
+            if (GetLastError() != ERROR_BROKEN_PIPE) return {};
+            frame = {bytes.data(), size};
+            break;
+        }
+        if (!available) { Sleep(10); continue; }
+        if (available > bytes.size() - size || !ReadFile(input, bytes.data() + size, available, &read, nullptr) ||
+            !read) return {};
+        size += read;
+    }
+    if (!frame.starts_with("N4C1 ") || frame.back() != '\n') return {};
+    frame.remove_prefix(5);
+    frame.remove_suffix(1);
+    std::array<std::string_view, 8> fields{};
+    for (auto& field : fields) {
+        const auto end = frame.find(' ');
+        field = frame.substr(0, end);
+        if (field.empty() || ((end == frame.npos) != (&field == &fields.back()))) return {};
+        if (end != frame.npos) frame.remove_prefix(end + 1);
+    }
+    const auto& [host, viewer, pin, sid, binding, authority, control, media] = fields;
+    WebSocketFixture fixture{std::string("wss://127.0.0.1:").append(host), std::string("https://127.0.0.1:").append(viewer),
+        std::string(sid), std::string(binding), std::string(authority), std::string(control), std::string(media), {}};
+    if (!tunnel_web::loopback(fixture.socket, "wss://") || !tunnel_web::loopback(fixture.viewer, "https://") ||
+        !tunnel_foreground::valid_begin({"HOST", "10000000000000000000000000000000", sid, binding, authority,
+            "1", fixture.viewer, fixture.socket, control, media}) || pin.size() != fixture.spki.size() * 2) return {};
+    const auto hex = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < fixture.spki.size(); ++i) {
+        const auto high = hex(pin[i * 2]), low = hex(pin[i * 2 + 1]);
+        if (high < 0 || low < 0) return {};
+        fixture.spki[i] = static_cast<unsigned char>((high << 4) | low);
+    }
+    if (std::ranges::all_of(fixture.spki, [](auto byte) { return byte == 0; })) return {};
+    return fixture;
 }
 
 bool job_empty(HANDLE job) {
@@ -48,7 +99,7 @@ void flush_child_output(HANDLE input, std::string& prefix) {
     }
 }
 
-bool child(const std::wstring& image, std::wstring_view scenario, std::wstring& desktop, bool watchdog) {
+bool child(const std::wstring& image, std::wstring_view scenario, std::wstring& desktop, Scenario mode) {
     Handle job(CreateJobObjectW(nullptr, nullptr));
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -58,8 +109,18 @@ bool child(const std::wstring& image, std::wstring_view scenario, std::wstring& 
     HANDLE raw_read = nullptr, raw_write = nullptr;
     if (!CreatePipe(&raw_read, &raw_write, &inherit, 16 * 1024)) return false;
     Handle output(raw_read), writer(raw_write);
-    Handle empty_input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr));
-    if (!empty_input || !SetHandleInformation(output.get(), HANDLE_FLAG_INHERIT, 0)) return false;
+    Handle input;
+    if (mode == Scenario::websocket_handshake) {
+        const auto source = GetStdHandle(STD_INPUT_HANDLE);
+        const auto self = GetCurrentProcess();
+        HANDLE duplicate = nullptr;
+        if (GetFileType(source) != FILE_TYPE_PIPE ||
+            !DuplicateHandle(self, source, self, &duplicate, 0, TRUE, DUPLICATE_SAME_ACCESS)) return false;
+        input = Handle(duplicate);
+    } else {
+        input = Handle(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr));
+    }
+    if (!input || !SetHandleInformation(output.get(), HANDLE_FLAG_INHERIT, 0)) return false;
 
     SIZE_T attribute_bytes = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_bytes);
@@ -71,14 +132,14 @@ bool child(const std::wstring& image, std::wstring_view scenario, std::wstring& 
         HeapFree(heap, 0, list);
         return false;
     }
-    std::array inherited{writer.get(), empty_input.get()};
+    std::array inherited{writer.get(), input.get()};
     const bool restricted = UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(),
         sizeof(inherited), nullptr, nullptr) != FALSE;
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
     startup.StartupInfo.lpDesktop = desktop.data();
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = empty_input.get();
+    startup.StartupInfo.hStdInput = input.get();
     startup.StartupInfo.hStdOutput = startup.StartupInfo.hStdError = writer.get();
     startup.lpAttributeList = list;
     auto command = std::wstring(L"\"").append(image).append(L"\" --isolated ").append(desktop).append(L" ").append(scenario);
@@ -89,6 +150,7 @@ bool child(const std::wstring& image, std::wstring_view scenario, std::wstring& 
     HeapFree(heap, 0, list);
     if (!started) return false;
     writer = Handle{};
+    input = Handle{};
     Handle child_process(process.hProcess), child_thread(process.hThread);
     if (!AssignProcessToJobObject(job.get(), child_process.get())) {
         TerminateProcess(child_process.get(), EXIT_FAILURE);
@@ -96,6 +158,7 @@ bool child(const std::wstring& image, std::wstring_view scenario, std::wstring& 
         return false;
     }
     if (ResumeThread(child_thread.get()) == static_cast<DWORD>(-1)) return false;
+    const bool watchdog = mode == Scenario::watchdog;
     const auto until = GetTickCount64() + (watchdog ? 1'500 : child_timeout_ms);
     DWORD wait = WAIT_TIMEOUT;
     std::string prefix;
@@ -146,7 +209,7 @@ bool requested_run(std::wstring_view scenario, Scenario mode) {
     const auto desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0,
         DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, nullptr);
     if (!desktop) return false;
-    const bool result = child(image, scenario, name, mode == Scenario::watchdog);
+    const bool result = child(image, scenario, name, mode);
     if (!CloseDesktop(desktop)) {
         if (mode == Scenario::watchdog) std::fprintf(stderr, "Watchdog desktop close failed with Windows error %lu.\n", GetLastError());
         return false;
@@ -171,8 +234,10 @@ int wmain(int argc, wchar_t** argv) {
             Sleep(INFINITE);
             return EXIT_FAILURE;
         }
+        auto handshake = *mode == Scenario::websocket_handshake ? read_fixture() : std::optional<WebSocketFixture>{};
+        if (*mode == Scenario::websocket_handshake && !handshake) return EXIT_FAILURE;
         if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return EXIT_FAILURE;
-        const bool qualified = run_panel(*mode, argv[2]);
+        const bool qualified = run_panel(*mode, argv[2], std::move(handshake));
         CoUninitialize();
         return qualified ? EXIT_SUCCESS : EXIT_FAILURE;
     }

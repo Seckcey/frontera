@@ -14,7 +14,8 @@ constexpr auto stop_id = 301;
 constexpr auto generation = 1u;
 constexpr auto boot_ms = 12'000;
 constexpr auto preparation_expiry_ms = 1'500;
-constexpr std::string_view socket = "wss://127.0.0.1:18443";
+constexpr auto handshake_ms = 5'000;
+constexpr std::string_view idle_socket = "wss://127.0.0.1:18443";
 
 Clocks clocks() {
     FILETIME time{};
@@ -42,7 +43,9 @@ bool named_desktop(HDESK desktop, std::wstring_view expected, bool matches) {
 
 class Fixture {
 public:
-    Fixture(Scenario scenario, std::wstring_view desktop) : scenario_(scenario), desktop_(desktop), attempt_(nonce()) {}
+    Fixture(Scenario scenario, std::wstring_view desktop, std::optional<WebSocketFixture> handshake)
+        : scenario_(scenario), desktop_(desktop), attempt_(nonce()), handshake_(std::move(handshake)),
+          socket_(handshake_ ? std::string_view(handshake_->socket) : idle_socket) {}
 
     ~Fixture() {
         surface_.reset();
@@ -54,7 +57,8 @@ public:
             std::fputs("Could not establish the isolated native panel and foreground fixture.\n", stderr);
             return false;
         }
-        surface_ = std::make_unique<TunnelWebSurface>(viewport_, generation, std::string(socket));
+        surface_ = std::make_unique<TunnelWebSurface>(viewport_, generation, std::string(socket_),
+            handshake_ ? std::optional(handshake_->spki) : std::nullopt);
         if (!surface_->start()) {
             fail(surface_->failure());
         } else if (scenario_ == Scenario::startup_stop) {
@@ -139,7 +143,7 @@ private:
         foreground::Launch launch(attempt_, process, session, now.mono - 3, offer_until_);
         link_ = foreground::Host::bind(launch, peer_, now.mono);
         if (!link_) return false;
-        gate_ = std::make_unique<Gate>(*link_, attempt_, generation, socket);
+        gate_ = std::make_unique<Gate>(*link_, attempt_, generation, socket_);
         return exchange(foreground::Kind::hello, foreground::Kind::hello_ack, nonce()) && refresh_visibility();
     }
 
@@ -209,6 +213,31 @@ private:
         if (scenario_ == Scenario::preparation_expiry) poll_until_ = clocks().mono + preparation_expiry_ms;
     }
 
+    void begin_handshake() {
+        const auto request = nonce();
+        const auto now = context();
+        const auto tail = "HOST " + attempt_ + " " + handshake_->sid + " " + handshake_->binding + " " +
+            handshake_->authority + " " + std::to_string(now.now.unix_ms + 30'000) + " " + handshake_->viewer +
+            " " + handshake_->socket + " " + handshake_->control + " " + handshake_->media;
+        const auto reply = gate_->stage_begin(foreground::encode(foreground::Kind::begin, request, tail), now);
+        if (reply != foreground::encode(foreground::Kind::begun, request) || reply.empty()) {
+            fail("N2a synthetic BEGUN");
+            return;
+        }
+        // The peer is in this process. The matching reply above is its completed write.
+        const bool delivered = surface_->post(Kind::begin, [this](auto trusted) {
+            page_ = trusted;
+            return gate_->start_begin_post(context());
+        });
+        if (!gate_->finish_control_post(Kind::begin, delivered, context()) || link_->phase() != foreground::Phase::active) {
+            fail("native synthetic BEGIN post");
+            return;
+        }
+        began_ = true;
+        handshake_until_ = std::min(boot_until_, now.now.mono + handshake_ms);
+        std::puts("Synthetic BEGIN delivered.");
+    }
+
     void receive(const std::string& wire) {
         const auto message = decode(wire, Sender::web);
         if (!message) return;
@@ -219,9 +248,10 @@ private:
             preparation_held_ = true;
             return;
         }
-        const auto accepted = gate_->receive(wire, page_uri, context());
         if (kind == Kind::prepared && stopping_) return;
-        if (!accepted || (kind != Kind::ready && kind != Kind::prepared && kind != Kind::drain)) {
+        const bool allowed_end = handshake_ && began_ && kind == Kind::ended && drain_completed_ && message->numbers[0] == 0;
+        if ((kind != Kind::ready && kind != Kind::prepared && kind != Kind::drain && !allowed_end) ||
+            !gate_->receive(wire, page_uri, context())) {
             fail("unexpected or invalid H2 bridge message");
             return;
         }
@@ -232,9 +262,14 @@ private:
                 return;
             }
             verified_prepared_ = true;
-            press_stop();
+            if (handshake_) begin_handshake();
+            else press_stop();
         }
-        if (kind == Kind::drain) drain_requested_ = true;
+        if (kind == Kind::drain) {
+            drain_requested_ = true;
+            if (handshake_ && !stopping_) press_stop();
+        }
+        if (allowed_end) unconfirmed_ended_ = true;
     }
 
     void step() {
@@ -269,11 +304,14 @@ private:
             const auto wire = surface_->take_message();
             if (!wire) break;
             receive(*wire);
+            // DRAIN and ENDED can be queued together when a test socket closes.
+            if (handshake_ && drain_requested_ && !drain_completed_) break;
         }
         if (!stopping_ && web_ready_ && page_->completed && !prepared_posted_) {
             if (scenario_ == Scenario::idle_stop) press_stop();
             else prepare();
         }
+        if (began_ && !stopping_ && clocks().mono >= handshake_until_) press_stop();
         if (!stop_wire_.empty()) {
             const auto wire = std::exchange(stop_wire_, {});
             const bool delivered = surface_->post(Kind::stop, [&](auto trusted) {
@@ -314,11 +352,15 @@ private:
             case Scenario::preparation_expiry:
                 correct = prepared_posted_ && preparation_held_ && expired_ && !verified_prepared_ && drain_completed_;
                 break;
+            case Scenario::websocket_handshake:
+                correct = prepared_posted_ && verified_prepared_ && began_ && drain_completed_ && unconfirmed_ended_;
+                break;
             case Scenario::watchdog: break;
         }
         if (stopped && correct) {
             std::printf("Native Stop and cleanup state verified (READY=%u PREPARE=%u PREPARED=%u DRAINED=%u expired=%u).\n",
                 unsigned(web_ready_), unsigned(prepared_posted_), unsigned(verified_prepared_), unsigned(drain_completed_), unsigned(expired_));
+            if (handshake_) std::puts("Unconfirmed Stop with zero grant, frame and input accepted.");
             finished_ = true;
         } else {
             fail("expected Stop and drain state");
@@ -328,6 +370,8 @@ private:
     const Scenario scenario_;
     const std::wstring_view desktop_;
     const std::string attempt_;
+    const std::optional<WebSocketFixture> handshake_;
+    const std::string_view socket_;
     HWND window_ = nullptr, stop_button_ = nullptr, viewport_ = nullptr;
     const char* failure_ = nullptr;
     Time boot_until_ = 0, until_ = 0, visible_until_ = 0, poll_until_ = 0, offer_until_ = 0, grant_until_ = 0;
@@ -340,6 +384,8 @@ private:
     std::string stop_wire_;
     bool web_ready_ = false, prepared_posted_ = false, verified_prepared_ = false, preparation_held_ = false;
     bool stopping_ = false, drain_requested_ = false, drain_completed_ = false, expired_ = false, finished_ = false;
+    bool began_ = false, unconfirmed_ended_ = false;
+    Time handshake_until_ = 0;
 };
 
 } // namespace
@@ -353,9 +399,9 @@ bool on_private_desktop(std::wstring_view expected) {
     return CloseDesktop(input) && isolated;
 }
 
-bool run_panel(Scenario scenario, std::wstring_view desktop_name) {
-    if (!on_private_desktop(desktop_name)) return false;
-    Fixture test(scenario, desktop_name);
+bool run_panel(Scenario scenario, std::wstring_view desktop_name, std::optional<WebSocketFixture> handshake) {
+    if (!on_private_desktop(desktop_name) || (scenario == Scenario::websocket_handshake) != handshake.has_value()) return false;
+    Fixture test(scenario, desktop_name, std::move(handshake));
     return test.run();
 }
 

@@ -8,8 +8,7 @@
 
 namespace frontera::tunnel_smoke {
 
-// One WebView generation on the fixture STA. Only PREPARE and cleanup can be posted
-// by this revision. The selected loopback socket is data for PREPARE and the host meta.
+// One WebView generation on the fixture STA. BEGIN and socket access require the test pin.
 class TunnelWebSurface {
 public:
     struct Page {
@@ -17,7 +16,9 @@ public:
         bool completed;
     };
 
-    explicit TunnelWebSurface(HWND viewport, std::uint64_t generation, std::string socket);
+    using Spki = std::array<unsigned char, 32>;
+
+    explicit TunnelWebSurface(HWND viewport, std::uint64_t generation, std::string socket, std::optional<Spki> pin);
     ~TunnelWebSurface();
     TunnelWebSurface(const TunnelWebSurface&) = delete;
     TunnelWebSurface& operator=(const TunnelWebSurface&) = delete;

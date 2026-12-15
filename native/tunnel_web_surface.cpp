@@ -5,6 +5,7 @@
 #include <WebView2.h>
 #include <WebView2EnvironmentOptions.h>
 #include <bcrypt.h>
+#include <wincrypt.h>
 #include <wrl.h>
 
 #include <array>
@@ -35,6 +36,34 @@ struct OutString {
     ~OutString() { CoTaskMemFree(value); }
     std::wstring_view view() const { return value ? std::wstring_view(value) : std::wstring_view{}; }
 };
+
+enum class SpkiComparison { unavailable, equal, mismatch };
+constexpr std::array spki_result_name{"unavailable", "equal", "mismatch"};
+
+SpkiComparison compare_certificate(ICoreWebView2Certificate* certificate, const TunnelWebSurface::Spki& pin) {
+    OutString pem;
+    if (!certificate || FAILED(certificate->ToPemEncoding(&pem.value)) || !pem.value) return SpkiComparison::unavailable;
+    const auto length = wcsnlen_s(pem.value, 8'192);
+    if (!length || length == 8'192) return SpkiComparison::unavailable;
+    std::array<BYTE, 4'096> der{};
+    DWORD der_size = static_cast<DWORD>(der.size());
+    if (!CryptStringToBinaryW(pem.value, static_cast<DWORD>(length), CRYPT_STRING_BASE64HEADER | CRYPT_STRING_STRICT,
+            der.data(), &der_size, nullptr, nullptr)) return SpkiComparison::unavailable;
+    const auto context = CertCreateCertificateContext(X509_ASN_ENCODING, der.data(), der_size);
+    if (!context) return SpkiComparison::unavailable;
+    BYTE* spki = nullptr;
+    DWORD spki_size = 0;
+    const bool encoded = CryptEncodeObjectEx(X509_ASN_ENCODING, X509_PUBLIC_KEY_INFO, &context->pCertInfo->SubjectPublicKeyInfo,
+        CRYPT_ENCODE_ALLOC_FLAG, nullptr, &spki, &spki_size) != FALSE;
+    CertFreeCertificateContext(context);
+    TunnelWebSurface::Spki digest{};
+    const bool hashed = encoded && spki && spki_size &&
+        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, spki, spki_size, digest.data(),
+            static_cast<ULONG>(digest.size())) >= 0;
+    if (spki) LocalFree(spki);
+    if (!hashed) return SpkiComparison::unavailable;
+    return digest == pin ? SpkiComparison::equal : SpkiComparison::mismatch;
+}
 
 std::span<const BYTE> verified_bundle() {
     const auto module = GetModuleHandleW(nullptr);
@@ -92,8 +121,10 @@ std::optional<std::string> unquote(const wchar_t* json) {
 
 class TunnelWebSurface::State : public std::enable_shared_from_this<State> {
 public:
-    State(HWND viewport, std::uint64_t generation, std::string socket)
-        : viewport_(viewport), generation_(generation), socket_(std::move(socket)) {}
+    State(HWND viewport, std::uint64_t generation, std::string socket, std::optional<TunnelWebSurface::Spki> pin)
+        : viewport_(viewport), generation_(generation), socket_(std::move(socket)), pin_(pin),
+          control_(std::wstring(socket_.begin(), socket_.end()) + L"/frontera/v2/control"),
+          media_(std::wstring(socket_.begin(), socket_.end()) + L"/frontera/v2/media") {}
 
     bool start() {
         bundle_ = verified_bundle();
@@ -143,7 +174,8 @@ public:
     const char* failure() const { return failure_; }
 
     bool post(Kind kind, const std::function<std::string(Page)>& authorize) {
-        if (kind != Kind::prepare && kind != Kind::stop && kind != Kind::drained) return false;
+        const bool begin = kind == Kind::begin;
+        if (kind != Kind::prepare && kind != Kind::stop && kind != Kind::drained && !(begin && pin_ && !handshake_posted_)) return false;
         const auto view = view_;
         const auto trusted = current();
         if (!trusted || !trusted->completed) return false;
@@ -152,7 +184,11 @@ public:
         const auto parsed = tunnel_web::decode(wire, tunnel_web::Sender::native);
         if (!open() || !parsed || parsed->kind != kind) return false;
         const std::wstring text(wire.begin(), wire.end());
-        return SUCCEEDED(view->PostWebMessageAsString(text.c_str()));
+        if (begin) handshake_posted_ = true;
+        if (kind == Kind::stop || kind == Kind::drained) handshake_posted_ = false;
+        const bool posted = SUCCEEDED(view->PostWebMessageAsString(text.c_str()));
+        if (begin && !posted) handshake_posted_ = false;
+        return posted;
     }
 
     bool shutdown() {
@@ -280,7 +316,8 @@ private:
             FAILED(settings->put_IsGeneralAutofillEnabled(FALSE)) || FAILED(controller_.As(&controller)) ||
             FAILED(controller->put_AllowExternalDrop(FALSE)) || !GetClientRect(viewport_, &bounds) ||
             FAILED(controller->put_Bounds(bounds)) || FAILED(controller->put_IsVisible(TRUE)) || !open()) return false;
-        return navigation_restrictions() && resource_restrictions() && feature_restrictions() && open() &&
+        return navigation_restrictions() && resource_restrictions() && feature_restrictions() &&
+            (!pin_ || certificate_restrictions()) && open() &&
             SUCCEEDED(view->Navigate(page.data()));
     }
 
@@ -332,9 +369,10 @@ private:
     }
 
     bool resource_restrictions() {
+        const auto destinations = pin_ ? control_ + L" " + media_ : std::wstring(L"'none'");
         const auto csp = std::wstring(no_cache) + L"Content-Type: text/html; charset=utf-8\r\n"
             L"Content-Security-Policy: default-src 'none'; script-src '" + std::wstring(script_hash.begin(), script_hash.end()) +
-            L"' 'wasm-unsafe-eval'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
+            L"' 'wasm-unsafe-eval'; connect-src " + destinations + L"; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
         const auto html_bytes = std::string("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"frontera-synthetic-socket-target\" content=\"") + socket_ +
             "\"><title>Frontera synthetic tunnel test</title><script defer src=\"/staff-tunnel-host.js\" integrity=\"" +
@@ -352,8 +390,9 @@ private:
             SUCCEEDED(view_->add_WebResourceRequested(Callback<ICoreWebView2WebResourceRequestedEventHandler>(
                 [weak = weak_from_this(), blocked = blocked_](ICoreWebView2* view, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
                     const auto self = weak.lock();
-                    const auto response = self ? self->response(args) : blocked;
-                    const auto result = args->put_Response(response.Get());
+                    const auto response = self ? self->response(args) : std::optional(blocked);
+                    if (!response.has_value()) return S_OK;
+                    const auto result = *response ? args->put_Response(response->Get()) : E_UNEXPECTED;
                     if (FAILED(result)) {
                         if (self) self->fail("resource interception response");
                         view->Stop();
@@ -368,7 +407,8 @@ private:
         return stream;
     }
 
-    ComPtr<ICoreWebView2WebResourceResponse> response(ICoreWebView2WebResourceRequestedEventArgs* args) {
+    // Only an explicit nullopt leaves the WebSocket request on the network.
+    std::optional<ComPtr<ICoreWebView2WebResourceResponse>> response(ICoreWebView2WebResourceRequestedEventArgs* args) {
         ComPtr<ICoreWebView2WebResourceRequest> request;
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT kind{};
         OutString target, method;
@@ -383,7 +423,40 @@ private:
             script_served_ = true;
             return javascript_;
         }
+        if (pin_ && handshake_posted_ && kind == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET &&
+            socket_path(target.view()) && current() && handshake_posted_) return std::nullopt;
         return blocked_;
+    }
+
+    bool socket_path(std::wstring_view target) const { return target == control_ || target == media_; }
+
+    bool certificate_restrictions() {
+        ComPtr<ICoreWebView2_14> view;
+        EventRegistrationToken token{};
+        return SUCCEEDED(view_.As(&view)) && SUCCEEDED(view->add_ServerCertificateErrorDetected(
+            Callback<ICoreWebView2ServerCertificateErrorDetectedEventHandler>(
+                [weak = weak_from_this()](ICoreWebView2*, ICoreWebView2ServerCertificateErrorDetectedEventArgs* args) -> HRESULT {
+                    const auto self = weak.lock();
+                    OutString uri;
+                    COREWEBVIEW2_WEB_ERROR_STATUS error{};
+                    ComPtr<ICoreWebView2Certificate> certificate;
+                    const bool scoped = self && self->pin_ && self->handshake_posted_ && self->open() &&
+                        SUCCEEDED(args->get_RequestUri(&uri.value)) && self->socket_path(uri.view()) &&
+                        SUCCEEDED(args->get_ErrorStatus(&error)) && error == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID;
+                    auto comparison = SpkiComparison::unavailable;
+                    if (scoped && SUCCEEDED(args->get_ServerCertificate(&certificate))) {
+                        comparison = compare_certificate(certificate.Get(), *self->pin_);
+                        if (!self->current() || !self->handshake_posted_) comparison = SpkiComparison::unavailable;
+                    }
+                    const bool accepted = comparison == SpkiComparison::equal;
+                    const auto action = accepted ? COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW :
+                        COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL;
+                    const auto result = args->put_Action(action);
+                    if (self && FAILED(result)) self->fail("fixture TLS certificate decision");
+                    std::printf("Fixture TLS certificate decision=%u error=%u spki=%s.\n", unsigned(SUCCEEDED(result) && accepted),
+                        unsigned(error), spki_result_name[static_cast<std::size_t>(comparison)]);
+                    return result;
+                }).Get(), &token));
     }
 
     bool feature_restrictions() {
@@ -407,10 +480,15 @@ private:
                     return args->put_Cancel(TRUE);
                 }).Get(), &token)) &&
             SUCCEEDED(view->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>(
-                [](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
+                [weak = weak_from_this()](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
                     ComPtr<ICoreWebView2PermissionRequestedEventArgs3> transient;
                     if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&transient)))) transient->put_SavesInProfile(FALSE);
                     const auto denied = args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    if (const auto self = weak.lock(); self && self->pin_) {
+                        COREWEBVIEW2_PERMISSION_KIND kind{};
+                        if (SUCCEEDED(args->get_PermissionKind(&kind))) std::printf("Fixture permission enum=%u.\n", unsigned(kind));
+                        if (FAILED(denied)) self->fail("fixture permission denial");
+                    }
                     return denied;
                 }).Get(), &token)) &&
             SUCCEEDED(view->add_BasicAuthenticationRequested(Callback<ICoreWebView2BasicAuthenticationRequestedEventHandler>(
@@ -440,13 +518,15 @@ private:
     const HWND viewport_;
     const std::uint64_t generation_;
     const std::string socket_;
+    const std::optional<TunnelWebSurface::Spki> pin_;
+    const std::wstring control_, media_;
     ProfileDirectory profile_;
     std::span<const BYTE> bundle_;
     std::deque<std::string> messages_;
     const char* failure_ = nullptr;
     bool environment_pending_ = false, controller_requested_ = false, controller_pending_ = false;
     bool watching_ = false, loaded_ = false, html_served_ = false, script_served_ = false;
-    bool closed_ = false, removed_ = false;
+    bool closed_ = false, removed_ = false, handshake_posted_ = false;
     UINT32 browser_pid_ = 0, exited_pid_ = 0;
     UINT64 navigation_id_ = 0;
     Handle browser_;
@@ -457,8 +537,8 @@ private:
     ComPtr<ICoreWebView2WebResourceResponse> html_, javascript_, blocked_;
 };
 
-TunnelWebSurface::TunnelWebSurface(HWND viewport, std::uint64_t generation, std::string socket)
-    : state_(std::make_shared<State>(viewport, generation, std::move(socket))) {}
+TunnelWebSurface::TunnelWebSurface(HWND viewport, std::uint64_t generation, std::string socket, std::optional<Spki> pin)
+    : state_(std::make_shared<State>(viewport, generation, std::move(socket), pin)) {}
 
 TunnelWebSurface::~TunnelWebSurface() { state_->shutdown(); }
 
