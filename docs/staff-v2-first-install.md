@@ -1,6 +1,6 @@
-# Frontera staff v2 inert staging procedure
+# Frontera staff v2 staging and disabled installation
 
-This is a draft inert staging procedure for review against the exact release artifacts and target hosts. System installation and activation are pending separate target-specific procedures. This procedure stages inert files only. It does not install system services, publish a route, enroll an endpoint, or establish an accepted remote session. Keep the existing pilot and AWS RustDesk running. Keep pilot files, certificates, ports and services separate from v2. Do not install or activate a v2 system profile, even disabled, alongside the pilot. Do not extend the pilot.
+Use the inert staging procedure to verify a package without installing services. The separate disabled installation section applies only after both pilot environments are retired. Activation, client signing and endpoint rollout remain separate. Keep the existing remote access service and unrelated workloads running.
 
 The configuration, certificate, route and validation contracts are in [STAFF-GATEWAY.md](STAFF-GATEWAY.md). Record the reviewed source revision, artifact digests, target-specific paths, account ownership, ports, certificate identities, release owner and rollback plan before a system installation. Do not put secrets, private keys, certificates with private keys, or production plans in source control or logs.
 
@@ -21,7 +21,7 @@ python3 -IB /reviewed/deploy/staff-v2/build_site.py verify --side mplink --artif
   --artifact-sha256 '<independently-approved-mplink-sha256>' --kit /input/kit.zip
 ```
 
-The recorded kit SHA-256 is `b5927153006d4f3c7c051ab4624df9b4924faee960cc2cf3097bc8d361fa3669`; the recorded gateway-side artifact is `38fa68f7055b753e4520bb9bba6731e83aa1eefd2ae48ef9d95aec7f193727cb`, and the Milepost-side artifact is `2131f06efb0c8f27aa73437c4fadd87cb4f4572b49a63d911d0405b8bb0357d4`. Independently confirm the applicable release pins; do not treat this document or a digest supplied with an artifact as the trust channel. 8 West IT owns private HAProxy and Lua updates and certificate warnings through its usual support queue. Alert wiring and delivery verification remain pending.
+The recorded kit SHA-256 is `b5927153006d4f3c7c051ab4624df9b4924faee960cc2cf3097bc8d361fa3669`; the recorded gateway-side artifact is `38fa68f7055b753e4520bb9bba6731e83aa1eefd2ae48ef9d95aec7f193727cb`, and the Milepost-side artifact is `2131f06efb0c8f27aa73437c4fadd87cb4f4572b49a63d911d0405b8bb0357d4`. Independently confirm the applicable release pins; do not treat this document or a digest supplied with an artifact as the trust channel. 8 West IT maintains the private HAProxy and Lua packages and checks certificate expiry locally on the servers.
 
 ## Offline link preparation
 
@@ -130,35 +130,84 @@ python3 -IB "$RECEIPT/stage_kit.py" verify \
 ```
 
 Preserve both existing receipts and stages.
-## Preparing a disabled system installation
+## Install the private services disabled
 
-Independent target preparation may proceed with an authorized privileged operator, preflight, review and a verified rollback plan. Preserve the pilot and do not extend it or mix pilot and v2 profiles. Hold conflicting service or profile cutover until separate pilot retirement and a verified handoff. The staging script does not perform it. Establish a verified backup and recovery plan for any files or configuration to be changed, including the Milepost Apache configuration and ingress. Verify the existing pilot, active work, port availability and ownership first.
+The receipt and stage above remain inert. Use the separate `install_site.py` from the pinned Linux archive for the system installation. The installer does not issue identities, install system packages, start services, publish endpoints, edit Apache or modify Milepost PHP.
 
-1. Verify the exact approved artifact, host identity, OS and dependency versions. The original templates target HAProxy 2.8 and Apache 2.4 and call `/usr/sbin/haproxy`; the verified private per-side packages instead contain rewritten units for their private HAProxy binary. Review the chosen exact profile and do not mix their paths or assumptions. A system HAProxy was not found in the recorded frontera-01 inspection. The current private package profile uses `/usr/local/libexec/frontera-v2/haproxy` and a gateway-side-only private Lua library. Do not install stock HAProxy for this profile. Preserve the pilot files and do not restore or extend a retired pilot. Verify Apache proxy, rewrite and header modules on Milepost. Verify Python and `cryptography` where the certificate checker runs.
-2. A reviewed target-specific installation procedure must specify distinct static service accounts and groups `frontera-gateway`, `frontera-gwlink` and `frontera-mplink` on their respective hosts. It must specify the protected `/etc/frontera-v2` configuration and TLS directories and `/usr/local/libexec/frontera-v2` executables; do not pre-create accounts or paths or run an unreviewed installer. Follow the ownership, mode, canonical-path and secret requirements in STAFF-GATEWAY.md. Give each link account only the required role-specific certificate and key access. Independently verify certificate identities, trust, expiry and pins on both hosts. Keep the administrative route private.
-3. Prepare the reviewed gateway and links JSON inputs and render the gateway, Milepost and Apache configurations as described in STAFF-GATEWAY.md. Check the actual addresses, distinct ports, origins, role pins and paths. Test access as each service account and protect rendered files and secrets. Validate each HAProxy configuration with its installed binary, the gateway configuration with the exact binary, and Apache configuration with its normal configuration test. Check the systemd units with `systemd-analyze verify` and verify that the supplied units and timers are disabled and inactive before any activation. Resolve any errors before proceeding.
-4. Install only the reviewed files and units to their documented paths with the agreed ownership and modes. Keep units, timers and new routes disabled while verifying target configuration and dependencies. Record exact installed hashes and compare them with approved artifacts. Copying unit files does not start or enable them. Confirm actual unit states rather than assuming them.
+**Before installation** verify retirement on both hosts. Expiry alone leaves configuration behind. Close the pilot through its operator procedure and verify removal of its PHP and Apache overlays, transient units, listeners and foreground forwarding. Preserve both inert stages, the unrelated remote access service and all rollback receipts. Record the owner and reserve the release window. A v2 profile cannot coexist with the pilot, even disabled.
 
-The following commands illustrate target-specific checks after the pilot boundary and after reviewed files are installed, while the v2 units remain disabled and inactive. They must be run on the respective hosts by the authorized administrator. They apply to the original system-HAProxy templates, not the private package profile; validate the private binary, library environment and rewritten units using the separately reviewed profile procedure. They are not staging commands and do not establish role-boundary acceptance by themselves.
+### Host inputs
+
+Use Ubuntu 24.04 amd64 with systemd, a synchronized clock, Python 3.12 or newer, Python cryptography, iproute2 and the required dynamic libraries. Check `hostname`, `uname -m`, `systemctl --version`, `timedatectl show -p NTPSynchronized --value`, `python3 -IB -c 'import cryptography; print(cryptography.__version__)'`, `df -h` and `ss -lnt`. Reconfirm the private address, route, loopback listeners, ownership and Apache module set. Keep gateway ingress closed until the release window. Starting the gateway link can expose the host listener immediately.
+
+Use the matching private program zip on each host. Both include a private HAProxy binary. The gateway package carries private Lua. Milepost uses the host Lua library. Leave the stock HAProxy package, service and any existing mask untouched. The installer creates accounts, directories and unit files exclusively. Do not pre-create them.
+
+| Host role | Side | Installed accounts | Service units | Local certificate timer |
+| --- | --- | --- | --- | --- |
+| Relay | `gwlink` | `frontera-gateway`, `frontera-gwlink` | `frontera-gwlink.service`, `frontera-gateway.service` | `frontera-cert-check@gwlink.timer` |
+| Milepost | `mplink` | `frontera-mplink` | `frontera-mplink.service` | `frontera-cert-check@mplink.timer` |
+
+Prepare the inputs in the preceding offline procedure. Each side keeps its own key material. For issuance use the corresponding `gateway-staff` or `milepost-staff` mode with exactly the public admin and staff requests and their independently verified SHA-256 pins in that order. Keep the private issuer separate. Verify both public receipts and the side's prepared manifest before installing. The plans must agree on the exact tenant, client, device and staff assignment, the viewer origin, host socket, role pins and addresses. Use a new root-owned gateway secret file, mode 0400 under a root-only directory, with exactly 64 lowercase hexadecimal characters and an optional final LF. Supply the same value through protected Milepost configuration. Never put the value in command arguments or logs.
+
+### Run one step at a time
+
+Use a root Bash shell on the verified host. Place the trusted LF copy of the installer under `/root/frontera-release` with root ownership, mode 0500 and no writable ancestors. Set `SIDE` to the row above and `EXPECTED_HOST` to the independently recorded exact host name. Set `INPUT` to the absolute protected local input directory containing the side zip, `prepared/`, `links.json`, `config.json`, `gateway-receipt.json` and `milepost-receipt.json`. Supply the digest variables below from the independently checked release record. Keep the same inputs and installer through verification and recovery. Use a separate directory for each role. The two retirement flags attest actual operator checks.
+
+```bash
+umask 077
+site_step() (
+  set -eu
+  tool=/root/frontera-release/install_site.py
+  test "$(hostname)" = "${EXPECTED_HOST:?}"
+  case "${SIDE:?}" in gwlink|mplink) ;; *) exit 2 ;; esac
+  printf '%s  %s\n' "${INSTALLER_SHA:?}" "$tool" | sha256sum --strict -c -
+  args=("$1" --side "$SIDE" --hostname "$EXPECTED_HOST")
+  case "$1" in
+    plan|install-disabled)
+      args+=(--confirm-relay-pilot-retired --confirm-milepost-pilot-retired)
+      if [[ "$SIDE" = gwlink ]]; then
+        args+=(--secret-file /root/frontera-release/gateway.secret)
+      fi ;;
+    verify-disabled|rollback) ;;
+    *) exit 2 ;;
+  esac
+  if [[ "$1" != rollback ]]; then
+    args+=(--program-zip "${INPUT:?}/$SIDE.zip" --program-zip-sha256 "${PROGRAM_SHA:?}"
+           --prepared-dir "$INPUT/prepared" --prepared-manifest-sha256 "${PREPARED_SHA:?}"
+           --links "$INPUT/links.json" --links-sha256 "${LINKS_SHA:?}"
+           --config "$INPUT/config.json" --config-sha256 "${CONFIG_SHA:?}"
+           --gateway-receipt "$INPUT/gateway-receipt.json" --gateway-receipt-sha256 "${GATEWAY_RECEIPT_SHA:?}"
+           --milepost-receipt "$INPUT/milepost-receipt.json" --milepost-receipt-sha256 "${MILEPOST_RECEIPT_SHA:?}")
+  fi
+  /usr/bin/python3 -IB "$tool" "${args[@]}"
+)
+```
+
+1. Run `site_step plan` on both hosts. Require `plan_ok` and compare the exact planned files and accounts with the release record. Resolve any ownership, dependency, pilot, job or port conflict before proceeding.
+2. Run `site_step install-disabled` on one host. Require `installed_disabled` and preserve the root-only journal and receipt under `/var/lib/frontera-v2/install/`. Record receipt paths, modes, owners, SHA-256 values and installed identities privately. The Apache include on Milepost is still inert.
+3. Run `site_step verify-disabled` and require `verified_disabled`. Inspect the two role expiry results even when the command succeeds. Check every service and timer above with `systemctl is-active` and `systemctl is-enabled`. Expect inactive and disabled, with the certificate check service static. Verify no new listener. Repeat installation and verification for the second host. Retain both receipts before any activation.
+4. On failure stop the sequence. If an installation journal exists, inspect it privately. After verifying all related units are inactive and disabled and no session or pilot is present, run `site_step rollback` on the affected host with the same installer. Require `rolled_back` and verify no installed service, account, listener or unplanned file remains. For `incomplete_rollback` preserve the journal and changed objects for reconciliation. Never force deletion. Roll back the second host first when both need reversal.
+
+The installer validates HAProxy as its service account, checks identity inventories, validates gateway configuration on the relay and checks systemd units. To repeat local checks while disabled use these commands on the applicable host.
 
 ```sh
-# frontera-01, gateway configuration and identity
+# Relay
 sudo -u frontera-gateway /usr/local/libexec/frontera-v2/frontera-gateway -config /etc/frontera-v2/gateway/gateway.json
-sudo -u frontera-gwlink /usr/sbin/haproxy -c -dW -f /etc/frontera-v2/gwlink/haproxy.cfg
+sudo -u frontera-gwlink env LD_LIBRARY_PATH=/usr/local/libexec/frontera-v2/lib /usr/local/libexec/frontera-v2/haproxy -c -dW -f /etc/frontera-v2/gwlink/haproxy.cfg
 sudo -u frontera-gwlink /usr/bin/python3 -IB /usr/local/libexec/frontera-v2/check_staff_identity.py gwlink
 
-# Milepost, link and Apache configuration
-sudo -u frontera-mplink /usr/sbin/haproxy -c -dW -f /etc/frontera-v2/mplink/haproxy.cfg
+# Milepost
+sudo -u frontera-mplink /usr/local/libexec/frontera-v2/haproxy -c -dW -f /etc/frontera-v2/mplink/haproxy.cfg
 sudo -u frontera-mplink /usr/bin/python3 -IB /usr/local/libexec/frontera-v2/check_staff_identity.py mplink
 sudo apache2ctl configtest
 ```
 
-Inspect actual unit files, dependencies and `systemctl is-enabled` and `systemctl is-active` for each installed service and timer on its host. A checker result of missing, invalid or expired needs investigation. The certificate check establishes local identity and expiry evidence, not role-boundary or alert-delivery acceptance. Offline rendering and configuration checks do not establish installed state. A process restart test does not establish systemd restart recovery or boot behavior. Test each separately in the approved environment before release.
+8 West IT checks certificate expiry locally on the servers. Inspect both roles, including any retained identities. Investigate invalid or missing material and plan renewal on warning or critical status. This build does not create tickets or send email.
 
 ## Activation and recovery
 
 Activation requires a reviewed, target-specific cutover and rollback sequence, a verified previous state, available operator access and completed acceptance checks. Frankie confirmed Cloudflare permits this use and has published the hostname route to the connector. Verify the actual tunnel and ingress rules before binding the target listener: it can become publicly reachable. Connector readiness and synthetic rule matching do not establish a working live session.
 
-A separately reviewed target-specific procedure must specify activation order and rollback; do not activate using this staging guide or an unreviewed installer. The intended dependency order starts with the gateway link, followed by the gateway, the independent Milepost link and reviewed routes. Check local readiness, service logs, role separation, private administrative access, negative routes and the synthetic end-to-end path at each stage. Validate boot and restart behavior, certificate expiry alert delivery, host cleanup and signed Stop outcomes, and the actual supported browser and client acceptance before calling the release complete. Local readiness alone is insufficient. No user or endpoint rollout is included in this staging procedure.
+A separately reviewed target-specific procedure must specify activation order and rollback; do not activate using this staging guide or an unreviewed installer. The intended dependency order starts with the gateway link, followed by the gateway, the independent Milepost link and reviewed routes. Check local readiness, service logs, role separation, private administrative access, negative routes and the synthetic end-to-end path at each stage. Validate boot and restart behavior, local certificate expiry checks, host cleanup and signed Stop outcomes, and the actual supported browser and client acceptance before calling the release complete. Local readiness alone is insufficient. No user or endpoint rollout is included in this staging procedure.
 
 If activation fails, stop new admissions, handle active sessions and report any unconfirmed cleanup. Withdraw the new ingress, stop the affected v2 services in the reviewed reverse dependency order, restore the verified prior files and configuration, and validate the previous service and ownership before reopening traffic. Preserve AWS RustDesk and the pilot while it is active; do not restore or extend a retired pilot. Record the exact action and outcome. System rollback depends on the reviewed installation-specific backup and cannot be performed by the staging script.
