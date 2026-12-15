@@ -1,4 +1,4 @@
-import { MAX_HOST_JPEG_BYTES } from './staff-tunnel-host-protocol';
+import { MAX_HOST_JPEG_BYTES } from './staff-tunnel-host-core-protocol';
 
 const JPEG_ATTEMPTS = [
   { scale: 1, quality: 0.72 },
@@ -6,7 +6,7 @@ const JPEG_ATTEMPTS = [
   { scale: 0.5, quality: 0.42 },
 ] as const;
 
-export async function encodeSyntheticHostFrame(
+export async function encodeHostFrame(
   pixels: Uint8ClampedArray<ArrayBuffer>,
   width: number,
   height: number,
@@ -46,3 +46,5 @@ export async function encodeSyntheticHostFrame(
     resized.width = 0;
   }
 }
+
+export const encodeSyntheticHostFrame = encodeHostFrame;

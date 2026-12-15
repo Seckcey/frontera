@@ -1,0 +1,877 @@
+import { expect, test } from '@playwright/test';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  buildStaffTunnelProductionHost,
+  PRODUCTION_HOST_BUNDLE_NAME,
+  PRODUCTION_HOST_MANIFEST_NAME,
+  PRODUCTION_HOST_MAX_BYTES,
+  PRODUCTION_HOST_PURPOSE,
+  validateProductionHostManifest,
+} from '../build-staff-tunnel-production-host.mjs';
+import type {
+  PreparedTunnel,
+  TunnelBootstrap,
+  TunnelCallbacks,
+  TunnelEndStatus,
+  TunnelSession,
+  TunnelState,
+} from '../src/tunnel-client';
+import { HOST_ORIGIN, HOST_PAGE, HOST_PAGE_PATH } from '../src/staff-tunnel-host-core-protocol';
+import { HOST_SOCKET_META, parseHostCommand } from '../src/staff-tunnel-host-protocol';
+import {
+  createProductionHostPolicy,
+  parseProductionHostCommand,
+  parseProductionHostPins,
+  parseProductionHostSocket,
+  parseProductionViewerOrigin,
+  PRODUCTION_HOST_SOCKET_META,
+  PRODUCTION_VIEWER_ORIGIN_META,
+  readProductionHostPinsFromMeta,
+  type MetaElementLike,
+  type ProductionHostPins,
+} from '../src/staff-tunnel-host-production-policy';
+import {
+  bootProductionStaffTunnelHost,
+  isTrustedBridgeEvent,
+  isTrustedHostPage,
+  type HostDocumentLike,
+  type HostLocationLike,
+  type HostWindowLike,
+  type NativeMessage,
+  type NativePixels,
+  type WebViewBridge,
+} from '../src/staff-tunnel-host-production-runtime';
+
+const WALL = 1_700_000_000_000;
+const RUN = '0123456789abcdef0123456789abcdef';
+const ATTEMPT = '1123456789abcdef0123456789abcdef';
+const DRAIN = '2223456789abcdef0123456789abcdef';
+const VIEWER_PIN = 'https://portal.example.com';
+const SOCKET_PIN = 'wss://relay.example.net:8443';
+const PINS: ProductionHostPins = { viewerOrigin: VIEWER_PIN, hostSocket: SOCKET_PIN };
+const LOOPBACK_VIEWER = 'https://127.0.0.1:19443';
+const LOOPBACK_SOCKET = 'wss://127.0.0.1:18443';
+
+const sid = Buffer.alloc(16, 1).toString('base64url');
+const token = (byte: number): string => Buffer.alloc(32, byte).toString('base64url');
+const PREPARE = `H2 PREPARE ${RUN} ${SOCKET_PIN}`;
+const BEGIN = `H2 BEGIN ${RUN} HOST ${ATTEMPT} ${sid} ${token(2)} ${token(3)} ${WALL + 60_000} ${VIEWER_PIN} ${SOCKET_PIN} ${token(4)} ${token(5)}`;
+const STOP = `H2 STOP ${RUN}`;
+const DRAINED = `H2 DRAINED ${RUN} ${DRAIN}`;
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function settleCallbacks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+interface MutableLocation {
+  href: string;
+  origin: string;
+  protocol: string;
+  pathname: string;
+  search: string;
+  hash: string;
+}
+
+interface MutableMeta extends MetaElementLike {
+  name?: string;
+  content?: string;
+  httpEquiv?: string | null;
+  getAttribute(qualifiedName: string): string | null;
+}
+
+function makeMeta(name: string | null, content: string | null, httpEquiv: string | null = null): MutableMeta {
+  const element: MutableMeta = {
+    name: name ?? undefined,
+    content: content ?? undefined,
+    httpEquiv,
+    getAttribute(qualifiedName: string): string | null {
+      if (qualifiedName === 'name') return element.name ?? null;
+      if (qualifiedName === 'content') return element.content ?? null;
+      if (qualifiedName === 'http-equiv') return element.httpEquiv ?? null;
+      return null;
+    },
+  };
+  return element;
+}
+
+interface RuntimeHarnessOptions {
+  readonly metas?: MutableMeta[];
+  readonly location?: Partial<HostLocationLike>;
+  readonly documentUrl?: string;
+  readonly isSecureContext?: boolean;
+  readonly topIsSelf?: boolean;
+  readonly parentIsSelf?: boolean;
+  readonly windowOrigin?: string;
+  readonly omitBridge?: boolean;
+}
+
+function createRuntimeHarness(options: RuntimeHarnessOptions = {}) {
+  let sequence = 0;
+  let mono = 0;
+  let wallOffset = WALL;
+  let prepareCount = 0;
+  let disposed = 0;
+  let stops = 0;
+  let callbacks: TunnelCallbacks | undefined;
+  let transportState: TunnelState = 'active';
+  let firstFrameReady = false;
+  let canSendFrame = true;
+  let stopResult: ReturnType<NonNullable<TunnelCallbacks['onCleanup']>>;
+  const scheduled = new Map<number, { due: number; callback: () => void }>();
+  const preparations = deferred<PreparedTunnel>();
+  const messages: string[] = [];
+  const bootstraps: TunnelBootstrap[] = [];
+  const releases: ArrayBuffer[] = [];
+  const frames: number[][] = [];
+  const encodes: { copy: Uint8ClampedArray; current: () => boolean; result: ReturnType<typeof deferred<Uint8Array | null>> }[] = [];
+  const messageListeners: Array<(event: NativeMessage) => void> = [];
+  const pixelListeners: Array<(event: NativePixels) => void> = [];
+
+  const ended = (confirmed: boolean): TunnelEndStatus => ({
+    state: 'stopped',
+    reason: 'test',
+    signedEnded: confirmed,
+    confirmed,
+    digest: null,
+    endedMs: null,
+  });
+
+  const session: TunnelSession = {
+    role: 'host',
+    get state() { return transportState; },
+    getSnapshot: () => ({
+      role: 'host',
+      state: transportState,
+      manifestDigest: null,
+      localLeaseSeq: 1,
+      peerLeaseSeq: 1,
+      localLeaseRemainingMs: 1,
+      peerLeaseRemainingMs: 1,
+      firstFrameReady,
+      canSendFrame,
+      canSendInput: false,
+      end: null,
+    }),
+    sendFrame(bytes) {
+      frames.push(Array.from(bytes));
+      return true;
+    },
+    sendInput: () => false,
+    present: () => false,
+    stop() {
+      stops++;
+      transportState = 'stopping';
+      stopResult = callbacks?.onCleanup?.();
+    },
+  };
+
+  const bridge: WebViewBridge = {
+    addEventListener(type: 'message' | 'sharedbufferreceived', listener: ((event: NativeMessage) => void) | ((event: NativePixels) => void)) {
+      if (type === 'message') {
+        messageListeners.push(listener as (event: NativeMessage) => void);
+      } else {
+        pixelListeners.push(listener as (event: NativePixels) => void);
+      }
+    },
+    postMessage(value: string) {
+      messages.push(value);
+    },
+    releaseBuffer(buffer: ArrayBuffer) {
+      releases.push(buffer);
+    },
+  };
+
+  const location: MutableLocation = {
+    href: options.location?.href ?? HOST_PAGE,
+    origin: options.location?.origin ?? HOST_ORIGIN,
+    protocol: options.location?.protocol ?? 'https:',
+    pathname: options.location?.pathname ?? HOST_PAGE_PATH,
+    search: options.location?.search ?? '',
+    hash: options.location?.hash ?? '',
+  };
+
+  const metas: MutableMeta[] = options.metas ?? [
+    makeMeta(null, null),
+    makeMeta(PRODUCTION_VIEWER_ORIGIN_META, VIEWER_PIN),
+    makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+  ];
+
+  const doc: { URL: string; querySelectorAll: HostDocumentLike['querySelectorAll'] } = {
+    URL: options.documentUrl ?? location.href,
+    querySelectorAll: () => metas,
+  };
+
+  const win: {
+    isSecureContext: boolean;
+    top: unknown;
+    parent: unknown;
+    origin: string;
+    location: MutableLocation;
+    chrome?: { webview?: WebViewBridge };
+  } = {
+    isSecureContext: options.isSecureContext ?? true,
+    top: undefined,
+    parent: undefined,
+    origin: options.windowOrigin ?? HOST_ORIGIN,
+    location,
+    chrome: options.omitBridge ? undefined : { webview: bridge },
+  };
+  win.top = options.topIsSelf === false ? {} : win;
+  win.parent = options.parentIsSelf === false ? {} : win;
+
+  const host = bootProductionStaffTunnelHost({
+    window: win as HostWindowLike,
+    document: doc,
+    prepare: () => {
+      prepareCount++;
+      return preparations.promise;
+    },
+    encode: (copy, _width, _height, current) => {
+      const result = deferred<Uint8Array | null>();
+      encodes.push({ copy, current, result });
+      return result.promise;
+    },
+    clock: () => ({ mono, wall: wallOffset + mono }),
+    setTimer: (callback, delay) => {
+      scheduled.set(++sequence, { due: mono + delay, callback });
+      return sequence;
+    },
+    clearTimer: (timer) => {
+      scheduled.delete(timer);
+    },
+    createNonce: () => DRAIN,
+  });
+
+  function advance(milliseconds: number): void {
+    const goal = mono + milliseconds;
+    for (;;) {
+      const next = [...scheduled.entries()].sort((a, b) => a[1].due - b[1].due)[0];
+      if (!next || next[1].due > goal) break;
+      scheduled.delete(next[0]);
+      mono = next[1].due;
+      next[1].callback();
+    }
+    mono = goal;
+  }
+
+  function finishPrepare(): void {
+    preparations.resolve({
+      kx: token(6),
+      sign: token(7),
+      dispose: () => { disposed++; },
+      start: (bootstrap, supplied) => {
+        bootstraps.push(bootstrap);
+        callbacks = supplied;
+        return session;
+      },
+    });
+  }
+
+  function dispatchMessage(data: unknown, overrides?: { source?: unknown; origin?: unknown }): void {
+    const event: NativeMessage = {
+      source: overrides && 'source' in overrides ? overrides.source : bridge,
+      origin: overrides && 'origin' in overrides ? overrides.origin : '',
+      data,
+    };
+    for (const listener of messageListeners) listener(event);
+  }
+
+  function dispatchPixels(
+    frame: number,
+    grant: number,
+    until: number,
+    buffer = Uint8Array.of(25, 50, 75, 255).buffer,
+    overrides?: { source?: unknown; origin?: unknown },
+  ): void {
+    const event: NativePixels = {
+      source: overrides && 'source' in overrides ? overrides.source : bridge,
+      origin: overrides && 'origin' in overrides ? overrides.origin : HOST_ORIGIN,
+      additionalData: `H2 PIXELS ${RUN} ${grant} ${frame} 1 1 ${until}`,
+      getBuffer: () => buffer,
+    };
+    for (const listener of pixelListeners) listener(event);
+  }
+
+  return {
+    host,
+    win,
+    doc,
+    location,
+    metas,
+    bridge,
+    messages,
+    bootstraps,
+    releases,
+    frames,
+    encodes,
+    messageListeners,
+    pixelListeners,
+    advance,
+    finishPrepare,
+    dispatchMessage,
+    dispatchPixels,
+    get prepareCount() { return prepareCount; },
+    get disposed() { return disposed; },
+    get stops() { return stops; },
+    get stopResult() { return stopResult; },
+    firstFrameReady: () => { firstFrameReady = true; },
+    grant: (seq: number, ttl: number) => callbacks?.onGrant?.(seq, ttl),
+    input: (input: Parameters<NonNullable<TunnelCallbacks['onInput']>>[0]) => callbacks?.onInput?.(input),
+    viewerStop: () => { transportState = 'stopping'; return callbacks?.onCleanup?.(); },
+    end: (confirmed: boolean) => callbacks?.onEnd?.(ended(confirmed)),
+    async begin(): Promise<void> {
+      dispatchMessage(PREPARE);
+      finishPrepare();
+      await settleCallbacks();
+      dispatchMessage(BEGIN);
+    },
+  };
+}
+
+test('validates canonical production HTTPS and WSS pins and rejects non-public/non-canonical forms', () => {
+  expect(parseProductionViewerOrigin('https://portal.example.com')).toBe('https://portal.example.com');
+  expect(parseProductionViewerOrigin('https://support.8westit.com:8443')).toBe('https://support.8westit.com:8443');
+  expect(parseProductionViewerOrigin('https://a.b.example.org:444')).toBe('https://a.b.example.org:444');
+  expect(parseProductionHostSocket('wss://relay.example.net')).toBe('wss://relay.example.net');
+  expect(parseProductionHostSocket('wss://1-edge.example.com:65535')).toBe('wss://1-edge.example.com:65535');
+  expect(parseProductionHostSocket('wss://a.example.io:1')).toBe('wss://a.example.io:1');
+
+  const maxLabel = `${'a'.repeat(63)}.example.com`;
+  expect(parseProductionViewerOrigin(`https://${maxLabel}`)).toBe(`https://${maxLabel}`);
+  expect(parseProductionViewerOrigin(`https://${'a'.repeat(64)}.example.com`)).toBeNull();
+
+  const maxHost = `${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(57)}.com`;
+  expect(maxHost.length).toBe(253);
+  expect(parseProductionViewerOrigin(`https://${maxHost}`)).toBe(`https://${maxHost}`);
+  const overMaxHost = `${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(58)}.com`;
+  expect(overMaxHost.length).toBe(254);
+  expect(parseProductionViewerOrigin(`https://${overMaxHost}`)).toBeNull();
+
+  expect(parseProductionHostPins(VIEWER_PIN, SOCKET_PIN)).toEqual(PINS);
+
+  // Distinct public lowercase DNS hosts required even when ports differ.
+  expect(parseProductionHostPins('https://same.example.com', 'wss://same.example.com')).toBeNull();
+  expect(parseProductionHostPins('https://same.example.com:8443', 'wss://same.example.com:9443')).toBeNull();
+  expect(parseProductionHostPins('https://same.example.com', 'wss://same.example.com:8443')).toBeNull();
+
+  const invalidHostsAndSyntax = [
+    // Default port 443 and non-canonical ports
+    'portal.example.com:443',
+    'portal.example.com:0443',
+    'portal.example.com:08443',
+    'portal.example.com:0',
+    'portal.example.com:65536',
+    'portal.example.com:-1',
+    'portal.example.com:+8443',
+    'portal.example.com:',
+    'portal.example.com:abc',
+    // IP literals and numeric IP aliases
+    '127.0.0.1',
+    '127.0.0.1:18443',
+    '127.0.0.2',
+    '0.0.0.0',
+    '10.0.0.1',
+    '172.16.0.1',
+    '192.168.1.1',
+    '169.254.169.254',
+    '8.8.8.8',
+    '1.1.1.1:8443',
+    '[::1]',
+    '[::1]:8443',
+    '[2001:db8::1]',
+    '[::ffff:127.0.0.1]',
+    '2130706433',
+    '0x7f000001',
+    '0177.0.0.1',
+    '127.1',
+    '127.0.0.0x1',
+    // Loopback, localhost, invalid, local, reserved, and wildcard aliases
+    'localhost',
+    'localhost:8443',
+    'sub.localhost',
+    'localhost.localdomain',
+    'host.localdomain',
+    'frontera-host.invalid',
+    'relay.invalid',
+    'portal.local',
+    'portal.internal',
+    'portal.home.arpa',
+    '1.0.0.127.in-addr.arpa',
+    'portal.lan',
+    'portal.home',
+    'portal.corp',
+    'portal.intranet',
+    'portal.private',
+    'portal.loopback',
+    'portal.test',
+    'portal.example',
+    'portal.onion',
+    'portal.alt',
+    '127.0.0.1.nip.io',
+    '127-0-0-1.sslip.io',
+    'host.xip.io',
+    'host.localtest.me',
+    'host.lvh.me',
+    'host.vcap.me',
+    'host.traefik.me',
+    // Single-label, trailing dot, empty label, hyphen/character errors
+    'portal',
+    'portal.example.com.',
+    '.portal.example.com',
+    'portal..example.com',
+    '-portal.example.com',
+    'portal-.example.com',
+    'portal_1.example.com',
+    'portal.c',
+    'portal.c0m',
+    // Punycode, Unicode, uppercase, percent-encoding
+    'xn--bcher-kva.example.com',
+    'sub.xn--80ak6aa92e.com',
+    'relay.xn--p1ai',
+    'bücher.example.com',
+    'Portal.Example.com',
+    'portal%2eexample.com',
+    // Userinfo, path, query, fragment, backslash, whitespace
+    'user@portal.example.com',
+    'user:pass@portal.example.com',
+    '@portal.example.com',
+    'portal.example.com/',
+    'portal.example.com/staff',
+    'portal.example.com?a=1',
+    'portal.example.com?',
+    'portal.example.com#frag',
+    'portal.example.com\\path',
+    'portal.example.com ',
+  ];
+
+  for (const candidate of invalidHostsAndSyntax) {
+    expect(parseProductionViewerOrigin(`https://${candidate}`), `viewer https://${candidate}`).toBeNull();
+    expect(parseProductionHostSocket(`wss://${candidate}`), `socket wss://${candidate}`).toBeNull();
+  }
+
+  for (const wrongScheme of [
+    'http://portal.example.com',
+    'HTTPS://portal.example.com',
+    'wss://portal.example.com',
+    ' https://portal.example.com',
+    'https://portal.example.com\n',
+  ]) {
+    expect(parseProductionViewerOrigin(wrongScheme), `viewer ${wrongScheme}`).toBeNull();
+  }
+
+  for (const wrongScheme of [
+    'ws://relay.example.net',
+    'WSS://relay.example.net',
+    'https://relay.example.net',
+    ' wss://relay.example.net',
+    'wss://relay.example.net\n',
+  ]) {
+    expect(parseProductionHostSocket(wrongScheme), `socket ${wrongScheme}`).toBeNull();
+  }
+});
+
+test('extracts independent production meta pins exactly once and rejects duplicates or foreign frontera tags', () => {
+  expect(readProductionHostPinsFromMeta([
+    makeMeta(null, null),
+    makeMeta('viewport', 'width=device-width'),
+    makeMeta(PRODUCTION_VIEWER_ORIGIN_META, VIEWER_PIN),
+    makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+  ])).toEqual(PINS);
+
+  // Missing either pin
+  expect(readProductionHostPinsFromMeta([makeMeta(PRODUCTION_VIEWER_ORIGIN_META, VIEWER_PIN)])).toBeNull();
+  expect(readProductionHostPinsFromMeta([makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN)])).toBeNull();
+
+  // Duplicates (even with identical values)
+  expect(readProductionHostPinsFromMeta([
+    makeMeta(PRODUCTION_VIEWER_ORIGIN_META, VIEWER_PIN),
+    makeMeta(PRODUCTION_VIEWER_ORIGIN_META, VIEWER_PIN),
+    makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+  ])).toBeNull();
+  expect(readProductionHostPinsFromMeta([
+    makeMeta(PRODUCTION_VIEWER_ORIGIN_META, VIEWER_PIN),
+    makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+    makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+  ])).toBeNull();
+
+  // Case mismatch, padded name, missing content, or http-equiv on pin tag
+  expect(readProductionHostPinsFromMeta([
+    makeMeta('FRONTERA-VIEWER-ORIGIN', VIEWER_PIN),
+    makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+  ])).toBeNull();
+  expect(readProductionHostPinsFromMeta([
+    makeMeta(` ${PRODUCTION_VIEWER_ORIGIN_META} `, VIEWER_PIN),
+    makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+  ])).toBeNull();
+  expect(readProductionHostPinsFromMeta([
+    makeMeta(PRODUCTION_VIEWER_ORIGIN_META, null),
+    makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+  ])).toBeNull();
+  expect(readProductionHostPinsFromMeta([
+    makeMeta(PRODUCTION_VIEWER_ORIGIN_META, VIEWER_PIN, 'refresh'),
+    makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+  ])).toBeNull();
+
+  // Cross-mode contamination with synthetic meta tag
+  expect(readProductionHostPinsFromMeta([
+    makeMeta(PRODUCTION_VIEWER_ORIGIN_META, VIEWER_PIN),
+    makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+    makeMeta(HOST_SOCKET_META, LOOPBACK_SOCKET),
+  ])).toBeNull();
+  expect(readProductionHostPinsFromMeta([
+    makeMeta(HOST_SOCKET_META, LOOPBACK_SOCKET),
+  ])).toBeNull();
+});
+
+test('enforces explicit production policy on shared H2 PREPARE and BEGIN with cross-mode isolation', () => {
+  expect(parseProductionHostCommand(PREPARE, PINS, WALL)).toEqual({
+    kind: 'prepare',
+    run: RUN,
+    socketTarget: SOCKET_PIN,
+  });
+  expect(parseProductionHostCommand(BEGIN, PINS, WALL)).toEqual({
+    kind: 'begin',
+    run: RUN,
+    bootstrap: {
+      role: 'host',
+      purpose: 'staff',
+      sid,
+      binding: token(2),
+      authorityPublicKey: token(3),
+      hardExpiryMs: WALL + 60_000,
+      viewerOrigin: VIEWER_PIN,
+      hostOrigin: HOST_ORIGIN,
+      sourceOrigin: HOST_ORIGIN,
+      socketTarget: SOCKET_PIN,
+      tickets: { control: token(4), media: token(5) },
+    },
+  });
+
+  // Rejects byte-for-byte mismatch of viewerOrigin OR socketTarget even for other valid public origins.
+  for (const rejected of [
+    PREPARE.replace(SOCKET_PIN, 'wss://other-relay.example.net:8443'),
+    PREPARE.replace(SOCKET_PIN, 'wss://relay.example.net'),
+    PREPARE.replace(SOCKET_PIN, 'wss://relay.example.net:443'),
+    PREPARE.replace(SOCKET_PIN, 'wss://Relay.example.net:8443'),
+    PREPARE.replace(SOCKET_PIN, `${SOCKET_PIN}/`),
+    PREPARE.replace(SOCKET_PIN, LOOPBACK_SOCKET),
+    BEGIN.replace(VIEWER_PIN, 'https://other-portal.example.com'),
+    BEGIN.replace(VIEWER_PIN, `${VIEWER_PIN}:443`),
+    BEGIN.replace(VIEWER_PIN, `${VIEWER_PIN}/`),
+    BEGIN.replace(VIEWER_PIN, 'https://Portal.example.com'),
+    BEGIN.replace(VIEWER_PIN, LOOPBACK_VIEWER),
+    BEGIN.replace(SOCKET_PIN, 'wss://other-relay.example.net:8443'),
+    BEGIN.replace(SOCKET_PIN, LOOPBACK_SOCKET),
+    BEGIN.replace(VIEWER_PIN, 'https://relay.example.net:8443').replace(SOCKET_PIN, 'wss://portal.example.com'),
+    // Preserves role HOST only and previous time bounds
+    BEGIN.replace(' HOST ', ' VIEWER '),
+    BEGIN.replace(' HOST ', ' host '),
+    BEGIN.replace(`${WALL + 60_000}`, `${WALL}`),
+    BEGIN.replace(`${WALL + 60_000}`, `${WALL + 1_800_001}`),
+  ]) {
+    expect(parseProductionHostCommand(rejected, PINS, WALL), rejected).toBeNull();
+  }
+
+  // Production policy rejects loopback pins even if supplied directly.
+  const loopbackPins = { viewerOrigin: LOOPBACK_VIEWER, hostSocket: LOOPBACK_SOCKET };
+  expect(createProductionHostPolicy(loopbackPins).validPins()).toBe(false);
+  expect(parseProductionHostCommand(`H2 PREPARE ${RUN} ${LOOPBACK_SOCKET}`, loopbackPins, WALL)).toBeNull();
+  expect(
+    parseProductionHostCommand(
+      `H2 BEGIN ${RUN} HOST ${ATTEMPT} ${sid} ${token(2)} ${token(3)} ${WALL + 60_000} ${LOOPBACK_VIEWER} ${LOOPBACK_SOCKET} ${token(4)} ${token(5)}`,
+      loopbackPins,
+      WALL,
+    ),
+  ).toBeNull();
+
+  // Mutating the pins object after policy construction cannot alter pinned values.
+  const mutablePins = { viewerOrigin: VIEWER_PIN, hostSocket: SOCKET_PIN };
+  const policy = createProductionHostPolicy(mutablePins);
+  mutablePins.viewerOrigin = 'https://attacker.example.com';
+  mutablePins.hostSocket = 'wss://attacker-relay.example.net';
+  expect(policy.matchBeginEndpoints(VIEWER_PIN, SOCKET_PIN)).toBe(true);
+  expect(policy.matchBeginEndpoints(mutablePins.viewerOrigin, mutablePins.hostSocket)).toBe(false);
+
+  // Synthetic loopback policy rejects production public DNS targets and viewer origins.
+  expect(parseHostCommand(PREPARE, SOCKET_PIN, WALL)).toBeNull();
+  expect(parseHostCommand(BEGIN, SOCKET_PIN, WALL)).toBeNull();
+  expect(
+    parseHostCommand(
+      `H2 BEGIN ${RUN} HOST ${ATTEMPT} ${sid} ${token(2)} ${token(3)} ${WALL + 60_000} ${VIEWER_PIN} ${LOOPBACK_SOCKET} ${token(4)} ${token(5)}`,
+      LOOPBACK_SOCKET,
+      WALL,
+    ),
+  ).toBeNull();
+});
+
+test('refuses to boot on untrusted page identity, invalid/synthetic meta tags, or missing bridge', () => {
+  const rejectedConfigs: RuntimeHarnessOptions[] = [
+    { isSecureContext: false },
+    { topIsSelf: false },
+    { parentIsSelf: false },
+    { windowOrigin: 'null' },
+    { windowOrigin: 'https://portal.example.com' },
+    { location: { href: `${HOST_PAGE}?debug=1`, search: '?debug=1' } },
+    { location: { href: `${HOST_PAGE}#section`, hash: '#section' } },
+    { location: { href: `${HOST_ORIGIN}/other.html`, pathname: '/other.html' } },
+    { location: { protocol: 'http:', origin: 'http://frontera-host.invalid', href: 'http://frontera-host.invalid/staff-tunnel-host.html' } },
+    { documentUrl: `${HOST_ORIGIN}/other.html` },
+    { omitBridge: true },
+    { metas: [makeMeta(HOST_SOCKET_META, LOOPBACK_SOCKET)] },
+    {
+      metas: [
+        makeMeta(PRODUCTION_VIEWER_ORIGIN_META, VIEWER_PIN),
+        makeMeta(PRODUCTION_HOST_SOCKET_META, SOCKET_PIN),
+        makeMeta(HOST_SOCKET_META, LOOPBACK_SOCKET),
+      ],
+    },
+    {
+      metas: [
+        makeMeta(PRODUCTION_VIEWER_ORIGIN_META, 'https://same.example.com'),
+        makeMeta(PRODUCTION_HOST_SOCKET_META, 'wss://same.example.com:8443'),
+      ],
+    },
+  ];
+
+  for (const config of rejectedConfigs) {
+    const fx = createRuntimeHarness(config);
+    expect(fx.host).toBeNull();
+    expect(fx.messages).toEqual([]);
+    expect(fx.messageListeners).toHaveLength(0);
+    expect(fx.pixelListeners).toHaveLength(0);
+  }
+});
+
+test('runs offline preparation with no access before approved BEGIN and drops foreign bridge events', async () => {
+  const fx = createRuntimeHarness();
+  expect(fx.host).not.toBeNull();
+  expect(fx.messages).toEqual(['H2 READY']);
+
+  // Foreign bridge source and foreign origin events are ignored.
+  fx.dispatchMessage(PREPARE, { source: {} });
+  fx.dispatchMessage(PREPARE, { origin: 'https://portal.example.com' });
+  fx.dispatchMessage(PREPARE, { origin: 'null' });
+  expect(fx.prepareCount).toBe(0);
+
+  // BEGIN before PREPARE is ignored; no session started.
+  fx.dispatchMessage(BEGIN);
+  expect(fx.bootstraps).toEqual([]);
+
+  // Valid WebView2 empty-origin or exact HOST_ORIGIN message triggers offline prepare only.
+  fx.dispatchMessage(PREPARE, { origin: '' });
+  expect(fx.prepareCount).toBe(1);
+  expect(fx.bootstraps).toEqual([]);
+  expect(fx.messages).toEqual(['H2 READY']);
+
+  fx.finishPrepare();
+  await settleCallbacks();
+  expect(fx.messages).toEqual(['H2 READY', `H2 PREPARED ${RUN} ${token(6)} ${token(7)}`]);
+  expect(fx.bootstraps).toEqual([]);
+
+  // Mismatched viewer pin on BEGIN is rejected while staying prepared.
+  fx.dispatchMessage(BEGIN.replace(VIEWER_PIN, 'https://other.example.com'), { origin: HOST_ORIGIN });
+  expect(fx.bootstraps).toEqual([]);
+
+  // Approved BEGIN with both byte-exact pins starts host tunnel.
+  fx.dispatchMessage(BEGIN, { origin: HOST_ORIGIN });
+  expect(fx.bootstraps).toEqual([{
+    role: 'host',
+    purpose: 'staff',
+    sid,
+    binding: token(2),
+    authorityPublicKey: token(3),
+    hardExpiryMs: WALL + 60_000,
+    viewerOrigin: VIEWER_PIN,
+    hostOrigin: HOST_ORIGIN,
+    sourceOrigin: HOST_ORIGIN,
+    socketTarget: SOCKET_PIN,
+    tickets: { control: token(4), media: token(5) },
+  }]);
+
+  // Helper check for bridge origin verification.
+  expect(isTrustedBridgeEvent({ source: fx.bridge, origin: '' }, fx.bridge)).toBe(true);
+  expect(isTrustedBridgeEvent({ source: fx.bridge, origin: HOST_ORIGIN }, fx.bridge)).toBe(true);
+  expect(isTrustedBridgeEvent({ source: fx.bridge, origin: 'https://portal.example.com' }, fx.bridge)).toBe(false);
+  expect(isTrustedBridgeEvent({ source: {}, origin: HOST_ORIGIN }, fx.bridge)).toBe(false);
+  expect(isTrustedHostPage(fx.win, fx.doc)).toBe(true);
+
+  // STOP before approved BEGIN disposes offline-prepared keys and prevents start.
+  const stoppedBeforeBegin = createRuntimeHarness();
+  stoppedBeforeBegin.dispatchMessage(PREPARE);
+  stoppedBeforeBegin.finishPrepare();
+  await settleCallbacks();
+  stoppedBeforeBegin.dispatchMessage(STOP);
+  stoppedBeforeBegin.dispatchMessage(BEGIN);
+  expect(stoppedBeforeBegin.disposed).toBe(1);
+  expect(stoppedBeforeBegin.bootstraps).toEqual([]);
+});
+
+test('rechecks stale page identity, bridge identity, and DOM pins on every callback', async () => {
+  // 1. Stale page hash before PREPARE prevents preparation.
+  {
+    const fx = createRuntimeHarness();
+    fx.location.hash = '#tampered';
+    fx.location.href = `${HOST_PAGE}#tampered`;
+    fx.dispatchMessage(PREPARE);
+    expect(fx.prepareCount).toBe(0);
+    expect(fx.messages).toEqual(['H2 READY']);
+  }
+
+  // 2. Page identity goes stale while prepare() is pending -> disposes keys, never posts PREPARED.
+  {
+    const fx = createRuntimeHarness();
+    fx.dispatchMessage(PREPARE);
+    fx.doc.URL = `${HOST_ORIGIN}/stale.html`;
+    fx.finishPrepare();
+    await settleCallbacks();
+    expect(fx.disposed).toBe(1);
+    expect(fx.messages).toEqual(['H2 READY']);
+    fx.dispatchMessage(BEGIN);
+    expect(fx.bootstraps).toEqual([]);
+  }
+
+  // 3. Synthetic meta tag injected after PREPARED -> BEGIN fails closed and disposes prepared keys.
+  {
+    const fx = createRuntimeHarness();
+    fx.dispatchMessage(PREPARE);
+    fx.finishPrepare();
+    await settleCallbacks();
+    fx.metas.push(makeMeta(HOST_SOCKET_META, LOOPBACK_SOCKET));
+    fx.dispatchMessage(BEGIN);
+    expect(fx.disposed).toBe(1);
+    expect(fx.bootstraps).toEqual([]);
+  }
+
+  // 4. Bridge replacement during active session -> onGrant fails closed and revokes session.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.win.chrome = { webview: { ...fx.bridge } };
+    fx.grant(1, 1_500);
+    expect(fx.stops).toBe(1);
+    expect(fx.messages.some((msg) => msg.startsWith('H2 GRANT '))).toBe(false);
+  }
+
+  // 5. Secure context lost during active session -> onInput fails closed and revokes session.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 1_500);
+    fx.firstFrameReady();
+    fx.win.isSecureContext = false;
+    fx.input({ type: 'release' });
+    expect(fx.stops).toBe(1);
+    expect(fx.messages.some((msg) => msg.startsWith('H2 INPUT '))).toBe(false);
+  }
+
+  // 6. Location tampered before frame timer -> requestFrame fails closed and revokes session.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 1_500);
+    fx.location.href = `${HOST_ORIGIN}/navigated.html`;
+    fx.advance(100);
+    expect(fx.stops).toBe(1);
+    expect(fx.messages.some((msg) => msg.startsWith('H2 FRAME '))).toBe(false);
+  }
+
+  // 7. Framing compromised mid-encode -> current() fails closed, zeroes buffers, never sends frame.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 1_500);
+    fx.advance(100);
+    fx.dispatchPixels(1, 1, WALL + 1_200);
+    expect(fx.encodes).toHaveLength(1);
+    fx.win.top = {};
+    expect(fx.encodes[0]?.current()).toBe(false);
+    const jpeg = Uint8Array.of(0xff, 0xd8, 0xff, 0xd9);
+    fx.encodes[0]?.result.resolve(jpeg);
+    await settleCallbacks();
+    expect(fx.stops).toBe(1);
+    expect(fx.frames).toEqual([]);
+    expect(Array.from(jpeg)).toEqual([0, 0, 0, 0]);
+    expect(Array.from(fx.encodes[0]?.copy ?? [])).toEqual([0, 0, 0, 0]);
+  }
+
+  // 8. Pin mutated before pixel delivery -> buffer released, no RELEASED posted, no encode, session revoked.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.grant(1, 1_500);
+    fx.advance(100);
+    const buf = Uint8Array.of(10, 20, 30, 255).buffer;
+    fx.metas[1]!.content = 'https://other.example.com';
+    fx.dispatchPixels(1, 1, WALL + 1_200, buf);
+    expect(fx.releases).toEqual([buf]);
+    expect(fx.encodes).toHaveLength(0);
+    expect(fx.stops).toBe(1);
+    expect(fx.messages.some((msg) => msg.startsWith('H2 RELEASED '))).toBe(false);
+  }
+
+  // 9. Page identity goes stale during stop drain -> DRAINED cannot confirm stop.
+  {
+    const fx = createRuntimeHarness();
+    await fx.begin();
+    fx.dispatchMessage(STOP);
+    fx.win.origin = 'null';
+    fx.dispatchMessage(DRAINED);
+    await expect(Promise.resolve(fx.stopResult)).resolves.toBe(false);
+    fx.end(true);
+    expect(fx.messages.some((msg) => msg.startsWith('H2 ENDED '))).toBe(false);
+  }
+});
+
+test('builds self-contained production bundle and strict manifest without synthetic markers or sourcemaps', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'frontera-prod-host-'));
+  try {
+    const manifest = await buildStaffTunnelProductionHost(tempDir);
+    const entries = (await readdir(tempDir)).sort();
+    expect(entries).toEqual([PRODUCTION_HOST_MANIFEST_NAME, PRODUCTION_HOST_BUNDLE_NAME].sort());
+
+    const jsBytes = await readFile(join(tempDir, PRODUCTION_HOST_BUNDLE_NAME));
+    const jsText = jsBytes.toString('utf8');
+    const manifestDisk = JSON.parse(await readFile(join(tempDir, PRODUCTION_HOST_MANIFEST_NAME), 'utf8')) as Record<string, unknown>;
+
+    expect(manifestDisk).toEqual(manifest);
+    expect(manifest.version).toBe(2);
+    expect(manifest.purpose).toBe(PRODUCTION_HOST_PURPOSE);
+    expect(manifest.js_file).toBe(PRODUCTION_HOST_BUNDLE_NAME);
+    expect(manifest.source_page).toBe(HOST_PAGE);
+    expect(manifest.viewer_origin_meta).toBe(PRODUCTION_VIEWER_ORIGIN_META);
+    expect(manifest.host_socket_meta).toBe(PRODUCTION_HOST_SOCKET_META);
+    expect(manifest.max_js_bytes).toBe(PRODUCTION_HOST_MAX_BYTES);
+    expect(manifest.js_bytes).toBe(jsBytes.byteLength);
+    expect(jsBytes.byteLength).toBeGreaterThan(0);
+    expect(jsBytes.byteLength).toBeLessThanOrEqual(PRODUCTION_HOST_MAX_BYTES);
+    expect(manifest.js_sha256).toBe(createHash('sha256').update(jsBytes).digest('hex'));
+
+    expect(() => validateProductionHostManifest(manifestDisk, jsBytes)).not.toThrow();
+    expect(() => validateProductionHostManifest({ ...manifestDisk, purpose: 'synthetic-staff-tunnel-host' }, jsBytes)).toThrow();
+    expect(() => validateProductionHostManifest({ ...manifestDisk, js_sha256: '0'.repeat(64) }, jsBytes)).toThrow();
+    expect(() => validateProductionHostManifest({ ...manifestDisk, extra: true }, jsBytes)).toThrow();
+
+    expect(jsText).toContain(HOST_PAGE);
+    expect(jsText).toContain(PRODUCTION_VIEWER_ORIGIN_META);
+    expect(jsText).toContain(PRODUCTION_HOST_SOCKET_META);
+    expect(jsText).not.toMatch(/sourceMappingURL=/i);
+    expect(jsText).not.toContain(HOST_SOCKET_META);
+    expect(jsText).not.toMatch(/synthetic-staff-tunnel-host/i);
+    expect(jsText).not.toContain('SyntheticStaffTunnelHost');
+    expect(jsText).not.toMatch(/\bsynthetic\b/i);
+    expect(jsText).not.toMatch(/\b127\.0\.0\.1\b/);
+    expect(jsText).not.toMatch(/__frontera|fault[_-]?hook|inject[_-]?fault/i);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
