@@ -73,7 +73,7 @@ $checks = Join-Path $agentRoot 'agent\FronteraTunnel.StopProof.Tests\checks\bin\
 if ($LASTEXITCODE -ne 0) { throw 'Stop-proof checks failed' }
 ```
 
-The success message is `Synthetic net48 Stop proof checks passed.` These checks cover scope, replay, independently confirmed Ended, cancellation and deadline boundaries. They are offline verification of synthetic evidence, not a receipt from a live session.
+The success message is `Synthetic net48 Stop proof checks passed.` These checks cover scope, replay, independently confirmed Ended, signed unconfirmed Ended, cancellation and deadline boundaries. They are offline verification of synthetic evidence, not a receipt from a live session.
 
 The portable media adapter checks can be built with a C++20 compiler. For example, from a fresh task-owned isolated Linux test copy of the service repository with GCC available, create a new output directory inside that copy:
 
@@ -108,6 +108,28 @@ if ($LASTEXITCODE -ne 0) { throw 'Integrated protocol self-test failed' }
 
 Expect `PASS integrated fixture protocol checks`. The full integrated run also requires the coordinated synthetic portal, relay, Chrome viewer and local verifier fixtures. It is not started by the self-test. Prepare these in a fresh isolated lab copy with separate synthetic data, loopback listeners and task-owned resources. Verify the reviewed source and executable hashes before a run, then verify the task's browser profiles, processes and containers are cleaned up.
 
-Four integrated Windows runs passed with the reviewed fixture. In all four, Chrome painted native memory-only pixels and the host observed synthetic input. The host, viewer and withheld-proof runs sustained streaming for at least 62 seconds, including two renewals and a fresh canvas repaint. Host and viewer Stop each produced the local receipt and drain with independently verified Ended, a PHP Stop and a cleared viewer canvas. The host case required the isolated native Stop button's nonce echo and matching acknowledgment. With the Stop proof withheld, the owner kept receipt and drain unconfirmed while PHP and the browser independently confirmed Stop. Interrupting host control revoked sharing and reported `0 0 0 0` for local, receipt, drain and Ended. The four gateway upgrades and isolated teardown passed in each run. The task's profile and temporary directories were empty, and its containers, launcher and child were gone after cleanup.
+For fault scenarios, build a separate test-only bundle in a fresh private output directory. Use the same lockfile-pinned web dependencies and run from `web`.
+
+```powershell
+node build-staff-tunnel-fault-host.mjs $faultBundleDir
+if ($LASTEXITCODE -ne 0) { throw 'Fault host bundle build failed' }
+```
+
+The builder prints the byte count and SHA-256. The integrated fault build requires the reviewed `staff-tunnel-fault-host.js` of 586,572 bytes and SHA-256 `0a5c30833bfc1a8fd1a132469f5c798137f6584664a1553b9fb37bc06a5aa2a5`. Use a fresh, separate build directory and pass `-FaultFixture` with this bundle to `build-tunnel-integrated.ps1`. The resulting `FronteraTunnelFaultChild.exe` is reserved for fault modes. The ordinary integrated child uses the ordinary bundle and remains separate. Check the build exit code and compare the bundle to the reviewed revision before use. The fault bundle is not a normal web build or a shipping artifact.
+
+The coordinated fixture supports four additional synthetic faults after painting and synthetic input have been observed.
+
+- `panel` hides the isolated native panel and checks visibility loss revokes sharing.
+- `expiry` narrows an authentic transport grant and checks revocation at its independently observed cutoff.
+- `encode` holds a synthetic frame encoding operation past drain. The late continuation must wipe its pixel and encoded buffers without sending a frame.
+- `release` holds a shared-buffer delivery past drain. Its late release closes the held buffer without sending a frame.
+
+The child checks that revocation is latched within 250 ms of the fault cause and that subsequent frame and input challenges are rejected. The browser checks canvas clearance within 3 seconds and stable clearance afterward. These are separate observations with their own clocks and deadlines. A late cleanup is not a timely drain receipt. In the `encode` and `release` cases the local result is `0 1 0 0` for local, receipt, drain and Ended. The verified signed unconfirmed Ended is evidence of an unconfirmed outcome, not a positive Ended. Verification requires a previously verified Stop, matching scope and manifest, and bounded observation. The signed Ended time must lie within the permitted Stop window, while observation must finish before the fixed or hard cutoff. The fixed upper bound of 8 seconds applies only to observing unconfirmed evidence. It does not extend the original 3-second Stop proof budget or the 2.5-second drain deadline. The `panel` and `expiry` cases report `1 1 1 1` and independently verified confirmed Ended.
+
+The four fault runs passed with their reviewed synthetic fixture revisions. Each observed native revocation, browser clearance, independent proof, PHP Stop, four gateway upgrades and isolated teardown. The integrated protocol suite passed 76 checks on each of five runs, and the joint protocol unit suite passed 21 tests. These results apply only to those reviewed revisions and test conditions.
+
+In an earlier set of four integrated Windows runs, all passed with the reviewed fixture. In all four, Chrome painted native memory-only pixels and the host observed synthetic input. The host, viewer and withheld-proof runs sustained streaming for at least 62 seconds, including two renewals and a fresh canvas repaint. Host and viewer Stop each produced the local receipt and drain with independently verified Ended, a PHP Stop and a cleared viewer canvas. The host case required the isolated native Stop button's nonce echo and matching acknowledgment. With the Stop proof withheld, the owner kept receipt and drain unconfirmed while PHP and the browser independently confirmed Stop. Interrupting host control revoked sharing and reported `0 0 0 0` for local, receipt, drain and Ended. The four gateway upgrades and isolated teardown passed in each run. The task's profile and temporary directories were empty, and its containers, launcher and child were gone after cleanup.
+
+The latest eight-run matrix passed on the reviewed fixture revisions. It included the four fault cases and regressions for viewer Stop, host Stop, withheld proof and interrupted host control. The viewer, host and withheld-proof runs streamed for at least 62 seconds with at least two renewals. The interrupted run reported `0 0 0 0`. No task browser profiles, fixture processes or containers remained. One 1,355-byte Edge BITS temporary file remained registered to Windows in the viewer test scratch directory and was left alone.
 
 These are synthetic fixture results. They do not establish real endpoint behavior, desktop capture, OS input, production deployment or provider acceptance.

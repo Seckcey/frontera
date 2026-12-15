@@ -63,7 +63,13 @@ public:
         for (;;) {
             step();
             urgent();
-            if (stopping_ && (gate_->phase() == h2::Phase::ended || !prepared_posted_ || time() >= stop_deadline_)) break;
+            if (stopping_ && (gate_->phase() == h2::Phase::ended || !prepared_posted_ || time() >= stop_deadline_)) {
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+                if (!awaiting_late_fault()) break;
+#else
+                break;
+#endif
+            }
             wait();
         }
         return finish();
@@ -71,6 +77,27 @@ public:
 
 private:
     struct Reply { unsigned id; n2::Kind kind; std::string nonce; };
+
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+    static constexpr Time fault_latency = 250, narrow_ms = 450, late_ms = h2::drain_ms + 100, late_limit = 6'500;
+    struct UseCount {
+        std::uint64_t input;
+        unsigned moves, downs, ups;
+        bool held;
+        bool operator==(const UseCount&) const = default;
+    };
+    struct FaultTrial {
+        FaultMode mode;
+        std::string nonce;
+        UseCount input;
+        Time arm_frame, arm_grant;
+        Time cause = 0, revoked = 0, frame = 0, drain = 0, release = 0;
+        std::uint64_t posted = 0, closes_at_hold = 0;
+        bool browser_armed = false, checked_latch = false, settled = false, drain_valid = false;
+        bool drained_post = false, drained_timely = false;
+        std::optional<Snapshot> narrow{};
+    };
+#endif
 
     static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         if (message == WM_NCCREATE) {
@@ -157,11 +184,11 @@ private:
         }
     }
 
-    h2::Context context() {
+    h2::Context context(bool sample_without_owner_signal = false) {
         const bool visible = panel_.visible();
         peer_.visible = peer_.stop_visible = visible;
         const auto now = clock_sample().value_or(h2::Clocks{-1, 0});
-        const auto live = !stopping_ && !pipe_.revoke_requested() && visible;
+        const auto live = !stopping_ && visible && (sample_without_owner_signal || !pipe_.revoke_requested());
         const auto local_hard = live ? (hard_mono_ ? hard_mono_ : launch_.launch_until) : now.mono;
         return {now, peer_, {launch_.attempt, local_hard, local_hard, local_hard, live ? visible_until_ : now.mono},
             page_ ? page_->generation : 0, page_ ? h2::page_uri : std::string_view{}, page_ && page_->completed};
@@ -220,11 +247,22 @@ private:
 
     bool control(h2::Kind kind, const h2::AuthorizeMediaPost& authorize) {
         mark_stopping();
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+        report_fault_latch();
+#endif
         native_stop();
-        return surface_->post(kind, [&](auto trusted) {
+        const bool posted = surface_->post(kind, [&](auto trusted) {
             page_ = trusted;
             return authorize();
         });
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+        if (fault_ && kind == h2::Kind::drained && posted) {
+            const auto sent = time();
+            fault_->drained_post = true;
+            fault_->drained_timely = fault_->drain && sent >= fault_->drain && sent < stop_deadline_;
+        }
+#endif
+        return posted;
     }
 
     void stop() {
@@ -254,6 +292,9 @@ private:
     void urgent() {
         if (!gate_) return;
         if (const auto command = pipe_.take_urgent()) {
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+            if (*command == Instruction::revoke) observe_expiry();
+#endif
             owner_revoke_ = true;
             if (*command == Instruction::host_stop) {
                 host_stop_ = true;
@@ -267,6 +308,9 @@ private:
             interrupted_ = true;
             stop();
         }
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+        if (fault_ && browser_fault(fault_->mode) && stopping_ && pipe_.input_state() == InputState::eof) fail(Exit::pipe);
+#endif
         if (pipe_.input_state() == InputState::failed || pipe_.input_state() == InputState::malformed ||
             pipe_.write_failed() || pipe_.authorization_failed()) fail(Exit::pipe);
     }
@@ -378,6 +422,179 @@ private:
 
     std::string record(std::string_view kind) const { return "FTP3 " + std::string(kind) + " " + launch_.attempt + " " + run_; }
 
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+    UseCount input_use() const { return {gate_->input_count(), media_->moves(), media_->button_downs(), media_->button_ups(), gate_->held_input()}; }
+
+    std::string fault_record(std::string_view kind) const {
+        return record(kind) + " " + fault_->nonce + " " + std::string(fault_name(fault_->mode));
+    }
+
+    void start_fault(const FaultInstruction& command) {
+        if (fault_ || !input_sent_ || !painted_ || reply_ || !media_ || media_->revoked() || probe_input_.empty() ||
+            gate_->phase() != h2::Phase::running || !live_snapshot_ || !live_snapshot_->transport ||
+            command.nonce == launch_.connection || (stage_ && command.nonce == stage_->begin)) { fail(Exit::foreground); return; }
+        const auto sample = media_->authorize(context());
+        const auto trace = surface_->fixture_trace();
+        if (!sample.peer.visible || sample.now.mono >= sample.authorization.grant_until || !trace.posts || gate_->held_input()) {
+            fail(Exit::foreground);
+            return;
+        }
+        fault_.emplace(FaultTrial{command.mode, std::string(command.nonce), input_use(), trace.posted_frame,
+            live_snapshot_->transport->grant_sequence});
+        if (command.mode == FaultMode::panel) {
+            const auto before = clock_sample();
+            if (!before || !ShowWindow(panel_.window, SW_HIDE) || IsWindowVisible(panel_.window) || !private_desktop(panel_.desktop)) {
+                fail(Exit::visibility);
+                return;
+            }
+            fault_->cause = before->mono;
+            fault_->posted = trace.posts;
+            media_->poll();
+        } else maybe_arm_browser_fault();
+    }
+
+    void maybe_arm_browser_fault() {
+        if (!fault_ || !browser_fault(fault_->mode) || fault_->browser_armed || stopping_) return;
+        const auto trace = surface_->fixture_trace();
+        if (trace.posted_frame != media_->last_released_frame()) return;
+        const auto sample = media_->authorize(context());
+        if (sample.now.mono >= sample.authorization.grant_until) { fail(Exit::bridge); return; }
+        fault_->arm_frame = trace.posted_frame;
+        fault_->browser_armed = surface_->arm_fixture_fault(run_, fault_->nonce, fault_name(fault_->mode));
+        if (!fault_->browser_armed) fail(Exit::bridge);
+    }
+
+    void observe_narrow_grant(const Snapshot& snapshot) {
+        if (!fault_ || fault_->mode != FaultMode::expiry || fault_->narrow || !snapshot.transport ||
+            snapshot.transport->grant_sequence <= fault_->arm_grant) return;
+        const auto cutoff = snapshot.transport->until;
+        const auto sample = media_->authorize(context());
+        if (cutoff.unix_ms <= snapshot.observed.unix_ms || cutoff.unix_ms - snapshot.observed.unix_ms > narrow_ms) return;
+        if (!sample.peer.visible || sample.now.mono >= sample.authorization.grant_until || sample.now.mono >= cutoff.mono ||
+            sample.now.unix_ms >= cutoff.unix_ms || sample.authorization.grant_until > cutoff.mono ||
+            cutoff.mono >= std::min({snapshot.native, snapshot.poll, snapshot.offer, snapshot.hard, snapshot.visible, visible_until_})) {
+            fail(Exit::foreground);
+            return;
+        }
+        fault_->narrow = snapshot;
+    }
+
+    void observe_expiry() {
+        if (!fault_ || fault_->mode != FaultMode::expiry || !fault_->narrow || fault_->cause || stopping_) return;
+        const auto& snapshot = *fault_->narrow;
+        auto sample = context(true);
+        const auto cutoff = snapshot.transport->until;
+        if (!sample.peer.visible || sample.now.mono < snapshot.observed.mono || sample.now.unix_ms < snapshot.observed.unix_ms) return;
+        const auto projected_wall = h2::checked_add(snapshot.observed.unix_ms, sample.now.mono - snapshot.observed.mono);
+        const auto projected_end = h2::checked_add(snapshot.observed.mono, cutoff.unix_ms - snapshot.observed.unix_ms);
+        if (!projected_wall || !projected_end || (sample.now.mono < cutoff.mono &&
+            std::max(*projected_wall, sample.now.unix_ms) < cutoff.unix_ms)) return;
+        // Verify the committed transport cutoff independently of the owner's urgent signal.
+        if (media_->authorize(sample).authorization.grant_until > sample.now.mono) { fail(Exit::clock); return; }
+        fault_->cause = std::min(cutoff.mono, *projected_end);
+        if (sample.now.unix_ms >= cutoff.unix_ms && sample.now.unix_ms - cutoff.unix_ms <= sample.now.mono) {
+            fault_->cause = std::min(fault_->cause, sample.now.mono - (sample.now.unix_ms - cutoff.unix_ms));
+        }
+        fault_->posted = surface_->fixture_trace().posts;
+        media_->poll();
+    }
+
+    bool fault_stable() const {
+        return fault_ && media_->revoked() && surface_->fixture_trace().posts == fault_->posted && input_use() == fault_->input;
+    }
+
+    bool challenge_revocation() {
+        if (!fault_stable() || !live_snapshot_ || !live_snapshot_->transport) return false;
+        const auto sample = media_->authorize(context());
+        const auto frame = h2::checked_add(surface_->fixture_trace().posted_frame, 1);
+        if (!frame || sample.authorization.grant_until > sample.now.mono) return false;
+        const auto grant = std::to_string(live_snapshot_->transport->grant_sequence) + " ";
+        const auto wire = h2::encode(h2::Kind::frame, h2::Sender::web, run_, grant + std::to_string(*frame));
+        const auto replay = h2::decode(probe_input_, h2::Sender::web);
+        if (wire.empty() || !replay || replay->kind != h2::Kind::input || replay->run != run_) return false;
+        const auto offset = static_cast<std::size_t>(replay->fields[1].data() - probe_input_.data());
+        const auto current_input = h2::encode(h2::Kind::input, h2::Sender::web, run_, grant + probe_input_.substr(offset));
+        if (current_input.empty()) return false;
+        const bool frame_used = media_->receive(wire, h2::page_uri);
+        const bool input_used = media_->receive(probe_input_, h2::page_uri);
+        const bool current_input_used = media_->receive(current_input, h2::page_uri);
+        return !frame_used && !input_used && !current_input_used && fault_stable();
+    }
+
+    void report_fault_latch() {
+        if (!fault_ || !fault_->cause || fault_->revoked || !media_ || !media_->revoked() ||
+            (gate_->phase() != h2::Phase::stopping && gate_->phase() != h2::Phase::ended)) return;
+        fault_->revoked = time();
+        if (fault_->revoked < fault_->cause || fault_->revoked - fault_->cause > fault_latency || !challenge_revocation()) {
+            if (reason_ == Exit::success) reason_ = Exit::bridge;
+            return;
+        }
+        const auto until = h2::checked_add(fault_->revoked, h2::drain_ms);
+        fault_->checked_latch = until && pipe_.send(fault_record("REVOKED") + " " + std::to_string(fault_->cause) + " " +
+            std::to_string(fault_->revoked) + "\n", *until, true);
+        if (!fault_->checked_latch && reason_ == Exit::success) reason_ = Exit::pipe;
+    }
+
+    void browser_fault_message(std::string_view wire) {
+        const auto message = fault_message(wire);
+        if (!message || !fault_ || !fault_->browser_armed || message->mode != fault_->mode || message->run != run_ || message->nonce != fault_->nonce ||
+            fault_->settled) { fail(Exit::bridge); return; }
+        const auto trace = surface_->fixture_trace();
+        const bool release = fault_->mode == FaultMode::release;
+        const auto now = time();
+        if (!message->settled) {
+            const auto sample = media_->authorize(context());
+            if (stopping_ || fault_->frame || message->frame <= fault_->arm_frame || message->frame != trace.posted_frame ||
+                (release && trace.closed_frame == message->frame) ||
+                (!release && media_->last_released_frame() != message->frame) || input_use() != fault_->input ||
+                !sample.peer.visible || media_->revoked() || sample.now.mono >= sample.authorization.grant_until) { fail(Exit::bridge); return; }
+            fault_->frame = message->frame;
+            fault_->closes_at_hold = trace.closes;
+            fault_->cause = sample.now.mono;
+            fault_->posted = trace.posts;
+            stop();
+        } else {
+            if (!fault_->checked_latch || !fault_->drain_valid || now < fault_->drain || now - fault_->drain < h2::drain_ms ||
+                message->frame != fault_->frame || media_->drain_confirmed() || gate_->end() != h2::End::unconfirmed ||
+                (release && (!fault_->release || trace.closes != fault_->closes_at_hold + 1 ||
+                    trace.closed_frame != message->frame || fault_->drained_post)) ||
+                (!release && (!fault_->drained_timely || trace.closes != fault_->closes_at_hold)) ||
+                !challenge_revocation()) { fail(Exit::bridge); return; }
+            fault_->settled = true;
+        }
+    }
+
+    void fault_cleanup(const h2::Message& message, bool accepted, const TunnelWebSurface::FixtureTrace& before) {
+        if (!fault_ || !fault_->checked_latch) return;
+        if (message.kind == h2::Kind::drain) {
+            if (!accepted || !fault_->drain || fault_->drain_valid) fail(Exit::bridge);
+            else fault_->drain_valid = true;
+        }
+        if (browser_fault(fault_->mode) && message.kind == h2::Kind::ended && time() < stop_deadline_) fail(Exit::bridge);
+        if (fault_->mode == FaultMode::release && fault_->frame && message.kind == h2::Kind::released &&
+            message.numbers[0] == fault_->frame) {
+            const auto now = time();
+            if (!accepted || fault_->release || !fault_->drain_valid || now < fault_->drain || now - fault_->drain < h2::drain_ms ||
+                fault_->drained_post || before.closes != fault_->closes_at_hold || before.closed_frame == fault_->frame) {
+                fail(Exit::bridge);
+            } else fault_->release = now;
+        }
+    }
+
+    bool awaiting_late_fault() const {
+        if (!fault_ || !browser_fault(fault_->mode) || reason_ != Exit::success || !fault_->checked_latch || fault_->settled) return false;
+        const auto until = h2::checked_add(fault_->revoked, late_limit);
+        return until && time() < *until;
+    }
+
+    bool fault_complete(bool positive) const {
+        if (!fault_->checked_latch || !fault_stable() || !fault_->drain_valid || surface_->failure() ||
+            pipe_.input_state() != InputState::open || pipe_.write_failed()) return false;
+        if (browser_fault(fault_->mode)) return fault_->settled && !positive && gate_->end() == h2::End::unconfirmed;
+        return positive && gate_->end() == h2::End::confirmed;
+    }
+#endif
+
     bool forward_grant(const h2::GrantNotice& grant) {
         const auto sample = context();
         if (!media_ || stopping_ || grant.run != run_) return false;
@@ -403,6 +620,13 @@ private:
                     fail(Exit::foreground);
                     break;
                 case Instruction::revoke: owner_revoke_ = true; stop(); break;
+                case Instruction::fault:
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+                    start_fault(*command->fault);
+#else
+                    fail(Exit::pipe);
+#endif
+                    break;
             }
         } else if (const auto stage = parse_snapshot<false>(wire)) {
             if (stage_ || !matching(*stage) || gate_->phase() != h2::Phase::prepared || time() >= stage->stage_limit()) fail(Exit::foreground);
@@ -410,7 +634,13 @@ private:
         } else if (const auto active = parse_snapshot<true>(wire)) {
             if (!stage_ || !media_ || !matching(*active) || active->begin != stage_->begin || active->join != stage_->join ||
                 (!activated_ && active->transport)) fail(Exit::foreground);
-            else if (media_->update(active->update())) activated_ = true;
+            else if (media_->update(active->update())) {
+                activated_ = true;
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+                live_snapshot_ = *active;
+                observe_narrow_grant(*active);
+#endif
+            }
             else stop();
         } else fail(Exit::pipe);
     }
@@ -422,7 +652,16 @@ private:
             message->fields[0] != run_ && message->fields[0] != launch_.attempt);
         if (terminal) mark_stopping();
         if (media_) {
-            media_->receive(wire, h2::page_uri);
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+            if (fault_ && fault_->checked_latch && message->kind == h2::Kind::drain && !fault_->drain) fault_->drain = time();
+            const auto before = surface_->fixture_trace();
+#endif
+            const bool accepted = media_->receive(wire, h2::page_uri);
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+            fault_cleanup(*message, accepted, before);
+#else
+            (void)accepted;
+#endif
             if (media_->revoked()) { mark_stopping(); native_stop(); }
         } else {
             if (gate_->receive(wire, h2::page_uri, context()) && message->kind == h2::Kind::drain) fallback_drain_ = true;
@@ -436,6 +675,9 @@ private:
         for (unsigned count = 0; count < 32; ++count) {
             const auto wire = surface_->take_message();
             if (!wire) return true;
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+            if (wire->starts_with("F3 ")) { browser_fault_message(*wire); continue; }
+#endif
             if (stopping_) continue;
             const auto message = h2::decode(*wire, h2::Sender::web);
             if (!message) { fail(Exit::bridge); return false; }
@@ -448,7 +690,13 @@ private:
                 if (message->kind == h2::Kind::input && !painted_) continue;
                 if (message->input && message->input->type != PacketType::move &&
                     (message->input->type != PacketType::button || message->input->first != 0)) { fail(Exit::bridge); return false; }
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+                const auto input_before = gate_->input_count();
+#endif
                 if (!media_->receive(*wire, h2::page_uri) && media_->revoked()) stop();
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+                if (message->kind == h2::Kind::input && gate_->input_count() > input_before) probe_input_ = *wire;
+#endif
             } else { fail(Exit::bridge); return false; }
         }
         return false;
@@ -488,9 +736,15 @@ private:
 
     void step() {
         urgent();
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+        observe_expiry();
+#endif
         while (const auto written = pipe_.receipt()) receipt(*written);
         const auto fresh = surface_->current();
         if (!stopping_ && (surface_->failure() || (page_ && !fresh))) fail(Exit::browser);
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+        if (fault_ && browser_fault(fault_->mode) && stopping_ && (surface_->failure() || !fresh)) fail(Exit::browser);
+#endif
         page_ = fresh;
         for (unsigned count = 0; count < 16 && web_messages() && (!reply_ || stopping_); ++count) {
             const auto wire = pipe_.read();
@@ -499,6 +753,10 @@ private:
         }
         maybe_prepare();
         if (media_) {
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+            observe_expiry();
+            maybe_arm_browser_fault();
+#endif
             media_->poll();
             if (media_->revoked() && !stopping_) stop();
         } else if ((page_ && visible_until_) || stopping_) {
@@ -545,6 +803,12 @@ private:
             if (!stop_ack_until_ || WaitForSingleObject(wake, 10) == WAIT_FAILED) break;
         }
         if (host_stop_ && (!button_echoed_ || !stop_acknowledged_) && reason_ == Exit::success) reason_ = Exit::foreground;
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+        if (fault_ && reason_ == Exit::success) {
+            if (!fault_complete(positive)) reason_ = Exit::bridge;
+            else if (!pipe_.send(fault_record("CHECKED") + "\n", limit, true)) return Exit::pipe;
+        }
+#endif
         if (!pipe_.send(record("CLOSED") + "\n", limit, true, closed_id)) return Exit::pipe;
         while (time() < limit && !pipe_.write_failed()) {
             read_cleanup();
@@ -576,6 +840,11 @@ private:
     bool paint_requested_ = false, painted_ = false, input_sent_ = false;
     bool fallback_stop_ = false, fallback_drain_ = false, fallback_drained_ = false;
     bool drain_written_ = false, closed_written_ = false;
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+    std::optional<Snapshot> live_snapshot_;
+    std::optional<FaultTrial> fault_;
+    std::string probe_input_;
+#endif
 };
 
 Exit run() {

@@ -1,5 +1,9 @@
 #include "tunnel_web_surface.hpp"
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+#include "tunnel_integrated_protocol.hpp"
+#else
 #include "tunnel_smoke_bundle.hpp"
+#endif
 
 #include <Shlwapi.h>
 #include <WebView2.h>
@@ -25,12 +29,22 @@ using tunnel_web::PixelPost;
 
 constexpr std::wstring_view page = L"https://frontera-host.invalid/staff-tunnel-host.html";
 constexpr std::wstring_view script = L"https://frontera-host.invalid/staff-tunnel-host.js";
-constexpr std::string_view script_hash = "sha256-6AgzLnFg66So4xhBZobF2RmcgBI4bCTRakQnMUEeS48=";
 constexpr std::wstring_view no_cache = L"Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n";
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+constexpr WORD script_resource = 4721;
+constexpr std::string_view script_hash = "sha256-Clwwgzv8Go/RoTJGn1x5gTf2WEZkoVU7n7N7wGpaoqU=";
+constexpr DWORD script_size = 586572;
+constexpr std::array<UCHAR, 32> script_digest{
+    0x0a, 0x5c, 0x30, 0x83, 0x3b, 0xfc, 0x1a, 0x8f, 0xd1, 0xa1, 0x32, 0x46, 0x9f, 0x5c, 0x79, 0x81,
+    0x37, 0xf6, 0x58, 0x46, 0x64, 0xa1, 0x55, 0x3b, 0x9f, 0xb3, 0x7b, 0xc0, 0x6a, 0x5a, 0xa2, 0xa5};
+#else
+constexpr WORD script_resource = FRONTERA_TUNNEL_HOST_JS;
+constexpr std::string_view script_hash = "sha256-6AgzLnFg66So4xhBZobF2RmcgBI4bCTRakQnMUEeS48=";
 constexpr DWORD script_size = 584967;
 constexpr std::array<UCHAR, 32> script_digest{
     0xe8, 0x08, 0x33, 0x2e, 0x71, 0x60, 0xeb, 0xa4, 0xa8, 0xe3, 0x18, 0x41, 0x66, 0x86, 0xc5, 0xd9,
     0x19, 0x9c, 0x80, 0x12, 0x38, 0x6c, 0x24, 0xd1, 0x6a, 0x44, 0x27, 0x31, 0x41, 0x1e, 0x4b, 0x8f};
+#endif
 
 struct OutString {
     wchar_t* value = nullptr;
@@ -53,8 +67,19 @@ public:
 
     bool close() override {
         auto buffer = std::move(buffer_);
-        return buffer && SUCCEEDED(buffer->Close());
+        const bool closed = buffer && SUCCEEDED(buffer->Close());
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+        if (closed && trace_) {
+            ++trace_->closes;
+            trace_->closed_frame = frame_;
+        }
+#endif
+        return closed;
     }
+
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+    void track(TunnelWebSurface::FixtureTrace& trace, tunnel_web::Time frame) { trace_ = &trace; frame_ = frame; }
+#endif
 
     ComPtr<ICoreWebView2SharedBuffer> for_post(const void* owner) const {
         return owner == owner_ ? buffer_ : ComPtr<ICoreWebView2SharedBuffer>{};
@@ -63,6 +88,10 @@ public:
 private:
     const void* owner_;
     ComPtr<ICoreWebView2SharedBuffer> buffer_;
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+    TunnelWebSurface::FixtureTrace* trace_ = nullptr;
+    tunnel_web::Time frame_ = 0;
+#endif
 };
 
 enum class SpkiComparison { unavailable, equal, mismatch };
@@ -95,7 +124,7 @@ SpkiComparison compare_certificate(ICoreWebView2Certificate* certificate, const 
 
 std::span<const BYTE> verified_bundle() {
     const auto module = GetModuleHandleW(nullptr);
-    const auto info = FindResourceW(module, MAKEINTRESOURCEW(FRONTERA_TUNNEL_HOST_JS), RT_RCDATA);
+    const auto info = FindResourceW(module, MAKEINTRESOURCEW(script_resource), RT_RCDATA);
     if (!info || SizeofResource(module, info) != script_size) return {};
     const auto bytes = static_cast<const BYTE*>(LockResource(LoadResource(module, info)));
     if (!bytes) return {};
@@ -225,6 +254,21 @@ public:
         return true;
     }
 
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+    FixtureTrace fixture_trace() const { return fixture_trace_; }
+
+    bool arm_fixture_fault(std::string_view run, std::string_view nonce, std::string_view mode) {
+        const auto view = view_;
+        const auto trusted = current();
+        if (!pin_ || !view || !trusted || !trusted->completed || !handshake_posted_ || fixture_armed_ ||
+            !tunnel_integrated::n2::nonce_valid(run) || !tunnel_integrated::n2::nonce_valid(nonce) || run == nonce ||
+            (mode != "encode" && mode != "release")) return false;
+        const auto wire = "F3 ARM " + std::string(run) + " " + std::string(nonce) + " " + std::string(mode);
+        fixture_armed_ = true;
+        return SUCCEEDED(view->PostWebMessageAsString(std::wstring(wire.begin(), wire.end()).c_str()));
+    }
+#endif
+
     std::unique_ptr<tunnel_web::SyntheticBuffer> allocate_synthetic_buffer() {
         const auto environment = environment_;
         const auto trusted = current();
@@ -247,8 +291,17 @@ public:
         // Canonical H2 PIXELS contains only fixed ASCII tokens, decimal numbers and the hex run.
         auto json = std::wstring(1, L'"');
         json.append(wire.begin(), wire.end()).push_back(L'"');
-        return SUCCEEDED(view->PostSharedBufferToScript(buffer.Get(), COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, json.c_str()))
-            ? PixelPost::posted : PixelPost::unknown;
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+        wrapped->track(fixture_trace_, parsed->numbers[1]);
+#endif
+        const bool posted = SUCCEEDED(view->PostSharedBufferToScript(buffer.Get(), COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, json.c_str()));
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+        if (posted) {
+            ++fixture_trace_.posts;
+            fixture_trace_.posted_frame = parsed->numbers[1];
+        }
+#endif
+        return posted ? PixelPost::posted : PixelPost::unknown;
     }
 
     bool shutdown() {
@@ -569,8 +622,15 @@ private:
             FAILED(args->get_WebMessageAsJson(&json.value))) return;
         auto wire = unquote(json.value);
         const auto parsed = wire ? tunnel_web::decode(*wire, tunnel_web::Sender::web) : std::nullopt;
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+        if (!wire || !current()) return;
+        if (wire->starts_with("F3 ") && !fixture_armed_) { fail("unexpected fixture fault message"); return; }
+        const bool fixture_message = fixture_armed_ && wire->starts_with("F3 ");
+        if (!parsed && !fixture_message) return;
+#else
         if (!parsed || !current()) return;
-        if (media_cleanup_ && (parsed->kind == Kind::released || parsed->kind == Kind::drain || parsed->kind == Kind::ended)) {
+#endif
+        if (parsed && media_cleanup_ && (parsed->kind == Kind::released || parsed->kind == Kind::drain || parsed->kind == Kind::ended)) {
             const auto handler = media_cleanup_;
             handler(*wire);
             return;
@@ -591,6 +651,10 @@ private:
     std::span<const BYTE> bundle_;
     std::deque<std::string> messages_;
     std::function<void(std::string_view)> media_cleanup_;
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+    FixtureTrace fixture_trace_{};
+    bool fixture_armed_ = false;
+#endif
     const char* failure_ = nullptr;
     bool environment_pending_ = false, controller_requested_ = false, controller_pending_ = false;
     bool watching_ = false, loaded_ = false, html_served_ = false, script_served_ = false;
@@ -623,6 +687,14 @@ bool TunnelWebSurface::post(Kind kind, const std::function<std::string(Page)>& a
 bool TunnelWebSurface::set_media_cleanup_handler(std::function<void(std::string_view)> handler) {
     return state_->set_media_cleanup_handler(std::move(handler));
 }
+
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+TunnelWebSurface::FixtureTrace TunnelWebSurface::fixture_trace() const { return state_->fixture_trace(); }
+
+bool TunnelWebSurface::arm_fixture_fault(std::string_view run, std::string_view nonce, std::string_view mode) {
+    return state_->arm_fixture_fault(run, nonce, mode);
+}
+#endif
 
 std::unique_ptr<tunnel_web::SyntheticBuffer> TunnelWebSurface::allocate_synthetic_buffer() {
     return state_->allocate_synthetic_buffer();

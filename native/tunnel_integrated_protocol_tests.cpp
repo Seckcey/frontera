@@ -95,6 +95,33 @@ void check_button_race() {
     check(!revoked.request(button_nonce) && revoked.claim_generic(), "earlier owner REVOKE rejects later scoped button");
 }
 
+void check_fault_records() {
+    const auto scope = " " + std::string(attempt) + " " + std::string(run) + " " + std::string(connection) + " ";
+    for (const auto mode : fault_names) {
+        const auto wire = "FTP3 FAULT" + scope + std::string(mode) + "\n";
+        const auto command = instruction(wire, attempt, run);
+        check(command && command->kind == Instruction::fault && command->fault && command->fault->nonce == connection &&
+            fault_name(command->fault->mode) == mode && !urgent_instruction(command->kind), "bound ordinary fault record");
+        check(!instruction(wire, attempt, begin), "reject crossed fault run");
+        check(!instruction(replace(wire, connection, attempt), attempt, run), "reject reflected attempt nonce");
+        check(!instruction(replace(wire, connection, run), attempt, run), "reject reflected run nonce");
+        check(!instruction(replace(wire, mode, "unknown"), attempt, run), "reject unknown fault mode");
+    }
+    check(urgent_instruction(Instruction::host_stop) && urgent_instruction(Instruction::revoke), "preserve urgent Stop and revoke");
+    const auto prefix = " " + std::string(run) + " " + std::string(connection) + " ";
+    const auto held = "F3 HELD" + prefix + "encode 7";
+    const auto settled = "F3 SETTLED" + prefix + "release 8";
+    const auto first = fault_message(held), second = fault_message(settled);
+    check(first && !first->settled && first->run == run && first->nonce == connection && first->mode == FaultMode::encode &&
+        first->frame == 7, "bind browser held witness");
+    check(second && second->settled && second->mode == FaultMode::release && second->frame == 8, "bind browser settled witness");
+    check(!fault_message(held + "\n") && !fault_message(settled + " "), "reject trailing separator on browser sideband");
+    check(!fault_message(replace(held, "encode", "expiry")), "browser sideband cannot claim native-only cause");
+    check(!fault_message(replace(held, " 7", " 07")) && !fault_message(replace(held, " 7", " 0")), "reject invalid browser frame number");
+    check(!fault_message(replace(held, "HELD", "ARM")), "reject reflected browser arm direction");
+    check(!fault_message(replace(held, connection, run)), "reject reflected browser nonce");
+}
+
 void check_single_click() {
     check(click_state(1, 1, 0, true, false) == ClickState::pending, "first press waits for button-up");
     check(click_state(1, 1, 1, false, false) == ClickState::complete, "one synthetic click qualifies");
@@ -129,6 +156,7 @@ int main() try {
     check_launch();
     check_snapshots();
     check_button_race();
+    check_fault_records();
     check_single_click();
     check_stream();
     std::cout << "FTP3 integrated protocol passed " << assertions << " checks.\n";

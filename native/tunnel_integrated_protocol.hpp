@@ -37,9 +37,7 @@ private:
 };
 
 template<std::size_t Count>
-std::optional<std::array<std::string_view, Count>> fields(std::string_view wire) {
-    if (wire.empty() || wire.size() > n2::maximum_frame || wire.back() != '\n') return {};
-    wire.remove_suffix(1);
+std::optional<std::array<std::string_view, Count>> tokens_of(std::string_view wire) {
     if (!std::ranges::all_of(wire, [](char c) { return c >= ' ' && c <= '~'; })) return {};
     std::array<std::string_view, Count> tokens{};
     for (std::size_t i = 0; i < Count; ++i) {
@@ -49,6 +47,13 @@ std::optional<std::array<std::string_view, Count>> fields(std::string_view wire)
         if (split != wire.npos) wire.remove_prefix(split + 1);
     }
     return tokens;
+}
+
+template<std::size_t Count>
+std::optional<std::array<std::string_view, Count>> fields(std::string_view wire) {
+    if (wire.empty() || wire.size() > n2::maximum_frame || wire.back() != '\n') return {};
+    wire.remove_suffix(1);
+    return tokens_of<Count>(wire);
 }
 
 using Spki = std::array<std::uint8_t, 32>;
@@ -128,14 +133,37 @@ std::optional<Snapshot> parse_snapshot(std::string_view wire) {
     return value;
 }
 
-enum class Instruction { paint, host_stop, revoke };
+enum class FaultMode { panel, expiry, encode, release };
+inline constexpr std::array<std::string_view, 4> fault_names{"panel", "expiry", "encode", "release"};
+inline constexpr std::string_view fault_name(FaultMode mode) { return fault_names[static_cast<std::size_t>(mode)]; }
+inline constexpr bool browser_fault(FaultMode mode) { return mode == FaultMode::encode || mode == FaultMode::release; }
+
+inline std::optional<FaultMode> fault_mode(std::string_view name) {
+    const auto found = std::ranges::find(fault_names, name);
+    if (found == fault_names.end()) return {};
+    return static_cast<FaultMode>(found - fault_names.begin());
+}
+
+struct FaultInstruction { std::string_view nonce; FaultMode mode; };
+
+enum class Instruction { paint, host_stop, revoke, fault };
 
 struct OwnerInstruction {
     Instruction kind;
     std::string_view button_nonce{};
+    std::optional<FaultInstruction> fault{};
 };
 
+inline constexpr bool urgent_instruction(Instruction kind) { return kind == Instruction::host_stop || kind == Instruction::revoke; }
+
 inline std::optional<OwnerInstruction> instruction(std::string_view wire, std::string_view attempt, std::string_view run) {
+    if (const auto tokens = fields<6>(wire); tokens && (*tokens)[0] == channel && (*tokens)[1] == "FAULT") {
+        const auto& [tag, verb, a, r, nonce, name] = *tokens;
+        const auto mode = fault_mode(name);
+        if (a == attempt && r == run && n2::nonce_valid(a) && n2::nonce_valid(r) && n2::nonce_valid(nonce) &&
+            nonce != a && nonce != r && mode) return OwnerInstruction{Instruction::fault, {}, FaultInstruction{nonce, *mode}};
+        return {};
+    }
     if (const auto tokens = fields<5>(wire); tokens && (*tokens)[0] == channel && (*tokens)[1] == "HOST_STOP") {
         const auto& nonce = (*tokens)[4];
         if ((*tokens)[2] == attempt && (*tokens)[3] == run && n2::nonce_valid(run) && n2::nonce_valid(nonce) && nonce != attempt &&
@@ -147,6 +175,24 @@ inline std::optional<OwnerInstruction> instruction(std::string_view wire, std::s
     if ((*tokens)[1] == "PAINT") return OwnerInstruction{Instruction::paint};
     if ((*tokens)[1] == "REVOKE") return OwnerInstruction{Instruction::revoke};
     return {};
+}
+
+struct BrowserFaultMessage {
+    bool settled;
+    std::string_view run, nonce;
+    FaultMode mode;
+    Time frame;
+};
+
+inline std::optional<BrowserFaultMessage> fault_message(std::string_view wire) {
+    const auto tokens = tokens_of<6>(wire);
+    if (!tokens) return {};
+    const auto& [tag, verb, run, nonce, name, id] = *tokens;
+    const auto mode = fault_mode(name);
+    const auto frame = h2::wire_number(id);
+    if (tag != "F3" || (verb != "HELD" && verb != "SETTLED") || !n2::nonce_valid(run) || !n2::nonce_valid(nonce) ||
+        run == nonce || !mode || !browser_fault(*mode) || !frame) return {};
+    return BrowserFaultMessage{verb == "SETTLED", run, nonce, *mode, *frame};
 }
 
 // The pipe serializes these transitions under its lock. Admission can revoke

@@ -33,6 +33,14 @@ public:
     std::unique_ptr<tunnel_web::SyntheticBuffer> allocate_synthetic_buffer();
     tunnel_web::PixelPost post_synthetic_pixels(tunnel_web::SyntheticBuffer& target,
         const tunnel_web::AuthorizeMediaPost& authorize);
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+    struct FixtureTrace {
+        std::uint64_t posts = 0, closes = 0;
+        tunnel_web::Time posted_frame = 0, closed_frame = 0;
+    };
+    FixtureTrace fixture_trace() const;
+    bool arm_fixture_fault(std::string_view run, std::string_view nonce, std::string_view mode);
+#endif
     bool shutdown();
 
 private:

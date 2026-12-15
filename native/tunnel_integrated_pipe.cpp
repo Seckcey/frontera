@@ -56,6 +56,9 @@ struct ChildPipe::Shared {
     std::string attempt, run;
     std::optional<Instruction> urgent;
     HostStopOrder stop_order;
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+    bool fault_received = false;
+#endif
     std::atomic<HWND> panel = nullptr;
     std::atomic<InputState> reader_state = InputState::open;
     std::atomic_bool shutdown = false, ordinary_revoked = false, writer_failed = false, auth_failed = false, requested = false;
@@ -73,7 +76,7 @@ struct ChildPipe::Shared {
         {
             const std::lock_guard lock(mutex);
             const auto control = instruction(wire, attempt, run);
-            priority = control && control->kind != Instruction::paint;
+            priority = control && urgent_instruction(control->kind);
             if (control && control->kind == Instruction::host_stop) {
                 if (!stop_order.request(control->button_nonce)) return false;
             } else if (priority) {
@@ -81,6 +84,13 @@ struct ChildPipe::Shared {
                 if (!urgent) urgent = control->kind;
             } else {
                 if (wire.starts_with("FTP3 HOST_STOP ") || wire == "FTP3 HOST_STOP\n") return false;
+#ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
+                if (!control && (wire.starts_with("FTP3 FAULT ") || wire == "FTP3 FAULT\n")) return false;
+                if (control && control->kind == Instruction::fault) {
+                    if (fault_received || ordinary_revoked) return false;
+                    fault_received = true;
+                }
+#endif
                 if (input.size() == queue_limit) return false;
                 input.push_back({std::string(wire), arrived->mono});
             }
