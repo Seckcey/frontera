@@ -1,6 +1,6 @@
 # Disabled staff gateway review candidate
 
-This describes the review candidate at `ba1649e`, including `217baf7` and `c411a99`. Installation and production release remain pending. Keep the units disabled and do not replace the existing pilot. The first deployment requires a separately reviewed install procedure, target-specific checks, rollback and approval of the remaining gates below.
+This describes the review candidate through `60f2a52`. Installation and production release remain pending. Keep the units and timers disabled and do not replace the existing pilot. The first deployment requires a separately reviewed install procedure, target-specific checks, rollback and approval of the remaining gates below.
 
 ## Boundaries and routes
 
@@ -36,8 +36,45 @@ For a future isolated installation, build and independently review the gateway b
 
 Before any release, obtain provider confirmation that the intended interactive encrypted WSS media use satisfies the applicable [Cloudflare application services terms](https://www.cloudflare.com/service-specific-terms-application-services/), and verify [WebSocket support](https://developers.cloudflare.com/network/websockets/) and the actual [Tunnel ingress configuration](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/configuration-file/). Offline cloudflared 2026.11.1 CLI validation and rule matching used synthetic `host.relay.test` with `^/frontera/v2/(control|media)$` to `http://127.0.0.1:28050`. The CLI matched the configured `http_status:404` catchall for admin, readiness, a wrong hostname and extra suffixes. No HTTP response was observed in this offline check. This is local configuration evidence. Live Cloudflare and real Chrome acceptance tests remain pending.
 
-Also verify the exact candidate end to end with synthetic identities and data, both role boundaries and negative routes, certificate rotation overlap and expiry alerts, boot and restart behavior, host cleanup and signed Stop, and real client acceptance. Preserve a verified previous release and configuration. If an activated future release fails, stop new admissions, handle active sessions and report any unconfirmed cleanup, withdraw its ingress and restore the reviewed previous files/configuration under the release procedure. Verify health and ownership before restoring service. Do not infer rollback success from a unit status alone.
+Also verify the exact candidate end to end with synthetic identities and data, both role boundaries and negative routes, certificate rotation overlap and expiry alert delivery, boot and restart behavior, host cleanup and signed Stop, and real client acceptance. Preserve a verified previous release and configuration. If an activated future release fails, stop new admissions, handle active sessions and report any unconfirmed cleanup, withdraw its ingress and restore the reviewed previous files and configuration under the release procedure. Verify health and ownership before restoring service. Do not infer rollback success from a unit status alone.
+
+## Certificate overlap rehearsal
+
+The synthetic rotation runner requires a non-root Linux user, Python 3.12 or newer, and `cryptography` available to Python under `-IB`. It also requires `/usr/bin/openssl` with the certificate generation and verification options used by the tests, an executable reviewed issuer, and HAProxy. Use a network namespace with only loopback, mounted procfs and a writable local `/tmp`. Prepare the isolated environment and dependencies before running the following command from the checkout root. Substitute the absolute issuer and HAProxy paths for the examples.
+
+```bash
+python3 -IB deploy/links/test_staff_v2_rotation.py /kit/bin/issuer /usr/sbin/haproxy
+```
+
+The rehearsal creates synthetic certificate generations A and B and runs two HAProxy masters. It adds both trust generations, rotates gateway servers and then Milepost clients, checks fresh TLS certificate fingerprints, rolls clients and servers back while holding two WebSockets, and checks that a rejected configuration leaves active workers and sockets intact. It drains old workers and checks rejection of retired client and server CAs before restoring B-only links. The runner cleans up its own processes and loopback listeners. The recorded Linux run and repeat passed. This evidence applies to the synthetic rehearsal, not a live rotation or a boot test.
+
+## Certificate expiry check
+
+`deploy/links/check_staff_identity.py` reads a trusted local inventory and the actual rendered HAProxy configuration and TLS files. It requires Linux, Python 3 with `cryptography`, isolated `-IB` execution, and the matching unprivileged `frontera-gwlink` or `frontera-mplink` account. Each side has its own root-owned, link-group-readable `identity-inventory.json` at `/etc/frontera-v2/<side>/identity-inventory.json`. This is a protected public certificate inventory and must be independently reviewed against the approved issuer receipts and rendered configuration. It contains no private keys. Use a root-owned single-link inventory with group `frontera-<side>` and mode `0440` or `0640`. Follow the checker's ownership and path requirements for the configuration, parent directories, TLS directory and certificate files.
+
+The JSON object has exactly `side`, `config_sha256`, `tls_dir`, `active_local_batch` and `batches`. The side is `gwlink` or `mplink`, the hash is the lowercase SHA-256 of that side's exact `haproxy.cfg`, and the canonical TLS directory is beneath that side's `/etc/frontera-v2` directory. `batches` contains `current` and optionally `previous`. Each batch contains exactly `local` and `peer` public issuer receipts. A receipt has `mode`, `root` and `leaves`. The root has `pem` and `der_sha256`. The ordered admin and staff leaves each have `stem`, `pem` and `der_sha256`. On `gwlink`, local receipts use `gateway-staff` with `admin-server` and `staff-server` stems, and peer receipts use `milepost-staff` with `admin-client` and `staff-client` stems. On `mplink` these local and peer assignments reverse. Certificate PEM values are JSON strings. Pins identify certificate DER, not CSR hashes. The checker verifies the receipts, keys, trust bundle, rendered paths and gateway client pin order.
+
+During overlap `active_local_batch` may be `current` or `previous` independently on each side. The gateway client ACL lists current and then previous pins, regardless of which local batch is active. Include both peer roots in the matching trust bundle. Expiry considers both batches until the previous batch is deliberately retired. Preserve and review both sides' old certificates, pins, configurations and rollback sequence until cutover is accepted. The checker reads local state and does not rotate certificates or send alerts.
+
+For each role the checker writes one bounded line with its role, whole days to earliest relevant expiry and severity, such as `admin 45 ok`. At 30 days or less severity is `warning`, at seven days or less it is `critical`, and expired certificates report `0 expired`. Missing or invalid inputs report `unknown missing` or `unknown invalid`. Invalid, missing and expired results exit nonzero. Warning and critical results exit zero, so monitoring must inspect the actual severity text. A future alert integration must be separately configured and verified.
+
+The template service invokes `/usr/bin/python3 -IB /usr/local/libexec/frontera-v2/check_staff_identity.py` with the side as its instance, under the corresponding non-root link account. The companion persistent daily timer is supplied for each side but remains disabled and uninstalled for this review candidate. The checker and unit tests can be run from the checkout root with Python 3 and `cryptography` available.
+
+```bash
+python3 -IB deploy/links/test_check_staff_identity.py
+python3 -IB deploy/systemd/test_units.py
+```
+
+The ownership test within the checker suite requires Linux root inside a disposable isolated test environment, a writable disposable `/run`, and permission to change file ownership and switch effective UID and GID. It is skipped under a non-root runner, which yields ten passing tests and one skip when the others pass. The recorded isolated Linux root run and repeat passed all 11 checker tests and 20 unit tests. Root is only for that isolated ownership test. The deployed checker requires the matching non-root link account.
+
+For the recorded unit verification, the service and timer templates were staged in `/etc/systemd/system` inside a temporary container with their expected executable dependencies present. From there the instance names were verified without activation.
+
+```bash
+systemd-analyze verify --man=no frontera-cert-check@gwlink.service frontera-cert-check@mplink.service frontera-cert-check@gwlink.timer frontera-cert-check@mplink.timer
+```
+
+Verification passed with systemd 255.4. These checks did not start the timers or verify boot behavior, actual alert delivery or target installation.
 
 ## Evidence limits
 
-Synthetic Linux tests exercised routing, role certificates, rejection and six-header delivery. On the tested HAProxy 2.8.30 Ubuntu build, identical duplicate Host fields were normalized to one upstream Host at each tested listener. The H1 parser also normalized `Upgrade, close` and `close, Upgrade` to `Connection: Upgrade` at the staff and host listeners. The tested Apache viewer rejected these forms. At both admin links, orphan Upgrade fields or orphan Connection upgrade tokens were normalized before an ordinary synthetic POST, while a paired WebSocket upgrade with key and version was rejected and an incomplete paired upgrade closed with zero backend arrivals. These observations apply to the tested build and inputs. Raw-header rejection requires separate verification. Retest the exact deployed proxy build. No live provider, real Chrome, boot, certificate-overlap/expiry-alert or client acceptance is claimed.
+Synthetic Linux tests exercised routing, role certificates, rejection and six-header delivery. On the tested HAProxy 2.8.30 Ubuntu build, identical duplicate Host fields were normalized to one upstream Host at each tested listener. The H1 parser also normalized `Upgrade, close` and `close, Upgrade` to `Connection: Upgrade` at the staff and host listeners. The tested Apache viewer rejected these forms. At both admin links, orphan Upgrade fields or orphan Connection upgrade tokens were normalized before an ordinary synthetic POST, while a paired WebSocket upgrade with key and version was rejected and an incomplete paired upgrade closed with zero backend arrivals. These observations apply to the tested build and inputs. Raw-header rejection requires separate verification. Retest the exact deployed proxy build. Live provider, Windows Chrome, boot, alert delivery, real PHP integration and client acceptance remain separate gates.

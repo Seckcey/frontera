@@ -66,6 +66,25 @@ npx playwright test tests/tunnel-browser.spec.ts --reporter=list
 
 Run `npm ci` and `npx playwright install chromium --only-shell` during dependency preparation. The binary path must be absolute. Without it the end-to-end fixture cases are skipped. Playwright builds a temporary fixture asset and starts and stops the Go fixture for each case. Do not run the fixture directly or print or retain its startup output, which contains private role cookies. Do not enable traces, video, screenshots or other recording for this test. Remove task-created test artifacts after inspecting the results and stop any task containers as directed by the VM guide.
 
+In the headed synthetic Chrome check, the first end-to-end fixture case automatically places the viewer and host in separate visible windows on an isolated display and records bounded fixture lifecycle, trusted pointer and frame counters. Prepare the full Playwright Chromium browser with `npx playwright install chromium`, Xvfb, and the dependencies above. From the copied checkout root, with an isolated 3200 by 1400 X display available, run the following.
+
+```bash
+(
+set -eu
+task_tmp="$(mktemp -d)"
+trap 'rm -rf -- "$task_tmp"' EXIT
+(cd server && go test -c -o "$task_tmp/tunnel.test" ./internal/tunnel)
+export FRONTERA_TUNNEL_BINARY="$task_tmp/tunnel.test"
+cd web
+npm run build
+xvfb-run -a -s '-screen 0 3200x1400x24' npx playwright test tests/staff-tunnel-viewer.spec.ts tests/tunnel-browser.spec.ts --headed --reporter=list
+)
+```
+
+The Linux headed run passed 24 tests with Google Chrome for Testing 159.0.8154.6 under Xvfb. A separate Playwright headless shell run passed the same 24 tests. Each run included 14 viewer tests with mocked HTTP, including a real-bundle packaging and CSP case, three transport unit tests and seven real synthetic WebSocket fixture cases. These checks do not establish ordinary Windows Chrome behavior, provider acceptance, the real PHP integration path or customer acceptance.
+
+Build the exact artifacts intended for staging with the standard `web/node_modules` dependency directory and record their hashes. An observed build using symlinked dependency paths changed two generated comment lines in the JavaScript bundle. Pin and review the actual staged files, since a different dependency path can change their hashes even when the source is the same.
+
 The opt-in paired live test is skipped when its two environment variables are unset. To run it separately, configure an isolated test computer where the same browser is intentionally authorized to reach both the operator and viewer origins, then replace both placeholders with the exact running lab origins. A locked-down operator-only browser cannot run both roles. From the `web` folder in PowerShell run the following.
 
 ```powershell
