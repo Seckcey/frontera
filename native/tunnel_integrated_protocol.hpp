@@ -242,4 +242,66 @@ inline ClickState click_state(unsigned moves, unsigned downs, unsigned ups, bool
     return reported ? ClickState::invalid : ClickState::pending;
 }
 
+struct PendingInitialCheck {
+    std::string wire;
+    Time arrived = 0;
+    Time deadline = 0;
+};
+
+// Holds at most the first valid initial N2 CHECK when it arrives before the
+// offline page has both emitted H2 READY and completed navigation for this
+// WebView generation, preserving the request's original arrival and deadlines.
+class InitialCheckGate {
+public:
+    static std::optional<Time> reply_deadline(Time arrived, Time connected_at, Time link_limit, Time visible_until = 0) {
+        if (arrived < 0 || link_limit <= 0 || visible_until < 0) return std::nullopt;
+        const auto reply_limit = h2::checked_add(arrived, n2::visibility_ms);
+        if (!reply_limit) return std::nullopt;
+        if (visible_until > 0) return std::min({*reply_limit, visible_until, link_limit});
+        const auto startup_limit = h2::checked_add(connected_at, n2::startup_ms);
+        if (!startup_limit) return std::nullopt;
+        return std::min({*reply_limit, *startup_limit, link_limit});
+    }
+
+    static bool page_ready(bool ready_observed, std::uint64_t expected_generation,
+        std::optional<std::uint64_t> page_generation, bool page_completed, bool surface_failed = false) {
+        return !surface_failed && ready_observed && expected_generation != 0 &&
+            page_generation && *page_generation == expected_generation && page_completed;
+    }
+
+    bool pending() const { return pending_.has_value(); }
+    const std::optional<PendingInitialCheck>& current() const { return pending_; }
+
+    bool should_defer(n2::Phase link_phase, Time visible_until, const n2::Frame& request,
+        std::string_view hello_nonce, bool ready) const {
+        return !pending_ && !ready && link_phase == n2::Phase::need_visible && visible_until == 0 &&
+            request.kind == n2::Kind::check && request.nonce != hello_nonce;
+    }
+
+    bool hold(std::string wire, Time arrived, Time now, Time connected_at, Time launch_until,
+        std::string_view hello_nonce = {}) {
+        if (pending_ || now < 0 || arrived < 0 || arrived > now) return false;
+        const auto decoded = n2::decode(wire);
+        const auto limit = reply_deadline(arrived, connected_at, launch_until);
+        if (!decoded || decoded->kind != n2::Kind::check || decoded->nonce == hello_nonce ||
+            !limit || now >= *limit) return false;
+        pending_ = PendingInitialCheck{std::move(wire), arrived, *limit};
+        return true;
+    }
+
+    bool live(Time now) const {
+        return pending_ && now >= pending_->arrived && now < pending_->deadline;
+    }
+
+    std::optional<PendingInitialCheck> take_ready(Time now, bool ready) {
+        if (!ready || !live(now)) return std::nullopt;
+        return std::exchange(pending_, std::nullopt);
+    }
+
+    void clear() { pending_.reset(); }
+
+private:
+    std::optional<PendingInitialCheck> pending_;
+};
+
 } // namespace frontera::tunnel_integrated

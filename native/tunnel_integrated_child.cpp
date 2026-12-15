@@ -76,7 +76,7 @@ public:
     }
 
 private:
-    struct Reply { unsigned id; n2::Kind kind; std::string nonce; };
+    struct Reply { unsigned id; n2::Kind kind; std::string nonce; Time deadline; };
 
 #ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
     static constexpr Time fault_latency = 250, narrow_ms = 450, late_ms = h2::drain_ms + 100, late_limit = 6'500;
@@ -200,6 +200,7 @@ private:
         stop_deadline_ = h2::checked_add(time(), h2::drain_ms).value_or(0);
         pipe_.revoke_ordinary();
         reply_.reset();
+        initial_check_.clear();
     }
 
     void native_stop() {
@@ -318,9 +319,71 @@ private:
     bool queue_reply(std::string wire, const n2::Frame& request, Time deadline) {
         if (reply_ || wire.empty()) return false;
         const auto id = ++sequence_;
-        reply_ = Reply{id, request.kind, std::string(request.nonce)};
+        reply_ = Reply{id, request.kind, std::string(request.nonce), deadline};
         const auto panel = panel_;
         return pipe_.send(std::move(wire), deadline, false, id, [panel] { return panel.visible(); });
+    }
+
+    bool browser_ready_for_visibility() const {
+        return surface_ && InitialCheckGate::page_ready(ready_observed_, generation,
+            page_ ? std::optional<std::uint64_t>{page_->generation} : std::nullopt,
+            page_ && page_->completed, surface_->failure() != nullptr);
+    }
+
+    void receive_foreground(const InputRecord& incoming, const n2::Frame& request) {
+        const auto sample = context();
+        if (sample.now.mono < 0 || incoming.arrived < 0 || incoming.arrived > sample.now.mono) {
+            fail(Exit::clock);
+            return;
+        }
+        const auto link_limit = link_->phase() == n2::Phase::active ? hard_mono_ : launch_.launch_until;
+        const auto deadline = InitialCheckGate::reply_deadline(incoming.arrived, peer_.connected_at, link_limit, visible_until_);
+        if (!deadline || !sample.peer.visible || sample.now.mono >= *deadline ||
+            !queue_reply(link_->receive(incoming.wire, sample.peer, sample.now.mono, sample.now.unix_ms), request, *deadline)) {
+            if (pipe_.revoke_requested()) stop();
+            else fail(Exit::foreground);
+        }
+    }
+
+    void defer_initial_check(const InputRecord& incoming) {
+        if (pipe_.revoke_requested()) { stop(); return; }
+        const auto sample = context();
+        if (sample.now.mono < 0 || incoming.arrived < 0 || incoming.arrived > sample.now.mono) {
+            fail(Exit::clock);
+            return;
+        }
+        if (!sample.peer.visible || !link_->observe(sample.peer, sample.now.mono) ||
+            !initial_check_.hold(incoming.wire, incoming.arrived, sample.now.mono, peer_.connected_at, launch_.launch_until, hello_nonce_)) {
+            if (pipe_.revoke_requested()) stop();
+            else fail(Exit::foreground);
+        }
+    }
+
+    void process_pending_initial_check() {
+        if (stopping_ || reply_ || !initial_check_.pending()) return;
+        if (pipe_.revoke_requested()) { stop(); return; }
+        const auto sample = context();
+        if (sample.now.mono < 0 || sample.now.mono < initial_check_.current()->arrived) {
+            fail(Exit::clock);
+            return;
+        }
+        if (!sample.peer.visible) {
+            fail(Exit::visibility);
+            return;
+        }
+        if (!initial_check_.live(sample.now.mono) || !link_->observe(sample.peer, sample.now.mono)) {
+            fail(sample.now.mono >= launch_.launch_until ? Exit::visibility : Exit::foreground);
+            return;
+        }
+        auto pending = initial_check_.take_ready(sample.now.mono, browser_ready_for_visibility());
+        if (!pending) return;
+        const InputRecord incoming{std::move(pending->wire), pending->arrived};
+        const auto request = n2::decode(incoming.wire);
+        if (!request || request->kind != n2::Kind::check) {
+            fail(Exit::foreground);
+            return;
+        }
+        receive_foreground(incoming, *request);
     }
 
     void foreground(const InputRecord& incoming, const n2::Frame& request) {
@@ -334,20 +397,21 @@ private:
             return;
         }
         if (stopping_) return;
+        if (initial_check_.pending()) {
+            if (pipe_.revoke_requested()) stop();
+            else fail(Exit::foreground);
+            return;
+        }
         if (request.kind == n2::Kind::begin) { start_begin(incoming.wire, request); return; }
         if ((stage_ && !media_) || (request.kind != n2::Kind::hello && request.kind != n2::Kind::prepare && request.kind != n2::Kind::check)) {
             fail(Exit::foreground);
             return;
         }
-        const auto sample = context();
-        const auto limit = h2::checked_add(sample.now.mono, n2::visibility_ms);
-        const auto link_limit = link_->phase() == n2::Phase::active ? hard_mono_ : launch_.launch_until;
-        const auto previous_visibility = visible_until_ ? visible_until_ : link_limit;
-        if (!limit || !sample.peer.visible || !queue_reply(link_->receive(incoming.wire, sample.peer, sample.now.mono, sample.now.unix_ms), request,
-            std::min({*limit, previous_visibility, link_limit}))) {
-            if (pipe_.revoke_requested()) stop();
-            else fail(Exit::foreground);
+        if (initial_check_.should_defer(link_->phase(), visible_until_, request, hello_nonce_, browser_ready_for_visibility())) {
+            defer_initial_check(incoming);
+            return;
         }
+        receive_foreground(incoming, request);
     }
 
     void receipt(const WriteReceipt& result) {
@@ -363,7 +427,9 @@ private:
         }
         if (reply->kind == n2::Kind::begin) { post_begin(); return; }
         const auto checked = reply->kind == n2::Kind::check ? result.observed : std::nullopt;
-        if (!link_->commit_reply(reply->nonce, sample.peer, sample.now.mono, checked)) { fail(Exit::foreground); return; }
+        if (sample.now.mono >= reply->deadline || (checked && *checked >= reply->deadline) ||
+            !link_->commit_reply(reply->nonce, sample.peer, sample.now.mono, checked)) { fail(Exit::foreground); return; }
+        if (reply->kind == n2::Kind::hello) hello_nonce_ = reply->nonce;
         if (checked) visible_until_ = h2::checked_add(*checked, n2::visibility_ms).value_or(0);
         if (reply->kind == n2::Kind::prepare) {
             run_ = reply->nonce;
@@ -741,16 +807,21 @@ private:
 #endif
         while (const auto written = pipe_.receipt()) receipt(*written);
         const auto fresh = surface_->current();
-        if (!stopping_ && (surface_->failure() || (page_ && !fresh))) fail(Exit::browser);
+        if (!stopping_ && (surface_->failure() || (page_ && !fresh) ||
+            (fresh && fresh->generation != generation) ||
+            (page_ && page_->completed && fresh && !fresh->completed))) fail(Exit::browser);
 #ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
         if (fault_ && browser_fault(fault_->mode) && stopping_ && (surface_->failure() || !fresh)) fail(Exit::browser);
 #endif
         page_ = fresh;
         for (unsigned count = 0; count < 16 && web_messages() && (!reply_ || stopping_); ++count) {
+            process_pending_initial_check();
+            if (reply_ || stopping_) break;
             const auto wire = pipe_.read();
             if (!wire) break;
             from_pipe(*wire);
         }
+        process_pending_initial_check();
         maybe_prepare();
         if (media_) {
 #ifdef FRONTERA_TUNNEL_FAULT_FIXTURE
@@ -829,8 +900,9 @@ private:
     std::unique_ptr<h2::Gate> gate_;
     std::unique_ptr<h2::MediaAdapter> media_;
     std::optional<Reply> reply_;
+    InitialCheckGate initial_check_;
     std::optional<Snapshot> stage_;
-    std::string run_, button_nonce_;
+    std::string run_, hello_nonce_, button_nonce_;
     Time visible_until_ = 0, prepare_anchor_ = 0, hard_mono_ = 0, stop_deadline_ = 0, stop_ack_until_ = 0;
     unsigned sequence_ = closed_id;
     Exit reason_ = Exit::success;

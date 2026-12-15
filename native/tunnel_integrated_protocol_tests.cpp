@@ -150,6 +150,107 @@ void check_stream() {
     check(!refused.append("record\n", [](auto) { return false; }), "bounded caller refusal reaches reader");
 }
 
+void check_initial_check_gate() {
+    constexpr std::string_view hello_nonce = "abcdef00000000000000000000000011";
+    constexpr std::string_view first_check = "abcdef00000000000000000000000012";
+    constexpr std::string_view second_check = "abcdef00000000000000000000000013";
+    constexpr std::uint64_t expected_gen = 1;
+    constexpr Time dispatched = 100, connected = 110, authenticated = 120, launch_until = 5'100;
+    constexpr Time unix_base = 1'700'000'000'000;
+
+    check(!InitialCheckGate::page_ready(false, expected_gen, expected_gen, true), "require H2 READY before visibility reply");
+    check(!InitialCheckGate::page_ready(true, expected_gen, std::nullopt, true), "require current page before visibility reply");
+    check(!InitialCheckGate::page_ready(true, expected_gen, expected_gen, false), "require completed navigation before visibility reply");
+    check(!InitialCheckGate::page_ready(true, expected_gen, std::uint64_t{2}, true), "reject wrong WebView generation");
+    check(!InitialCheckGate::page_ready(true, std::uint64_t{0}, std::uint64_t{0}, true), "reject zero expected generation");
+    check(!InitialCheckGate::page_ready(true, expected_gen, expected_gen, true, true), "reject failed surface");
+    check(InitialCheckGate::page_ready(true, expected_gen, expected_gen, true), "accept ready completed matching page");
+
+    n2::Launch dispatch(std::string(attempt), 42, 7, dispatched, launch_until);
+    n2::Peer peer{std::string(connection), 42, 7, 7, connected, authenticated, true, true, true, true};
+    const auto link = n2::Host::bind(dispatch, peer, authenticated);
+    check(link != nullptr && link->phase() == n2::Phase::new_link, "bind synthetic N2 host");
+
+    const auto hello_wire = n2::encode(n2::Kind::hello, hello_nonce);
+    const auto check_wire = n2::encode(n2::Kind::check, first_check);
+    const auto duplicate_wire = n2::encode(n2::Kind::check, second_check);
+    const auto replayed_wire = n2::encode(n2::Kind::check, hello_nonce);
+    const auto prepare_wire = n2::encode(n2::Kind::prepare, run);
+    const auto hello_frame = n2::decode(hello_wire);
+    const auto check_frame = n2::decode(check_wire);
+    const auto duplicate_frame = n2::decode(duplicate_wire);
+    const auto replayed_frame = n2::decode(replayed_wire);
+    const auto prepare_frame = n2::decode(prepare_wire);
+    check(hello_frame && check_frame && duplicate_frame && replayed_frame && prepare_frame, "encode valid N2 test frames");
+
+    InitialCheckGate gate;
+    check(!gate.should_defer(link->phase(), 0, *hello_frame, {}, false), "never defer initial HELLO");
+    check(!gate.should_defer(link->phase(), 0, *check_frame, {}, false), "never defer CHECK before HELLO completes");
+    const auto hello_reply = link->receive(hello_wire, peer, 130, unix_base + 130);
+    check(hello_reply == n2::encode(n2::Kind::hello_ack, hello_nonce) && link->commit_reply(hello_nonce, peer, 132),
+        "HELLO completes promptly before initial CHECK");
+    check(link->phase() == n2::Phase::need_visible, "link enters need_visible after HELLO");
+
+    check(!gate.should_defer(link->phase(), 0, *replayed_frame, hello_nonce, false), "never defer CHECK replaying HELLO nonce");
+    check(!gate.should_defer(link->phase(), 0, *prepare_frame, hello_nonce, false), "never defer premature PREPARE");
+    check(!gate.should_defer(link->phase(), 0, *check_frame, hello_nonce, true), "do not defer initial CHECK when already ready");
+    check(gate.should_defer(link->phase(), 0, *check_frame, hello_nonce, false), "defer first initial CHECK before browser ready");
+    check(!gate.hold(replayed_wire, 150, 155, connected, launch_until, hello_nonce), "reject replayed HELLO nonce in hold");
+    check(!gate.hold(prepare_wire, 150, 155, connected, launch_until, hello_nonce), "reject non-CHECK in hold");
+    check(!gate.hold(check_wire, 160, 155, connected, launch_until, hello_nonce), "reject arrival after current clock");
+    check(gate.hold(check_wire, 150, 155, connected, launch_until, hello_nonce), "hold first valid initial CHECK");
+    check(gate.pending() && gate.current() && gate.current()->arrived == 150 &&
+        gate.current()->deadline == 150 + n2::visibility_ms, "preserve original arrival and reply deadline");
+    check(!gate.should_defer(link->phase(), 0, *duplicate_frame, hello_nonce, false) &&
+        !gate.hold(duplicate_wire, 160, 160, connected, launch_until, hello_nonce), "keep only the first pending initial CHECK");
+    check(gate.live(200) && !gate.live(149) && !gate.live(150 + n2::visibility_ms), "enforce original arrival bounds");
+    check(!gate.take_ready(200, false) && gate.pending(), "remain pending until H2 READY and completed page");
+
+    const auto released = gate.take_ready(320, true);
+    check(released && !gate.pending() && released->wire == check_wire && released->arrived == 150 &&
+        released->deadline == 150 + n2::visibility_ms, "release initial CHECK when ready with original arrival");
+    const auto preserved_deadline = InitialCheckGate::reply_deadline(released->arrived, connected, launch_until, 0);
+    check(preserved_deadline && *preserved_deadline == 150 + n2::visibility_ms, "normal receive path preserves original deadline");
+    const auto visible_reply = link->receive(released->wire, peer, 320, unix_base + 320);
+    check(visible_reply == n2::encode(n2::Kind::visible, first_check), "normal receive path produces VISIBLE");
+    check(link->commit_reply(first_check, peer, 322, 321) && link->phase() == n2::Phase::ready,
+        "commit VISIBLE transitions host to ready");
+    const Time visible_until = 321 + n2::visibility_ms;
+    check(!gate.should_defer(link->phase(), visible_until, *duplicate_frame, hello_nonce, false),
+        "never defer subsequent CHECK after initial visibility");
+    check(InitialCheckGate::reply_deadline(400, connected, launch_until, visible_until) == visible_until,
+        "clamp subsequent deadline by active visibility lease");
+
+    h2::Gate web_gate(*link, attempt, expected_gen, "wss://127.0.0.1:18443");
+    const h2::Context ready_ctx{{322, unix_base + 322}, peer,
+        {attempt, launch_until, launch_until, launch_until, visible_until}, expected_gen, h2::page_uri, true};
+    check(web_gate.receive("H2 READY", h2::page_uri, ready_ctx), "H2 READY accepted immediately once visibility commits");
+    const auto prepare_reply = link->receive(prepare_wire, peer, 323, unix_base + 323);
+    check(prepare_reply == n2::encode(n2::Kind::prepare_ack, run) && link->commit_reply(run, peer, 324),
+        "N2 PREPARE commits immediately after VISIBLE");
+    const h2::Context prepare_ctx{{324, unix_base + 324}, peer,
+        {attempt, launch_until, launch_until, launch_until, visible_until}, expected_gen, h2::page_uri, true};
+    check(web_gate.begin_prepare_post(prepare_ctx) == h2::encode(h2::Kind::prepare, h2::Sender::native, run, "wss://127.0.0.1:18443"),
+        "H2 PREPARE posts immediately without browser startup delay");
+
+    InitialCheckGate expiring;
+    check(expiring.hold(check_wire, 150, 155, connected, 900, hello_nonce) && expiring.current()->deadline == 900,
+        "clamp pending initial CHECK to launch deadline");
+    check(!expiring.live(900) && !expiring.take_ready(900, true), "refuse expired pending initial CHECK");
+
+    InitialCheckGate startup_clamped;
+    check(startup_clamped.hold(check_wire, 4'000, 4'010, connected, 8'000, hello_nonce) &&
+        startup_clamped.current()->deadline == connected + n2::startup_ms,
+        "clamp pending initial CHECK to startup budget");
+    check(!startup_clamped.live(connected + n2::startup_ms) && !startup_clamped.take_ready(connected + n2::startup_ms, true),
+        "refuse initial CHECK past startup budget");
+
+    InitialCheckGate stopped;
+    check(stopped.hold(check_wire, 150, 155, connected, launch_until, hello_nonce), "hold before stop");
+    stopped.clear();
+    check(!stopped.pending() && !stopped.live(160) && !stopped.take_ready(160, true), "stop immediately clears pending initial CHECK");
+}
+
 } // namespace
 
 int main() try {
@@ -159,6 +260,7 @@ int main() try {
     check_fault_records();
     check_single_click();
     check_stream();
+    check_initial_check_gate();
     std::cout << "FTP3 integrated protocol passed " << assertions << " checks.\n";
     return 0;
 } catch (const std::exception& error) {
