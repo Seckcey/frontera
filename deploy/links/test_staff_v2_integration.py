@@ -413,7 +413,7 @@ class SyntheticAdminHandler(SyntheticRecordingHandler):
 class SyntheticWebSocketHandler(SyntheticRecordingHandler):
     def handle_all(self):
         portal = load_references().portal
-        self.connection.settimeout(3)
+        self.connection.settimeout(self.server.frame_timeout)
         raw_len = self.headers.get("Content-Length")
         size = int(raw_len) if raw_len and raw_len.isdigit() else 0
         body = self.rfile.read(min(size, 4096)) if size else b""
@@ -441,18 +441,18 @@ class SyntheticWebSocketHandler(SyntheticRecordingHandler):
                 self.end_headers()
                 self.wfile.flush()
 
-                opcode, payload = portal["read_ws"](self.rfile, masked=True)
-                if opcode != 1:
-                    return
-                record.masked_echo = True
                 prefix = f"{self.server.role}:{self.path}:".encode("ascii")
-                self.wfile.write(portal["ws_frame"](prefix + payload, opcode=1, masked=False))
-                self.wfile.flush()
-
-                close_op, close_payload = portal["read_ws"](self.rfile, masked=True)
-                if close_op == 8:
-                    record.masked_close = True
-                    self.wfile.write(portal["ws_frame"](close_payload, opcode=8, masked=False))
+                for echo_count in range(self.server.max_echoes + 1):
+                    opcode, payload = portal["read_ws"](self.rfile, masked=True)
+                    if opcode == 8 and record.masked_echo:
+                        record.masked_close = True
+                        self.wfile.write(portal["ws_frame"](payload, opcode=8, masked=False))
+                        self.wfile.flush()
+                        break
+                    if opcode != 1 or echo_count == self.server.max_echoes:
+                        break
+                    record.masked_echo = True
+                    self.wfile.write(portal["ws_frame"](prefix + payload, opcode=1, masked=False))
                     self.wfile.flush()
             except (EOFError, ValueError, OSError, portal["TestFailure"]):
                 pass
@@ -488,9 +488,11 @@ def start_admin_backend(expected_bearer=SYNTHETIC_BEARER):
     return _run_http_server(SyntheticAdminHandler, role="admin", expected_bearer=expected_bearer, abort_next=False)
 
 
-def start_ws_backend(role):
+def start_ws_backend(role, *, max_echoes=1, frame_timeout=3):
     check(role in ("viewer", "host"), "unexpected WebSocket backend role")
-    return _run_http_server(SyntheticWebSocketHandler, role=role)
+    return _run_http_server(
+        SyntheticWebSocketHandler, role=role, max_echoes=max_echoes, frame_timeout=frame_timeout,
+    )
 
 
 @contextmanager
