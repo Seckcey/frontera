@@ -4,6 +4,7 @@
 #include "managed_stop.hpp"
 #include "request_window.hpp"
 
+#include <dwmapi.h>
 #include <cwchar>
 
 namespace frontera::managed_panel {
@@ -186,7 +187,7 @@ inline HFONT create_font(unsigned dpi) {
 }
 
 inline std::optional<Layout> verified_layout(const Rect& work, unsigned dpi, bool collapsed,
-                                             Stage stage, HDC dc, HFONT font) {
+                                             Stage stage, HDC dc, HFONT font, const wchar_t* toggle = nullptr) {
     RECT frame{};
     if (!dc || !font || !AdjustWindowRectExForDpi(&frame, request_window::managed_style, FALSE,
                                                   request_window::managed_ex_style, dpi)) return std::nullopt;
@@ -201,9 +202,84 @@ inline std::optional<Layout> verified_layout(const Rect& work, unsigned dpi, boo
     };
     const auto text = captions(stage);
     const bool ok = fits(text.title, plan->title) && fits(text.status, plan->status) &&
-        fits(toggle_caption(collapsed), plan->toggle) && fits(stop_caption, plan->stop);
+        fits(toggle ? toggle : toggle_caption(collapsed), plan->toggle) && fits(stop_caption, plan->stop);
     SelectObject(dc, previous);
     return ok ? plan : std::nullopt;
+}
+
+struct Controls {
+    HWND title, status, toggle, stop, viewport;
+    int title_id, status_id, toggle_id, stop_id, viewport_id;
+};
+
+inline bool visible_window(HWND window) {
+    DWORD cloaked = 0;
+    return IsWindowVisible(window) && !IsIconic(window) &&
+        SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && !cloaked;
+}
+
+inline bool control_is(HWND child, HWND parent, int id, bool button, std::wstring_view text, HFONT font) {
+    if (!request_window::local_window(child, button ? L"Button" : L"Static") || GetParent(child) != parent ||
+        GetDlgCtrlID(child) != id || GetDlgItem(parent, id) != child || !IsWindowVisible(child) || !IsWindowEnabled(child)) return false;
+    const auto style = GetWindowLongPtrW(child, GWL_STYLE);
+    constexpr auto required = WS_CHILD | WS_VISIBLE;
+    if ((style & required) != required || (style & (WS_DISABLED | WS_MINIMIZE)) ||
+        (GetWindowLongPtrW(child, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE))) return false;
+    if (button ? (style & BS_TYPEMASK) != BS_PUSHBUTTON : (style & SS_TYPEMASK) != SS_LEFT) return false;
+    wchar_t caption[128]{};
+    return GetWindowTextW(child, caption, ARRAYSIZE(caption)) > 0 && std::wstring_view(caption) == text &&
+        reinterpret_cast<HFONT>(SendMessageW(child, WM_GETFONT, 0, 0)) == font;
+}
+
+inline Check inspect(HWND window, std::wstring_view type, const void* owner, HMONITOR monitor, UINT dpi,
+                     HFONT font, const Layout& layout, const Controls& control, Captions text, const wchar_t* toggle) {
+    if (!request_window::panel_identity(window, type, owner) || !visible_window(window) || GetDpiForWindow(window) != dpi ||
+        MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != monitor) return Check::structural;
+    const auto bounds = [](HWND item, Rect& result) {
+        RECT rect{};
+        if (!GetWindowRect(item, &rect)) return false;
+        result = {rect.left, rect.top, rect.right, rect.bottom};
+        return true;
+    };
+    Layout actual{};
+    RECT client{};
+    if (!GetClientRect(window, &client) || !bounds(window, actual.window) || !bounds(control.title, actual.title) ||
+        !bounds(control.status, actual.status) || !bounds(control.toggle, actual.toggle) ||
+        !bounds(control.stop, actual.stop) || !bounds(control.viewport, actual.viewport)) return Check::structural;
+    POINT origin{client.left, client.top};
+    POINT end{client.right, client.bottom};
+    if (!ClientToScreen(window, &origin) || !ClientToScreen(window, &end)) return Check::structural;
+    actual.client = {origin.x, origin.y, end.x, end.y};
+    const auto hit = [](HWND item, const Rect& rect) {
+        const auto middle = indicator::center(rect);
+        return WindowFromPoint({static_cast<LONG>(middle.x), static_cast<LONG>(middle.y)}) == item;
+    };
+    constexpr auto viewport_style = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+    const bool viewport = request_window::local_window(control.viewport, L"Static") && GetParent(control.viewport) == window &&
+        GetDlgCtrlID(control.viewport) == control.viewport_id && GetDlgItem(window, control.viewport_id) == control.viewport &&
+        IsWindowVisible(control.viewport) && (GetWindowLongPtrW(control.viewport, GWL_STYLE) & viewport_style) == viewport_style;
+    Presence present{
+        true,
+        control_is(control.title, window, control.title_id, false, text.title, font),
+        control_is(control.status, window, control.status_id, false, text.status, font),
+        control_is(control.toggle, window, control.toggle_id, true, toggle, font),
+        control_is(control.stop, window, control.stop_id, true, stop_caption, font),
+        viewport, hit(control.stop, actual.stop), hit(control.toggle, actual.toggle), false,
+    };
+    const Rect caption{actual.title.left, actual.title.top, actual.status.right, actual.status.bottom};
+    const auto frame = [](HWND item) -> std::optional<Rect> {
+        RECT value{};
+        if (FAILED(DwmGetWindowAttribute(item, DWMWA_EXTENDED_FRAME_BOUNDS, &value, sizeof(value)))) return std::nullopt;
+        return Rect{value.left, value.top, value.right, value.bottom};
+    };
+    const auto cloaked = [](HWND item) -> std::optional<bool> {
+        DWORD value = 0;
+        if (FAILED(DwmGetWindowAttribute(item, DWMWA_CLOAKED, &value, sizeof(value)))) return std::nullopt;
+        return value != 0;
+    };
+    const auto scan = scan_windows_above(window, {caption, actual.toggle, actual.stop}, frame, cloaked);
+    present.unobscured = scan == Scan::clear;
+    return classify(layout, actual, present, scan);
 }
 
 } // namespace frontera::managed_panel

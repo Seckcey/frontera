@@ -106,22 +106,40 @@ bool expected_service(SC_HANDLE service, DWORD process, const std::wstring& comm
         && same_path(config->lpBinaryPathName, command.c_str()) && running_service(service, process);
 }
 
-} // namespace
-
-bool verify_service(const PipePeer& peer) {
-    if (!peer.process || peer.session != 0) return false;
-
+std::optional<std::filesystem::path> agent_installation() {
     PWSTR path = nullptr;
     const auto result = SHGetKnownFolderPath(FOLDERID_ProgramFilesX64, KF_FLAG_DONT_VERIFY, nullptr, &path);
     const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> program_files(path, CoTaskMemFree);
-    if (FAILED(result) || !program_files) return false;
-    const auto installation = std::filesystem::path(program_files.get()) / L"8 West IT" / L"Agent";
-    const auto agent = installation / L"EightWestAgent.exe";
-    const auto host = installation / L"Frontera" / L"Frontera.exe";
+    if (FAILED(result) || !program_files) return std::nullopt;
+    return std::filesystem::path(program_files.get()) / L"8 West IT" / L"Agent";
+}
 
+bool running_helper(const std::filesystem::path& host) {
     wchar_t image[32768]{};
     const auto size = GetModuleFileNameW(nullptr, image, ARRAYSIZE(image));
-    if (!size || size >= ARRAYSIZE(image) || !same_path(image, host.c_str())) return false;
+    return size && size < ARRAYSIZE(image) && same_path(image, host.c_str());
+}
+
+} // namespace
+
+bool installed_helper() {
+    try {
+        const auto installation = agent_installation();
+        if (!installation) return false;
+        const auto host = *installation / L"Frontera" / L"Frontera.exe";
+        return running_helper(host) && protected_path(host);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool verify_service(const PipePeer& peer) {
+    if (!peer.process || peer.session != 0) return false;
+    const auto installation = agent_installation();
+    if (!installation) return false;
+    const auto agent = *installation / L"EightWestAgent.exe";
+    const auto host = *installation / L"Frontera" / L"Frontera.exe";
+    if (!running_helper(host)) return false;
 
     const std::unique_ptr<std::remove_pointer_t<SC_HANDLE>, decltype(&CloseServiceHandle)> manager(
         OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT), CloseServiceHandle);

@@ -166,12 +166,16 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
         if ($LASTEXITCODE -ne 0) { throw 'Frontera UI resource compilation failed.' }
         $fronteraEmbeddedAssets = @('.\ui_bundle.res')
     }
-    $fronteraSources = @('host.cpp', 'foreground.cpp', 'foreground_trust.cpp', 'desktop.cpp', 'web_surface.cpp', 'ui_bundle.cpp', 'session_link.cpp') | ForEach-Object {
+    & rc.exe /nologo /fo tunnel_panel.res (Join-Path $PSScriptRoot 'tunnel_panel.rc')
+    if ($LASTEXITCODE -ne 0) { throw 'Frontera tunnel panel resource compilation failed.' }
+    $fronteraSources = @('host.cpp', 'foreground.cpp', 'foreground_trust.cpp', 'desktop.cpp', 'web_surface.cpp', 'ui_bundle.cpp',
+                         'session_link.cpp', 'tunnel_panel.cpp', 'tunnel_panel_link.cpp') | ForEach-Object {
         Join-Path $PSScriptRoot $_
     }
     $fronteraWebLibraries = @($fronteraLoader, 'user32.lib', 'ole32.lib', 'oleaut32.lib', 'shlwapi.lib', 'version.lib', 'advapi32.lib')
     & cl.exe @fronteraFlags "/d1trimfile:$PSScriptRoot" "/I$fronteraHeaders" "/FI$fronteraPinsHeader" @fronteraSources "/Fe$fronteraOutput" /link /Brepro /INCREMENTAL:NO /SUBSYSTEM:WINDOWS `
-        @fronteraEmbeddedAssets @fronteraWebLibraries d3d11.lib dxgi.lib gdi32.lib wtsapi32.lib dwmapi.lib shell32.lib wintrust.lib crypt32.lib uuid.lib powrprof.lib
+        .\tunnel_panel.res @fronteraEmbeddedAssets @fronteraWebLibraries d3d11.lib dxgi.lib gdi32.lib wtsapi32.lib dwmapi.lib `
+        shell32.lib wintrust.lib crypt32.lib uuid.lib powrprof.lib bcrypt.lib
     if ($LASTEXITCODE -ne 0) { throw 'Frontera host compilation failed.' }
     $fronteraReleaseOutputs = @(Join-Path $fronteraBuild $fronteraOutput)
     if (!$CompileOnly) {
@@ -180,6 +184,11 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
     Assert-FronteraReleaseUnmarked $fronteraReleaseOutputs
 
     if ($Test) {
+        & cl.exe @fronteraFlags (Join-Path $PSScriptRoot 'tunnel_panel_tests.cpp') '/Fetunnel_panel_tests.exe'
+        if ($LASTEXITCODE -ne 0) { throw 'Frontera tunnel panel test compilation failed.' }
+        & '.\tunnel_panel_tests.exe' (Join-Path $fronteraBuild $fronteraOutput)
+        if ($LASTEXITCODE -ne 0) { throw 'Frontera tunnel panel tests failed.' }
+
         $fronteraTests = Join-Path $PSScriptRoot 'protocol_tests.cpp'
         & cl.exe @fronteraFlags "/FI$fronteraPinsHeader" $fronteraTests '/Feprotocol_tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Frontera test compilation failed.' }

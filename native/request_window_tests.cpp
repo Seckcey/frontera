@@ -118,6 +118,10 @@ bool captions_fit(HWND window, const panel::Rect& work) {
                 }
             }
         }
+        if (!panel::verified_layout(work, dpi, false, Stage::tunnel_waiting, dc, font, panel::tunnel_pause_caption)) {
+            std::fprintf(stderr, "No-sharing and Pause caption fit failed at %u DPI.\n", dpi);
+            passed = false;
+        }
         if (font) DeleteObject(font);
     }
     ReleaseDC(window, dc);
@@ -157,8 +161,8 @@ bool managed_fixture(HINSTANCE instance) {
         MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN)) == MA_NOACTIVATE;
 
     SendMessageW(window, WM_SYSCOMMAND, SC_MINIMIZE | 1, 0);
-    const auto small = panel::dock(work, dpi, fixture.collapsed, insets);
-    const bool collapses = fixture.collapsed && small && place(*small) && !IsIconic(window) &&
+    const auto collapsed_layout = panel::dock(work, dpi, fixture.collapsed, insets);
+    const bool collapses = fixture.collapsed && collapsed_layout && place(*collapsed_layout) && !IsIconic(window) &&
         fixture.iconic == 0 && fixture.hidden == 0 && IsWindowEnabled(fixture.stop);
     SendMessageW(window, WM_SYSCOMMAND, SC_RESTORE, 0);
     const bool restores = !fixture.collapsed && place(*initial) && !IsIconic(window);
@@ -1024,6 +1028,7 @@ int main() {
         return EXIT_FAILURE;
     }
     std::puts("GDI text fit passed all 80 live-stage, panel-size and DPI combinations.");
+    std::puts("GDI no-sharing and Pause caption fit passed at all eight DPIs.");
     std::puts("Isolated Win32 panel identity, placement, focus, collapse, restore, Stop, hide and minimize passed.");
     std::puts("Isolated scan of partial, caption, toggle and disabled covers, hidden and adjacent windows, unread DWM "
               "state, a panel without a known top and a stale step passed. The one recheck left persistent covers above "

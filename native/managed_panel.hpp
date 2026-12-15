@@ -16,7 +16,7 @@ inline constexpr int viewport_width = 320;
 inline constexpr int viewport_height = 180;
 inline constexpr int viewport_left = -viewport_width - 1;
 
-enum class Stage { waiting, staff_setup, assigned_setup, staff_sharing, assigned_sharing };
+enum class Stage { waiting, staff_setup, assigned_setup, staff_sharing, assigned_sharing, tunnel_waiting };
 
 struct Captions { const wchar_t* title; const wchar_t* status; };
 
@@ -26,12 +26,14 @@ constexpr Captions captions(Stage stage) {
     case Stage::assigned_setup: return {L"Frontera \u00B7 Assigned", L"Connecting"};
     case Stage::staff_sharing: return {L"Frontera \u00B7 Staff", L"Sharing + control"};
     case Stage::assigned_sharing: return {L"Frontera \u00B7 Assigned", L"Sharing + control"};
+    case Stage::tunnel_waiting: return {L"Frontera", L"No screen is shared"};
     default: return {L"Frontera", L"Waiting for link"};
     }
 }
 
 constexpr const wchar_t* toggle_caption(bool collapsed) { return collapsed ? L"Details" : L"Minimize"; }
 inline constexpr auto stop_caption = L"Stop";
+inline constexpr auto tunnel_pause_caption = L"Pause";
 
 struct Insets { std::int64_t left, top, right, bottom; };
 

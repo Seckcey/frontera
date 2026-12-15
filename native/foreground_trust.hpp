@@ -12,5 +12,6 @@ struct PipePeer {
 };
 
 bool verify_service(const PipePeer& peer);
+bool installed_helper();
 
 } // namespace frontera::foreground

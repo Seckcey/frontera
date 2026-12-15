@@ -7,6 +7,7 @@
 #include "managed_stop.hpp"
 #include "request_window.hpp"
 #include "session_link.hpp"
+#include "tunnel_panel.hpp"
 #include "web_surface.hpp"
 
 #include <dwmapi.h>
@@ -65,27 +66,8 @@ std::filesystem::path bundled_ui() {
     return std::filesystem::path(binary).parent_path() / L"ui";
 }
 
-bool visible_window(HWND window) {
-    DWORD cloaked = 0;
-    return IsWindowVisible(window) && !IsIconic(window) &&
-           SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && !cloaked;
-}
-
 using request_window::local_window;
-
-bool indicator_control(HWND child, HWND parent, int id, std::wstring_view type, std::wstring_view text, HFONT font) {
-    if (!local_window(child, type) || GetParent(child) != parent || GetDlgCtrlID(child) != id ||
-        GetDlgItem(parent, id) != child || !IsWindowVisible(child) || !IsWindowEnabled(child)) return false;
-    const auto style = GetWindowLongPtrW(child, GWL_STYLE);
-    constexpr auto required = WS_CHILD | WS_VISIBLE;
-    if ((style & required) != required || (style & (WS_DISABLED | WS_MINIMIZE)) ||
-        (GetWindowLongPtrW(child, GWL_EXSTYLE) & (blocked_ex_styles | WS_EX_NOACTIVATE))) return false;
-    const bool button = id == stop_id || id == panel_toggle_id;
-    if (button ? (style & BS_TYPEMASK) != BS_PUSHBUTTON : (style & SS_TYPEMASK) != SS_LEFT) return false;
-    wchar_t caption[128]{};
-    return GetWindowTextW(child, caption, ARRAYSIZE(caption)) > 0 && std::wstring_view(caption) == text &&
-           reinterpret_cast<HFONT>(SendMessageW(child, WM_GETFONT, 0, 0)) == font;
-}
+using managed_panel::visible_window;
 
 indicator::Rect indicator_rect(const RECT& rect) {
     return {rect.left, rect.top, rect.right, rect.bottom};
@@ -114,19 +96,6 @@ bool controls_unobscured(HWND banner, const indicator::Rect& stop, const indicat
         if (FAILED(DwmGetWindowAttribute(above, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || !cloaked) return false;
     }
     return false;
-}
-
-// The managed scan reads only these two DWM attributes of another window. A failed read stays empty.
-std::optional<indicator::Rect> dwm_frame(HWND window) {
-    RECT visible{};
-    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &visible, sizeof(visible)))) return std::nullopt;
-    return indicator_rect(visible);
-}
-
-std::optional<bool> dwm_cloaked(HWND window) {
-    DWORD cloaked = 0;
-    if (FAILED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) return std::nullopt;
-    return cloaked != 0;
 }
 
 bool unelevated() {
@@ -330,46 +299,11 @@ private:
     // One fresh inspection of the placed panel. Structure is checked first. Both center hits and the
     // scan of the windows above always run, so each result is complete.
     managed_panel::Check panel_check() const {
-        using managed_panel::Check;
-        if (!panel_layout_ || !screen_ || !request_window::panel_identity(window_, panel_class, this) ||
-            !visible_window(window_) || GetDpiForWindow(window_) != panel_dpi_ ||
-            MonitorFromWindow(window_, MONITOR_DEFAULTTONULL) != screen_->monitor) return Check::structural;
-        managed_panel::Layout actual{};
-        const auto bounds = [](HWND window, indicator::Rect& result) {
-            RECT rect{};
-            if (!GetWindowRect(window, &rect)) return false;
-            result = indicator_rect(rect);
-            return true;
-        };
-        RECT client{};
-        if (!GetClientRect(window_, &client) || !bounds(window_, actual.window) ||
-            !bounds(title_, actual.title) || !bounds(status_, actual.status) || !bounds(stop_button_, actual.stop) ||
-            !bounds(panel_toggle_, actual.toggle) || !bounds(panel_viewport_, actual.viewport)) return Check::structural;
-        POINT origin{client.left, client.top};
-        POINT end{client.right, client.bottom};
-        if (!ClientToScreen(window_, &origin) || !ClientToScreen(window_, &end)) return Check::structural;
-        actual.client = {origin.x, origin.y, end.x, end.y};
-        const auto hit = [](HWND window, const indicator::Rect& rect) {
-            const auto middle = indicator::center(rect);
-            return WindowFromPoint({static_cast<LONG>(middle.x), static_cast<LONG>(middle.y)}) == window;
-        };
-        constexpr auto viewport_style = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
-        const bool viewport = local_window(panel_viewport_, L"Static") && GetParent(panel_viewport_) == window_ &&
-            GetDlgCtrlID(panel_viewport_) == panel_viewport_id && GetDlgItem(window_, panel_viewport_id) == panel_viewport_ &&
-            IsWindowVisible(panel_viewport_) && (GetWindowLongPtrW(panel_viewport_, GWL_STYLE) & viewport_style) == viewport_style;
-        const indicator::Rect text{actual.title.left, actual.title.top, actual.status.right, actual.status.bottom};
-        const auto captions = managed_panel::captions(panel_stage_);
-        managed_panel::Presence presence{
-            true,
-            indicator_control(title_, window_, panel_title_id, L"Static", captions.title, panel_font_),
-            indicator_control(status_, window_, panel_status_id, L"Static", captions.status, panel_font_),
-            indicator_control(panel_toggle_, window_, panel_toggle_id, L"Button", toggle_label(), panel_font_),
-            indicator_control(stop_button_, window_, stop_id, L"Button", stop_label, panel_font_),
-            viewport, hit(stop_button_, actual.stop), hit(panel_toggle_, actual.toggle), false,
-        };
-        const auto scan = managed_panel::scan_windows_above(window_, {text, actual.toggle, actual.stop}, dwm_frame, dwm_cloaked);
-        presence.unobscured = scan == managed_panel::Scan::clear;
-        return managed_panel::classify(*panel_layout_, actual, presence, scan);
+        if (!panel_layout_ || !screen_) return managed_panel::Check::structural;
+        const managed_panel::Controls controls{title_, status_, panel_toggle_, stop_button_, panel_viewport_,
+                                               panel_title_id, panel_status_id, panel_toggle_id, stop_id, panel_viewport_id};
+        return managed_panel::inspect(window_, panel_class, this, screen_->monitor, panel_dpi_, panel_font_,
+                                      *panel_layout_, controls, managed_panel::captions(panel_stage_), toggle_label());
     }
 
     // A visibility failure stops as an occlusion. Anything else, including a failed repair that turned
@@ -596,8 +530,8 @@ private:
                            GetWindowLongPtrW(banner_, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(this) &&
                            (style & banner_style) == banner_style && !(style & (WS_CHILD | WS_DISABLED)) &&
                            (extended & banner_ex_style) == banner_ex_style && !(extended & blocked_ex_styles);
-        const bool label_ready = owned && indicator_control(banner_label_, banner_, banner_label_id, L"Static", active_label, banner_font_);
-        const bool stop_ready = label_ready && indicator_control(banner_stop_, banner_, stop_id, L"Button", stop_label, banner_font_);
+        const bool label_ready = owned && managed_panel::control_is(banner_label_, banner_, banner_label_id, false, active_label, banner_font_);
+        const bool stop_ready = label_ready && managed_panel::control_is(banner_stop_, banner_, stop_id, true, stop_label, banner_font_);
         const auto middle = indicator::center(area.stop);
         const bool hit = stop_ready && WindowFromPoint({static_cast<LONG>(middle.x), static_cast<LONG>(middle.y)}) == banner_stop_;
         return indicator::usable(area, {
@@ -1458,6 +1392,26 @@ private:
 } // namespace frontera
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    const auto dispatched = frontera::tunnel_panel::ticks();
+    int arguments = 0;
+    const auto argv = CommandLineToArgvW(GetCommandLineW(), &arguments);
+    if (!argv) return 19;
+    const auto tunnel = frontera::tunnel_panel::select_launch(arguments, argv);
+    const auto launch = tunnel.route == frontera::tunnel_panel::Route::legacy
+        ? frontera::foreground::select_launch(arguments, argv) : frontera::foreground::Launch::refused;
+    bool exact_image = false;
+    if (tunnel.route == frontera::tunnel_panel::Route::panel) {
+        wchar_t image[32768]{};
+        const auto length = GetModuleFileNameW(nullptr, image, ARRAYSIZE(image));
+        exact_image = length && length < ARRAYSIZE(image) && CompareStringOrdinal(argv[0], -1, image, -1, TRUE) == CSTR_EQUAL;
+    }
+    LocalFree(argv);
+    if (tunnel.route == frontera::tunnel_panel::Route::refused) return 19;
+    if (tunnel.route == frontera::tunnel_panel::Route::panel) {
+        if (!exact_image || !frontera::unelevated() || !frontera::foreground::installed_helper()) return 19;
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        return frontera::tunnel_panel::run_panel(instance, tunnel, dispatched);
+    }
     if (!frontera::unelevated()) {
         MessageBoxW(nullptr, L"Open Frontera from your standard Windows session.", L"Frontera", MB_OK | MB_ICONERROR);
         return 16;
@@ -1465,24 +1419,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     std::optional<frontera::managed::RoutePins> route;
     auto opening = frontera::managed::Opening::manual;
-    int arguments = 0;
-    if (const auto argv = CommandLineToArgvW(GetCommandLineW(), &arguments)) {
-        const auto launch = frontera::foreground::select_launch(arguments, argv);
-        LocalFree(argv);
-        if (launch == frontera::foreground::Launch::support) return frontera::run_support_status(instance);
-        if (launch == frontera::foreground::Launch::refused) return 19;
-        if (launch == frontera::foreground::Launch::managed || launch == frontera::foreground::Launch::request) {
-            constexpr frontera::managed::RoutePins compiled{frontera::managed::compiled_origin, frontera::managed::compiled_relay};
-            if (!compiled.configured()) {
-                MessageBoxW(nullptr, L"Managed sessions are unavailable in this Frontera package. No screen is shared.",
-                            L"Frontera", MB_OK | MB_ICONERROR);
-                return 20;
-            }
-            route = compiled;
-            if (launch == frontera::foreground::Launch::request) opening = frontera::managed::Opening::request;
+    if (launch == frontera::foreground::Launch::support) return frontera::run_support_status(instance);
+    if (launch == frontera::foreground::Launch::refused) return 19;
+    if (launch == frontera::foreground::Launch::managed || launch == frontera::foreground::Launch::request) {
+        constexpr frontera::managed::RoutePins compiled{frontera::managed::compiled_origin, frontera::managed::compiled_relay};
+        if (!compiled.configured()) {
+            MessageBoxW(nullptr, L"Managed sessions are unavailable in this Frontera package. No screen is shared.",
+                        L"Frontera", MB_OK | MB_ICONERROR);
+            return 20;
         }
-    } else {
-        return 19;
+        route = compiled;
+        if (launch == frontera::foreground::Launch::request) opening = frontera::managed::Opening::request;
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return 17;
 
