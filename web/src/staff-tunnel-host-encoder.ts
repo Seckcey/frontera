@@ -1,0 +1,48 @@
+import { MAX_HOST_JPEG_BYTES } from './staff-tunnel-host-protocol';
+
+const JPEG_ATTEMPTS = [
+  { scale: 1, quality: 0.72 },
+  { scale: 0.75, quality: 0.58 },
+  { scale: 0.5, quality: 0.42 },
+] as const;
+
+export async function encodeSyntheticHostFrame(
+  pixels: Uint8ClampedArray<ArrayBuffer>,
+  width: number,
+  height: number,
+  current: () => boolean,
+): Promise<Uint8Array | null> {
+  if (!current()) return null;
+  const source = document.createElement('canvas');
+  const resized = document.createElement('canvas');
+  try {
+    source.width = width;
+    source.height = height;
+    const sourceContext = source.getContext('2d', { alpha: false });
+    const resizedContext = resized.getContext('2d', { alpha: false });
+    if (!sourceContext || !resizedContext) return null;
+    sourceContext.putImageData(new ImageData(pixels, width, height), 0, 0);
+
+    for (const { scale, quality } of JPEG_ATTEMPTS) {
+      if (!current()) return null;
+      let target = source;
+      if (scale < 1) {
+        resized.width = Math.max(1, Math.floor(width * scale));
+        resized.height = Math.max(1, Math.floor(height * scale));
+        resizedContext.drawImage(source, 0, 0, resized.width, resized.height);
+        target = resized;
+      }
+      const blob = await new Promise<Blob | null>((resolve) => target.toBlob(resolve, 'image/jpeg', quality));
+      if (!current()) return null;
+      if (!blob || blob.type !== 'image/jpeg' || blob.size < 1 || blob.size > MAX_HOST_JPEG_BYTES) continue;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      if (current() && bytes.byteLength === blob.size) return bytes;
+      bytes.fill(0);
+      return null;
+    }
+    return null;
+  } finally {
+    source.width = 0;
+    resized.width = 0;
+  }
+}
