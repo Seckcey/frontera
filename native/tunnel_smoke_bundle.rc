@@ -1,0 +1,3 @@
+#include "tunnel_smoke_bundle.hpp"
+
+FRONTERA_TUNNEL_HOST_JS RCDATA "staff-tunnel-host.js"
