@@ -26,6 +26,8 @@ HELPER_PATH = BASE_DIR / "check_gateway_ready.py"
 GATEWAY_UNIT_PATH = BASE_DIR / "frontera-gateway.service"
 GWLINK_UNIT_PATH = BASE_DIR / "frontera-gwlink.service"
 MPLINK_UNIT_PATH = BASE_DIR / "frontera-mplink.service"
+CERT_CHECK_UNIT_PATH = BASE_DIR / "frontera-cert-check@.service"
+CERT_CHECK_TIMER_PATH = BASE_DIR / "frontera-cert-check@.timer"
 
 _SPEC = importlib.util.spec_from_file_location("check_gateway_ready", HELPER_PATH)
 if _SPEC is None or _SPEC.loader is None:
@@ -34,7 +36,7 @@ cgr = importlib.util.module_from_spec(_SPEC)
 sys.modules["check_gateway_ready"] = cgr
 _SPEC.loader.exec_module(cgr)
 
-ALLOWED_UNIT_SECTIONS = frozenset({"Unit", "Service", "Install"})
+ALLOWED_UNIT_SECTIONS = frozenset({"Unit", "Service", "Timer", "Install"})
 
 
 def parse_systemd_unit(path: Path) -> dict[str, dict[str, list[str]]]:
@@ -227,6 +229,33 @@ def _non_root_posix_context_if_root_runner() -> Iterator[None]:
 
 
 class SystemdUnitTemplateTests(unittest.TestCase):
+    def test_certificate_timer_runs_only_the_local_one_shot_checker(self) -> None:
+        service = parse_systemd_unit(CERT_CHECK_UNIT_PATH)
+        self.assertEqual(set(service), {"Unit", "Service"})
+        self.assertNotIn("Wants", service["Unit"])
+        self.assertNotIn("Requires", service["Unit"])
+        svc = service["Service"]
+        expected = {
+            "Type": ["oneshot"], "User": ["frontera-%i"], "Group": ["frontera-%i"],
+            "DynamicUser": ["no"], "PrivateNetwork": ["yes"], "SystemCallFilter": ["~@network-io"],
+            "SystemCallErrorNumber": ["EPERM"],
+            "RestrictAddressFamilies": ["AF_UNIX"], "ProtectSystem": ["strict"],
+            "NoNewPrivileges": ["yes"], "CapabilityBoundingSet": [""], "AmbientCapabilities": [""],
+            "ExecStart": ["/usr/bin/python3 -IB /usr/local/libexec/frontera-v2/check_staff_identity.py %i"],
+        }
+        for directive, value in expected.items():
+            self.assertEqual(svc.get(directive), value)
+        for directive in ("ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "Restart"):
+            self.assertNotIn(directive, svc)
+        self.assertLessEqual(parse_systemd_seconds(svc["TimeoutStartSec"][0]), 30)
+
+        timer = parse_systemd_unit(CERT_CHECK_TIMER_PATH)
+        self.assertEqual(set(timer), {"Unit", "Timer", "Install"})
+        self.assertEqual(timer["Timer"], {
+            "OnCalendar": ["daily"], "Persistent": ["yes"], "Unit": ["frontera-cert-check@%i.service"],
+        })
+        self.assertEqual(timer["Install"], {"WantedBy": ["timers.target"]})
+
     def test_all_units_are_opt_in_system_units_without_session_or_stock_hooks(self) -> None:
         for unit_path in (GATEWAY_UNIT_PATH, GWLINK_UNIT_PATH, MPLINK_UNIT_PATH):
             self.assertTrue(unit_path.is_file(), f"missing {unit_path.name}")

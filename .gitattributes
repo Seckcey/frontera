@@ -9,5 +9,6 @@ go.sum text eol=lf
 /deploy/links/*.py text eol=lf
 /deploy/links/*.cfg.in text eol=lf
 /deploy/systemd/*.service text eol=lf
+/deploy/systemd/*.timer text eol=lf
 /deploy/systemd/*.py text eol=lf
 /deploy/links/apache-v2.conf.in text eol=lf

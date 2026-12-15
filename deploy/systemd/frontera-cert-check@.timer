@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Frontera staff link %i certificate expiry check
+
+[Timer]
+OnCalendar=daily
+Persistent=yes
+Unit=frontera-cert-check@%i.service
+
+[Install]
+WantedBy=timers.target

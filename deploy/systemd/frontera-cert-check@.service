@@ -1,0 +1,23 @@
+[Unit]
+Description=Check Frontera staff link %i certificate expiry
+
+[Service]
+Type=oneshot
+User=frontera-%i
+Group=frontera-%i
+DynamicUser=no
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=~@network-io
+SystemCallErrorNumber=EPERM
+LimitCORE=0
+TimeoutStartSec=20s
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/frontera-v2/check_staff_identity.py %i
