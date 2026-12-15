@@ -4,12 +4,18 @@
 
 #include <wrl.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "user32.lib")
+#endif
 
 namespace {
 
@@ -382,6 +388,13 @@ void buffers() {
     check(!slot.drained() && !slot.stage(4), "unknown post holds slot and forbids drain");
     check(slot.release(3) && slot.close_released() && !slot.drained() && !slot.stage(4), "uncertain post remains terminal after late release");
 
+    {
+        FrameSlot failed_stage;
+        check(failed_stage.stage(1) && !failed_stage.drained(), "stage before failed unposted close");
+        failed_stage.fail_stage();
+        check(!failed_stage.drained() && !failed_stage.stage(2), "failed unposted close leaves slot uncertain and blocks future stages");
+    }
+
     NonPumpingSlotProbe probe;
     Microsoft::WRL::ComPtr<IUnknown> buffer;
     buffer.Attach(&probe);
@@ -431,19 +444,60 @@ void profile() {
 struct ProofHarness {
     Manifest pkg;
     ProofState state;
+    std::uint64_t generation = 1;
     Time now = 100'000;
     bool page_completed = true;
+    bool viewport_ok = true;
+    bool closing = false;
     std::function<bool(Action, std::string_view)> authorize;
     std::function<void(std::string_view)> on_message;
+    std::function<void(const BufferClosed&)> on_buffer_closed;
     std::function<void(std::string_view, bool)> on_pre_prepare_current;
     std::function<void(std::string_view)> on_post_authorize_current;
+    std::function<void(Action, std::string_view)> on_pre_post_current;
     std::function<void(Kind)> on_after_finish_post;
     std::vector<std::pair<Action, std::string>> authorized;
     std::vector<std::string> delivered;
+    std::vector<BufferClosed> buffer_closes;
+    std::vector<std::string> events;
 
-    explicit ProofHarness(const Manifest& m)
-        : pkg(m), state(m, attempt),
+    explicit ProofHarness(const Manifest& m, std::uint64_t gen = 1)
+        : pkg(m), state(m, attempt), generation(gen),
           authorize([](Action, std::string_view) { return true; }) {}
+
+    bool open() const { return !closing && !state.failed() && viewport_ok; }
+
+    void flush_buffer_closed() {
+        while (auto notice = state.take_buffer_close_notice()) {
+            BufferClosed event{
+                Page{generation, state.loaded()},
+                std::move(notice->run),
+                notice->capture_grant,
+                notice->frame_id,
+                notice->disposition,
+            };
+            const char* tag = event.disposition == BufferCloseDisposition::released_and_closed ? "released"
+                : event.disposition == BufferCloseDisposition::unissued_discarded ? "discarded"
+                : "uncertain";
+            events.push_back(std::string("close:") + tag + ":" + std::to_string(event.capture_grant) + ":" +
+                             std::to_string(event.frame_id));
+            buffer_closes.push_back(event);
+            if (on_buffer_closed) on_buffer_closed(event);
+        }
+    }
+
+    void close() {
+        if (closing) return;
+        state.on_close();
+        closing = true;
+        flush_buffer_closed();
+    }
+
+    void fail_surface(const char* reason) {
+        state.mark_failed(reason);
+        if (!closing) close();
+        else flush_buffer_closed();
+    }
 
     bool allow(Action action, std::string_view wire) {
         authorized.emplace_back(action, std::string(wire));
@@ -457,20 +511,20 @@ struct ProofHarness {
     }
 
     bool allow_socket(Action action, std::string_view target, std::function<void()> com_hook = {}) {
-        if (!state.sockets_allowed(now) || !state.loaded()) return false;
+        if (!open() || !state.sockets_allowed(now) || !state.loaded()) return false;
         if (com_hook) com_hook();
-        if (!page_completed || !state.sockets_allowed(now) || !allow(action, target) ||
-            !page_completed || !state.sockets_allowed(now)) return false;
+        if (!open() || !page_completed || !state.sockets_allowed(now) || !allow(action, target) ||
+            !open() || !state.sockets_allowed(now)) return false;
         return true;
     }
 
     void replay_deferred() {
-        while (!state.failed() && page_completed) {
+        while (open() && page_completed) {
             auto reply = state.take_deferred_reply();
             if (!reply) break;
             receive_impl(reply->wire, true, std::move(reply->order_lease), true);
         }
-        if (state.failed() || !page_completed) state.clear_deferred_replies();
+        if (!open() || !page_completed) state.clear_deferred_replies();
     }
 
     Decision receive(std::string_view wire, bool close_ok = true) {
@@ -480,6 +534,10 @@ struct ProofHarness {
     Decision receive_impl(std::string_view wire, bool close_ok, ProofState::OrderLease order_lease, bool from_replay) {
         if (!from_replay && !order_lease) {
             auto start = state.begin_incoming(wire, now);
+            if (start.decision == Decision::fail) {
+                flush_buffer_closed();
+                return Decision::fail;
+            }
             if (start.decision != Decision::accept) return start.decision;
             order_lease = std::move(start.lease);
         }
@@ -491,12 +549,12 @@ struct ProofHarness {
         const auto finish_order = [&] {
             order_lease.release();
             if (had_order_lease && !from_replay) {
-                if (!state.failed() && page_completed) replay_deferred();
+                if (open() && page_completed) replay_deferred();
                 else state.clear_deferred_replies();
             }
         };
         if (on_pre_prepare_current) on_pre_prepare_current(wire, from_replay);
-        if (!page_completed) {
+        if (!open() || !page_completed) {
             finish_order();
             return Decision::reject;
         }
@@ -506,71 +564,124 @@ struct ProofHarness {
             had_order_lease = true;
         }
         if (plan.decision != Decision::accept) {
-            if (plan.decision == Decision::fail) order_lease.release();
-            else finish_order();
+            if (plan.decision == Decision::fail) {
+                order_lease.release();
+                flush_buffer_closed();
+            } else {
+                finish_order();
+            }
             return plan.decision;
         }
-        if (!allow(plan.action, wire) || !page_completed) {
+        if (!allow(plan.action, wire) || !open() || !page_completed) {
             finish_order();
             return Decision::reject;
         }
         if (on_post_authorize_current) on_post_authorize_current(wire);
-        if (!page_completed) {
+        if (!open() || !page_completed) {
             finish_order();
             return Decision::reject;
         }
         const auto committed = state.commit_incoming(plan, now);
         if (committed != Decision::accept) {
-            if (committed == Decision::fail) order_lease.release();
-            else finish_order();
+            if (committed == Decision::fail) {
+                order_lease.release();
+                flush_buffer_closed();
+            } else {
+                finish_order();
+            }
             return committed;
         }
         order_lease.release();
+        delivered.emplace_back(wire);
+        events.push_back("msg:" + std::string(wire));
+        if (on_message) on_message(wire);
         if (plan.message.bridge && plan.message.bridge->kind == Kind::released) {
-            if (state.try_close_released_buffer()) {
-                if (!state.complete_buffer_close(close_ok, now)) return Decision::fail;
+            if (!open()) {
+                if (!closing && !state.failed()) fail_surface("borrowed viewport invalid");
+                else flush_buffer_closed();
+            } else if (state.try_close_released_buffer()) {
+                const bool ok = state.complete_buffer_close(close_ok, now);
+                flush_buffer_closed();
+                if (!ok) return Decision::fail;
             }
         }
-        delivered.emplace_back(wire);
-        if (on_message) on_message(wire);
         if (had_order_lease && !from_replay) {
-            if (!state.failed() && page_completed) replay_deferred();
+            if (open() && page_completed) replay_deferred();
             else state.clear_deferred_replies();
         }
         return Decision::accept;
     }
 
-    bool post(std::string_view wire, std::function<void()> com_hook = {}, bool com_ok = true) {
-        const auto m = decode(wire, Sender::native, pkg);
-        if (!m || m->kind == Kind::pixels) return false;
-        if (m->kind == Kind::stop) state.revoke();
-        const auto action = state.outgoing_action(*m, now);
-        if (!action || !page_completed || !allow(*action, wire)) return false;
-        if (!page_completed || state.outgoing_action(*m, now) != action || !state.begin_outgoing_post(m->kind)) return false;
+    bool post(std::string_view wire, std::function<void()> com_hook = {}, bool com_ok = true,
+              std::function<void()> pre_auth_current_hook = {}) {
+        const auto cmd = decode_outgoing(wire, pkg);
+        if (!cmd) return false;
+        if (cmd->is_stop()) state.revoke();
+        if (cmd->is_idle() && !state.observe_time(now)) return false;
+        const auto action = state.outgoing_action(*cmd, now);
+        if (!action) return false;
+        if (pre_auth_current_hook) pre_auth_current_hook();
+        if (on_pre_post_current) on_pre_post_current(*action, wire);
+        if (!open() || !page_completed) return false;
+        if ((cmd->is_idle() && !state.observe_time(now)) || state.outgoing_action(*cmd, now) != action) return false;
+        if (!allow(*action, wire)) return false;
+        if (!open() || !state.begin_outgoing_post(*cmd, now)) return false;
         if (com_hook) com_hook();
-        state.finish_outgoing_post(*m, com_ok && page_completed, now);
-        if (!com_ok || !page_completed) return false;
-        if (on_after_finish_post) on_after_finish_post(m->kind);
+        const bool post_ok = com_ok && open() && page_completed;
+        state.finish_outgoing_post(*cmd, post_ok, now);
+        if (!post_ok) {
+            flush_buffer_closed();
+            return false;
+        }
+        if (on_after_finish_post && cmd->bridge) on_after_finish_post(cmd->bridge->kind);
         replay_deferred();
-        return !state.failed() && state.outgoing_result(m->kind);
+        return open() && state.outgoing_result(cmd->kind);
     }
 
     wire::PixelPost post_pixels(std::string_view wire, std::size_t rgba_size,
                                 std::function<void()> post_hook = {}, bool post_ok = true, bool close_ok = true,
-                                std::function<void()> pre_auth_hook = {}) {
-        if (!page_completed) return wire::PixelPost::not_posted;
+                                std::function<void()> pre_auth_hook = {},
+                                bool alloc_ok = true, bool abort_close_ok = true, bool fail_on_unknown_post = false) {
+        if (state.post_busy() || !open() || !page_completed) return wire::PixelPost::not_posted;
         const auto bytes = state.stage_pixels(wire, rgba_size, now);
         if (!bytes) return wire::PixelPost::not_posted;
+        if (!alloc_ok) {
+            state.abort_staged_pixels(abort_close_ok);
+            if (abort_close_ok) fail_surface("shared RGBA allocation");
+            else fail_surface("unposted buffer close");
+            return wire::PixelPost::not_posted;
+        }
         if (pre_auth_hook) pre_auth_hook();
-        if (!page_completed || !state.staged_pixels_live(now) || !allow(Action::pixels, wire) ||
-            !page_completed || !state.issue_staged_pixels(now)) {
-            state.abort_staged_pixels();
+        if (!open() || !page_completed || !state.staged_pixels_live(now) || !allow(Action::pixels, wire) ||
+            !open() || !state.issue_staged_pixels(now)) {
+            state.abort_staged_pixels(abort_close_ok);
+            if (!abort_close_ok) fail_surface("unposted buffer close");
+            else flush_buffer_closed();
             return wire::PixelPost::not_posted;
         }
         if (post_hook) post_hook();
         state.finish_pixels_post(post_ok, now);
-        if (state.try_close_released_buffer()) state.complete_buffer_close(close_ok, now);
-        return post_ok ? wire::PixelPost::posted : wire::PixelPost::unknown;
+        if (!post_ok) {
+            if (state.try_close_released_buffer()) {
+                state.complete_buffer_close(close_ok, now);
+            }
+            if (fail_on_unknown_post) fail_surface("uncertain shared-buffer post");
+            else flush_buffer_closed();
+            return wire::PixelPost::unknown;
+        }
+        if (!open()) {
+            if (!closing && !state.failed()) fail_surface("borrowed viewport invalid");
+            else flush_buffer_closed();
+            return wire::PixelPost::posted;
+        }
+        if (state.try_close_released_buffer()) {
+            const bool ok = state.complete_buffer_close(close_ok, now);
+            if (!ok) fail_surface("released buffer close");
+            else flush_buffer_closed();
+            return wire::PixelPost::posted;
+        }
+        flush_buffer_closed();
+        return wire::PixelPost::posted;
     }
 };
 
@@ -591,12 +702,18 @@ std::string make_evidence_wire(std::string_view run_id, std::string_view subtype
     return "H2 EVIDENCE " + std::string(run_id) + " " + std::string(subtype) + " " + std::string(payload);
 }
 
-std::string grant_wire(Time seq = 1, Time until_unix_ms = 103'000, std::string_view run_id = run) {
-    return "H2 GRANT " + std::string(run_id) + " " + std::to_string(seq) + " 10 " + std::to_string(until_unix_ms) + " 3000";
+std::string grant_wire(Time seq = 1, Time until_unix_ms = 103'000, std::string_view run_id = run,
+                       Time elapsed = 10, Time ttl = 3000) {
+    return "H2 GRANT " + std::string(run_id) + " " + std::to_string(seq) + " " + std::to_string(elapsed) + " " +
+        std::to_string(until_unix_ms) + " " + std::to_string(ttl);
 }
 
 std::string frame_wire(Time grant_seq = 1, Time frame_id = 1, std::string_view run_id = run) {
     return "H2 FRAME " + std::string(run_id) + " " + std::to_string(grant_seq) + " " + std::to_string(frame_id);
+}
+
+std::string idle_wire(Time grant_seq, Time frame_id, std::string_view run_id = run) {
+    return "H2 IDLE " + std::string(run_id) + " " + std::to_string(grant_seq) + " " + std::to_string(frame_id);
 }
 
 std::string pixels_wire(Time grant_seq, Time frame_id, Time not_after_unix_ms, std::string_view run_id = run) {
@@ -645,6 +762,7 @@ void bring_to_active(ProofHarness& h, bool with_manifest = true) {
 }
 
 void post_and_release_frame(ProofHarness& h, Time grant_seq, Time frame_id, Time not_after_unix_ms) {
+    check(h.receive(frame_wire(grant_seq, frame_id)) == Decision::accept, "matching frame demand accepted");
     check(h.post_pixels(pixels_wire(grant_seq, frame_id, not_after_unix_ms), 4) == wire::PixelPost::posted, "pixels posted");
     check(h.receive(released_wire(frame_id)) == Decision::accept, "frame released and closed");
 }
@@ -894,6 +1012,7 @@ void proof_paint_and_input() {
         ProofHarness h(*pkg);
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant for early release success");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame for early release success");
         check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, [&] {
             check(h.receive(released_wire(1)) == Decision::accept, "early release accepted during pixel post");
             check(h.state.frame_metadata_count() == 0, "metadata not recorded before pixel post returns");
@@ -908,6 +1027,7 @@ void proof_paint_and_input() {
         ProofHarness h(*pkg);
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant for early release failed post");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame for early release failed post");
         check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, [&] {
             check(h.receive(released_wire(1)) == Decision::accept, "early release arrives during failing post");
         }, false, true) == wire::PixelPost::unknown, "failed pixel post reports unknown");
@@ -922,6 +1042,7 @@ void proof_paint_and_input() {
         ProofHarness h(*pkg);
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant for failed post late release");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame for failed post late release");
         check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, {}, false, true) == wire::PixelPost::unknown,
               "failed pixel post without early release");
         check(h.receive(released_wire(1)) == Decision::accept, "late release closes leaked handle");
@@ -936,6 +1057,7 @@ void proof_paint_and_input() {
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant for buffer close failure");
         post_and_release_frame(h, 1, 1, 103'000);
         check(h.receive(make_painted_wire(1, 1, 1)) == Decision::accept, "frame 1 painted");
+        check(h.receive(frame_wire(1, 2)) == Decision::accept, "frame 2 demand for buffer close failure");
         check(h.post_pixels(pixels_wire(1, 2, 103'000), 4) == wire::PixelPost::posted, "frame 2 posted");
         check(h.receive(released_wire(2), false) == Decision::fail && h.state.failed(),
               "buffer close failure fails surface");
@@ -1008,6 +1130,7 @@ void proof_paint_and_input() {
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 106'000)) == Decision::accept && h.state.grant_seen(),
               "grant accepted for pixel expiry tests");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame 1 demand for pixel expiry tests");
         h.now = 103'000;
         check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::not_posted &&
               h.state.slot_drained() && !h.state.buffer_open() && !h.state.revoked(),
@@ -1023,6 +1146,8 @@ void proof_paint_and_input() {
               !pixel_auth_called && h.state.slot_drained() && !h.state.buffer_open() &&
               h.state.frame_metadata_count() == 0,
               "frame expiry during post_auth current() aborts before owner authorize");
+        check(h.post(idle_wire(1, 1)), "idle consumes unissued frame 1 demand");
+        check(h.receive(frame_wire(1, 2)) == Decision::accept, "frame 2 demand for final pixel authorize expiry");
         h.authorize = [&](Action action, std::string_view) {
             if (action == Action::pixels) h.now = 105'000;
             return true;
@@ -1035,6 +1160,7 @@ void proof_paint_and_input() {
         ProofHarness h(*pkg);
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant for pixel run expiry at stage");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame for pixel run expiry at stage");
         h.now = 1'000'000;
         check(h.post_pixels(pixels_wire(1, 1, 2'000'000), 4) == wire::PixelPost::not_posted &&
               h.state.revoked() && h.state.slot_drained() && !h.state.sockets_allowed(h.now),
@@ -1044,6 +1170,7 @@ void proof_paint_and_input() {
         ProofHarness h(*pkg);
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant for pixel run expiry during authorize");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame for pixel run expiry during authorize");
         h.authorize = [&](Action action, std::string_view) {
             if (action == Action::pixels) h.now = 1'000'000;
             return true;
@@ -1057,6 +1184,7 @@ void proof_paint_and_input() {
         ProofHarness h(*pkg);
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant for pixel owner denial");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame 1 for pixel owner denial");
         bool deny_once = true;
         h.authorize = [&](Action action, std::string_view) {
             if (action == Action::pixels && deny_once) {
@@ -1068,6 +1196,8 @@ void proof_paint_and_input() {
         check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::not_posted &&
               h.state.slot_drained() && !h.state.buffer_open() && !h.state.revoked(),
               "owner denial of Action::pixels aborts staged frame without revoking");
+        check(h.post(idle_wire(1, 1)), "idle consumes denied frame 1 demand");
+        check(h.receive(frame_wire(1, 2)) == Decision::accept, "frame 2 after transient pixel denial");
         check(h.post_pixels(pixels_wire(1, 2, 103'000), 4) == wire::PixelPost::posted,
               "subsequent frame can post after transient pixel denial");
     }
@@ -1075,6 +1205,7 @@ void proof_paint_and_input() {
         ProofHarness h(*pkg);
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant for pixel owner revocation");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame for pixel owner revocation");
         h.authorize = [&](Action action, std::string_view) {
             if (action == Action::pixels) h.state.revoke();
             return true;
@@ -1088,6 +1219,7 @@ void proof_paint_and_input() {
         ProofHarness h(*pkg);
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant for reentrant Stop before pixel authorize");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame for reentrant Stop before pixel authorize");
         bool pixel_auth_called = false;
         bool stop_busy = false;
         h.authorize = [&](Action action, std::string_view) {
@@ -1110,6 +1242,7 @@ void proof_paint_and_input() {
         ProofHarness h(*pkg);
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant for reentrant Stop during pixel authorize");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame for reentrant Stop during pixel authorize");
         bool stop_busy = false;
         h.authorize = [&](Action action, std::string_view) {
             if (action == Action::pixels) {
@@ -1342,6 +1475,7 @@ void proof_evidence_and_shutdown_directions() {
         ProofHarness h(*pkg);
         bring_to_active(h, true);
         check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame demand for open buffer drain");
         check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted, "open buffer");
         check(h.receive(drain_wire(drain_nonce_a)) == Decision::accept, "drain while buffer open");
         check(!h.post(drained_wire(drain_nonce_a)), "DRAINED blocked while shared buffer still open");
@@ -2793,17 +2927,1164 @@ void proof_evidence_and_shutdown_directions() {
     }
 }
 
+void idle_protocol() {
+    const auto pkg = parse_manifest(manifest());
+    check(pkg.has_value(), "manifest for idle protocol tests");
+
+    const auto expect_idle = [](std::string_view run_id, std::string_view grant_text, std::string_view frame_text,
+                                Time expected_grant, Time expected_frame, const char* label) {
+        const std::string text = "H2 IDLE " + std::string(run_id) + " " + std::string(grant_text) + " " + std::string(frame_text);
+        const auto parsed = decode_idle(text);
+        check(parsed && parsed->run == run_id && parsed->run.data() == text.data() + 8 &&
+              parsed->capture_grant == expected_grant && parsed->frame_id == expected_frame, label);
+    };
+
+    expect_idle(run, "1", "1", 1, 1, "minimum canonical production H2 IDLE");
+    expect_idle("00000000000000000000000000000001", "7", "42", 7, 42, "distinct grant and frame order in H2 IDLE");
+    expect_idle("0123456789abcdef0123456789abcdef", "9007199254740991", "9007199254740991",
+                wire::maximum_wire_integer, wire::maximum_wire_integer, "maximum JS-safe integers in H2 IDLE");
+    expect_idle("ffffffffffffffffffffffffffffffff", "1", "9007199254740991",
+                1, wire::maximum_wire_integer, "highest hex run with mixed H2 IDLE bounds");
+
+    const std::string valid_idle = idle_wire(1, 1);
+    check(!wire::decode(valid_idle, Sender::native) && !wire::decode(valid_idle, Sender::web),
+          "legacy tunnel_web::decode refuses H2 IDLE in both directions");
+    check(!decode(valid_idle, Sender::native, *pkg) && !decode(valid_idle, Sender::web, *pkg),
+          "production bridge decode remains disjoint from H2 IDLE");
+    check(!decode_proof(valid_idle) && !decode_incoming(valid_idle, *pkg),
+          "proof and incoming web-to-native decoders refuse H2 IDLE");
+    const auto outgoing = decode_outgoing(valid_idle, *pkg);
+    check(outgoing && outgoing->is_idle() && outgoing->kind == OutgoingKind::idle &&
+          !outgoing->bridge && outgoing->idle && outgoing->idle->run == run &&
+          outgoing->idle->capture_grant == 1 && outgoing->idle->frame_id == 1,
+          "decode_outgoing recognizes production H2 IDLE");
+
+    const std::string invalid_idles[] = {
+        "",
+        " H2 IDLE " + std::string(run) + " 1 1",
+        "H2 IDLE " + std::string(run) + " 1 1 ",
+        "H2 IDLE " + std::string(run) + " 1 1\n",
+        "H2 IDLE " + std::string(run) + " 1 1\r",
+        "H2 IDLE " + std::string(run) + " 1 1\r\n",
+        "H2  IDLE " + std::string(run) + " 1 1",
+        "H2 IDLE  " + std::string(run) + " 1 1",
+        "H2 IDLE " + std::string(run) + "  1 1",
+        "H2 IDLE " + std::string(run) + " 1  1",
+        "H2\tIDLE " + std::string(run) + " 1 1",
+        "H2 IDLE " + std::string(run) + "\t1 1",
+        "H2\xc2\xa0IDLE " + std::string(run) + " 1 1",
+        "H2 IDLE " + std::string(run) + " 1 1\x1f",
+        "H2 IDLE " + std::string(run) + " 1 1\x7f",
+        "H2 IDLE " + std::string(run) + " 1",
+        "H2 IDLE " + std::string(run),
+        "H2 IDLE " + std::string(run) + " 1 1 1",
+        "H2 IDLE " + std::string(run) + " 1 1 extra",
+        "H2 IDLE " + std::string(run) + " 1 " + std::string(4096, '1'),
+        "H2 IDLE " + std::string(run) + " 1 " + std::string(100, '1'),
+        "H2 IDLE " + std::string(run) + " 9007199254740992 1",
+        "H2 IDLE " + std::string(run) + " 1 9007199254740992",
+        "H2 IDLE " + std::string(run) + " 0 1",
+        "H2 IDLE " + std::string(run) + " 1 0",
+        "H2 IDLE " + std::string(run) + " 01 1",
+        "H2 IDLE " + std::string(run) + " 1 01",
+        "H2 IDLE " + std::string(run) + " +1 1",
+        "H2 IDLE " + std::string(run) + " -1 1",
+        "H2 IDLE " + std::string(run) + " 1.0 1",
+        "H2 IDLE " + std::string(run) + " 1e1 1",
+        "H2 IDLE " + std::string(run) + " 1a 1",
+        "H2 IDLE 00000000000000000000000000000000 1 1",
+        "H2 IDLE 1111111111111111111111111111111A 1 1",
+        "H2 IDLE 1111111111111111111111111111111 1 1",
+        "H2 IDLE 111111111111111111111111111111111 1 1",
+        "H2 idle " + std::string(run) + " 1 1",
+        "h2 IDLE " + std::string(run) + " 1 1",
+        "H1 IDLE " + std::string(run) + " 1 1",
+        "H3 IDLE " + std::string(run) + " 1 1",
+        "H2 STOP " + std::string(run),
+        "H2 FRAME " + std::string(run) + " 1 1",
+    };
+    for (const auto& bad : invalid_idles) {
+        check(!decode_idle(bad), "malformed or non-canonical H2 IDLE rejected");
+    }
+
+    std::string trailing_nul = valid_idle;
+    trailing_nul.push_back('\0');
+    std::string embedded_nul = "H2 IDLE ";
+    embedded_nul.append(run);
+    embedded_nul.push_back('\0');
+    embedded_nul.append("1 1");
+    check(!decode_idle(trailing_nul) && !decode_idle(embedded_nul), "NUL in H2 IDLE rejected");
+
+    // Incoming H2 IDLE from web fails closed as invalid host bridge data.
+    {
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant before web-sent idle");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame before web-sent idle");
+        check(h.receive(valid_idle) == Decision::fail && h.state.failed(),
+              "web-to-native H2 IDLE rejected as invalid bridge data");
+    }
+}
+
+void idle_and_demand_correlation() {
+    const auto pkg = parse_manifest(manifest());
+    check(pkg.has_value(), "manifest for idle and demand correlation tests");
+
+    // 1. Unsolicited PIXELS and IDLE rejected without committed H2 FRAME; mismatched run/grant/frame rejected.
+    {
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant 1");
+        check(!h.post(idle_wire(1, 1)) && h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::not_posted,
+              "unsolicited IDLE and PIXELS rejected before committed H2 FRAME");
+        check(h.buffer_closes.empty() && h.state.slot_drained() && !h.state.failed(),
+              "unsolicited rejections emit no buffer_closed and do not fail surface");
+
+        check(h.receive(frame_wire(2, 1)) == Decision::reject && !h.state.has_pending_demand(),
+              "H2 FRAME with mismatched grant rejected");
+        check(h.receive(frame_wire(1, 1)) == Decision::accept && h.state.has_pending_demand() &&
+              h.state.pending_demand_grant() == 1 && h.state.pending_demand_frame() == 1,
+              "matching H2 FRAME commits pending demand");
+        check(h.receive(frame_wire(1, 2)) == Decision::reject && h.state.pending_demand_frame() == 1,
+              "second crossed H2 FRAME rejected while first demand pending");
+        check(!h.post(idle_wire(1, 1, other_run)) && !h.post(idle_wire(2, 1)) && !h.post(idle_wire(1, 2)),
+              "mismatched run, grant, or frame H2 IDLE rejected without consuming demand");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000, other_run), 4) == wire::PixelPost::not_posted &&
+              h.post_pixels(pixels_wire(2, 1, 103'000), 4) == wire::PixelPost::not_posted &&
+              h.post_pixels(pixels_wire(1, 2, 103'000), 4) == wire::PixelPost::not_posted,
+              "mismatched run, grant, or frame PIXELS rejected without consuming demand");
+        check(h.state.has_pending_demand() && h.state.pending_demand_frame() == 1,
+              "rejected mismatches preserve live pending demand");
+
+        // Owner authorization for IDLE uses Action::idle; denial does not consume demand or fail surface.
+        bool deny_idle_once = true;
+        bool saw_idle_action = false;
+        h.authorize = [&](Action action, std::string_view wire_msg) {
+            if (action == Action::idle) {
+                saw_idle_action = true;
+                check(wire_msg == idle_wire(1, 1), "Action::idle carries exact H2 IDLE wire");
+                if (deny_idle_once) {
+                    deny_idle_once = false;
+                    return false;
+                }
+            }
+            return true;
+        };
+        check(!h.post(idle_wire(1, 1)) && saw_idle_action && h.state.has_pending_demand() && !h.state.failed(),
+              "caller Action::idle denial (e.g. stricter monotonic deadline) rejects without consuming demand");
+
+        // Accepted H2 IDLE consumes request once with no FrameSlot, RELEASED, buffer_closed, paint metadata, or input.
+        check(h.post(idle_wire(1, 1)) && !h.state.has_pending_demand() && h.state.slot_drained() &&
+              !h.state.buffer_open() && h.state.frame_metadata_count() == 0 && !h.state.first_paint_accepted() &&
+              h.buffer_closes.empty(),
+              "successful H2 IDLE consumes demand once with no slot, buffer, metadata, or paint");
+        check(!h.post(idle_wire(1, 1)), "replayed H2 IDLE after consumption rejected");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::not_posted && h.buffer_closes.empty(),
+              "stale PIXELS after idle rejected with no buffer_closed");
+        check(h.receive(make_painted_wire(1, 1, 1)) == Decision::reject && !h.state.first_paint_accepted(),
+              "H2 PAINTED for idle frame rejected");
+        check(h.receive(input_wire(1)) == Decision::reject, "H2 INPUT remains blocked after idle without genuine paint");
+        check(h.receive(frame_wire(1, 1)) == Decision::reject, "replayed H2 FRAME for consumed frame id rejected");
+
+        // Unsolicited H2 RELEASED after idle fails surface without inferring a buffer_closed id.
+        check(h.receive(released_wire(1)) == Decision::fail && h.state.failed() && h.buffer_closes.empty(),
+              "H2 RELEASED after idle fails without fabricating buffer_closed");
+    }
+
+    // 2. Successful H2 IDLE protects prior genuine paint, metadata, and input eligibility.
+    {
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 105'000)) == Decision::accept, "grant for paint protection");
+        post_and_release_frame(h, 1, 1, 105'000);
+        check(h.receive(make_painted_wire(1, 1, 1)) == Decision::accept && h.state.first_paint_accepted(),
+              "frame 1 genuinely painted");
+        post_and_release_frame(h, 1, 2, 105'000);
+        check(h.state.frame_metadata_count() == 1 && h.buffer_closes.size() == 2,
+              "frame 2 metadata live prior to idle");
+        check(h.receive(frame_wire(1, 3)) == Decision::accept, "frame 3 demand");
+        check(h.post(idle_wire(1, 3)) && !h.state.has_pending_demand() && h.state.first_paint_accepted() &&
+              h.state.frame_metadata_count() == 1 && h.buffer_closes.size() == 2,
+              "H2 IDLE protects prior genuine paint and prior frame metadata without adding new metadata");
+        check(h.receive(make_painted_wire(1, 3, 2)) == Decision::reject,
+              "H2 PAINTED for idle frame 3 rejected while prior paint stays intact");
+        check(h.receive(input_wire(1)) == Decision::accept, "prior genuine paint input eligibility preserved after idle");
+        check(h.receive(make_painted_wire(1, 2, 2)) == Decision::accept && h.state.frame_metadata_count() == 0,
+              "prior genuine frame 2 metadata still usable after idle frame 3");
+        post_and_release_frame(h, 1, 4, 105'000);
+        check(h.state.frame_metadata_count() == 1 && h.buffer_closes.size() == 3,
+              "subsequent real frame 4 succeeds cleanly after idle");
+    }
+
+    // 3. Grant renewal before original cutoff: TS tests 1057-77 parity (no grant rewrite, original grant only).
+    {
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        h.now = 100'000;
+        check(h.receive(grant_wire(1, 100'500, run, 10, 500)) == Decision::accept, "grant 1 until 100500");
+        h.now = 100'100;
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame 1 under grant 1");
+        h.now = 100'300;
+        check(h.receive(grant_wire(1, 101'800, run, 300, 1500)) == Decision::reject, "duplicate grant 1 rejected");
+        check(h.receive(grant_wire(3, 101'800, run, 300, 1500)) == Decision::reject, "skipped grant 3 rejected");
+        check(h.receive(grant_wire(2, 101'800, run, 5, 1500)) == Decision::reject, "elapsed regression grant rejected");
+        check(h.receive(grant_wire(2, 101'800, run, 300, 1500)) == Decision::accept &&
+              h.state.current_grant_sequence() == 2 && h.state.pending_demand_grant() == 1,
+              "grant 2 renewal advances current grant without rewriting pending frame 1 demand");
+        h.now = 100'350;
+        check(!h.post(idle_wire(2, 1)), "IDLE rewritten to renewed grant 2 rejected");
+        check(h.post_pixels(pixels_wire(2, 1, 101'800), 4) == wire::PixelPost::not_posted,
+              "PIXELS rewritten to renewed grant 2 rejected");
+        check(h.post(idle_wire(1, 1)) && !h.state.has_pending_demand(),
+              "IDLE for still-live original grant 1 accepted before original cutoff");
+        check(h.receive(frame_wire(1, 2)) == Decision::reject, "new H2 FRAME under stale grant 1 rejected after renewal");
+        check(h.receive(frame_wire(2, 2)) == Decision::accept, "new H2 FRAME under renewed grant 2 accepted");
+        check(h.post_pixels(pixels_wire(2, 2, 101'800), 4) == wire::PixelPost::posted &&
+              h.receive(released_wire(2)) == Decision::accept, "PIXELS under renewed grant 2 succeeds");
+    }
+
+    // 4. Grant renewal past original wall cutoff rejects IDLE and PIXELS for original grant even while renewed grant is live.
+    {
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        h.now = 100'000;
+        check(h.receive(grant_wire(1, 100'500, run, 10, 500)) == Decision::accept, "grant 1");
+        h.now = 100'100;
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame 1 under grant 1");
+        h.now = 100'300;
+        check(h.receive(grant_wire(2, 101'800, run, 300, 1500)) == Decision::accept, "grant 2 renewal");
+        h.now = 100'500;
+        check(!h.post(idle_wire(1, 1)) && !h.post(idle_wire(2, 1)),
+              "IDLE rejected past original grant 1 wall cutoff despite live grant 2");
+        check(h.post_pixels(pixels_wire(1, 1, 101'800), 4) == wire::PixelPost::not_posted &&
+              h.post_pixels(pixels_wire(2, 1, 101'800), 4) == wire::PixelPost::not_posted,
+              "PIXELS rejected past original grant 1 wall cutoff despite live grant 2");
+    }
+
+    // 5. PIXELS for original grant succeeds before original cutoff after renewal, and its paint deadline clamps to original cutoff.
+    {
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        h.now = 100'000;
+        check(h.receive(grant_wire(1, 100'500, run, 10, 500)) == Decision::accept, "grant 1");
+        h.now = 100'100;
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame 1");
+        h.now = 100'300;
+        check(h.receive(grant_wire(2, 101'800, run, 300, 1500)) == Decision::accept, "grant 2");
+        h.now = 100'350;
+        check(h.post_pixels(pixels_wire(1, 1, 101'800), 4) == wire::PixelPost::posted &&
+              h.receive(released_wire(1)) == Decision::accept,
+              "PIXELS under still-live original grant 1 succeeds after renewal");
+        h.now = 100'500;
+        check(h.receive(make_painted_wire(1, 1, 1)) == Decision::reject && !h.state.first_paint_accepted(),
+              "PAINTED past clamped original grant 1 cutoff rejected");
+    }
+
+    // 6. Expired current grant without renewal rejects IDLE, PIXELS, FRAME, and late renewal.
+    {
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        h.now = 100'000;
+        check(h.receive(grant_wire(1, 100'500, run, 10, 500)) == Decision::accept, "grant 1");
+        h.now = 100'100;
+        check(h.receive(frame_wire(1, 1)) == Decision::accept, "frame 1");
+        h.now = 100'500;
+        check(!h.post(idle_wire(1, 1)), "expired current grant rejects IDLE");
+        check(h.post_pixels(pixels_wire(1, 1, 101'000), 4) == wire::PixelPost::not_posted,
+              "expired current grant rejects PIXELS");
+        check(h.receive(grant_wire(2, 102'000, run, 500, 1500)) == Decision::reject,
+              "late grant renewal after expiry rejected");
+    }
+
+    // 7. Nested IDLE, PIXELS, FRAME, GRANT, STOP, and expiry at pre-authorize current(), authorize(), and COM boundaries.
+    {
+        // 7a. Expiry during pre-authorize current() blocks Action::idle completely.
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        h.now = 100'000;
+        check(h.receive(grant_wire(1, 100'500, run, 10, 500)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup pre-auth idle expiry");
+        bool idle_authed = false;
+        h.authorize = [&](Action action, std::string_view) {
+            if (action == Action::idle) idle_authed = true;
+            return true;
+        };
+        check(!h.post(idle_wire(1, 1), {}, true, [&] { h.now = 100'500; }) && !idle_authed,
+              "expiry during pre-authorize current() skips Action::idle");
+    }
+    {
+        // 7b. Expiry during Action::idle fails purely local begin_outgoing_post without dispatching COM.
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        h.now = 100'000;
+        check(h.receive(grant_wire(1, 100'500, run, 10, 500)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup post-auth idle expiry");
+        bool dispatched = false;
+        h.authorize = [&](Action action, std::string_view) {
+            if (action == Action::idle) h.now = 100'500;
+            return true;
+        };
+        check(!h.post(idle_wire(1, 1), [&] { dispatched = true; }) && !dispatched,
+              "expiry during Action::idle blocks COM dispatch purely locally");
+    }
+    {
+        // 7c. Nested IDLE inside Action::idle consumes once; outer IDLE cannot dispatch a second time.
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup nested idle in authorize");
+        unsigned dispatches = 0;
+        bool reentered = false;
+        h.authorize = [&](Action action, std::string_view) {
+            if (action == Action::idle && !reentered) {
+                reentered = true;
+                check(h.post(idle_wire(1, 1), [&] { ++dispatches; }), "inner nested IDLE succeeds once");
+            }
+            return true;
+        };
+        check(!h.post(idle_wire(1, 1), [&] { ++dispatches; }) && reentered && dispatches == 1,
+              "outer IDLE refuses second dispatch after nested IDLE consumed demand");
+    }
+    {
+        // 7c2. Nested PIXELS inside Action::idle consumes demand; outer IDLE cannot dispatch.
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup nested pixels in Action::idle");
+        bool idle_dispatched = false;
+        bool nested_pixels_posted = false;
+        h.authorize = [&](Action action, std::string_view) {
+            if (action == Action::idle && !nested_pixels_posted) {
+                nested_pixels_posted =
+                    h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted;
+            }
+            return true;
+        };
+        check(!h.post(idle_wire(1, 1), [&] { idle_dispatched = true; }) &&
+              nested_pixels_posted && !idle_dispatched && h.state.buffer_open(),
+              "nested PIXELS inside Action::idle consumes demand and prevents outer IDLE dispatch");
+        check(h.receive(released_wire(1)) == Decision::accept && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::released_and_closed,
+              "nested PIXELS buffer still releases and closes cleanly");
+    }
+    {
+        // 7c3. Peer DRAIN during pre-authorize current() of post(H2 IDLE) revokes before Action::idle runs.
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup peer DRAIN during pre-auth current()");
+        bool idle_authed = false;
+        h.authorize = [&](Action action, std::string_view) {
+            if (action == Action::idle) idle_authed = true;
+            return true;
+        };
+        check(!h.post(idle_wire(1, 1), {}, true, [&] {
+            check(h.receive(drain_wire(drain_nonce_a)) == Decision::accept, "peer DRAIN accepted in pre-auth current()");
+        }) && !idle_authed && h.state.revoked() && h.state.drain_nonce() == drain_nonce_a,
+              "peer DRAIN during pre-authorize current() revokes and skips Action::idle");
+    }
+    {
+        // 7d. Nested IDLE, PIXELS, FRAME, GRANT, and STOP inside PostWebMessageAsString(H2 IDLE) COM boundary.
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup COM boundary exclusion during IDLE");
+        bool nested_checked = false;
+        check(h.post(idle_wire(1, 1), [&] {
+            nested_checked = true;
+            check(!h.state.has_pending_demand(), "demand already consumed before IDLE COM dispatch");
+            check(!h.post(idle_wire(1, 1)), "reentrant IDLE blocked by posting_ during IDLE COM");
+            check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::not_posted,
+                  "reentrant PIXELS blocked by posting_ during IDLE COM");
+            check(h.receive(frame_wire(1, 2)) == Decision::reject,
+                  "crossed H2 FRAME blocked during IDLE COM post");
+            check(h.receive(grant_wire(2, 105'000, run, 20, 3000)) == Decision::accept &&
+                  h.state.current_grant_sequence() == 2,
+                  "H2 GRANT renewal preserved cleanly during IDLE COM post");
+        }, true), "IDLE COM post succeeds while preserving grant renewal");
+        check(nested_checked && !h.state.failed() && h.state.current_grant_sequence() == 2 &&
+              h.receive(frame_wire(2, 2)) == Decision::accept,
+              "post-IDLE state accepts next H2 FRAME under preserved grant 2");
+    }
+    {
+        // 7e. Reentrant IDLE blocked during pixel_posting_ (both authorize and PostSharedBufferToScript).
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup pixel_posting_ exclusion for IDLE");
+        bool auth_blocked = false;
+        bool post_blocked = false;
+        h.authorize = [&](Action action, std::string_view) {
+            if (action == Action::pixels) {
+                auth_blocked = !h.post(idle_wire(1, 1));
+            }
+            return true;
+        };
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, [&] {
+            post_blocked = !h.post(idle_wire(1, 1));
+            check(h.receive(frame_wire(1, 2)) == Decision::reject, "crossed H2 FRAME blocked during pixel post");
+        }) == wire::PixelPost::posted, "pixel post succeeds while excluding IDLE");
+        check(auth_blocked && post_blocked && !h.state.has_pending_demand(),
+              "IDLE excluded during both pixel authorize and pixel COM dispatch");
+        check(h.receive(frame_wire(1, 2)) == Decision::reject, "crossed H2 FRAME blocked while buffer open");
+        check(h.receive(released_wire(1)) == Decision::accept && h.receive(frame_wire(1, 2)) == Decision::accept,
+              "H2 FRAME 2 accepted once frame 1 buffer released and closed");
+    }
+    {
+        // 7f. Reentrant local Stop during Action::idle and during IDLE COM dispatch always wins.
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup Stop in Action::idle");
+        bool dispatched = false;
+        h.authorize = [&](Action action, std::string_view) {
+            if (action == Action::idle) {
+                check(h.post(stop_wire()), "nested Stop inside Action::idle posts immediately");
+            }
+            return true;
+        };
+        check(!h.post(idle_wire(1, 1), [&] { dispatched = true; }) && !dispatched &&
+              h.state.revoked() && h.state.stop_written(),
+              "Stop inside Action::idle prevents IDLE dispatch and wins");
+    }
+    {
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup Stop in IDLE COM");
+        bool stop_busy = false;
+        check(!h.post(idle_wire(1, 1), [&] {
+            stop_busy = !h.post(stop_wire());
+            check(h.state.revoked() && h.state.phase() == BridgePhase::stopping && !h.state.stop_written(),
+                  "reentrant Stop during IDLE COM revokes immediately while busy");
+        }, true), "IDLE post returns false after reentrant Stop");
+        check(stop_busy && h.state.revoked() && !h.state.failed() && h.post(stop_wire()) && h.state.stop_written(),
+              "local Stop posts cleanly once IDLE COM returns");
+    }
+    {
+        // 7g. Unknown IDLE send (!com_ok) fails surface, never retries or revives demand, and discards deferred terminals.
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup unknown IDLE send");
+        check(!h.post(idle_wire(1, 1), [&] {
+            check(h.receive(drain_wire(drain_nonce_a)) == Decision::defer, "DRAIN deferred before IDLE COM failure");
+        }, false), "failed IDLE COM send returns false");
+        check(h.state.failed() && h.state.uncertain_post() && !h.state.has_pending_demand() && h.state.deferred_empty(),
+              "unknown IDLE send fails surface, never revives demand, and drops deferred terminals");
+        check(!h.post(idle_wire(1, 1)) && h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::not_posted,
+              "unknown IDLE send never retries");
+    }
+
+    // 8. Peer terminals during post(H2 IDLE) maintain first-arrival revocation and preserve exact replay order.
+    {
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant");
+        post_and_release_frame(h, 1, 1, 103'000);
+        check(h.receive(make_painted_wire(1, 1, 1)) == Decision::accept && h.state.first_paint_accepted(),
+              "painted before idle terminal");
+        check(h.receive(frame_wire(1, 2)) == Decision::accept, "frame 2 demand");
+        const auto drain_w = drain_wire(drain_nonce_a);
+        const auto stop_ev = make_evidence_wire(run, "STOP", "AAE");
+        const auto ended_ev = make_evidence_wire(run, "ENDED", "AAAA");
+        const auto ended_w = ended_wire(true);
+        const auto control_pin = std::string(socket) + std::string(control_path);
+        bool drain_blocked_drained = false;
+        h.on_message = [&](std::string_view msg) {
+            if (msg == drain_w) {
+                drain_blocked_drained = !h.post(drained_wire(drain_nonce_a));
+                check(drain_blocked_drained && h.state.has_pending_stop_evidence(),
+                      "replayed DRAIN during IDLE still blocks DRAINED while STOP evidence queued");
+            }
+        };
+        check(!h.post(idle_wire(1, 2), [&] {
+            check(h.receive(drain_w) == Decision::defer, "DRAIN deferred during IDLE COM");
+            check(h.state.revoked() && h.state.phase() == BridgePhase::stopping &&
+                  !h.state.first_paint_accepted() && !h.state.sockets_allowed(h.now) &&
+                  !h.allow_socket(Action::control_socket, control_pin) &&
+                  h.receive(input_wire(1)) == Decision::reject &&
+                  h.receive(grant_wire(2, 105'000, run, 20, 3000)) == Decision::reject,
+                  "first-arrival DRAIN during IDLE immediately revokes sharing, paint, sockets, input, and grants");
+            check(h.receive(stop_ev) == Decision::defer, "STOP evidence deferred behind DRAIN during IDLE COM");
+        }, true), "IDLE returns false after peer terminal during COM");
+        check(drain_blocked_drained && !h.state.failed() && h.state.drain_nonce() == drain_nonce_a &&
+              h.state.peer_drain_accepted() && h.state.evidence() == EvidencePhase::stop &&
+              h.state.deferred_empty() && h.delivered.size() >= 2 &&
+              h.delivered[h.delivered.size() - 2] == drain_w &&
+              h.delivered[h.delivered.size() - 1] == stop_ev,
+              "DRAIN then STOP replayed in arrival order after IDLE COM");
+        check(h.post(drained_wire(drain_nonce_a), [&] {
+            check(h.receive(ended_ev) == Decision::defer && h.receive(ended_w) == Decision::defer,
+                  "ENDED proof and H2 ENDED deferred during DRAINED");
+        }, true) && h.state.phase() == BridgePhase::ended && !h.state.stop_evidence_lost(),
+              "shutdown completes cleanly after IDLE + peer DRAIN + STOP");
+    }
+    {
+        // Reverse order: STOP evidence then DRAIN during post(H2 IDLE) preserves STOP -> DRAIN order.
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup STOP then DRAIN during IDLE");
+        const auto stop_ev = make_evidence_wire(run, "STOP", "AAE");
+        const auto drain_w = drain_wire(drain_nonce_a);
+        check(!h.post(idle_wire(1, 1), [&] {
+            check(h.receive(stop_ev) == Decision::defer && h.state.revoked(), "STOP deferred and revoked first");
+            check(h.receive(drain_w) == Decision::defer, "DRAIN deferred second");
+        }, true), "IDLE suppressed by STOP + DRAIN");
+        check(!h.state.failed() && h.state.evidence() == EvidencePhase::stop && h.state.drain_nonce() == drain_nonce_a &&
+              h.delivered.size() >= 2 &&
+              h.delivered[h.delivered.size() - 2] == stop_ev &&
+              h.delivered[h.delivered.size() - 1] == drain_w,
+              "STOP then DRAIN delivery order preserved after IDLE");
+    }
+    {
+        // Non-fresh DRAIN during post(H2 IDLE) fails surface; duplicate DRAIN / reordered STOP-after-ENDED fail surface.
+        ProofHarness h1(*pkg);
+        bring_to_active(h1, true);
+        check(h1.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h1.receive(frame_wire(1, 1)) == Decision::accept, "setup non-fresh DRAIN during IDLE");
+        check(!h1.post(idle_wire(1, 1), [&] {
+            check(h1.receive(drain_wire(run)) == Decision::fail && h1.state.failed(),
+                  "non-fresh DRAIN during IDLE fails immediately");
+        }, true) && h1.state.failed(), "IDLE fails after non-fresh DRAIN");
+
+        ProofHarness h2(*pkg);
+        bring_to_active(h2, true);
+        check(h2.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h2.receive(frame_wire(1, 1)) == Decision::accept, "setup reordered STOP after ENDED during IDLE");
+        check(!h2.post(idle_wire(1, 1), [&] {
+            check(h2.receive(make_evidence_wire(run, "ENDED", "AAAA")) == Decision::defer, "ENDED deferred");
+            check(h2.receive(make_evidence_wire(run, "STOP", "AAE")) == Decision::fail, "STOP after ENDED fails");
+        }, true) && h2.state.failed() && h2.state.deferred_empty(),
+              "reordered STOP after ENDED during IDLE fails cleanly");
+    }
+    {
+        // Queued terminal (e.g., direct STOP in-flight) blocks IDLE and FRAME.
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup queued terminal blocking IDLE");
+        const auto stop_ev = make_evidence_wire(run, "STOP", "AAE");
+        bool probed = false;
+        h.on_pre_prepare_current = [&](std::string_view wire_msg, bool from_replay) {
+            if (!from_replay && wire_msg == stop_ev && !probed) {
+                probed = true;
+                check(!h.post(idle_wire(1, 1)) && h.receive(frame_wire(1, 2)) == Decision::reject,
+                      "in-flight direct STOP immediately blocks IDLE and FRAME before current()");
+            }
+        };
+        check(h.receive(stop_ev) == Decision::accept && probed, "direct STOP completes after blocking IDLE");
+    }
+}
+
+void borrowed_viewport() {
+    // 1. Pure-fake BorrowedViewportSnapshot parity checks (including foreign process/thread, duplicate, reparented, intersection).
+    const auto make_valid_snapshot = [] {
+        BorrowedViewportSnapshot s{};
+        s.panel_valid = true;
+        s.viewport_valid = true;
+        s.distinct_handles = true;
+        s.panel_local = true;
+        s.viewport_local = true;
+        s.parent_matches = true;
+        s.ancestor_matches = true;
+        s.class_is_static = true;
+        s.control_id_matches = true;
+        s.dlg_item_matches = true;
+        s.matching_id_children = 1;
+        s.panel_clips_children = true;
+        s.panel_rtl = false;
+        s.viewport_style_valid = true;
+        s.rects_valid = true;
+        s.panel_client = {0, 0, 640, 360};
+        s.panel_client_screen = {500, 200, 1140, 560};
+        s.viewport_screen = {500 + viewport_left, 200, 499, 200 + viewport_height};
+        s.viewport_client = {0, 0, viewport_width, viewport_height};
+        return s;
+    };
+    check(valid_borrowed_viewport(make_valid_snapshot()), "valid borrowed viewport snapshot accepted");
+
+    { auto s = make_valid_snapshot(); s.panel_valid = false; check(!valid_borrowed_viewport(s), "invalid panel rejected"); }
+    { auto s = make_valid_snapshot(); s.viewport_valid = false; check(!valid_borrowed_viewport(s), "invalid viewport rejected"); }
+    { auto s = make_valid_snapshot(); s.distinct_handles = false; check(!valid_borrowed_viewport(s), "panel == viewport rejected"); }
+    { auto s = make_valid_snapshot(); s.panel_local = false; check(!valid_borrowed_viewport(s), "foreign process/thread panel rejected"); }
+    { auto s = make_valid_snapshot(); s.viewport_local = false; check(!valid_borrowed_viewport(s), "foreign process/thread viewport rejected"); }
+    { auto s = make_valid_snapshot(); s.parent_matches = false; check(!valid_borrowed_viewport(s), "reparented GetParent mismatch rejected"); }
+    { auto s = make_valid_snapshot(); s.ancestor_matches = false; check(!valid_borrowed_viewport(s), "reparented GetAncestor mismatch rejected"); }
+    { auto s = make_valid_snapshot(); s.class_is_static = false; check(!valid_borrowed_viewport(s), "non-STATIC class rejected"); }
+    { auto s = make_valid_snapshot(); s.control_id_matches = false; check(!valid_borrowed_viewport(s), "wrong control ID rejected"); }
+    { auto s = make_valid_snapshot(); s.dlg_item_matches = false; check(!valid_borrowed_viewport(s), "GetDlgItem mismatch rejected"); }
+    { auto s = make_valid_snapshot(); s.matching_id_children = 0; check(!valid_borrowed_viewport(s), "missing ID 105 child rejected"); }
+    { auto s = make_valid_snapshot(); s.matching_id_children = 2; check(!valid_borrowed_viewport(s), "duplicate ID 105 child rejected"); }
+    { auto s = make_valid_snapshot(); s.panel_clips_children = false; check(!valid_borrowed_viewport(s), "unclipped panel rejected"); }
+    { auto s = make_valid_snapshot(); s.panel_rtl = true; check(!valid_borrowed_viewport(s), "RTL panel rejected"); }
+    { auto s = make_valid_snapshot(); s.viewport_style_valid = false; check(!valid_borrowed_viewport(s), "invalid viewport style rejected"); }
+    { auto s = make_valid_snapshot(); s.rects_valid = false; check(!valid_borrowed_viewport(s), "unreadable rects rejected"); }
+    { auto s = make_valid_snapshot(); s.panel_client.right = 0; check(!valid_borrowed_viewport(s), "zero-width panel client rejected"); }
+    { auto s = make_valid_snapshot(); s.panel_client.bottom = 0; check(!valid_borrowed_viewport(s), "zero-height panel client rejected"); }
+    { auto s = make_valid_snapshot(); s.viewport_client.right = 319; check(!valid_borrowed_viewport(s), "wrong viewport client width rejected"); }
+    { auto s = make_valid_snapshot(); s.viewport_client.bottom = 179; check(!valid_borrowed_viewport(s), "wrong viewport client height rejected"); }
+    {
+        auto s = make_valid_snapshot();
+        s.viewport_screen.left += 1;
+        s.viewport_screen.right += 1;
+        check(!valid_borrowed_viewport(s), "viewport touching panel edge (-320, 0) rejected");
+    }
+    {
+        auto s = make_valid_snapshot();
+        s.viewport_screen = {500, 200, 820, 380};
+        check(!valid_borrowed_viewport(s), "viewport intersecting panel client rect rejected");
+    }
+
+    // 2. Real Win32 HWND validation via inspect_borrowed_viewport (hidden panel, no visible UI).
+    const HINSTANCE module = GetModuleHandleW(nullptr);
+    const DWORD owner_thread = GetCurrentThreadId();
+    const auto make_panel = [&](DWORD style = WS_POPUP | WS_CLIPCHILDREN) {
+        return CreateWindowExW(0, L"STATIC", L"", style, 600, 200, 640, 360, nullptr, nullptr, module, nullptr);
+    };
+    const auto make_vp = [&](HWND parent, int control_id = viewport_control_id, const wchar_t* cls = L"STATIC",
+                             DWORD style = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                             int x = viewport_left, int y = 0, int w = viewport_width, int h = viewport_height) {
+        return CreateWindowExW(WS_EX_NOPARENTNOTIFY, cls, L"", style, x, y, w, h, parent,
+                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(control_id)), module, nullptr);
+    };
+
+    HWND panel = make_panel();
+    HWND other_panel = make_panel();
+    check(panel != nullptr && other_panel != nullptr, "hidden Win32 test panels created");
+    HWND vp = make_vp(panel);
+    check(vp != nullptr, "borrowed STATIC 105 child created");
+
+    check(inspect_borrowed_viewport(panel, vp, owner_thread), "valid real Win32 borrowed viewport accepted");
+    check(!inspect_borrowed_viewport(nullptr, vp, owner_thread) &&
+          !inspect_borrowed_viewport(panel, nullptr, owner_thread) &&
+          !inspect_borrowed_viewport(panel, panel, owner_thread),
+          "null and self handles rejected");
+    check(!inspect_borrowed_viewport(panel, vp, owner_thread + 1), "wrong owning STA thread rejected");
+
+    // Duplicate ID 105 child (added after borrowed viewport in Z-order AND moved before it).
+    HWND dup_vp = make_vp(panel, viewport_control_id);
+    check(dup_vp != nullptr, "duplicate ID 105 child created");
+    check(!inspect_borrowed_viewport(panel, vp, owner_thread),
+          "duplicate ID 105 child rejected even when GetDlgItem returns borrowed viewport");
+    SetWindowPos(dup_vp, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    check(!inspect_borrowed_viewport(panel, vp, owner_thread),
+          "duplicate ID 105 child ahead in Z-order rejected");
+    DestroyWindow(dup_vp);
+    check(inspect_borrowed_viewport(panel, vp, owner_thread), "viewport valid again once duplicate removed");
+
+    // Wrong class (BUTTON with ID 105) and wrong control ID (104).
+    HWND wrong_class = make_vp(other_panel, viewport_control_id, L"BUTTON");
+    check(wrong_class != nullptr && !inspect_borrowed_viewport(other_panel, wrong_class, owner_thread),
+          "non-STATIC class with ID 105 rejected");
+    DestroyWindow(wrong_class);
+
+    HWND wrong_id = make_vp(other_panel, 104);
+    check(wrong_id != nullptr && !inspect_borrowed_viewport(other_panel, wrong_id, owner_thread),
+          "STATIC child with wrong ID 104 rejected");
+    DestroyWindow(wrong_id);
+
+    // Reparenting viewport to another panel fails immediately and never destroys borrowed child.
+    SetParent(vp, other_panel);
+    check(!inspect_borrowed_viewport(panel, vp, owner_thread), "reparented viewport rejected for original panel");
+    check(inspect_borrowed_viewport(other_panel, vp, owner_thread), "reparented viewport matches new parent");
+    SetParent(vp, panel);
+    check(inspect_borrowed_viewport(panel, vp, owner_thread), "restored parent valid again");
+
+    // Hidden viewport, missing WS_CLIPCHILDREN / WS_CLIPSIBLINGS, unclipped panel, and intersecting geometry rejected.
+    ShowWindow(vp, SW_HIDE);
+    check(!inspect_borrowed_viewport(panel, vp, owner_thread), "hidden borrowed viewport rejected");
+    ShowWindow(vp, SW_SHOWNA);
+    check(inspect_borrowed_viewport(panel, vp, owner_thread), "shown borrowed viewport valid again");
+
+    MoveWindow(vp, 0, 0, viewport_width, viewport_height, FALSE);
+    check(!inspect_borrowed_viewport(panel, vp, owner_thread), "intersecting viewport at (0,0) rejected");
+    MoveWindow(vp, viewport_left, 0, viewport_width, viewport_height, FALSE);
+    check(inspect_borrowed_viewport(panel, vp, owner_thread), "restored (-321,0) 320x180 geometry valid");
+
+    const LONG_PTR panel_orig_style = GetWindowLongPtrW(panel, GWL_STYLE);
+    SetWindowLongPtrW(panel, GWL_STYLE, panel_orig_style & ~static_cast<LONG_PTR>(WS_CLIPCHILDREN));
+    check(!inspect_borrowed_viewport(panel, vp, owner_thread), "panel without WS_CLIPCHILDREN rejected");
+    SetWindowLongPtrW(panel, GWL_STYLE, panel_orig_style);
+    check(inspect_borrowed_viewport(panel, vp, owner_thread), "panel with WS_CLIPCHILDREN restored");
+
+    const LONG_PTR vp_orig_style = GetWindowLongPtrW(vp, GWL_STYLE);
+    SetWindowLongPtrW(vp, GWL_STYLE, vp_orig_style & ~static_cast<LONG_PTR>(WS_CLIPCHILDREN));
+    check(!inspect_borrowed_viewport(panel, vp, owner_thread), "viewport without WS_CLIPCHILDREN rejected");
+    SetWindowLongPtrW(vp, GWL_STYLE, vp_orig_style & ~static_cast<LONG_PTR>(WS_CLIPSIBLINGS));
+    check(!inspect_borrowed_viewport(panel, vp, owner_thread), "viewport without WS_CLIPSIBLINGS rejected");
+    SetWindowLongPtrW(vp, GWL_STYLE, vp_orig_style);
+    check(inspect_borrowed_viewport(panel, vp, owner_thread), "viewport styles restored");
+
+    // Foreign-thread Win32 panel/viewport rejected.
+    std::atomic<HWND> foreign_panel{nullptr};
+    std::atomic<HWND> foreign_vp{nullptr};
+    std::atomic<bool> ready_flag{false};
+    std::atomic<bool> release_flag{false};
+    std::thread foreign_worker([&] {
+        HWND fp = make_panel();
+        HWND fv = fp ? make_vp(fp) : nullptr;
+        foreign_panel.store(fp, std::memory_order_release);
+        foreign_vp.store(fv, std::memory_order_release);
+        ready_flag.store(true, std::memory_order_release);
+        while (!release_flag.load(std::memory_order_acquire)) {
+            Sleep(1);
+        }
+        if (fv) DestroyWindow(fv);
+        if (fp) DestroyWindow(fp);
+    });
+    while (!ready_flag.load(std::memory_order_acquire)) {
+        Sleep(1);
+    }
+    const HWND fp = foreign_panel.load(std::memory_order_acquire);
+    const HWND fv = foreign_vp.load(std::memory_order_acquire);
+    check(fp != nullptr && fv != nullptr && !inspect_borrowed_viewport(fp, fv, owner_thread),
+          "foreign-thread panel and viewport rejected on owning STA");
+    release_flag.store(true, std::memory_order_release);
+    foreign_worker.join();
+
+    // Mid-session viewport invalidation blocks open()/current() and borrowed child is never destroyed on fail/close.
+    {
+        const auto pkg = parse_manifest(manifest());
+        check(pkg.has_value(), "manifest for viewport mid-session test");
+        ProofHarness h(*pkg);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "active session on borrowed viewport");
+        h.viewport_ok = false;
+        check(!h.open() && !h.post(idle_wire(1, 1)) &&
+              h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::not_posted,
+              "reparented or invalid viewport immediately blocks outbound posts");
+        h.close();
+        check(IsWindow(vp) != FALSE && GetParent(vp) == panel && GetDlgItem(panel, viewport_control_id) == vp,
+              "surface close never destroys borrowed panel-owned viewport child");
+    }
+
+    DestroyWindow(vp);
+    DestroyWindow(panel);
+    DestroyWindow(other_panel);
+}
+
+void buffer_close_accounting() {
+    const auto pkg = parse_manifest(manifest());
+    check(pkg.has_value(), "manifest for buffer close accounting tests");
+
+    // 1. Delayed RELEASED + Close success: RELEASED delivered FIRST, then buffer_closed emitted ONCE as released_and_closed.
+    {
+        ProofHarness h(*pkg, 7);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup delayed release success");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted, "posted frame 1");
+        check(h.buffer_closes.empty(), "no buffer_closed before RELEASED");
+        bool checked_in_released_msg = false;
+        h.on_message = [&](std::string_view msg) {
+            if (msg == released_wire(1)) {
+                checked_in_released_msg = true;
+                check(h.buffer_closes.empty() && h.state.buffer_open() && !h.state.slot_drained(),
+                      "authenticated RELEASED delivered before Close + complete_buffer_close + buffer_closed");
+                check(h.receive(make_painted_wire(1, 1, 1)) == Decision::reject,
+                      "PAINTED rejected until buffer Close + complete_buffer_close complete");
+            }
+        };
+        check(h.receive(released_wire(1), true) == Decision::accept && checked_in_released_msg,
+              "delayed RELEASED accepted");
+        check(h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].page.generation == 7 && h.buffer_closes[0].page.completed &&
+              h.buffer_closes[0].run == run && h.buffer_closes[0].capture_grant == 1 &&
+              h.buffer_closes[0].frame_id == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::released_and_closed,
+              "delayed RELEASED + Close success emits exact released_and_closed once");
+        check(h.events.size() >= 2 &&
+              h.events[h.events.size() - 2] == ("msg:" + released_wire(1)) &&
+              h.events[h.events.size() - 1] == "close:released:1:1",
+              "event order proves RELEASED delivered strictly before buffer_closed");
+        // Closing surface afterwards with no open buffer emits nothing (no id inferred from most recent frame).
+        h.close();
+        check(h.buffer_closes.size() == 1, "shutdown after already-closed buffer emits no second buffer_closed");
+    }
+
+    // 2. Delayed RELEASED + Close failure: RELEASED delivered first, fails surface, emits failed_or_uncertain once.
+    {
+        ProofHarness h(*pkg, 8);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup delayed release close failure");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted, "posted frame 1");
+        check(h.receive(released_wire(1), false) == Decision::fail && h.state.failed(),
+              "failed Close on delayed RELEASED fails surface");
+        check(h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].page.generation == 8 && h.buffer_closes[0].run == run &&
+              h.buffer_closes[0].capture_grant == 1 && h.buffer_closes[0].frame_id == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "failed Close never claims released_and_closed and emits failed_or_uncertain once");
+        check(h.events.size() >= 2 &&
+              h.events[h.events.size() - 2] == ("msg:" + released_wire(1)) &&
+              h.events[h.events.size() - 1] == "close:uncertain:1:1",
+              "failed Close still delivered RELEASED before failed_or_uncertain");
+        h.close();
+        check(h.buffer_closes.size() == 1, "close after failed Close does not duplicate buffer_closed");
+    }
+
+    // 3. Synchronous RELEASED during PostSharedBufferToScript + Close success / failure.
+    {
+        ProofHarness h(*pkg, 9);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup sync release success");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, [&] {
+            check(h.receive(released_wire(1)) == Decision::accept, "synchronous RELEASED delivered during post");
+            check(h.buffer_closes.empty(), "buffer_closed held until PostSharedBufferToScript returns");
+        }, true, true) == wire::PixelPost::posted, "sync release post succeeds");
+        check(h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].page.generation == 9 && h.buffer_closes[0].capture_grant == 1 &&
+              h.buffer_closes[0].frame_id == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::released_and_closed,
+              "synchronous RELEASED emits released_and_closed once after post returns");
+        check(h.events.size() >= 2 &&
+              h.events[h.events.size() - 2] == ("msg:" + released_wire(1)) &&
+              h.events[h.events.size() - 1] == "close:released:1:1",
+              "sync RELEASED order: message before close");
+    }
+    {
+        ProofHarness h(*pkg, 10);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup sync release close failure");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, [&] {
+            check(h.receive(released_wire(1)) == Decision::accept && h.buffer_closes.empty(),
+                  "sync RELEASED delivered without premature close");
+        }, true, false) == wire::PixelPost::posted, "post returned S_OK before Close failed");
+        check(h.state.failed() && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].page.generation == 10 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "sync RELEASED + failed Close fails surface and emits failed_or_uncertain once");
+    }
+
+    // 4. Duplicate RELEASED (after close, reentrant during delayed RELEASED, and reentrant during sync RELEASED).
+    {
+        ProofHarness h(*pkg, 11);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant");
+        post_and_release_frame(h, 1, 1, 103'000);
+        check(h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::released_and_closed, "frame 1 closed");
+        check(h.receive(released_wire(1)) == Decision::fail && h.state.failed() && h.buffer_closes.size() == 1,
+              "duplicate RELEASED after close fails without fabricating second buffer_closed");
+    }
+    {
+        ProofHarness h(*pkg, 12);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup reentrant dup RELEASED (delayed)");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted, "frame 1 posted");
+        bool dup_fired = false;
+        h.on_message = [&](std::string_view msg) {
+            if (msg == released_wire(1) && !dup_fired) {
+                dup_fired = true;
+                check(h.receive(released_wire(1)) == Decision::fail, "reentrant duplicate RELEASED fails immediately");
+            }
+        };
+        check(h.receive(released_wire(1)) == Decision::accept && dup_fired && h.state.failed(),
+              "outer delayed RELEASED finishes after reentrant dup failed surface");
+        check(h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "reentrant duplicate RELEASED during delayed delivery emits failed_or_uncertain once, never released_and_closed");
+    }
+    {
+        ProofHarness h(*pkg, 13);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup reentrant dup RELEASED (sync)");
+        bool dup_fired = false;
+        h.on_message = [&](std::string_view msg) {
+            if (msg == released_wire(1) && !dup_fired) {
+                dup_fired = true;
+                check(h.receive(released_wire(1)) == Decision::fail, "reentrant dup RELEASED during sync post fails");
+                check(h.buffer_closes.empty(), "close still deferred until PostSharedBufferToScript returns");
+            }
+        };
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, [&] {
+            check(h.receive(released_wire(1)) == Decision::accept, "sync RELEASED delivered");
+        }, true, true) == wire::PixelPost::posted, "sync post returned");
+        check(dup_fired && h.state.failed() && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "reentrant duplicate RELEASED during sync post emits failed_or_uncertain once after return");
+    }
+
+    // 5. Reentrant Stop during synchronous RELEASED and during delayed RELEASED closes buffer cleanly and drains.
+    {
+        ProofHarness h(*pkg, 14);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup reentrant Stop in sync RELEASED");
+        bool stop_attempted = false;
+        h.on_message = [&](std::string_view msg) {
+            if (msg == released_wire(1)) {
+                stop_attempted = true;
+                check(!h.post(stop_wire()) && h.state.revoked(), "Stop inside sync RELEASED revokes while busy");
+            }
+        };
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, [&] {
+            check(h.receive(released_wire(1)) == Decision::accept && h.buffer_closes.empty(),
+                  "sync RELEASED delivered during post");
+        }, true, true) == wire::PixelPost::posted, "sync post with reentrant Stop completes");
+        check(stop_attempted && h.state.revoked() && !h.state.failed() && h.state.slot_drained() &&
+              h.state.frame_metadata_count() == 0 && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::released_and_closed,
+              "sync RELEASED + reentrant Stop emits released_and_closed without recording paint metadata");
+        check(h.post(stop_wire()) && h.receive(drain_wire(drain_nonce_a)) == Decision::accept &&
+              h.post(drained_wire(drain_nonce_a)) && h.receive(ended_wire(true)) == Decision::accept,
+              "shutdown completes cleanly after sync RELEASED + reentrant Stop");
+    }
+    {
+        ProofHarness h(*pkg, 15);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup reentrant Stop in delayed RELEASED");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted, "frame 1 posted");
+        bool stop_posted = false;
+        bool drained_blocked_before_close = false;
+        h.on_message = [&](std::string_view msg) {
+            if (msg == released_wire(1)) {
+                stop_posted = h.post(stop_wire(), [&] {
+                    check(h.receive(drain_wire(drain_nonce_a)) == Decision::defer, "DRAIN deferred during Stop");
+                }, true);
+                drained_blocked_before_close = !h.post(drained_wire(drain_nonce_a));
+            }
+        };
+        check(h.receive(released_wire(1)) == Decision::accept && stop_posted && drained_blocked_before_close,
+              "delayed RELEASED blocks DRAINED until Close completes");
+        check(!h.state.failed() && h.state.slot_drained() && h.state.frame_metadata_count() == 0 &&
+              h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::released_and_closed,
+              "delayed RELEASED + reentrant Stop emits released_and_closed and drains slot");
+        check(h.post(drained_wire(drain_nonce_a)) && h.receive(ended_wire(true)) == Decision::accept,
+              "DRAINED succeeds after delayed RELEASED buffer close");
+    }
+
+    // 6. Browser exit / forced close during PostSharedBufferToScript (with and without sync RELEASED) and delayed RELEASED.
+    {
+        ProofHarness h(*pkg, 16);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup forced close during sync RELEASED");
+        h.on_message = [&](std::string_view msg) {
+            if (msg == released_wire(1)) {
+                h.close();
+                check(h.buffer_closes.empty(), "forced close during sync RELEASED waits for post return");
+            }
+        };
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, [&] {
+            check(h.receive(released_wire(1)) == Decision::accept, "sync RELEASED delivered");
+        }, true, true) == wire::PixelPost::posted, "post returned after forced close");
+        check(h.closing && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].page.generation == 16 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "forced close during sync RELEASED never claims released_and_closed");
+    }
+    {
+        ProofHarness h(*pkg, 17);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup browser exit during post without RELEASED");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, [&] {
+            h.fail_surface("WebView2 browser process exited");
+            check(h.buffer_closes.empty(), "browser exit during post waits for post return");
+        }, true, true) == wire::PixelPost::posted, "post returned after browser exit");
+        check(h.state.failed() && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].page.generation == 17 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "browser exit during post emits failed_or_uncertain once after return");
+    }
+    {
+        ProofHarness h(*pkg, 18);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup forced close during delayed RELEASED");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted, "frame 1 posted");
+        h.on_message = [&](std::string_view msg) {
+            if (msg == released_wire(1)) h.close();
+        };
+        check(h.receive(released_wire(1)) == Decision::accept && h.closing && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "forced close during delayed RELEASED emits failed_or_uncertain once, never released_and_closed");
+    }
+
+    // 7. New generation isolation: generation 1 shutting down vs generation 2 running independently.
+    {
+        ProofHarness gen1(*pkg, 101);
+        ProofHarness gen2(*pkg, 102);
+        bring_to_active(gen1, true);
+        bring_to_active(gen2, true);
+        check(gen1.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              gen1.receive(frame_wire(1, 1)) == Decision::accept &&
+              gen1.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted,
+              "gen 1 opens buffer for frame 1");
+        check(gen2.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              gen2.receive(frame_wire(1, 1)) == Decision::accept &&
+              gen2.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted,
+              "gen 2 opens buffer for frame 1");
+        gen1.close();
+        check(gen1.buffer_closes.size() == 1 && gen1.buffer_closes[0].page.generation == 101 &&
+              gen1.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain &&
+              gen2.buffer_closes.empty(),
+              "gen 1 shutdown emits failed_or_uncertain tagged with generation 101");
+        check(gen2.receive(released_wire(1)) == Decision::accept &&
+              gen2.buffer_closes.size() == 1 && gen2.buffer_closes[0].page.generation == 102 &&
+              gen2.buffer_closes[0].disposition == BufferCloseDisposition::released_and_closed,
+              "gen 2 buffer closes independently tagged with generation 102");
+    }
+
+    // 8. Aborted allocation and unposted aborts distinguish no buffer/actually closed from uncertain.
+    {
+        ProofHarness h(*pkg, 20);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup aborted allocation (no buffer / closed)");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, {}, true, true, {}, false, true) == wire::PixelPost::not_posted,
+              "aborted allocation returns not_posted");
+        check(h.state.failed() && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].page.generation == 20 && h.buffer_closes[0].capture_grant == 1 &&
+              h.buffer_closes[0].frame_id == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::unissued_discarded,
+              "aborted allocation with no buffer/closed emits unissued_discarded once");
+    }
+    {
+        ProofHarness h(*pkg, 21);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup aborted allocation with failed Close");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, {}, true, true, {}, false, false) == wire::PixelPost::not_posted,
+              "aborted allocation with failed Close returns not_posted");
+        check(h.state.failed() && !h.state.slot_drained() && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "aborted allocation with failed Close emits failed_or_uncertain and leaves slot uncertain");
+    }
+    {
+        ProofHarness h(*pkg, 22);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup owner-denied unposted abort");
+        h.authorize = [](Action action, std::string_view) { return action != Action::pixels; };
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, {}, true, true, {}, true, true) == wire::PixelPost::not_posted,
+              "denied pixel post aborts cleanly");
+        check(!h.state.failed() && h.state.slot_drained() && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::unissued_discarded,
+              "unposted abort with Close success emits unissued_discarded without failing surface");
+    }
+    {
+        ProofHarness h(*pkg, 23);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup owner-denied unposted abort with failed Close");
+        h.authorize = [](Action action, std::string_view) { return action != Action::pixels; };
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, {}, true, true, {}, true, false) == wire::PixelPost::not_posted,
+              "denied pixel post with failed unposted Close returns not_posted");
+        check(h.state.failed() && !h.state.slot_drained() && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "unposted abort with failed Close emits failed_or_uncertain and fails surface");
+    }
+
+    // 9. Unknown post (with and without sync RELEASED, and Surface::State fail-on-unknown parity).
+    {
+        ProofHarness h(*pkg, 24);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup unknown post without sync RELEASED");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, {}, false, true, {}, true, true, true) == wire::PixelPost::unknown,
+              "unknown post returns unknown");
+        check(h.state.failed() && h.closing && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].page.generation == 24 && h.buffer_closes[0].capture_grant == 1 &&
+              h.buffer_closes[0].frame_id == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "unknown post emits failed_or_uncertain once");
+        h.close();
+        check(h.buffer_closes.size() == 1, "subsequent close after unknown post never duplicates buffer_closed");
+    }
+    {
+        ProofHarness h(*pkg, 25);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup unknown post with sync RELEASED");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4, [&] {
+            check(h.receive(released_wire(1)) == Decision::accept && h.buffer_closes.empty(),
+                  "sync RELEASED arrives before failing post returns");
+        }, false, true, {}, true, true, true) == wire::PixelPost::unknown, "unknown post with sync RELEASED returns unknown");
+        check(h.state.failed() && h.closing && h.buffer_closes.size() == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "unknown post with sync RELEASED never claims released_and_closed and emits failed_or_uncertain once");
+    }
+
+    // 10. Shutdown with open buffer vs no open buffer (pending FRAME demand or post-IDLE never fabricates buffer_closed).
+    {
+        ProofHarness h(*pkg, 26);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept, "setup shutdown with open buffer");
+        check(h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted, "frame 1 open");
+        h.close();
+        check(h.buffer_closes.size() == 1 && h.buffer_closes[0].page.generation == 26 &&
+              h.buffer_closes[0].run == run && h.buffer_closes[0].capture_grant == 1 &&
+              h.buffer_closes[0].frame_id == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "shutdown with open buffer emits failed_or_uncertain once with exact id");
+        h.close();
+        check(h.buffer_closes.size() == 1, "idempotent close never duplicates buffer_closed");
+    }
+    {
+        ProofHarness h(*pkg, 27);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept, "grant");
+        post_and_release_frame(h, 1, 1, 103'000);
+        check(h.receive(frame_wire(1, 2)) == Decision::accept, "unstaged frame 2 demand");
+        h.close();
+        check(h.buffer_closes.size() == 1 && h.buffer_closes[0].frame_id == 1,
+              "shutdown with unstaged FRAME 2 demand never fabricates buffer_closed for frame 2 or repeats frame 1");
+    }
+    {
+        ProofHarness h(*pkg, 28);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept &&
+              h.post(idle_wire(1, 1)), "frame 1 completed via IDLE");
+        h.close();
+        check(h.buffer_closes.empty(), "shutdown after IDLE emits zero buffer_closed events");
+    }
+    {
+        // Failed Stop COM post while buffer is open emits failed_or_uncertain once for the open buffer.
+        ProofHarness h(*pkg, 29);
+        bring_to_active(h, true);
+        check(h.receive(grant_wire(1, 103'000)) == Decision::accept &&
+              h.receive(frame_wire(1, 1)) == Decision::accept &&
+              h.post_pixels(pixels_wire(1, 1, 103'000), 4) == wire::PixelPost::posted,
+              "frame 1 open before failed Stop post");
+        check(!h.post(stop_wire(), {}, false) && h.state.failed(), "failed Stop COM post fails surface");
+        check(h.buffer_closes.size() == 1 && h.buffer_closes[0].page.generation == 29 &&
+              h.buffer_closes[0].capture_grant == 1 && h.buffer_closes[0].frame_id == 1 &&
+              h.buffer_closes[0].disposition == BufferCloseDisposition::failed_or_uncertain,
+              "failed Stop COM post while buffer open emits failed_or_uncertain once");
+        h.close();
+        check(h.buffer_closes.size() == 1, "subsequent close does not duplicate buffer_closed");
+    }
+}
+
 } // namespace
 
 int wmain(int argc, const wchar_t* const* argv) {
     check(argc == 3 && (std::wstring_view(argv[2]) == L"present" || std::wstring_view(argv[2]) == L"absent"), "test arguments");
     policy();
     proof();
+    idle_protocol();
     identity();
     buffers();
     proof_readiness_and_manifest();
     proof_paint_and_input();
     proof_evidence_and_shutdown_directions();
+    idle_and_demand_correlation();
+    borrowed_viewport();
+    buffer_close_accounting();
     embedded(argv[1], std::wstring_view(argv[2]) == L"present");
     profile();
     std::printf("Frontera staff web surface: %u offline checks passed.\n", checked);

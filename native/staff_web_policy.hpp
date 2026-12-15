@@ -167,6 +167,36 @@ inline std::optional<ProofMessage> decode_proof(std::string_view wire) {
     return std::nullopt;
 }
 
+struct IdleMessage {
+    std::string_view run{};
+    Time capture_grant = 0;
+    Time frame_id = 0;
+};
+
+// Pure production native-to-web idle frame decoder.
+// Kept separate from legacy decode so legacy fixtures never accept H2 IDLE.
+inline std::optional<IdleMessage> decode_idle(std::string_view wire) {
+    if (wire.empty() || wire.size() > tunnel_web::maximum_message || !std::all_of(wire.begin(), wire.end(), [](char c) {
+        return c >= ' ' && c <= '~';
+    })) return std::nullopt;
+    std::array<std::string_view, 5> tokens{};
+    std::size_t count = 0;
+    for (;;) {
+        const auto space = wire.find(' ');
+        if (count == tokens.size() || wire.empty() || space == 0) return std::nullopt;
+        tokens[count++] = wire.substr(0, space);
+        if (space == wire.npos) break;
+        wire.remove_prefix(space + 1);
+    }
+    if (count != 5 || tokens[0] != "H2" || tokens[1] != "IDLE" || !tunnel_foreground::nonce_valid(tokens[2])) {
+        return std::nullopt;
+    }
+    const auto capture_grant = tunnel_web::wire_number(tokens[3]);
+    const auto frame_id = tunnel_web::wire_number(tokens[4]);
+    if (!capture_grant || !frame_id) return std::nullopt;
+    return IdleMessage{tokens[2], *capture_grant, *frame_id};
+}
+
 inline std::optional<std::size_t> rgba_bytes(Time width, Time height) {
     if (width < 1 || width > tunnel_web::maximum_width || height < 1 || height > tunnel_web::maximum_height) return {};
     return static_cast<std::size_t>(width * height * 4);
@@ -182,6 +212,13 @@ public:
     }
 
     void abort_stage() { if (state_ == State::staged) state_ = State::empty; }
+
+    void fail_stage() {
+        if (state_ == State::staged) {
+            state_ = State::empty;
+            uncertain_ = true;
+        }
+    }
 
     bool issue() {
         if (state_ != State::staged) return false;

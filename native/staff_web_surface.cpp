@@ -20,7 +20,6 @@ using Microsoft::WRL::Make;
 using tunnel_web::PixelPost;
 
 constexpr auto quiet_headers = L"Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n";
-constexpr int viewport_width = 320, viewport_height = 180, viewport_left = -viewport_width - 1;
 
 struct Text {
     wchar_t* raw = nullptr;
@@ -72,9 +71,9 @@ Time current_unix_ms() {
 
 class Surface::State : public std::enable_shared_from_this<State> {
 public:
-    State(HWND panel, std::uint64_t generation, std::string attempt, Callbacks callbacks, Package package)
-        : panel_(panel), thread_(GetCurrentThreadId()), generation_(generation), attempt_(std::move(attempt)),
-          callbacks_(std::move(callbacks)), package_(std::move(package)),
+    State(HWND panel, HWND viewport, std::uint64_t generation, std::string attempt, Callbacks callbacks, Package package)
+        : panel_(panel), viewport_(viewport), thread_(GetCurrentThreadId()), generation_(generation),
+          attempt_(std::move(attempt)), callbacks_(std::move(callbacks)), package_(std::move(package)),
           control_pin_(package_.manifest.socket + std::string(control_path)),
           media_pin_(package_.manifest.socket + std::string(media_path)),
           control_(wide(control_pin_)), media_(wide(media_pin_)),
@@ -83,7 +82,7 @@ public:
     bool start() {
         if (!on_sta() || started_ || closing_) return false;
         started_ = true;
-        if (!clean_webview_runtime() || !allow(Action::startup, false, attempt_) || !prepare_profile())
+        if (!clipped() || !clean_webview_runtime() || !allow(Action::startup, false, attempt_) || !prepare_profile())
             return fail("private WebView2 startup");
         auto options = Make<CoreWebView2EnvironmentOptions>();
         if (!options || FAILED(options->put_ExclusiveUserDataFolderAccess(TRUE)) ||
@@ -112,67 +111,91 @@ public:
 
     bool post(std::string_view wire) {
         if (!on_sta()) return false;
-        const auto m = decode(wire, Sender::native, package_.manifest);
-        if (!m || m->kind == Kind::pixels) return false;
-        if (m->kind == Kind::stop) revoke();
-        const auto action = proof_.outgoing_action(*m, current_unix_ms());
+        const auto cmd = decode_outgoing(wire, package_.manifest);
+        if (!cmd) return false;
+        if (cmd->is_stop()) revoke();
+        if (cmd->is_idle() && !proof_.observe_time(current_unix_ms())) return false;
+        const auto action = proof_.outgoing_action(*cmd, current_unix_ms());
         if (!action) return false;
         const auto checked = current();
+        if (!checked || !checked->completed || !open()) return false;
         const auto view = view_;
+        if (!view) return false;
         const auto text = wide(wire);
-        if (!checked || !checked->completed || !allow(*action, true, wire)) return false;
-        const auto rechecked = current();
-        if (!rechecked || !rechecked->completed || proof_.outgoing_action(*m, current_unix_ms()) != action || !open() ||
-            !proof_.begin_outgoing_post(m->kind)) return false;
+        if ((cmd->is_idle() && !proof_.observe_time(current_unix_ms())) ||
+            proof_.outgoing_action(*cmd, current_unix_ms()) != action) return false;
+        if (!allow(*action, true, wire)) return false;
+        if (!open() || view_.Get() != view.Get() ||
+            !proof_.begin_outgoing_post(*cmd, current_unix_ms())) return false;
         const auto result = view->PostWebMessageAsString(text.c_str());
-        const auto post_page = current();
+        const auto post_page = SUCCEEDED(result) ? current() : std::optional<Page>{};
         const bool com_ok = SUCCEEDED(result) && open() && post_page && post_page->completed;
-        proof_.finish_outgoing_post(*m, com_ok, current_unix_ms());
+        proof_.finish_outgoing_post(*cmd, com_ok, current_unix_ms());
         if (!com_ok) return fail("native bridge write");
         replay_deferred();
-        return open() && proof_.outgoing_result(m->kind);
+        return open() && proof_.outgoing_result(cmd->kind);
     }
 
     PixelPost pixels(std::string_view wire, std::shared_ptr<const std::vector<std::uint8_t>> rgba) {
-        if (!on_sta() || !rgba) return PixelPost::not_posted;
+        if (!on_sta() || !rgba || proof_.post_busy()) return PixelPost::not_posted;
         const auto checked = current();
         if (!checked || !checked->completed) return PixelPost::not_posted;
         const auto bytes = proof_.stage_pixels(wire, rgba->size(), current_unix_ms());
         if (!bytes) return PixelPost::not_posted;
         const auto environment = environment_;
         const auto view = view_;
+        if (!environment || !view) {
+            abort_buffer(nullptr, "shared RGBA allocation");
+            return PixelPost::not_posted;
+        }
         ComPtr<ICoreWebView2SharedBuffer> buffer;
         UINT64 length = 0;
         BYTE* target = nullptr;
         if (FAILED(environment->CreateSharedBuffer(*bytes, &buffer)) || !buffer || FAILED(buffer->get_Size(&length)) ||
             length != *bytes || FAILED(buffer->get_Buffer(&target)) || !target) {
-            abort_buffer(buffer);
-            fail("shared RGBA allocation");
+            abort_buffer(buffer, "shared RGBA allocation");
             return PixelPost::not_posted;
         }
         ComPtr<ICoreWebView2SharedBuffer> retained = buffer;
         std::wstring json(1, L'"');
         json.append(wide(wire)).push_back(L'"');
         const auto pre_copy = current();
-        if (!pre_copy || !pre_copy->completed || !open() || shared_ || !proof_.staged_pixels_live(current_unix_ms())) {
-            abort_buffer(buffer);
+        if (!pre_copy || !pre_copy->completed || !open() || shared_ || view_.Get() != view.Get() ||
+            !proof_.staged_pixels_live(current_unix_ms())) {
+            abort_buffer(buffer, nullptr);
             return PixelPost::not_posted;
         }
         std::memcpy(target, rgba->data(), *bytes);
         const auto post_auth = current();
-        if (!post_auth || !post_auth->completed || !open() || shared_ || !proof_.staged_pixels_live(current_unix_ms()) ||
-            !allow(Action::pixels, true, wire) || !open() || shared_ || !proof_.issue_staged_pixels(current_unix_ms())) {
+        if (!post_auth || !post_auth->completed || !open() || shared_ || view_.Get() != view.Get() ||
+            !proof_.staged_pixels_live(current_unix_ms()) ||
+            !allow(Action::pixels, true, wire) ||
+            !open() || shared_ || view_.Get() != view.Get() || !proof_.issue_staged_pixels(current_unix_ms())) {
             SecureZeroMemory(target, *bytes);
-            abort_buffer(buffer);
+            abort_buffer(buffer, nullptr);
             return PixelPost::not_posted;
         }
         shared_.Swap(retained);
         const auto posted = SUCCEEDED(view->PostSharedBufferToScript(buffer.Get(), COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
                                                                     json.c_str()));
         proof_.finish_pixels_post(posted, current_unix_ms());
+        if (!posted) {
+            if (proof_.try_close_released_buffer()) {
+                auto released_buffer = std::exchange(shared_, {});
+                const bool closed = released_buffer && SUCCEEDED(released_buffer->Close());
+                proof_.complete_buffer_close(closed, current_unix_ms());
+            }
+            fail("uncertain shared-buffer post");
+            return PixelPost::unknown;
+        }
+        if (!open()) {
+            if (!closing_ && !failure_) fail("borrowed viewport invalid");
+            else flush_buffer_closed();
+            return PixelPost::posted;
+        }
         finish_released_buffer();
-        if (!posted) fail("uncertain shared-buffer post");
-        return posted ? PixelPost::posted : PixelPost::unknown;
+        flush_buffer_closed();
+        return PixelPost::posted;
     }
 
     void revoke() {
@@ -191,8 +214,7 @@ public:
         html_.Reset();
         javascript_.Reset();
         blocked_.Reset();
-        if (viewport_ && IsWindow(viewport_)) DestroyWindow(viewport_);
-        viewport_ = nullptr;
+        flush_buffer_closed();
     }
 
     Cleanup poll_cleanup() {
@@ -233,7 +255,12 @@ private:
 
     bool fail(const char* why) {
         proof_.mark_failed(why);
-        if (!closing_ && !failure_) { failure_ = why; close(); }
+        if (!closing_ && !failure_) {
+            failure_ = why;
+            close();
+        } else {
+            flush_buffer_closed();
+        }
         return false;
     }
 
@@ -248,39 +275,52 @@ private:
         catch (...) { fail("bridge message callback"); }
     }
 
-    bool local(HWND window) const {
-        DWORD pid = 0;
-        return GetWindowThreadProcessId(window, &pid) == thread_ && pid == GetCurrentProcessId();
+    void emit_buffer_closed(BufferCloseNotice notice) {
+        if (!on_sta()) return;
+        try {
+            callbacks_.buffer_closed(BufferClosed{
+                Page{generation_, proof_.loaded()},
+                std::move(notice.run),
+                notice.capture_grant,
+                notice.frame_id,
+                notice.disposition,
+            });
+        } catch (...) {
+            fail("buffer close callback");
+        }
+    }
+
+    void flush_buffer_closed() {
+        while (auto notice = proof_.take_buffer_close_notice()) {
+            emit_buffer_closed(std::move(*notice));
+        }
     }
 
     bool clipped() const {
-        RECT child{}, client{};
-        POINT top_left{};
-        if (!local(panel_) || !local(viewport_) || GetParent(viewport_) != panel_ ||
-            !(GetWindowLongPtrW(panel_, GWL_STYLE) & WS_CLIPCHILDREN) ||
-            (GetWindowLongPtrW(viewport_, GWL_STYLE) & (WS_CHILD | WS_CLIPSIBLINGS)) != (WS_CHILD | WS_CLIPSIBLINGS) ||
-            !GetWindowRect(viewport_, &child) || !GetClientRect(panel_, &client) || !ClientToScreen(panel_, &top_left)) return false;
-        return child.left == top_left.x + viewport_left && child.right == top_left.x - 1 && child.top == top_left.y &&
-            child.bottom - child.top == viewport_height && client.left == 0 && client.right > 0;
+        return inspect_borrowed_viewport(panel_, viewport_, thread_);
     }
 
     bool prepare_profile() {
-        if (!local(panel_) || !profile_.create()) return false;
-        viewport_ = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN |
-            WS_CLIPSIBLINGS, viewport_left, 0, viewport_width, viewport_height, panel_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        return clipped();
+        return clipped() && profile_.create() && clipped();
     }
 
-    void abort_buffer(const ComPtr<ICoreWebView2SharedBuffer>& buffer) {
-        proof_.abort_staged_pixels();
-        if (buffer && FAILED(buffer->Close())) fail("unposted buffer close");
+    void abort_buffer(const ComPtr<ICoreWebView2SharedBuffer>& buffer, const char* failure_reason) {
+        const bool closed_ok = !buffer || SUCCEEDED(buffer->Close());
+        proof_.abort_staged_pixels(closed_ok);
+        if (!closed_ok) fail("unposted buffer close");
+        else if (failure_reason) fail(failure_reason);
+        flush_buffer_closed();
     }
 
     void finish_released_buffer() {
         if (!proof_.try_close_released_buffer()) return;
         auto buffer = std::exchange(shared_, {});
         const bool closed = buffer && SUCCEEDED(buffer->Close());
-        if (!proof_.complete_buffer_close(closed, current_unix_ms())) fail("released buffer close");
+        if (!proof_.complete_buffer_close(closed, current_unix_ms())) {
+            fail("released buffer close");
+            return;
+        }
+        flush_buffer_closed();
     }
 
     void environment_completed(HRESULT status, ICoreWebView2Environment* environment) {
@@ -299,10 +339,13 @@ private:
             [weak = weak_from_this()](ICoreWebView2Environment*, ICoreWebView2BrowserProcessExitedEventArgs* args) -> HRESULT {
                 UINT32 pid = 0;
                 if (const auto self = weak.lock(); self && SUCCEEDED(args->get_BrowserProcessId(&pid)) && pid &&
-                    (!self->browser_pid_ || self->browser_pid_ == pid)) self->exited_pid_ = pid;
+                    (!self->browser_pid_ || self->browser_pid_ == pid)) {
+                    self->exited_pid_ = pid;
+                    if (self->browser_pid_ == pid && !self->closing_) self->fail("WebView2 browser process exited");
+                }
                 return S_OK;
             }).Get(), &exit_token_));
-        if (!watching_ || closing_) { fail("browser exit tracking"); return; }
+        if (!watching_ || closing_ || !clipped()) { fail("browser exit tracking"); return; }
         controller_requested_ = controller_pending_ = true;
         const auto completed = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
             [weak = weak_from_this()](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
@@ -341,6 +384,7 @@ private:
         ComPtr<ICoreWebView2Controller4> controller;
         Text path;
         BOOL private_mode = FALSE;
+        HWND parent_window = nullptr;
         RECT bounds{};
         const auto view = view_;
         const auto native_controller = controller_;
@@ -354,6 +398,7 @@ private:
             SUCCEEDED(settings->put_AreBrowserAcceleratorKeysEnabled(FALSE)) && SUCCEEDED(settings->put_AreDefaultScriptDialogsEnabled(FALSE)) &&
             SUCCEEDED(settings->put_IsBuiltInErrorPageEnabled(FALSE)) && SUCCEEDED(settings->put_IsPasswordAutosaveEnabled(FALSE)) &&
             SUCCEEDED(settings->put_IsGeneralAutofillEnabled(FALSE)) && SUCCEEDED(native_controller.As(&controller)) &&
+            SUCCEEDED(native_controller->get_ParentWindow(&parent_window)) && parent_window == viewport_ &&
             SUCCEEDED(controller->put_AllowExternalDrop(FALSE)) && GetClientRect(viewport_, &bounds) && open() &&
             SUCCEEDED(controller->put_Bounds(bounds)) && open() && SUCCEEDED(controller->put_IsVisible(TRUE));
     }
@@ -418,6 +463,7 @@ private:
     void accept(std::string_view wire, ProofState::OrderLease order_lease = {}, bool from_replay = false);
 
     const HWND panel_;
+    const HWND viewport_;
     const DWORD thread_;
     const std::uint64_t generation_;
     const std::string attempt_;
@@ -425,7 +471,6 @@ private:
     const Package package_;
     const std::string control_pin_, media_pin_;
     const std::wstring control_, media_;
-    HWND viewport_ = nullptr;
     PrivateProfile profile_;
     Handle browser_;
     ComPtr<ICoreWebView2Environment12> environment_;
@@ -645,19 +690,29 @@ void Surface::State::accept(std::string_view wire, ProofState::OrderLease order_
         return;
     }
     order_lease.release();
-    if (plan.message.bridge && plan.message.bridge->kind == Kind::released) finish_released_buffer();
     deliver(*rechecked, wire);
+    if (plan.message.bridge && plan.message.bridge->kind == Kind::released) {
+        if (!open()) {
+            if (!closing_ && !failure_) fail("borrowed viewport invalid");
+            else flush_buffer_closed();
+        } else {
+            finish_released_buffer();
+        }
+    }
     if (had_order_lease && !from_replay) {
         if (open()) replay_deferred();
         else proof_.clear_deferred_replies();
     }
 }
 
-std::unique_ptr<Surface> Surface::create(HWND panel, std::uint64_t generation, std::string attempt, Callbacks callbacks) {
-    if (!panel || !generation || !tunnel_foreground::nonce_valid(attempt) || !callbacks.authorize || !callbacks.message || !sta()) return {};
+std::unique_ptr<Surface> Surface::create(HWND panel, HWND viewport, std::uint64_t generation,
+                                         std::string attempt, Callbacks callbacks) {
+    if (!panel || !viewport || !generation || !tunnel_foreground::nonce_valid(attempt) ||
+        !callbacks.authorize || !callbacks.message || !callbacks.buffer_closed || !sta() ||
+        !inspect_borrowed_viewport(panel, viewport, GetCurrentThreadId())) return {};
     auto package = read_package(GetModuleHandleW(nullptr));
     if (!package) return {};
-    return std::unique_ptr<Surface>(new Surface(std::make_shared<State>(panel, generation, std::move(attempt),
+    return std::unique_ptr<Surface>(new Surface(std::make_shared<State>(panel, viewport, generation, std::move(attempt),
                                                                     std::move(callbacks), std::move(*package))));
 }
 
