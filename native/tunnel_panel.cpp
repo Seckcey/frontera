@@ -86,7 +86,7 @@ public:
                     && SetWindowTextW(controls_.toggle, pause_caption)
                     && RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
                     && visible() && !signals_->stopped();
-            }});
+            }, [this] { return loss_; }});
 #else
         std::thread(run_link, signals_, args, process, session_, dispatched).detach();
         return pump();
@@ -158,10 +158,17 @@ private:
                                        {work.left, work.top, work.right, work.bottom});
     }
 
-    bool ground() const {
+    bool ground() {
         RECT work{};
-        return !signals_->stopped() && display_ == Display::on && desktop_available(session_) && work_area(work) &&
-            EqualRect(&work, &work_);
+        if (signals_->stopped()) return false;
+#ifdef FRONTERA_STAFF_MEDIA
+        if (display_ != Display::on) return lost(staff_panel::PanelLoss::display);
+        if (!desktop_available(session_)) return lost(staff_panel::PanelLoss::desktop);
+        if (!work_area(work) || !EqualRect(&work, &work_)) return lost(staff_panel::PanelLoss::work_area);
+        return true;
+#else
+        return display_ == Display::on && desktop_available(session_) && work_area(work) && EqualRect(&work, &work_);
+#endif
     }
 
     Check inspect() const {
@@ -177,8 +184,25 @@ private:
         if (!layout_ || !ground()) return false;
         auto check = inspect();
         if (check == Check::clear) return ground();
-        return managed_panel::recover(check, [this] { return ground(); }, [this] { return inspect(); },
-                                      [this] { return signals_->stopped(); });
+#ifdef FRONTERA_STAFF_MEDIA
+        if (authority_ != Authority::none && !managed_panel::settle_staff_hit(check, signals_->cancellation.get()))
+            return lost(staff_panel::PanelLoss::hit);
+#endif
+        if (managed_panel::recover(check, [this] { return ground(); }, [this] { return inspect(); },
+                                   [this] { return signals_->stopped(); })) return true;
+#ifdef FRONTERA_STAFF_MEDIA
+        if (!signals_->stopped()) {
+            using Loss = staff_panel::PanelLoss;
+            switch (check) {
+            case Check::structural: return lost(Loss::structure);
+            case Check::uncertain: return lost(Loss::scan);
+            case Check::missed: return lost(Loss::hit);
+            case Check::covered: return lost(Loss::covered);
+            case Check::clear: break;
+            }
+        }
+#endif
+        return false;
     }
 
     bool show() {
@@ -328,6 +352,12 @@ private:
     }
 
 #ifdef FRONTERA_STAFF_MEDIA
+    staff_panel::PanelLoss loss_ = staff_panel::PanelLoss::none;
+    bool lost(staff_panel::PanelLoss reason) {
+        if (loss_ == staff_panel::PanelLoss::none) loss_ = reason;
+        return false;
+    }
+
     Authority authority_ = Authority::none;
     Time sharing_started_ = 0;
     std::wstring identity_;

@@ -1,6 +1,16 @@
 # Private Windows pilot preparation
 
-## Current status, 14 December 2026 at 15:30 UTC
+## Staff pilot on 16 December 2026
+
+On the tower, helper 0.1.12 ended a session when the operator opened Windows Start. The last frame was recent and cleanup completed. A separate local check with no sharing found that Windows diverted both button hits for about 47 ms while the panel remained unobscured. This reproduced a reason to stop in the old code. The previous event cannot identify which panel check failed.
+
+During active staff sharing, only a failed button hit with an intact panel and a complete, clear scan may delay the existing single reinspection by 120 ms. The UI thread does not dispatch new remote input, frames or visibility replies during the wait. Cancellation and local button input interrupt it. No deadline moves. The desktop, work area, panel, captions, both button hits and all covering windows must pass again. A persistent failure ends the session. A covered or unreadable panel gets no delay.
+
+The local numeric event 8201 now includes `panel`. Zero means no panel failure was recorded. Codes 1 through 7 identify structure, incomplete scan, missed button, actual overlap, display, desktop and work area respectively. They include no window titles, identities, keystrokes or picture data.
+
+Before expanding the pilot, check the laptop picture and input, open and close Start several times, allow a three-minute idle interval, then use Stop. Verify the operator sees confirmation, the helper exits, and the tower returns to Ready. Keep the previous verified installer available. This candidate is private and has no fleet release approval.
+
+## Historical status, 14 December 2026 at 15:30 UTC
 
 Private source candidate `5e4d7a61` is based on `647f46bc`. Gemini 4 Carbon High corrected the Opus candidate after the coding switch, and Astra approved the corrected revision. It has not been deployed. Signed helper 0.1.4 remains installed.
 

@@ -99,6 +99,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     unsigned link_site_ = 0, cutoff_kind_ = 0;
     Time last_active_ = 0, last_pixels_ = 0, last_frame_ = 0;
     unsigned check_age_ = 0, active_age_ = 0, pixel_age_ = 0, frame_age_ = 0, close_reason_ = 0;
+    PanelLoss panel_loss_ = PanelLoss::none;
     bool surface_failed_ = false;
 
     bool live() const {
@@ -122,6 +123,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         if (stopping_) return;
         stopping_ = true;
         stop_site_ = site.line();
+        if (ui_.panel_loss) panel_loss_ = ui_.panel_loss();
         stop_media_ = static_cast<unsigned>(state_.stop_facts().first_reason);
         const auto info = link_->stop_info();
         if (info) {
@@ -694,7 +696,8 @@ public:
             | (facts.bridge_ended ? 256u : 0u) | (facts.cleanup_failed ? 512u : 0u);
         backend_.report_stop(stop_site_, stop_media_, stop_link_, stop_desktop_, stop_worker_,
                              milestones_, cleanup_steps_, surface_failed_, bad_,
-                             link_site_, cutoff_kind_, check_age_, active_age_, frame_age_, pixel_age_, close_reason_);
+                             link_site_, cutoff_kind_, check_age_, active_age_, frame_age_, pixel_age_, close_reason_,
+                             static_cast<unsigned>(panel_loss_));
         if (surface_) {
             surface_->close();
             const auto limit = GetTickCount64() + 10000;

@@ -46,7 +46,8 @@ struct Scenario {
     unsigned reports = 0;
     void report_stop(unsigned site, unsigned, unsigned link_reason, unsigned, unsigned, unsigned progress, unsigned cleanup,
                      bool web_failed, bool, unsigned, unsigned limit_kind, unsigned, unsigned,
-                     unsigned frame_age, unsigned pixel_age, unsigned close_reason) {
+                     unsigned frame_age, unsigned pixel_age, unsigned close_reason, unsigned panel_loss) {
+        check(panel_loss == (cover_panel ? 4u : 0u), "only an actual panel failure is attributed to the panel");
         check(frame_age < 9999, "record the last frame request");
         check(pixel_age < 9999 && pixel_age >= frame_age, "record the committed pixel post before Stop");
         check(close_reason == static_cast<unsigned>(interrupt ? sp::StopReason::peer_eof : sp::StopReason::none),
@@ -122,6 +123,7 @@ struct Scenario {
             "service projects live, non-future emission");
     }
     bool slow_layout = false, layout_delayed = false;
+    bool cover_panel = false;
     bool panel_visible() {
         // The new transport grant and the second CHECK have both committed.
         // Model a slow window inspection crossing the previous grant's cutoff.
@@ -318,7 +320,8 @@ struct Scenario {
                 step = 22;
                 break;
             }
-            stop = true;
+            if (cover_panel) visible = false;
+            else stop = true;
             ++step;
         } break;
         case 21: if (posted("H2 STOP ")) {
@@ -365,6 +368,8 @@ struct Scenario {
             }, [this] {
                 check(!policy && visible && !stop && !allowed && !prompted, "only an attended attempt asks for Allow");
                 return prompted = true;
+            }, [this] {
+                return cover_panel && !visible ? sp::PanelLoss::covered : sp::PanelLoss::none;
             }};
         const int result = std::make_shared<sp::Session<Scenario>>(*this, cfg, controls)->run();
         check(reports == 1, "one termination summary after shutdown");
@@ -388,6 +393,9 @@ int main() try {
     Scenario{}.exercise(false, true);
     Scenario{}.exercise(false, false, true);
     Scenario{}.exercise(true, false, true);
+    Scenario covered;
+    covered.cover_panel = true;
+    covered.exercise(false, false, true);
     Scenario early;
     early.early = true;
     early.exercise(false, false, true);

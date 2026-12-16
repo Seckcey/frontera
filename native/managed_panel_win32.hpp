@@ -9,6 +9,18 @@
 
 namespace frontera::managed_panel {
 
+// Opening Start can temporarily divert both button hits even when the entire panel
+// is unobscured. Only a hit miss with a complete clear scan may defer the existing
+// single reinspection. The staff STA dispatches no messages, input, new frames or
+// lease replies while waiting. Cancellation and local button input end the wait.
+inline constexpr DWORD staff_hit_settle_ms = 120;
+inline bool settle_staff_hit(Check failure, HANDLE cancellation) {
+    if (failure != Check::missed) return true;
+    constexpr DWORD input = QS_MOUSEBUTTON | QS_KEY | QS_TOUCH | QS_POINTER;
+    return cancellation && MsgWaitForMultipleObjectsEx(1, &cancellation, staff_hit_settle_ms,
+        input, MWMO_INPUTAVAILABLE) == WAIT_TIMEOUT;
+}
+
 // The value is a plain number, never a pointer. SetPropW can fail.
 inline bool write_stop(HWND panel, const wchar_t* property, std::uint64_t number) {
     static_assert(sizeof(HANDLE) == sizeof(std::uint64_t), "the observer tick is one 64-bit window property");

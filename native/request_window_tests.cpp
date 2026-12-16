@@ -25,6 +25,43 @@ static_assert(panel::staff_title(59) == std::to_array(L"Frontera Staff 00:59"));
 static_assert(panel::staff_title(60) == std::to_array(L"Frontera Staff 01:00"));
 static_assert(panel::staff_title(1800) == std::to_array(L"Frontera Staff 30:00"));
 
+bool staff_hit_transition() {
+    using panel::Check;
+    const auto cancel = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    if (!cancel) return false;
+    bool ok = !panel::settle_staff_hit(Check::missed, cancel) && !panel::settle_staff_hit(Check::missed, nullptr);
+    // A clear result or any structural, unknown or covered result takes the old
+    // path immediately, even if the delay primitive is unavailable.
+    for (auto c : {Check::clear, Check::structural, Check::uncertain, Check::covered})
+        ok = ok && panel::settle_staff_hit(c, nullptr);
+    ok = ok && ResetEvent(cancel);
+    std::thread interrupt([cancel] { Sleep(15); SetEvent(cancel); });
+    ok = ok && !panel::settle_staff_hit(Check::missed, cancel);
+    interrupt.join();
+    ok = ok && ResetEvent(cancel);
+    const auto start = GetTickCount64();
+    auto miss = Check::missed;
+    unsigned reads = 0;
+    const auto ground = [] { return true; };
+    const auto stopped = [] { return false; };
+    ok = ok && panel::settle_staff_hit(miss, cancel) && panel::recover(miss, ground, [&] {
+        ++reads;
+        return GetTickCount64() - start >= 47 ? Check::clear : Check::missed;
+    }, stopped) && reads == 1;
+    // Waiting alone never authorizes a miss, an actual cover, or changed ground.
+    for (auto c : {Check::missed, Check::covered, Check::structural, Check::uncertain}) {
+        miss = Check::missed;
+        reads = 0;
+        ok = ok && !panel::recover(miss, ground, [&] { ++reads; return c; }, stopped) && reads == 1 && miss == c;
+    }
+    reads = 0;
+    miss = Check::missed;
+    ok = ok && !panel::recover(miss, [] { return false; }, [&] { ++reads; return Check::clear; }, stopped)
+        && !reads;
+    CloseHandle(cancel);
+    return ok;
+}
+
 struct Fixture {
     HWND stop = nullptr;
     bool collapsed = false;
@@ -1030,7 +1067,8 @@ int main() {
         window.hInstance = instance;
         window.lpszClassName = test_class;
         if (!RegisterClassW(&window)) return;
-        const bool prior = hidden_attended(instance) && managed_fixture(instance) && cover_fixture(instance) &&
+        const bool prior = staff_hit_transition() && hidden_attended(instance) && managed_fixture(instance) &&
+            cover_fixture(instance) &&
             first_cause_observed(instance, desktop, StopCause::local_stop) &&
             first_cause_observed(instance, desktop, StopCause::indicator_hidden) &&
             failed_publication_observed(instance, desktop, true) &&
@@ -1049,6 +1087,7 @@ int main() {
     }
     std::puts("GDI text fit passed all 80 live-stage, panel-size and DPI combinations.");
     std::puts("GDI no-sharing and Pause caption fit passed at all eight DPIs.");
+    std::puts("Staff hit transition, cancellation, one fresh inspection and persistent failure checks passed.");
     std::puts("Isolated Win32 panel identity, placement, focus, collapse, restore, Stop, hide and minimize passed.");
     std::puts("Isolated scan of partial, caption, toggle and disabled covers, hidden and adjacent windows, unread DWM "
               "state, a panel without a known top and a stale step passed. The one recheck left persistent covers above "

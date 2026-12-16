@@ -5,6 +5,12 @@
 
 namespace frontera::staff_panel {
 
+// Fixed local event codes. Never collect window names, handles, pixels or input.
+enum class PanelLoss : unsigned {
+    none = 0, structure = 1, scan = 2, hit = 3, covered = 4,
+    display = 5, desktop = 6, work_area = 7,
+};
+
 struct Controls {
     HWND panel;
     HWND viewport;
@@ -15,6 +21,7 @@ struct Controls {
     std::function<void()> hide;
     std::function<bool(Time, std::string_view)> show_approved_staff{};
     std::function<bool()> prompt_attended{};
+    std::function<PanelLoss()> panel_loss{};
 };
 
 inline constexpr UINT link_message = WM_APP + 41;
