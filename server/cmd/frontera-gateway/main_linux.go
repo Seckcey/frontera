@@ -74,18 +74,19 @@ type cliCommand struct {
 }
 
 type gatewayConfig struct {
-	adminListen      string
-	viewerListen     string
-	hostListen       string
-	viewerOrigin     string
-	viewerHost       string
-	hostSocketTarget string
-	hostTargetHost   string
-	secretFile       string
-	tenantID         int64
-	clientID         int64
-	agentID          int64
-	staffUserID      int64
+	adminListen       string
+	viewerListen      string
+	hostListen        string
+	viewerOrigin      string
+	viewerHost        string
+	hostSocketTarget  string
+	hostTargetHost    string
+	secretFile        string
+	tenantID          int64
+	clientID          int64
+	agentID           int64
+	staffUserID       int64
+	additionalDevices []managed.Destination
 }
 
 func main() {
@@ -172,7 +173,7 @@ func runWithEnv(ctx context.Context, args []string, stderr io.Writer, env gatewa
 		return fail("setup failed")
 	}
 
-	staffHandler, err := env.newStaffHandler(managed.StaffTunnelConfig{
+	staffConfig := managed.StaffTunnelConfig{
 		Secret: secret,
 		Scope: managed.MilepostScope{
 			Destination: managed.Destination{
@@ -187,7 +188,13 @@ func runWithEnv(ctx context.Context, args []string, stderr io.Writer, env gatewa
 		ViewerOrigin:     cfg.viewerOrigin,
 		HostOrigin:       fixedHostOrigin,
 		HostSocketTarget: cfg.hostSocketTarget,
-	})
+	}
+	var staffHandler staffTunnelHandler
+	if len(cfg.additionalDevices) == 0 {
+		staffHandler, err = env.newStaffHandler(staffConfig)
+	} else {
+		staffHandler, err = managed.NewStaffTunnelFleet(staffConfig, cfg.additionalDevices)
+	}
 	if err != nil || staffHandler == nil {
 		_ = relay.Close()
 		return fail("setup failed")
@@ -698,6 +705,16 @@ func decodeGatewayConfig(data []byte, configPath string) (gatewayConfig, error) 
 		if err != nil || !ok || seen[key] {
 			return gatewayConfig{}, errInvalidConfig
 		}
+		if key == "additional_devices" {
+			if cfg.additionalDevices != nil {
+				return gatewayConfig{}, errInvalidConfig
+			}
+			cfg.additionalDevices, err = readAdditionalDevices(dec)
+			if err != nil {
+				return gatewayConfig{}, errInvalidConfig
+			}
+			continue
+		}
 		seen[key] = true
 
 		valTok, err := dec.Token()
@@ -773,6 +790,15 @@ func decodeGatewayConfig(data []byte, configPath string) (gatewayConfig, error) 
 		return gatewayConfig{}, errInvalidConfig
 	}
 
+	ids := map[int64]bool{cfg.agentID: true}
+	for i, d := range cfg.additionalDevices {
+		if ids[d.AgentID] {
+			return gatewayConfig{}, errInvalidConfig
+		}
+		ids[d.AgentID] = true
+		cfg.additionalDevices[i].TenantID = cfg.tenantID
+	}
+
 	adminPort, okAdmin := parseCanonicalLoopbackListen(cfg.adminListen)
 	viewerListenPort, okViewer := parseCanonicalLoopbackListen(cfg.viewerListen)
 	hostListenPort, okHost := parseCanonicalLoopbackListen(cfg.hostListen)
@@ -811,6 +837,55 @@ func decodeGatewayConfig(data []byte, configPath string) (gatewayConfig, error) 
 
 func portCollidesWithListeners(port, adminPort, viewerPort, hostPort int) bool {
 	return port == adminPort || port == viewerPort || port == hostPort
+}
+
+// An additional device inherits the primary tenant and staff user. Reject repeated
+// fields and noncanonical integer IDs just as the top-level decoder does.
+func readAdditionalDevices(dec *json.Decoder) ([]managed.Destination, error) {
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return nil, errInvalidConfig
+	}
+	devices := []managed.Destination{}
+	for dec.More() {
+		if len(devices) >= managed.MaxAdditionalDevices {
+			return nil, errInvalidConfig
+		}
+		if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+			return nil, errInvalidConfig
+		}
+		var d managed.Destination
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				return nil, errInvalidConfig
+			}
+			val, err := dec.Token()
+			number, ok := val.(json.Number)
+			if err != nil || !ok {
+				return nil, errInvalidConfig
+			}
+			id, err := parsePositiveInt64(string(number))
+			if err != nil {
+				return nil, errInvalidConfig
+			}
+			switch {
+			case key == "client_id" && d.ClientID == 0:
+				d.ClientID = id
+			case key == "agent_id" && d.AgentID == 0:
+				d.AgentID = id
+			default:
+				return nil, errInvalidConfig
+			}
+		}
+		if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || d.ClientID == 0 || d.AgentID == 0 {
+			return nil, errInvalidConfig
+		}
+		devices = append(devices, d)
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim(']') {
+		return nil, errInvalidConfig
+	}
+	return devices, nil
 }
 
 func parsePositiveInt64(s string) (int64, error) {
