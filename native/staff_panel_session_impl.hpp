@@ -84,6 +84,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     std::optional<std::uint64_t> posting_;
     std::uint64_t pixel_ = 0;
     Time request_ = 0, prepare_anchor_ = 0, visible_until_ = 0;
+    std::optional<Time> service_prepare_received_;
     Time last_paint_seq_ = 0;
     ULONGLONG finish_by_ = 0;
     WriteCookie reply_ = 0, settled_ = 0, last_evidence_ = 0;
@@ -224,6 +225,22 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         if (msg.kind != K::manifest) stop();
     }
 
+    bool forward_grant(media::GrantMessage grant) {
+        // The service measures from N2 PREPARE. WebView measures from H2
+        // PREPARE, after the panel decision and browser startup. Count only
+        // the interval between local receipt and dispatch, never pipe time.
+        // Floor-rounded QPC samples can overstate an interval by <1 ms.
+        if (!service_prepare_received_ || *service_prepare_received_ < 0 ||
+            prepare_anchor_ < *service_prepare_received_) return false;
+        const auto delay = prepare_anchor_ - *service_prepare_received_;
+        const auto elapsed = h2::checked_add(grant.elapsed_since_prepare_ms, delay > 0 ? delay - 1 : 0);
+        if (!elapsed) return false;
+        // Preserve the signed expiry, TTL and sequence. Never include time
+        // spent waiting on a capture or a queued renewal in this offset.
+        grant.elapsed_since_prepare_ms = *elapsed;
+        return link_->send_media_grant(grant) != 0;
+    }
+
     void received(web::Page page, std::string_view wire) {
         if (!page.completed || page.generation != config_.generation) { stop(true); return; }
         if (const auto p = web::decode_proof(wire)) { proof(*p); return; }
@@ -249,7 +266,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             // Both deadlines continue to run while the renewal waits.
             const auto frame = state_.pending_frame_info();
             if (frame && !frame->is_early && !frame->post_succeeded) renewal_ = *grant;
-            else if (!link_->send_media_grant(*grant)) stop(true);
+            else if (!forward_grant(*grant)) stop(true);
             break;
         }
         case K::frame:
@@ -429,6 +446,8 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         // Only a verified service command accepted for this visible panel can
         // supply advance approval. Do not start until PREPARE_ACK commits.
         if (e.kind == fg::Kind::prepare && !wire.empty()) {
+            if (service_prepare_received_) { stop(true); return; }
+            service_prepare_received_ = e.arrived_at.mono;
             const auto frame = fg::decode(e.wire);
             if (!frame) { stop(true); return; }
             const auto& fields = frame->fields;
@@ -503,7 +522,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
                 stop(!state_.revoked());
                 return;
             }
-            if (const auto grant = state_.take_deferred_grant(); grant && !link_->send_media_grant(*grant)) stop(true);
+            if (const auto grant = state_.take_deferred_grant(); grant && !forward_grant(*grant)) stop(true);
         }
         if (e.active.transport && live()) {
             if (!arm_desktop()) stop(true);
@@ -559,7 +578,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         }
         const auto frame = state_.pending_frame_info();
         if (renewal_ && live() && (!frame || frame->is_early || frame->post_succeeded)) {
-            if (!state_.poll(observe()) || !live() || !link_->send_media_grant(*renewal_)) {
+            if (!state_.poll(observe()) || !live() || !forward_grant(*renewal_)) {
                 stop(true);
                 return;
             }

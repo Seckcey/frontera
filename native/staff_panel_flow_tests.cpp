@@ -58,6 +58,7 @@ struct Scenario {
         Scenario& test;
         bool start() {
             check(test.allowed, "no browser before consent");
+            if (test.slow_start && test.policy) test.pipe->advance_clock(650);
             check(test.cb.authorize(sw::Action::startup, {1,false}, kAttempt), "startup");
             test.deliver("H2 READY PROOF1");
             return true;
@@ -102,6 +103,19 @@ struct Scenario {
     bool policy = false, identified = false, prompted = false;
     bool nested = false;
     bool interrupt = false;
+    bool slow_start = false;
+    unsigned pulses = 0;
+    Time service_prepare = 0, browser_prepare = 0, grant_one_expiry = 0;
+    void verify_grant_clock(Time sequence, Time browser_elapsed, Time until) {
+        const auto delay = browser_prepare - service_prepare;
+        check(delay >= (policy ? 650 : 5000), "preparation before WebView starts");
+        const auto elapsed = delay - 1 + browser_elapsed;
+        check(has(" GRANT " + std::string(kAttempt) + " " + run + " " + std::string(kBeginNonce)
+            + " " + std::to_string(sequence) + " " + std::to_string(elapsed) + " " + std::to_string(until) + " 2500\n"),
+            "service elapsed includes preparation delay and preserves grant expiry and TTL");
+        check(service_prepare + elapsed <= clock()->mono && service_prepare + elapsed + 2500 > clock()->mono,
+            "service projects live, non-future emission");
+    }
     bool slow_layout = false, layout_delayed = false;
     bool panel_visible() {
         // The new transport grant and the second CHECK have both committed.
@@ -191,9 +205,19 @@ struct Scenario {
             const auto request = fg::encode(fg::Kind::prepare, kRun, payload);
             check(!request.empty(), "support request encoding");
             send(request);
+            service_prepare = clock()->mono;
         } break;
         case 3: if (has(" PREPARE_ACK ")) send(fg::encode(fg::Kind::check, make_nonce(3))); break;
         case 4: if (has(" PENDING ")) {
+            if (slow_start && !policy) {
+                if (pulses && !has(make_nonce(30 + pulses))) break;
+                if (pulses < 6) {
+                    check(!cb.message && !worker && !allowed, "no sharing while preparing");
+                    pipe->advance_clock(900);
+                    pipe->push_bytes(fg::encode(fg::Kind::check, make_nonce(30 + ++pulses)));
+                    break;
+                }
+            }
             if (policy) check(identified && !prompted && allowed && !worker, "policy identified before media");
             else {
                 check(!identified && prompted && !cb.message && !worker, "pending without consent");
@@ -202,6 +226,7 @@ struct Scenario {
             ++step;
         } break;
         case 5: if (posted("H2 PREPARE ")) {
+            browser_prepare = clock()->mono;
             deliver("H2 PREPARED " + run + " " + std::string(kKxKey) + " " + std::string(kSignKey));
             send(fg::encode(fg::Kind::check, make_nonce(4)));
         } break;
@@ -218,9 +243,11 @@ struct Scenario {
         case 8: if (posted("H2 BEGIN ")) {
             deliver("H2 EVIDENCE " + run + " MANIFEST YQ");
             grant(1);
+            grant_one_expiry = expiry;
             ++step;
         } break;
         case 9: if (has(" GRANT ") && has(" MANIFEST ")) {
+            if (slow_start) verify_grant_clock(1, 50, grant_one_expiry);
             check(!worker, "no desktop before approval");
             if (early) deliver("H2 FRAME " + run + " 1 1");
             send(make_active_wire(kAttempt, kRun, kBeginNonce, 3, *clock(), 1, 2450, expiry));
@@ -276,6 +303,7 @@ struct Scenario {
             ++step;
         } break;
         case 19: if (has(second_grant)) {
+            if (slow_start) verify_grant_clock(2, 2100, expiry);
             check(posted("H2 IDLE " + run + " 1 3"), "settle existing frame before renewal");
             send(make_active_wire(kAttempt, kRun, kBeginNonce, 5, *clock(), 2, 2450, expiry));
         } break;
@@ -364,6 +392,12 @@ int main() try {
     Scenario layout;
     layout.slow_layout = true;
     layout.exercise(false, false, true);
+    Scenario slow;
+    slow.slow_start = true;
+    slow.exercise(false);
+    Scenario loading;
+    loading.slow_start = true;
+    loading.exercise(false, false, true);
     CoUninitialize();
     std::cout << "Staff session composition passed " << g_checks << " checks.\n";
     return 0;
