@@ -2,6 +2,7 @@
 
 #include "indicator.hpp"
 
+#include <array>
 #include <optional>
 
 namespace frontera::managed_panel {
@@ -35,6 +36,18 @@ constexpr Captions captions(Stage stage) {
 constexpr const wchar_t* toggle_caption(bool collapsed) { return collapsed ? L"Details" : L"Minimize"; }
 inline constexpr auto stop_caption = L"Stop";
 inline constexpr auto tunnel_pause_caption = L"Pause";
+
+// The staff session is bounded to 30 minutes. The visible counter is
+// informational only and never substitutes for a frame or a lease.
+constexpr auto staff_title(std::uint64_t elapsed_seconds) {
+    auto title = std::to_array(L"Frontera Staff 00:00");
+    const auto end = title.size() - 1;
+    title[end - 1] = static_cast<wchar_t>(L'0' + elapsed_seconds % 10);
+    title[end - 2] = static_cast<wchar_t>(L'0' + elapsed_seconds / 10 % 6);
+    title[end - 4] = static_cast<wchar_t>(L'0' + elapsed_seconds / 60 % 10);
+    title[end - 5] = static_cast<wchar_t>(L'0' + elapsed_seconds / 600 % 10);
+    return title;
+}
 
 struct Insets { std::int64_t left, top, right, bottom; };
 

@@ -20,6 +20,11 @@ static_assert(wp::managed_move_flags == (SWP_NOACTIVATE | SWP_NOZORDER));
 static_assert(wp::managed_show_flags ==
     (SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW));
 
+static_assert(panel::staff_title(0) == std::to_array(L"Frontera Staff 00:00"));
+static_assert(panel::staff_title(59) == std::to_array(L"Frontera Staff 00:59"));
+static_assert(panel::staff_title(60) == std::to_array(L"Frontera Staff 01:00"));
+static_assert(panel::staff_title(1800) == std::to_array(L"Frontera Staff 30:00"));
+
 struct Fixture {
     HWND stop = nullptr;
     bool collapsed = false;
@@ -121,6 +126,14 @@ bool captions_fit(HWND window, const panel::Rect& work) {
         if (!panel::verified_layout(work, dpi, false, Stage::tunnel_waiting, dc, font, panel::tunnel_pause_caption)) {
             std::fprintf(stderr, "No-sharing and Pause caption fit failed at %u DPI.\n", dpi);
             passed = false;
+        }
+        for (unsigned digit = 0; digit < 10; ++digit) {
+            const auto title = panel::staff_title(60 * digit + digit);
+            if (!panel::verified_layout(work, dpi, false, Stage::staff_sharing, dc, font,
+                                        panel::tunnel_pause_caption, title.data())) {
+                std::fprintf(stderr, "Sharing timer caption fit failed at %u DPI.\n", dpi);
+                passed = false;
+            }
         }
         if (font) DeleteObject(font);
     }

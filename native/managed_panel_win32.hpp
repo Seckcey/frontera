@@ -187,7 +187,8 @@ inline HFONT create_font(unsigned dpi) {
 }
 
 inline std::optional<Layout> verified_layout(const Rect& work, unsigned dpi, bool collapsed,
-                                             Stage stage, HDC dc, HFONT font, const wchar_t* toggle = nullptr) {
+                                             Stage stage, HDC dc, HFONT font, const wchar_t* toggle = nullptr,
+                                             const wchar_t* title = nullptr) {
     RECT frame{};
     if (!dc || !font || !AdjustWindowRectExForDpi(&frame, request_window::managed_style, FALSE,
                                                   request_window::managed_ex_style, dpi)) return std::nullopt;
@@ -201,7 +202,7 @@ inline std::optional<Layout> verified_layout(const Rect& work, unsigned dpi, boo
             measured.cx > 0 && measured.cy > 0 && measured.cx <= bounds.width() && measured.cy <= bounds.height();
     };
     const auto text = captions(stage);
-    const bool ok = fits(text.title, plan->title) && fits(text.status, plan->status) &&
+    const bool ok = fits(title ? title : text.title, plan->title) && fits(text.status, plan->status) &&
         fits(toggle ? toggle : toggle_caption(collapsed), plan->toggle) && fits(stop_caption, plan->stop);
     SelectObject(dc, previous);
     return ok ? plan : std::nullopt;

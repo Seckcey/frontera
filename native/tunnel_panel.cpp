@@ -151,8 +151,12 @@ private:
     }
 
     Check inspect() const {
+        auto text = managed_panel::captions(panel_stage);
+#ifdef FRONTERA_STAFF_MEDIA
+        if (panel_stage == managed_panel::Stage::staff_sharing) text.title = sharing_title_.data();
+#endif
         return managed_panel::inspect(window_, panel_class, this, screen_->monitor, dpi_, font_, *layout_,
-                                       controls_, managed_panel::captions(panel_stage), pause_caption);
+                                       controls_, text, pause_caption);
     }
 
     bool visible() {
@@ -176,6 +180,11 @@ private:
         if (!dc) return false;
         layout_ = managed_panel::verified_layout({work_.left, work_.top, work_.right, work_.bottom}, dpi_, false,
                                                 panel_stage, dc, font_, pause_caption);
+#ifdef FRONTERA_STAFF_MEDIA
+        if (!managed_panel::verified_layout({work_.left, work_.top, work_.right, work_.bottom}, dpi_, false,
+                managed_panel::Stage::staff_sharing, dc, font_, managed_panel::tunnel_pause_caption,
+                sharing_title_.data())) layout_.reset();
+#endif
         ReleaseDC(window_, dc);
         if (!layout_) return false;
         const auto place = [](HWND window, const Rect& rect, const Rect& origin) {
@@ -230,7 +239,8 @@ private:
                     panel_stage = managed_panel::Stage::staff_sharing;
                     pause_caption = managed_panel::tunnel_pause_caption;
                     const auto text = managed_panel::captions(panel_stage);
-                    if (!SetWindowTextW(controls_.title, text.title) || !SetWindowTextW(controls_.status, text.status) ||
+                    sharing_started_ = ticks();
+                    if (!SetWindowTextW(controls_.title, sharing_title_.data()) || !SetWindowTextW(controls_.status, text.status) ||
                         !SetWindowTextW(controls_.toggle, pause_caption) ||
                         !RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN) ||
                         !visible()) stop();
@@ -247,8 +257,21 @@ private:
             case WM_SIZE: if (wparam == SIZE_MINIMIZED) stop(); return 0;
             case WM_SHOWWINDOW: if (!wparam && shown_) stop(); return 0;
             case WM_TIMER:
-                if (wparam == watchdog_timer && !signals_->stopped() && (shown_ ? !visible() : !desktop_available(session_)))
-                    stop();
+                if (wparam != watchdog_timer || signals_->stopped()) return 0;
+                if (shown_ ? !visible() : !desktop_available(session_)) { stop(); return 0; }
+#ifdef FRONTERA_STAFF_MEDIA
+                // A quiet DXGI output otherwise produces only IDLE. Show elapsed
+                // sharing time so the compositor presents a real change each second.
+                if (consent_) {
+                    const auto next = managed_panel::staff_title((ticks() - sharing_started_) / 1000);
+                    if (next != sharing_title_) {
+                        sharing_title_ = next;
+                        if (!SetWindowTextW(controls_.title, sharing_title_.data()) ||
+                            !RedrawWindow(controls_.title, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW) ||
+                            !visible()) stop();
+                    }
+                }
+#endif
                 return 0;
             case WM_SETTINGCHANGE: if (wparam == SPI_SETWORKAREA) stop(); break;
             case WM_WTSSESSION_CHANGE:
@@ -266,6 +289,8 @@ private:
 
 #ifdef FRONTERA_STAFF_MEDIA
     bool consent_ = false;
+    Time sharing_started_ = 0;
+    decltype(managed_panel::staff_title(0)) sharing_title_ = managed_panel::staff_title(0);
     managed_panel::Stage panel_stage = managed_panel::Stage::staff_consent;
     const wchar_t* pause_caption = L"Allow";
 #endif
