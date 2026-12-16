@@ -94,9 +94,13 @@ $base = @{
     MsiPath = $ReviewMsi; ExpectedMsiSha256 = $ReviewMsiSha256
     PayloadDirectory = $ReviewDirectory; ProductVersion = '0.0.1'
 }
+$files = @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')
+if ([IO.File]::Exists((Join-Path $ReviewDirectory 'BouncyCastle.Cryptography.dll'))) {
+    $files += 'BouncyCastle.Cryptography.dll'
+}
 $review = & $audit @base -Review
 Check ($review.status -ceq 'frontera-helper-review-verified-offline' -and !$review.signing_verified -and
-    $review.cabinet_members_checked -eq 4 -and $null -eq $review.PSObject.Properties['signed_msi_sha256']) 'Review keeps its existing content-only receipt.'
+    $review.cabinet_members_checked -eq $files.Count -and $null -eq $review.PSObject.Properties['signed_msi_sha256']) 'Review keeps its existing content-only receipt.'
 
 Refuse 'both signed MSI path and SHA-256' { & $audit @base -Candidate -SignedMsiPath $ReviewMsi }
 Refuse 'both signed MSI path and SHA-256' { & $audit @base -Candidate -ExpectedSignedMsiSha256 ('a' * 64) }
@@ -134,14 +138,14 @@ try {
     $summaryCopy.SummarySha256 = Get-MsiStreamDigest (Read-FixtureStreams $changedSummary).Summary
     Refuse 'raw summary stream differs' { Assert-MsiPair $original $summaryCopy }
 
-    # Changing the CAB's set ID preserves all four decoded binaries, but changes the raw stream.
+    # Changing the CAB's set ID preserves all decoded files, but changes the raw stream.
     [byte[]]$cabinet = $originalStreams.Cabinet.Clone()
     $cabinet[32] = $cabinet[32] -bxor 1
     $replacement = Join-Path $workspace 'substitute.cab'
     [IO.File]::WriteAllBytes($replacement, $cabinet)
     Rewrite-FixtureMetadata $changedCabinet $replacement
     $stillReview = & $audit -MsiPath $changedCabinet -ExpectedMsiSha256 (Hash-File $changedCabinet) -PayloadDirectory $ReviewDirectory -ProductVersion '0.0.1' -Review
-    Check ($stillReview.cabinet_members_checked -eq 4) 'A content-equivalent CAB still passes the isolated content-only audit.'
+    Check ($stillReview.cabinet_members_checked -eq $files.Count) 'A content-equivalent CAB still passes the isolated content-only audit.'
     $cabinetCopy = $original.PSObject.Copy()
     $cabinetCopy.CabinetSha256 = Get-MsiStreamDigest (Read-FixtureStreams $changedCabinet).Cabinet
     Refuse 'raw cabinet stream differs' { Assert-MsiPair $original $cabinetCopy }
@@ -156,9 +160,9 @@ try {
     Refuse 'signature stream' { Assert-ExactRows 'signature stream' ($originalStreams.Names + @($signature, $extended.ToUpperInvariant())) $signedNames }
     Refuse 'unsigned stream' { Assert-ExactRows 'unsigned stream' ($originalStreams.Names + @($signature, $extended)) @(Get-MsiStreamNames $false) }
 
-    $payload = Join-Path $workspace 'four-files'
+    $payload = Join-Path $workspace 'candidate-files'
     $null = New-Item -ItemType Directory -Path (Join-Path $payload 'ui')
-    foreach ($relative in @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')) {
+    foreach ($relative in $files) {
         [IO.File]::Copy((Join-Path $ReviewDirectory $relative), (Join-Path $payload $relative))
     }
     $base.PayloadDirectory = $payload
