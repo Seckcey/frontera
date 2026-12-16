@@ -81,7 +81,9 @@ function New-TestCopy([string]$Name, [string]$Sql = '') {
 function Copy-FixturePayload([string]$From, [string]$Name) {
     $root = Join-Path $workspace $Name
     $null = New-Item -ItemType Directory -Path (Join-Path $root 'ui')
-    foreach ($file in @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')) {
+    $files = @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')
+    if ([IO.File]::Exists((Join-Path $From 'BouncyCastle.Cryptography.dll'))) { $files += 'BouncyCastle.Cryptography.dll' }
+    foreach ($file in $files) {
         [IO.File]::Copy((Join-Path $From $file), (Join-Path $root $file))
     }
     return $root
@@ -94,6 +96,7 @@ function New-BlockedFixtureMsi([string]$Payload, [string]$Label) {
     $arguments = @('build', (Join-Path $PSScriptRoot 'FronteraHelper.wxs'), '-arch', 'x64',
         '-b', "Payload=$Payload", '-d', 'FronteraReview=1', '-intermediatefolder', $intermediate,
         '-pdbtype', 'none', '-out', $out)
+    if ([IO.File]::Exists((Join-Path $Payload 'BouncyCastle.Cryptography.dll'))) { $arguments += @('-d','FronteraStaffV2=1') }
     & $wix @arguments | Out-Null
     if ($LASTEXITCODE -ne 0 -or ![IO.File]::Exists($out)) { throw 'Could not build the blocked WiX fixture.' }
     return $out
@@ -159,10 +162,11 @@ try {
         $baseline = $MsiPath
         $hash = $ExpectedMsiSha256
     }
+    $expectedCount = if ([IO.File]::Exists((Join-Path $ReviewDirectory 'BouncyCastle.Cryptography.dll'))) { 5 } else { 4 }
     $verified = Audit-Review $baseline $hash
     Check ($verified.status -ceq 'frontera-helper-review-verified-offline' -and $verified.architecture -ceq 'x64' -and
         $verified.scope -ceq 'per-machine' -and $verified.msi_sha256 -ceq $hash.ToLowerInvariant() -and
-        $verified.components_checked -eq 4 -and $verified.cabinet_members_checked -eq 4 -and
+        $verified.components_checked -eq $expectedCount -and $verified.cabinet_members_checked -eq $expectedCount -and
         $verified.reviewed_source_id -ceq $ReviewedSourceId -and $verified.review_manifest_sha256 -ceq $manifestHash -and
         !$verified.signing_verified -and $verified.not_for_distribution) 'The genuine review content matches its pinned native files.'
     Refuse 'MSI SHA-256' 'A wrong MSI pin is refused' { Audit-Review $baseline ('0' * 64) }
@@ -170,15 +174,15 @@ try {
     Refuse 'switch enabled' 'An explicitly false Review switch is refused' {
         & $auditor -MsiPath $baseline -PayloadDirectory $ReviewDirectory -ExpectedMsiSha256 $hash -ProductVersion '0.0.1' -Review:$false
     }
-    $fourFiles = Copy-FixturePayload $ReviewDirectory 'four-files'
+    $candidateFiles = Copy-FixturePayload $ReviewDirectory 'candidate-files'
     Refuse 'switch enabled' 'An explicitly false Candidate switch is refused' {
-        & $auditor -MsiPath $baseline -PayloadDirectory $fourFiles -ExpectedMsiSha256 $hash -ProductVersion '0.0.1' -Candidate:$false
+        & $auditor -MsiPath $baseline -PayloadDirectory $candidateFiles -ExpectedMsiSha256 $hash -ProductVersion '0.0.1' -Candidate:$false
     }
     Refuse 'payload directory' 'A Candidate cannot contain an unsigned review manifest' {
         & $auditor -MsiPath $baseline -PayloadDirectory $ReviewDirectory -ExpectedMsiSha256 $hash -ProductVersion '0.0.1' -Candidate
     }
     Refuse 'summary|Property' 'A review package is refused when passed off as a Candidate' {
-        & $auditor -MsiPath $baseline -PayloadDirectory $fourFiles -ExpectedMsiSha256 $hash -ProductVersion '0.0.1' -Candidate
+        & $auditor -MsiPath $baseline -PayloadDirectory $candidateFiles -ExpectedMsiSha256 $hash -ProductVersion '0.0.1' -Candidate
     }
     Refuse 'traversal|aliased' 'A noncanonical payload path is refused' {
         Audit-Review $baseline $hash ($ReviewDirectory.TrimEnd('\', '/') + '\.')
@@ -231,11 +235,34 @@ try {
         Refuse 'Cabinet member name' 'Duplicate or nonliteral cabinet members are refused' { Audit-Review $copy (Hash-File $copy) }
     }
     [byte[]]$additional = $cabinet.Clone()
-    $additional[28] = 5
+    $additional[28] = $expectedCount + 1
     $extraMember = New-TestCopy 'extra-member-count'
     Set-FixtureCabinet $extraMember 'extra-member-count' $additional
-    Refuse 'four members' 'An extra cabinet member count is refused' { Audit-Review $extraMember (Hash-File $extraMember) }
+    Refuse 'expected members' 'An extra cabinet member count is refused' { Audit-Review $extraMember (Hash-File $extraMember) }
 
+    if ($expectedCount -eq 5) {
+        $stage = Join-Path $PSScriptRoot 'FronteraNativeReview.ps1'
+        $bad = Copy-FixturePayload $ReviewDirectory 'wrong-provider'
+        $provider = Join-Path $bad 'BouncyCastle.Cryptography.dll'
+        $data = [IO.File]::ReadAllBytes($provider)
+        $data[100] = $data[100] -bxor 1
+        [IO.File]::WriteAllBytes($provider, $data)
+        Refuse 'Bouncy Castle' 'A modified provider cannot enter a fresh manifest' {
+            & $stage -Stage -BuildDirectory $bad -ReviewedSourceId $ReviewedSourceId -ReviewParent $workspace
+        }
+        $substitute = New-BlockedFixtureMsi $bad 'substituted-provider'
+        $wrongProvider = New-TestCopy 'provider-cabinet'
+        Set-FixtureCabinet $wrongProvider 'provider-body' (Read-FixtureCabinet $substitute)
+        Refuse 'Cabinet member bytes differ' 'Decoded provider bytes must match the approved DLL' {
+            Audit-Review $wrongProvider (Hash-File $wrongProvider)
+        }
+        $missing = Copy-FixturePayload $ReviewDirectory 'missing-provider'
+        [IO.File]::Delete((Join-Path $missing 'BouncyCastle.Cryptography.dll'))
+        [IO.File]::Copy((Join-Path $ReviewDirectory 'review-manifest.json'), (Join-Path $missing 'review-manifest.json'))
+        Refuse 'manifest|embedded|resource' 'A staff helper without the provider cannot be inspected for signing' {
+            & $stage -InspectReview -ReviewDirectory $missing -ReviewedSourceId $ReviewedSourceId -ExpectedReviewManifestSha256 $manifestHash
+        }
+    }
     if ($UnconfiguredBuildDirectory) {
         $stageArgs = @{
             Stage = $true; BuildDirectory = $UnconfiguredBuildDirectory

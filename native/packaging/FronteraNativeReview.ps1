@@ -58,6 +58,8 @@ if (-not ('Frontera.Packaging.NativeReview' -as [type])) {
 }
 
 $payloadPaths = @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')
+$rootEntries = @('Frontera.exe', 'ui')
+$providerName = 'BouncyCastle.Cryptography.dll'
 $uiNames = @('index.html', 'main.js', 'style.css')
 $manifestName = 'review-manifest.json'
 $reviewName = 'frontera-unsigned-review-' + $ReviewedSourceId
@@ -127,7 +129,11 @@ function Open-Payload([string]$Root) {
 }
 
 function Require-EmbeddedUi($Streams, [bool]$RequireAvailability = $false) {
-    if ($RequireAvailability) {
+    if ($staffPayload) {
+        [Frontera.Packaging.NativeReview]::RequireStaffPayload(
+            $Streams['Frontera.exe'], $Streams['ui/index.html'], $Streams['ui/main.js'], $Streams['ui/style.css'],
+            $Streams[$providerName], $false)
+    } elseif ($RequireAvailability) {
         [Frontera.Packaging.NativeReview]::RequireConfiguredEmbeddedUi(
             $Streams['Frontera.exe'], $Streams['ui/index.html'], $Streams['ui/main.js'], $Streams['ui/style.css'])
     } else {
@@ -193,6 +199,13 @@ function Copy-NewFile([string]$Path, [IO.Stream]$Source) {
     } finally { $output.Dispose() }
 }
 
+$payloadRoot = if ($PSCmdlet.ParameterSetName -eq 'Stage') { $BuildDirectory } else { $ReviewDirectory }
+$staffPayload = [IO.File]::Exists([IO.Path]::Combine((Get-LocalPath $payloadRoot $true), $providerName))
+if ($staffPayload) {
+    $payloadPaths += $providerName
+    $rootEntries += $providerName
+}
+
 if ($PSCmdlet.ParameterSetName -eq 'Stage') {
     $source = Get-LocalPath $BuildDirectory $true
     $parent = Get-LocalPath $ReviewParent $true
@@ -214,7 +227,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Stage') {
         $content = New-Object IO.MemoryStream(,$manifest)
         try { Copy-NewFile (Join-Path $candidate $manifestName) $content }
         finally { $content.Dispose() }
-        Require-Entries $candidate @('Frontera.exe', 'ui', $manifestName)
+        Require-Entries $candidate ($rootEntries + $manifestName)
         Require-Entries (Join-Path $candidate 'ui') $uiNames
         return [pscustomobject]@{
             status = 'unsigned-review'
@@ -233,10 +246,10 @@ $review = Get-LocalPath $ReviewDirectory $true
 $reviewOnly = $PSCmdlet.ParameterSetName -eq 'InspectReview'
 $reviewSet = $PSCmdlet.ParameterSetName -eq 'VerifySet'
 $reviewAgent = $reviewSet -or $PSCmdlet.ParameterSetName -eq 'VerifyPair'
-Require-Entries $review @('Frontera.exe', 'ui', $manifestName)
+Require-Entries $review ($rootEntries + $manifestName)
 if (!$reviewOnly) {
     $signed = Get-LocalPath $SignedDirectory $true
-    Require-Entries $signed @('Frontera.exe', 'ui')
+    Require-Entries $signed $rootEntries
 }
 $unsignedPayload = Open-Payload $review
 $manifestFile = $null
@@ -274,7 +287,7 @@ try {
             $before = $reviewedRecords[$path]
             $after = $signedRecords[$path]
             if ($after.sha256 -cne $before.sha256 -or $after.length -ne $before.length) {
-                throw 'A signed-candidate UI file differs from the reviewed bytes.'
+                throw 'A signed-candidate sidecar differs from the reviewed bytes.'
             }
         }
         $executable = $signedPayload['Frontera.exe']

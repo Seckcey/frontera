@@ -116,8 +116,12 @@ function Test-SigningHandoff($Verified) {
         'WestyDesktop.exe' = $Verified.unsigned_companion_exe_sha256
         'Frontera.exe' = $Verified.unsigned_helper_exe_sha256
     }
+    $reviewFiles = @('Frontera.exe', 'review-manifest.json', 'ui/index.html', 'ui/main.js', 'ui/style.css')
+    if (Test-Path -LiteralPath (Join-Path $ReviewDirectory 'BouncyCastle.Cryptography.dll')) {
+        $reviewFiles += 'BouncyCastle.Cryptography.dll'
+    }
     $sourcePaths = @($UnsignedAgentExecutable, $UnsignedCompanionExecutable)
-    foreach ($path in @('Frontera.exe', 'review-manifest.json', 'ui/index.html', 'ui/main.js', 'ui/style.css')) {
+    foreach ($path in $reviewFiles) {
         $sourcePaths += (Join-Path $ReviewDirectory $path)
     }
     $original = @{}
@@ -206,7 +210,7 @@ function Test-SigningHandoff($Verified) {
     $commonParent = Join-Path $workspace 'local-reviewed-inputs'
     $localReview = Join-Path $commonParent ('frontera-unsigned-review-' + $ReviewedSourceId)
     $null = [IO.Directory]::CreateDirectory((Join-Path $localReview 'ui'))
-    foreach ($path in @('Frontera.exe', 'review-manifest.json', 'ui/index.html', 'ui/main.js', 'ui/style.css')) {
+    foreach ($path in $reviewFiles) {
         [IO.File]::Copy((Join-Path $ReviewDirectory $path), (Join-Path $localReview $path))
     }
     $agentReview = Join-Path $commonParent 'agent-review'

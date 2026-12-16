@@ -27,8 +27,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Assert-LockedHelperFiles([string]$Directory, $Streams) {
-    if ($Streams -isnot [Collections.IDictionary] -or $Streams.Count -ne 4) { throw 'The executable verifier did not hold the helper payload.' }
-    foreach ($file in @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')) {
+    $paths = @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')
+    if ($Streams -is [Collections.IDictionary] -and $Streams.Contains('BouncyCastle.Cryptography.dll')) {
+        $paths += 'BouncyCastle.Cryptography.dll'
+    }
+    if ($Streams -isnot [Collections.IDictionary] -or $Streams.Count -ne $paths.Count) { throw 'The executable verifier did not hold the helper payload.' }
+    foreach ($file in $paths) {
         $stream = $Streams[$file]
         if ($stream -isnot [IO.FileStream] -or !$stream.CanRead -or $stream.CanWrite) {
             throw 'The executable verifier did not hold the helper payload read-only.'
@@ -81,7 +85,7 @@ function Confirm-FronteraMsi([pscustomobject]$ExecutableProof, [string]$Verified
         $msiProof.status -cne 'frontera-helper-signed-msi-verified-offline' -or
         $msiProof.signing_verified -isnot [bool] -or !$msiProof.signing_verified -or
         $msiProof.not_for_distribution -isnot [bool] -or !$msiProof.not_for_distribution -or
-        $msiProof.cabinet_members_checked -isnot [int] -or $msiProof.cabinet_members_checked -ne 4 -or
+        $msiProof.cabinet_members_checked -isnot [int] -or $msiProof.cabinet_members_checked -ne $Streams.Count -or
         $msiProof.product_version -isnot [string] -or $msiProof.product_version -cne $ProductVersion -or
         !(Test-CanonicalSha256 $msiProof.msi_publisher_leaf_der_sha256)) {
         throw 'A complete signed MSI audit receipt is required.'

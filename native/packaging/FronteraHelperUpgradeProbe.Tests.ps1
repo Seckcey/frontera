@@ -275,6 +275,19 @@ try {
         Check ($null -eq (Test-ExclusivePilotHelperFiles $helper $expected)) "Releasing the $name reader clears the probe."
     }
 
+    $provider = 'BouncyCastle.Cryptography.dll'
+    $providerPath = Join-Path $helper $provider
+    [IO.File]::WriteAllText($providerPath, 'synthetic provider')
+    $reader = [IO.File]::OpenRead($providerPath)
+    try {
+        $expected[$provider] = @{ identity = $probe::FileIdentity($reader); sha256 = Get-PilotFileHash $reader }
+        Check-Receipt (Test-ExclusivePilotHelperFiles $helper $expected) 'busy' 'helper-file-sharing-violation' 'Provider in use blocks replacement.'
+    } finally { $reader.Dispose() }
+    Check ($null -eq (Test-ExclusivePilotHelperFiles $helper $expected)) 'All five staff files are free.'
+    [IO.File]::Delete($providerPath)
+    Check-Receipt (Test-ExclusivePilotHelperFiles $helper $expected) 'indeterminate' 'helper-layout-changed' 'Provider must stay present.'
+    $expected.Remove($provider)
+
     foreach ($code in @(32, 5, 2, 3, 33)) {
         $failure = [ComponentModel.Win32Exception]::new($code, 'Private synthetic OS detail.')
         $wrapped = [Reflection.TargetInvocationException]::new($failure)

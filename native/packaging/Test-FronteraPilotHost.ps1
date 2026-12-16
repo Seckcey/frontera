@@ -153,8 +153,15 @@ function Test-PinnedPilotFiles([string]$Root, $Pins, $Versions, [hashtable]$Help
         foreach ($name in @('index.html', 'main.js', 'style.css')) {
             $sidecars[$name] = Open-PilotFile ([IO.Path]::Combine($ui, $name)) 1MB $held $directories
         }
+        $entries = @('Frontera.exe', 'ui')
+        $provider = 'BouncyCastle.Cryptography.dll'
+        $providerPath = [IO.Path]::Combine($helper, $provider)
+        if ([IO.File]::Exists($providerPath)) {
+            $sidecars[$provider] = Open-PilotFile $providerPath 5MB $held $directories
+            $entries += $provider
+        }
         $failure = 'The helper installation layout differs from the reviewed layout.'
-        if (!(Test-PilotEntries $helper @('Frontera.exe', 'ui')) -or !(Test-PilotEntries $ui @('index.html', 'main.js', 'style.css'))) {
+        if (!(Test-PilotEntries $helper $entries) -or !(Test-PilotEntries $ui @('index.html', 'main.js', 'style.css'))) {
             throw $failure
         }
         foreach ($role in $paths.Keys) {
@@ -167,8 +174,13 @@ function Test-PinnedPilotFiles([string]$Root, $Pins, $Versions, [hashtable]$Help
             if ($version -ne [version]($Versions[$role] + '.0')) { throw $failure }
         }
         $failure = 'The signed helper image, availability marker or embedded UI did not match.'
-        [Frontera.Packaging.NativeReview]::RequireSignedConfiguredEmbeddedUi(
-            $files.helper, $sidecars['index.html'], $sidecars['main.js'], $sidecars['style.css'])
+        if ($sidecars.ContainsKey($provider)) {
+            [Frontera.Packaging.NativeReview]::RequireStaffPayload(
+                $files.helper, $sidecars['index.html'], $sidecars['main.js'], $sidecars['style.css'], $sidecars[$provider], $true)
+        } else {
+            [Frontera.Packaging.NativeReview]::RequireSignedConfiguredEmbeddedUi(
+                $files.helper, $sidecars['index.html'], $sidecars['main.js'], $sidecars['style.css'])
+        }
         $proof = @{}
         foreach ($role in $paths.Keys) {
             $failure = "The $role signature or timestamp could not be verified offline."
@@ -183,7 +195,7 @@ function Test-PinnedPilotFiles([string]$Root, $Pins, $Versions, [hashtable]$Help
             [Frontera.Packaging.PackageAudit]::RequireOrdinaryFile($files[$role], $paths[$role])
         }
         foreach ($file in $sidecars.Values) { [Frontera.Packaging.PackageAudit]::RequireOrdinaryFile($file, $file.Name) }
-        if (!(Test-PilotEntries $helper @('Frontera.exe', 'ui')) -or !(Test-PilotEntries $ui @('index.html', 'main.js', 'style.css'))) {
+        if (!(Test-PilotEntries $helper $entries) -or !(Test-PilotEntries $ui @('index.html', 'main.js', 'style.css'))) {
             throw $failure
         }
         if ($null -ne $HelperObservations) {
@@ -253,16 +265,18 @@ function Test-ExclusivePilotHelperFiles([string]$Helper, [hashtable]$Expected) {
     $ui = [IO.Path]::Combine($Helper, 'ui')
     $leaves = @('index.html', 'main.js', 'style.css')
     try {
-        # Only directory handles are held across the four probes. The baseline file handles are already closed.
+        $rootFiles = @('Frontera.exe')
+        if ($Expected.ContainsKey('BouncyCastle.Cryptography.dll')) { $rootFiles += 'BouncyCastle.Cryptography.dll' }
+        # Only directory handles are held across the probes. The baseline file handles are already closed.
         Hold-PilotDirectory $ui $held $directories
-        if (!(Test-PilotEntries $Helper @('Frontera.exe', 'ui')) -or !(Test-PilotEntries $ui $leaves)) {
+        if (!(Test-PilotEntries $Helper ($rootFiles + 'ui')) -or !(Test-PilotEntries $ui $leaves)) {
             return New-PilotUpgradeReceipt 'indeterminate' 'helper-layout-changed'
         }
-        foreach ($name in @('Frontera.exe') + $leaves) {
+        foreach ($name in $rootFiles + $leaves) {
             if (!$Expected.ContainsKey($name)) { return New-PilotUpgradeReceipt 'indeterminate' 'helper-proof-unavailable' }
-            $directory = if ($name -ceq 'Frontera.exe') { $Helper } else { $ui }
+            $directory = if ($rootFiles -ccontains $name) { $Helper } else { $ui }
             $path = [IO.Path]::Combine($directory, $name)
-            $limit = if ($name -ceq 'Frontera.exe') { 32MB } else { 1MB }
+            $limit = if ($name -ceq 'Frontera.exe') { 32MB } elseif ($name -ceq 'BouncyCastle.Cryptography.dll') { 5MB } else { 1MB }
             $file = $null
             try {
                 $file = [Frontera.Packaging.HelperUpgradeProbe]::OpenExclusiveRead($path)
@@ -278,7 +292,7 @@ function Test-ExclusivePilotHelperFiles([string]$Helper, [hashtable]$Expected) {
                 if ($null -ne $file) { $file.Dispose() }
             }
         }
-        if (!(Test-PilotEntries $Helper @('Frontera.exe', 'ui')) -or !(Test-PilotEntries $ui $leaves)) {
+        if (!(Test-PilotEntries $Helper ($rootFiles + 'ui')) -or !(Test-PilotEntries $ui $leaves)) {
             return New-PilotUpgradeReceipt 'indeterminate' 'helper-layout-changed'
         }
         return $null

@@ -2,6 +2,7 @@
 <?ifdef FronteraReview ?>
   <?define FronteraProductName = "8 West Frontera Helper (Noninstallable Review)" ?>
   <?define FronteraVersion = "0.0.1" ?>
+  <?define FronteraDllGuid = "769AECCB-43A5-42D1-8560-A536997BB328" ?>
   <?define FronteraUpgradeCode = "642AD181-A62F-443A-9854-6A9A1B9ECF13" ?>
   <?define FronteraHostGuid = "94357487-D099-467E-BE96-EA12227C4663" ?>
   <?define FronteraIndexGuid = "B7961FC3-2222-44F9-9DF8-982235C908C7" ?>
@@ -9,6 +10,7 @@
   <?define FronteraStyleGuid = "F744BD8D-3768-4FA0-8482-0A76BC050D11" ?>
 <?else ?>
   <?define FronteraProductName = "8 West Frontera Helper" ?>
+  <?define FronteraDllGuid = "BEC469AC-A056-4783-9178-3D7612D330AC" ?>
   <?define FronteraUpgradeCode = "F53D597C-7D26-49FF-ABFE-8F630B069BDB" ?>
   <?define FronteraHostGuid = "B2CC9718-0C8A-4655-B344-8DEF65C5A6F1" ?>
   <?define FronteraIndexGuid = "C1E602A4-2590-4C33-A8CB-E34A8BE65D2C" ?>
@@ -47,6 +49,12 @@
             <Component Id="FronteraHostComponent" Guid="$(var.FronteraHostGuid)" Bitness="always64">
               <File Id="FronteraExe" Name="Frontera.exe" Source="!(bindpath.Payload)\Frontera.exe" KeyPath="yes" />
             </Component>
+            <?ifdef FronteraStaffV2 ?>
+            <Component Id="FronteraDllComponent" Guid="$(var.FronteraDllGuid)" Bitness="always64">
+              <File Id="FronteraDll" Name="BouncyCastle.Cryptography.dll" ShortName="BCCRYPT.DLL"
+                    Source="!(bindpath.Payload)\BouncyCastle.Cryptography.dll" KeyPath="yes" />
+            </Component>
+            <?endif ?>
             <Directory Id="FronteraUiDir" Name="ui">
               <Component Id="FronteraIndexComponent" Guid="$(var.FronteraIndexGuid)" Bitness="always64">
                 <File Id="FronteraIndex" Name="index.html" Source="!(bindpath.Payload)\ui\index.html" KeyPath="yes" />
@@ -64,6 +72,9 @@
     </StandardDirectory>
     <Feature Id="FronteraFeature" Title="Frontera Helper" Level="1" AllowAdvertise="no">
       <ComponentRef Id="FronteraHostComponent" />
+      <?ifdef FronteraStaffV2 ?>
+      <ComponentRef Id="FronteraDllComponent" />
+      <?endif ?>
       <ComponentRef Id="FronteraIndexComponent" />
       <ComponentRef Id="FronteraMainComponent" />
       <ComponentRef Id="FronteraStyleComponent" />

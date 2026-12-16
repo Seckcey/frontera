@@ -97,8 +97,25 @@ namespace Frontera.Packaging
             ReadImage(executable, true, ImageKind.Frontera, new[] { index, script, style }, true);
         }
 
+        public static void RequireStaffPayload(FileStream executable, FileStream index, FileStream script,
+            FileStream style, FileStream provider, bool signed)
+        {
+            using (var sha = SHA256.Create())
+            {
+                provider.Position = 0;
+                try
+                {
+                    if (provider.Length != 4885392 || BitConverter.ToString(sha.ComputeHash(provider)).Replace("-", "") !=
+                        "4F96977E9C67334742C683410B3A361258219F0D3084A5E0BC10FBA96CF23A0D")
+                        throw new InvalidDataException("Expected the reviewed Bouncy Castle 2.7.0 net461 provider.");
+                }
+                finally { provider.Position = 0; }
+            }
+            ReadImage(executable, signed, ImageKind.Frontera, new[] { index, script, style }, true, true);
+        }
+
         private static ImageLayout ReadImage(FileStream stream, bool signed, ImageKind image,
-            FileStream[] ui = null, bool requireAvailability = false)
+            FileStream[] ui = null, bool requireAvailability = false, bool staff = false)
         {
             bool agent = image == ImageKind.MilepostAgent;
             bool companion = image == ImageKind.WestyDesktop;
@@ -196,7 +213,7 @@ namespace Frontera.Packaging
                         long resourceRva = reader.ReadUInt32();
                         long resourceSize = reader.ReadUInt32();
                         long resourceFile = ResolveResourceRegion(mappedSections, resourceRva, resourceSize, alignment, imageSize, headers);
-                        new UiResourceTable(reader, resourceFile, resourceRva, resourceSize).RequireMatch(ui, requireAvailability);
+                        new UiResourceTable(reader, resourceFile, resourceRva, resourceSize).RequireMatch(ui, requireAvailability, staff);
                     }
                     return new ImageLayout
                     {
@@ -314,10 +331,10 @@ namespace Frontera.Packaging
                 return found;
             }
 
-            internal void RequireMatch(FileStream[] ui, bool requireAvailability)
+            internal void RequireMatch(FileStream[] ui, bool requireAvailability, bool staff)
             {
                 uint rcdata = Directory(0, true, 10)[0];
-                uint[] entries = requireAvailability
+                uint[] entries = staff ? Directory(rcdata, true, 201, 202, 203, 42002, 42003, 42004) : requireAvailability
                     ? Directory(rcdata, true, 201, 202, 203, 204)
                     : Directory(rcdata, true, 201, 202, 203);
                 var embedded = new byte[32768];
@@ -337,11 +354,26 @@ namespace Frontera.Packaging
                 }
                 if (requireAvailability)
                 {
-                    var marker = Encoding.ASCII.GetBytes("FRONTERA-AVAILABLE-1");
+                    var marker = Encoding.ASCII.GetBytes(staff ? "FRONTERA-TUNNEL-2 STAFF-MEDIA 1" : "FRONTERA-AVAILABLE-1");
                     int length = SeekPayload(entries[3]);
                     if (length != marker.Length || !marker.SequenceEqual(reader.ReadBytes(length)))
-                        throw new InvalidDataException("The embedded Frontera availability marker differs from FRONTERA-AVAILABLE-1.");
+                        throw new InvalidDataException(staff ? "Staff media marker differs." :
+                            "The embedded Frontera availability marker differs from FRONTERA-AVAILABLE-1.");
+                    if (staff)
+                    {
+                        // Bind the production viewer and relay origins as well as the embedded script.
+                        RequireStaffResource(entries[4], 768, "68BC680163C3D3B8D3BC6F925E2D94392CBA4E42DD8652A05B6BDB48C91D89BD");
+                        RequireStaffResource(entries[5], 591920, "7C1F807040BE01AAB4909B5D635FE2E9C79C10415B965E354989BD283F78404E");
+                    }
                 }
+            }
+
+            private void RequireStaffResource(uint entry, int limit, string digest)
+            {
+                int length = SeekPayload(entry);
+                RequireResource(length <= limit);
+                using (var sha = SHA256.Create())
+                    RequireResource(BitConverter.ToString(sha.ComputeHash(reader.ReadBytes(length))).Replace("-", "") == digest);
             }
 
             private int SeekPayload(uint entry)

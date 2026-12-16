@@ -84,7 +84,8 @@ function New-VerifiedFronteraMsi($Receipt, [string]$OriginalPayloadDirectory, $S
         foreach ($relative in @('payload', 'payload/ui', 'intermediate', 'publish')) {
             [Frontera.Packaging.NativeReview]::CreateNewDirectory((Join-Path $packageScratch $relative))
         }
-        foreach ($file in @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')) {
+        $staff = $Streams.Contains('BouncyCastle.Cryptography.dll')
+        foreach ($file in $Streams.Keys) {
             Copy-LockedPackageFile $Streams[$file] (Join-Path (Join-Path $packageScratch 'payload') $file)
         }
         $localSource = Join-Path $packageScratch 'FronteraHelper.wxs'
@@ -92,9 +93,11 @@ function New-VerifiedFronteraMsi($Receipt, [string]$OriginalPayloadDirectory, $S
 
         # The binder reads only the verified copy under a fixed, relative bind root.
         $define = if ($buildIsReview) { 'FronteraReview=1' } else { 'FronteraVersion=' + $packageVersion }
+        $extraDefines = @()
+        if ($staff) { $extraDefines = @('-d', 'FronteraStaffV2=1') }
         Push-Location -LiteralPath $packageScratch
         try {
-            & $packageWix build -arch x64 -b 'Payload=payload' -d $define -intermediatefolder 'intermediate' -pdbtype none 'FronteraHelper.wxs' -out $packageFileName | Out-Host
+            & $packageWix build -arch x64 -b 'Payload=payload' -d $define @extraDefines -intermediatefolder 'intermediate' -pdbtype none 'FronteraHelper.wxs' -out $packageFileName | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "WiX failed with exit code $LASTEXITCODE." }
         } finally { Pop-Location }
 

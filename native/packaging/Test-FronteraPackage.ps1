@@ -103,6 +103,7 @@ function Open-PinnedMsi([string]$Value, [string]$ExpectedHash, [string]$Label) {
 
 function Assert-PayloadEntries([string]$Root) {
     $expectedRoot = @('Frontera.exe', 'ui')
+    if ($staff) { $expectedRoot += $providerName }
     if ($isReview) { $expectedRoot += $manifestName }
     $actualRoot = @([IO.Directory]::EnumerateFileSystemEntries($Root) | ForEach-Object { [IO.Path]::GetFileName($_) })
     $actualUi = @([IO.Directory]::EnumerateFileSystemEntries((Join-Path $Root 'ui')) | ForEach-Object { [IO.Path]::GetFileName($_) })
@@ -142,7 +143,7 @@ function Assert-ReviewManifest([IO.FileStream]$Manifest, $Files) {
         )
     }
     if ($text -cne ((ConvertTo-Json -InputObject $expected -Depth 4 -Compress) + [char]10)) {
-        throw 'Review manifest differs from the four locked payload files.'
+        throw 'Review manifest differs from the locked payload files.'
     }
     return $parsed.reviewed_source_id
 }
@@ -279,6 +280,11 @@ function Assert-InstalledFiles($Files) {
     Assert-MsiTable 'Feature' @('FronteraFeature^^Frontera Helper^^2^1^^8')
     Assert-MsiTable 'FeatureComponents' @($componentIds | ForEach-Object { "FronteraFeature^$_" })
     $names = @('Frontera.exe', 'tvaq1nyk.htm|index.html', 'main.js', 'style.css')
+    $sequence = @(1, 2, 3, 4)
+    if ($staff) {
+        $names += 'BCCRYPT.DLL|BouncyCastle.Cryptography.dll'
+        $sequence = @(2, 3, 4, 5, 1)
+    }
     $componentRows = @()
     $fileRows = @()
     $hashRows = @()
@@ -287,10 +293,14 @@ function Assert-InstalledFiles($Files) {
         for ($i = 0; $i -lt $fileIds.Count; $i++) {
             $component = $componentIds[$i]
             $fileId = $fileIds[$i]
-            $dir = if ($i -eq 0) { 'FronteraInstallDir' } else { 'FronteraUiDir' }
+            $dir = if ($i -eq 0 -or $fileId -ceq 'FronteraDll') { 'FronteraInstallDir' } else { 'FronteraUiDir' }
             $file = $Files[$payloadPaths[$i]]
             $componentRows += "$component^$($guids[$i + 1])^$dir^256^^$fileId"
-            $fileRows += "$fileId^$component^$($names[$i])^$($file.Length)^^^512^$($i + 1)"
+            if ($fileId -ceq 'FronteraDll') {
+                $fileRows += "$fileId^$component^$($names[$i])^$($file.Length)^2.7.0.16391^0^512^$($sequence[$i])"
+                continue
+            }
+            $fileRows += "$fileId^$component^$($names[$i])^$($file.Length)^^^512^$($sequence[$i])"
             # This legacy field is MSI bookkeeping. The payload is compared byte-for-byte separately.
             $file.Position = 0
             $digest = $legacyHash.ComputeHash($file)
@@ -302,7 +312,7 @@ function Assert-InstalledFiles($Files) {
     Assert-MsiTable 'Component' $componentRows
     Assert-MsiTable 'File' $fileRows
     Assert-MsiTable 'MsiFileHash' $hashRows
-    Assert-MsiTable 'Media' @('1^4^^#frontera.cab^^')
+    Assert-MsiTable 'Media' @("1^$($fileIds.Count)^^#frontera.cab^^")
 }
 
 function Read-MsiContent([string]$Path, $Files, [bool]$Signed, [bool]$CompareBytes) {
@@ -356,7 +366,11 @@ function Read-MsiContent([string]$Path, $Files, [bool]$Signed, [bool]$CompareByt
         Assert-Sequences
         Assert-InstalledFiles $files
         try {
-            if ($isReview) {
+            if ($staff) {
+                [Frontera.Packaging.NativeReview]::RequireStaffPayload(
+                    $files['Frontera.exe'], $files['ui/index.html'], $files['ui/main.js'], $files['ui/style.css'],
+                    $files[$providerName], !$isReview)
+            } elseif ($isReview) {
                 [Frontera.Packaging.NativeReview]::RequireConfiguredEmbeddedUi(
                     $files['Frontera.exe'], $files['ui/index.html'], $files['ui/main.js'], $files['ui/style.css'])
             } else {
@@ -367,7 +381,7 @@ function Read-MsiContent([string]$Path, $Files, [bool]$Signed, [bool]$CompareByt
         } catch { throw ('Configured helper image, embedded UI or availability marker differs. ' + $_.Exception.GetBaseException().Message) }
         $cabinet = Read-MsiStream 'frontera.cab' 24MB
         [Frontera.Packaging.PackageAudit]::RequireCabinet($cabinet,
-            $files['Frontera.exe'], $files['ui/index.html'], $files['ui/main.js'], $files['ui/style.css'])
+            $files['Frontera.exe'], $files['ui/index.html'], $files['ui/main.js'], $files['ui/style.css'], $files[$providerName])
         $summaryHash = $cabinetHash = $null
         if ($CompareBytes) {
             $summaryHash = Get-MsiStreamDigest (Read-MsiStream ([string][char]5 + 'SummaryInformation') 64KB)
@@ -406,10 +420,18 @@ try {
 
     $payload = Get-PackagePath $PayloadDirectory $true
     Lock-DirectoryChain (Join-Path $payload 'ui')
+    $providerName = 'BouncyCastle.Cryptography.dll'
+    $staff = [IO.File]::Exists((Join-Path $payload $providerName))
+    if ($staff) {
+        $payloadPaths += $providerName
+        $componentIds += 'FronteraDllComponent'
+        $fileIds += 'FronteraDll'
+        $guids += if ($isReview) { '{769AECCB-43A5-42D1-8560-A536997BB328}' } else { '{BEC469AC-A056-4783-9178-3D7612D330AC}' }
+    }
     Assert-PayloadEntries $payload
     $files = @{}
     foreach ($relative in $payloadPaths) {
-        $limit = if ($relative -ceq 'Frontera.exe') { 16MB } else { 1MB }
+        $limit = if ($relative -ceq 'Frontera.exe') { 16MB } elseif ($relative -ceq $providerName) { 5MB } else { 1MB }
         $files[$relative] = Open-PackageInput (Join-Path $payload ($relative.Replace('/', '\'))) $limit
     }
     $reviewSource = $reviewHash = $null
@@ -426,7 +448,7 @@ try {
         architecture = 'x64'; scope = 'per-machine'; product_version = $ProductVersion
         product_code = $originalContent.ProductCode; upgrade_code = $originalContent.UpgradeCode; package_code = $originalContent.PackageCode
         reviewed_source_id = $reviewSource; review_manifest_sha256 = $reviewHash
-        components_checked = 4; cabinet_members_checked = 4; signing_verified = $false; not_for_distribution = $true
+        components_checked = $fileIds.Count; cabinet_members_checked = $fileIds.Count; signing_verified = $false; not_for_distribution = $true
     }
     if ($pairedAudit) {
         $signedContent = Read-MsiContent $signed.Path $files $true $true

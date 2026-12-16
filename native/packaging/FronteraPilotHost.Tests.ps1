@@ -107,6 +107,11 @@ try {
     [IO.File]::Copy($UnsignedCompanionExecutable, $paths.companion)
     $unsignedHelper = Join-Path $ConfiguredUnsignedHelperDirectory 'Frontera.exe'
     [IO.File]::Copy($unsignedHelper, $paths.helper)
+    $provider = Join-Path $ConfiguredUnsignedHelperDirectory 'BouncyCastle.Cryptography.dll'
+    if ([IO.File]::Exists($provider)) {
+        $installedProvider = Join-Path $root 'Frontera\BouncyCastle.Cryptography.dll'
+        [IO.File]::Copy($provider, $installedProvider)
+    }
     foreach ($name in @('index.html', 'main.js', 'style.css')) {
         [IO.File]::Copy((Join-Path (Join-Path $ConfiguredUnsignedHelperDirectory 'ui') $name), (Join-Path $ui $name))
     }
@@ -138,6 +143,13 @@ try {
 
     Write-StructuralTrailer $unsignedHelper $paths.helper
     $pins.helper = Get-FixtureHash $paths.helper
+    if ([IO.File]::Exists($provider)) {
+        [IO.File]::WriteAllText($installedProvider, 'test')
+        Check-Failure (Test-PinnedPilotFiles $root $pins $versions) 'signed helper image'
+        [IO.File]::Delete($installedProvider)
+        Check-Failure (Test-PinnedPilotFiles $root $pins $versions) 'signed helper image'
+        [IO.File]::Copy($provider, $installedProvider)
+    }
     Check-Failure (Test-PinnedPilotFiles $root $pins $versions) 'agent signature or timestamp'
     foreach ($role in @('agent', 'companion')) {
         $reader = [IO.File]::Open($paths[$role], 'Open', 'Read', 'Read')

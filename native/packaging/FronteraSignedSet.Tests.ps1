@@ -24,6 +24,9 @@ for ($ancestor = $parent; $null -ne $ancestor; $ancestor = $ancestor.Parent) {
 $workspace = Join-Path $parent.FullName ('frontera-signed-set-test-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $workspace
 $files = @('Frontera.exe', 'ui/index.html', 'ui/main.js', 'ui/style.css')
+if (Test-Path -LiteralPath (Join-Path $ReviewDirectory 'BouncyCastle.Cryptography.dll')) {
+    $files += 'BouncyCastle.Cryptography.dll'
+}
 $script:checks = 0
 
 function Check([bool]$Good, [string]$Name) {
@@ -144,7 +147,7 @@ try {
         }
         MsiProof = @{
             status = 'frontera-helper-signed-msi-verified-offline'; signing_verified = $true; not_for_distribution = $true
-            product_version = $arguments.ProductVersion; cabinet_members_checked = 4; msi_publisher_leaf_der_sha256 = '2' * 64
+            product_version = $arguments.ProductVersion; cabinet_members_checked = $files.Count; msi_publisher_leaf_der_sha256 = '2' * 64
             msi_sha256 = $arguments.ExpectedMsiSha256.ToLowerInvariant(); signed_msi_sha256 = $arguments.ExpectedSignedMsiSha256.ToLowerInvariant()
             product_code = '{B5EDF0EF-89E0-43F0-A0E7-2732EC7F6B41}'; package_code = '{B1C40488-968B-4F06-BFD5-17CCFBB3C53C}'
             upgrade_code = '{F53D597C-7D26-49FF-ABFE-8F630B069BDB}'

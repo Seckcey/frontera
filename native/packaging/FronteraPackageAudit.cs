@@ -55,10 +55,16 @@ namespace Frontera.Packaging
 
         public static void RequireCabinet(byte[] contents, FileStream exe, FileStream index, FileStream main, FileStream style)
         {
+            RequireCabinet(contents, exe, index, main, style, null);
+        }
+
+        public static void RequireCabinet(byte[] contents, FileStream exe, FileStream index, FileStream main, FileStream style, FileStream provider)
+        {
             var inputs = new Dictionary<string, FileStream>(StringComparer.Ordinal)
             {
                 { "FronteraExe", exe }, { "FronteraIndex", index }, { "FronteraMain", main }, { "FronteraStyle", style },
             };
+            if (provider != null) inputs.Add("FronteraDll", provider);
             CheckCabinetLayout(contents, inputs);
             new CabinetComparison(contents, inputs).Run();
         }
@@ -69,7 +75,7 @@ namespace Frontera.Packaging
                 U32(cabinet, 4) != 0 || U32(cabinet, 8) != cabinet.Length || U32(cabinet, 12) != 0 ||
                 U32(cabinet, 20) != 0 || cabinet[24] != 3 || cabinet[25] != 1 ||
                 U16(cabinet, 28) != inputs.Count || U16(cabinet, 30) != 0 || U16(cabinet, 34) != 0)
-                throw new InvalidDataException("Expected one inline cabinet with four members and no continuation or reserve area.");
+                throw new InvalidDataException("Expected one inline cabinet with the expected members and no continuation or reserve area.");
             int folders = U16(cabinet, 26);
             int cursor = 36 + 8 * folders;
             if (folders < 1 || folders > inputs.Count || U32(cabinet, 16) != cursor)
@@ -191,7 +197,7 @@ namespace Frontera.Packaging
                     if (fdi == IntPtr.Zero || !FDICopy(fdi, "frontera.cab", "", 0, OnCabinet, IntPtr.Zero, IntPtr.Zero) ||
                         matching != null || done.Count != files.Count)
                         throw new InvalidDataException(mismatch ? "Cabinet member bytes differ from the original payload."
-                            : "Cabinet decoding did not compare exactly the four original payload files (FDI status " +
+                            : "Cabinet decoding did not compare exactly the original payload files (FDI status " +
                               ((FdiError)Marshal.PtrToStructure(error, typeof(FdiError))).Operation + ").");
                 }
                 finally
