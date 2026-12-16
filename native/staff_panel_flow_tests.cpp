@@ -7,6 +7,41 @@ namespace sw = frontera::staff_web;
 namespace sd = frontera::staff_desktop;
 namespace sp = frontera::staff_panel;
 
+void check_support_authority() {
+    const auto attempt = std::string(kAttempt);
+    const auto expired = std::to_string(kEpochUnix);
+    const auto future = std::to_string(kEpochUnix + 60000);
+    for (const auto& payload : {
+            "SUPPORT_V1 " + attempt + " 0 admin screen_and_control " + future,
+            "SUPPORT_V1 " + attempt + " 105 owner screen_and_control " + future,
+            "SUPPORT_V1 " + attempt + " 105 admin other " + future,
+            "SUPPORT_V1 " + attempt + " 105 admin screen_and_control " + future + " extra",
+            "SUPPORT_V1 " + attempt + " 105 admin screen_and_control 0",
+            "SUPPORT_V1 " + attempt + " 105 admin screen_and_control 253402300799001"}) {
+        check(fg::encode(fg::Kind::prepare, kRun, payload).empty(), "no alternate support shape");
+    }
+    for (int test = 0; test < 5; ++test) {
+        fg::Launch launch(attempt, kHelperProcess, kConsoleSession, 900, 90000);
+        fg::Peer peer{std::string(kRendezvous), kHelperProcess, kConsoleSession, kConsoleSession, 950, 960,
+                      test != 0, true, true, test != 1};
+        auto host = fg::Host::bind(launch, peer, 1000);
+        if (test < 2) {
+            check(!host, "service trust and a visible Stop are mandatory");
+            continue;
+        }
+        check(host && !host->receive(fg::encode(fg::Kind::hello, make_nonce(1)), peer, 1010, kEpochUnix).empty()
+            && host->commit_reply(make_nonce(1), peer, 1011)
+            && !host->receive(fg::encode(fg::Kind::check, make_nonce(2)), peer, 1020, kEpochUnix).empty()
+            && host->commit_reply(make_nonce(2), peer, 1021, 1020), "trusted visible peer");
+        const auto payload = "SUPPORT_V1 " + (test == 2 ? std::string(kOtherAttempt) : attempt) +
+            " 105 tech screen_and_control " + (test == 3 ? expired : future);
+        const auto wire = fg::encode(fg::Kind::prepare, kRun, payload);
+        check(!wire.empty() && host->receive(wire, peer, 1030, kEpochUnix).empty() == (test != 4),
+              "approval must be fresh and specific to this attempt");
+        check(host->receive(wire, peer, 1031, kEpochUnix).empty(), "no replay");
+    }
+}
+
 struct Scenario {
     struct Surface {
         Scenario& test;
@@ -53,6 +88,7 @@ struct Scenario {
     sw::Callbacks cb;
     std::vector<std::string> posts;
     bool allowed = false, visible = false, stop = false, revoked = false, closed = false;
+    bool policy = false, identified = false, prompted = false;
     bool nested = false;
     bool peer = false;
     bool delayed = false;
@@ -125,11 +161,20 @@ struct Scenario {
         switch (step) {
         case 0: if (visible && has("VISIBLE")) send(fg::encode(fg::Kind::hello, make_nonce(1))); break;
         case 1: if (has(" HELLO_ACK ")) send(fg::encode(fg::Kind::check, make_nonce(2))); break;
-        case 2: if (has(make_nonce(2))) send(fg::encode(fg::Kind::prepare, kRun)); break;
+        case 2: if (has(make_nonce(2))) {
+            const auto payload = policy ? "SUPPORT_V1 " + std::string(kAttempt) + " 105 admin screen_and_control "
+                + std::to_string(clock()->unix_ms + 120000) : std::string{};
+            const auto request = fg::encode(fg::Kind::prepare, kRun, payload);
+            check(!request.empty(), "support request encoding");
+            send(request);
+        } break;
         case 3: if (has(" PREPARE_ACK ")) send(fg::encode(fg::Kind::check, make_nonce(3))); break;
         case 4: if (has(" PENDING ")) {
-            check(!cb.message && !worker, "pending without consent");
-            allowed = true;
+            if (policy) check(identified && !prompted && allowed && !worker, "policy identified before media");
+            else {
+                check(!identified && prompted && !cb.message && !worker, "pending without consent");
+                allowed = true;
+            }
             ++step;
         } break;
         case 5: if (posted("H2 PREPARE ")) {
@@ -234,13 +279,22 @@ struct Scenario {
             break;
         }
     }
-    void exercise(bool during_post, bool remote = false) {
+    void exercise(bool during_post, bool remote = false, bool approved = false) {
+        policy = approved;
         peer = remote;
         nested = during_post;
         LinkConfig cfg{1, std::string(kAttempt), std::string(kRendezvous), kHelperProcess, kConsoleSession, 900};
         sp::Controls controls{reinterpret_cast<HWND>(1), reinterpret_cast<HWND>(2),
             [this]{ return visible = true; }, [this]{ return visible; }, [this]{ return allowed; },
-            [this]{ return stop; }, [this]{ visible = false; }};
+            [this]{ return stop; }, [this]{ visible = false; }, [this](Time staff, std::string_view role) {
+                check(policy && visible && !stop && !allowed && staff == 105 && role == "admin" && !cb.message,
+                      "one approved staff identity before the surface starts");
+                identified = allowed = true;
+                return true;
+            }, [this] {
+                check(!policy && visible && !stop && !allowed && !prompted, "only an attended attempt asks for Allow");
+                return prompted = true;
+            }};
         const int result = std::make_shared<sp::Session<Scenario>>(*this, cfg, controls)->run();
         check(result == 0 && step == 23 && closed && !visible, "session finish at step " + std::to_string(step));
         check(delayed && has(" STOP Yg") && has(" ENDED Yw") && has(" SETTLED ") && has(" 1 1 1\n"), "cleanup records");
@@ -250,10 +304,13 @@ struct Scenario {
 } // namespace
 
 int main() try {
+    check_support_authority();
     check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "STA");
     Scenario{}.exercise(false);
     Scenario{}.exercise(true);
     Scenario{}.exercise(false, true);
+    Scenario{}.exercise(false, false, true);
+    Scenario{}.exercise(true, false, true);
     CoUninitialize();
     std::cout << "Staff session composition passed " << g_checks << " checks.\n";
     return 0;

@@ -70,9 +70,23 @@ public:
         return staff_panel::run_session(std::move(config), {window_, controls_.viewport,
             [this] { return display_ == Display::on && !shown_ && show(); },
             [this] { return shown_ && visible(); },
-            [this] { return consent_ && !signals_->stopped(); },
+            [this] { return authority_ != Authority::none && !signals_->stopped(); },
             [this] { return signals_->stopped(); },
-            [this] { stop(); }});
+            [this] { stop(); },
+            [this](staff_panel::Time id, std::string_view role) {
+                if (id <= 0 || (role != "admin" && role != "tech")) return false;
+                return show_sharing(Authority::approved, (role == "admin" ? L"Admin #" : L"Tech #") + std::to_wstring(id));
+            },
+            [this] {
+                if (!shown_ || !visible() || signals_->stopped() || panel_stage != managed_panel::Stage::staff_setup) return false;
+                panel_stage = managed_panel::Stage::staff_consent;
+                pause_caption = L"Allow";
+                const auto text = managed_panel::captions(panel_stage);
+                return SetWindowTextW(controls_.title, text.title) && SetWindowTextW(controls_.status, text.status)
+                    && SetWindowTextW(controls_.toggle, pause_caption)
+                    && RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
+                    && visible() && !signals_->stopped();
+            }});
 #else
         std::thread(run_link, signals_, args, process, session_, dispatched).detach();
         return pump();
@@ -182,6 +196,8 @@ private:
                                                 panel_stage, dc, font_, pause_caption);
 #ifdef FRONTERA_STAFF_MEDIA
         if (!managed_panel::verified_layout({work_.left, work_.top, work_.right, work_.bottom}, dpi_, false,
+                managed_panel::Stage::staff_consent, dc, font_, L"Allow")) layout_.reset();
+        if (!managed_panel::verified_layout({work_.left, work_.top, work_.right, work_.bottom}, dpi_, false,
                 managed_panel::Stage::staff_sharing, dc, font_, managed_panel::tunnel_pause_caption,
                 sharing_title_.data())) layout_.reset();
 #endif
@@ -227,24 +243,48 @@ private:
         else if (std::exchange(waiting_for_display_, false)) observe(Notice::show);
     }
 
+#ifdef FRONTERA_STAFF_MEDIA
+    enum class Authority { none, attended, approved };
+    std::wstring sharing_title(std::uint64_t seconds) const {
+        const auto title = managed_panel::staff_title(seconds);
+        return identity_.empty() ? std::wstring(title.data()) : identity_ + L" " + (title.data() + title.size() - 6);
+    }
+
+    bool show_sharing(Authority source, std::wstring identity = {}) {
+        if (!shown_ || !visible() || signals_->stopped() || authority_ != Authority::none
+            || (source == Authority::approved && panel_stage != managed_panel::Stage::staff_setup)
+            || (source == Authority::attended && panel_stage != managed_panel::Stage::staff_consent)) return false;
+        identity_ = std::move(identity);
+        sharing_title_ = sharing_title(0);
+        panel_stage = managed_panel::Stage::staff_sharing;
+        pause_caption = managed_panel::tunnel_pause_caption;
+        const auto dc = GetDC(window_);
+        if (!dc) return false;
+        const auto layout = managed_panel::verified_layout({work_.left, work_.top, work_.right, work_.bottom},
+            dpi_, false, panel_stage, dc, font_, pause_caption, sharing_title_.c_str());
+        ReleaseDC(window_, dc);
+        if (!layout || layout != layout_) return false;
+        const auto text = managed_panel::captions(panel_stage);
+        sharing_started_ = ticks();
+        if (!SetWindowTextW(controls_.title, sharing_title_.c_str()) || !SetWindowTextW(controls_.status, text.status) ||
+            !SetWindowTextW(controls_.toggle, pause_caption) ||
+            !RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN) ||
+            !visible() || signals_->stopped()) return false;
+        authority_ = source;
+        return true;
+    }
+#endif
+
     LRESULT dispatch(UINT message, WPARAM wparam, LPARAM lparam) {
         switch (message) {
             case observe_message: observe(static_cast<Notice>(wparam)); return 0;
             case WM_MOUSEACTIVATE: return request_window::managed_mouse_activate;
             case WM_COMMAND:
 #ifdef FRONTERA_STAFF_MEDIA
-                if (!consent_ && HIWORD(wparam) == BN_CLICKED && LOWORD(wparam) == pause_id &&
+                if (panel_stage == managed_panel::Stage::staff_consent && authority_ == Authority::none &&
+                    HIWORD(wparam) == BN_CLICKED && LOWORD(wparam) == pause_id &&
                     reinterpret_cast<HWND>(lparam) == controls_.toggle) {
-                    if (!shown_ || !visible()) { stop(); return 0; }
-                    panel_stage = managed_panel::Stage::staff_sharing;
-                    pause_caption = managed_panel::tunnel_pause_caption;
-                    const auto text = managed_panel::captions(panel_stage);
-                    sharing_started_ = ticks();
-                    if (!SetWindowTextW(controls_.title, sharing_title_.data()) || !SetWindowTextW(controls_.status, text.status) ||
-                        !SetWindowTextW(controls_.toggle, pause_caption) ||
-                        !RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN) ||
-                        !visible()) stop();
-                    else consent_ = true;
+                    if (!show_sharing(Authority::attended)) stop();
                     return 0;
                 }
 #endif
@@ -262,8 +302,8 @@ private:
 #ifdef FRONTERA_STAFF_MEDIA
                 // A quiet DXGI output otherwise produces only IDLE. Show elapsed
                 // sharing time so the compositor presents a real change each second.
-                if (consent_) {
-                    const auto next = managed_panel::staff_title((ticks() - sharing_started_) / 1000);
+                if (authority_ != Authority::none) {
+                    const auto next = sharing_title((ticks() - sharing_started_) / 1000);
                     if (next != sharing_title_) {
                         sharing_title_ = next;
                         if (!SetWindowTextW(controls_.title, sharing_title_.data()) ||
@@ -288,11 +328,12 @@ private:
     }
 
 #ifdef FRONTERA_STAFF_MEDIA
-    bool consent_ = false;
+    Authority authority_ = Authority::none;
     Time sharing_started_ = 0;
-    decltype(managed_panel::staff_title(0)) sharing_title_ = managed_panel::staff_title(0);
-    managed_panel::Stage panel_stage = managed_panel::Stage::staff_consent;
-    const wchar_t* pause_caption = L"Allow";
+    std::wstring identity_;
+    std::wstring sharing_title_ = managed_panel::staff_title(0).data();
+    managed_panel::Stage panel_stage = managed_panel::Stage::staff_setup;
+    const wchar_t* pause_caption = L"Cancel";
 #endif
     enum class Display { unknown, on, off };
     const HINSTANCE instance_;

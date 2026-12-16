@@ -73,6 +73,12 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     desk::PaintedFrameState paint_{};
     std::optional<web::BufferClosed> close_notice_;
     std::optional<ConnectedEvent> connected_;
+    struct ApprovedStaff {
+        Time id;
+        std::string role;
+        Clocks until;
+    };
+    std::optional<ApprovedStaff> approved_;
     std::optional<media::GrantMessage> renewal_;
     std::optional<std::uint64_t> posting_;
     std::uint64_t pixel_ = 0;
@@ -86,6 +92,10 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     bool bad_ = false, desktop_stopped_ = false, settled_written_ = false;
 
     bool live() const {
+        if (approved_) {
+            const auto now = local_clocks();
+            if (!now || now->mono >= approved_->until.mono || now->unix_ms >= approved_->until.unix_ms) return false;
+        }
         return !stopping_ && !ui_.stopped() && !link_->stopped() && !state_.revoked();
     }
 
@@ -384,6 +394,20 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         if (!peer || !now || now->mono >= e.arrived_at.mono + fg::visibility_ms) { stop(true); return; }
         if (e.kind == fg::Kind::begin && !state_.confirm_foreground_begin(e.wire, observe())) { stop(true); return; }
         auto wire = host_->receive(e.wire, *peer, now->mono, now->unix_ms);
+        // Only a verified service command accepted for this visible panel can
+        // supply advance approval. Do not start until PREPARE_ACK commits.
+        if (e.kind == fg::Kind::prepare && !wire.empty()) {
+            const auto frame = fg::decode(e.wire);
+            if (!frame) { stop(true); return; }
+            const auto& fields = frame->fields;
+            if (!fields[0].empty()) {
+                const auto expiry = *fg::positive_number(fields[5]);
+                const auto left = expiry - now->unix_ms;
+                if (!ui_.show_approved_staff || approved_ || left <= 0 ||
+                    now->mono > std::numeric_limits<Time>::max() - left) { stop(true); return; }
+                approved_ = ApprovedStaff{*fg::positive_number(fields[2]), std::string(fields[3]), {now->mono + left, expiry}};
+            }
+        }
         const auto visible_at = e.kind == fg::Kind::check ? std::optional<Time>{now->mono} : std::nullopt;
         reply_ = link_->send_foreground_reply(std::move(wire), e.kind, e.nonce, visible_at);
         if (!reply_) stop(true);
@@ -412,6 +436,10 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             visible_until_ = *e.visible_at + fg::visibility_ms;
             link_->set_live_deadline(visible_until_);
         } else if (*e.foreground_command == fg::Kind::prepare) {
+            if (approved_ && (!ui_.show_approved_staff(approved_->id, approved_->role)
+                || !live() || !ui_.visible() || !ui_.allowed())) { stop(true); return; }
+            if (!approved_ && (!ui_.prompt_attended || !ui_.prompt_attended()
+                || !live() || !ui_.visible() || ui_.allowed())) { stop(true); return; }
             run_ = e.nonce;
         } else if (*e.foreground_command == fg::Kind::begin && !state_.commit_begun(true, observe())) {
             stop(true);

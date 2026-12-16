@@ -13,6 +13,8 @@ struct Controls {
     std::function<bool()> allowed;
     std::function<bool()> stopped;
     std::function<void()> hide;
+    std::function<bool(Time, std::string_view)> show_approved_staff{};
+    std::function<bool()> prompt_attended{};
 };
 
 inline constexpr UINT link_message = WM_APP + 41;

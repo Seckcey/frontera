@@ -136,10 +136,17 @@ inline std::optional<Frame> decode(std::string_view wire) {
     const auto name = std::find(names.begin(), names.end(), tokens[1]);
     if (name == names.end()) return std::nullopt;
     const auto kind = static_cast<Kind>(name - names.begin());
-    const std::size_t fields = kind == Kind::begin ? 10 : kind == Kind::prepared ? 2 : 0;
+    const std::size_t fields = kind == Kind::begin ? 10 : kind == Kind::prepared ? 2 :
+        kind == Kind::prepare && count != 3 ? 6 : 0;
     if (count != fields + 3) return std::nullopt;
     Frame frame{kind, tokens[2]};
     std::copy_n(tokens.begin() + 3, fields, frame.fields.begin());
+    if (kind == Kind::prepare && fields) {
+        const auto& f = frame.fields;
+        if (f[0] != "SUPPORT_V1" || !nonce_valid(f[1]) || !positive_number(f[2])
+            || (f[3] != "admin" && f[3] != "tech") || f[4] != "screen_and_control"
+            || !positive_number(f[5]) || *positive_number(f[5]) > 253402300799000LL) return std::nullopt;
+    }
     if (kind == Kind::prepared && !distinct_keys(frame.fields[0], frame.fields[1])) return std::nullopt;
     if (kind == Kind::begin && !valid_begin(frame.fields)) return std::nullopt;
     return frame;
@@ -215,6 +222,9 @@ public:
         if (!request || pending_ || used_.size() >= nonce_limit_ || used_.contains(request->nonce)) return reject();
         const auto response = response_for(*request);
         if (!response) return reject();
+        if (request->kind == Kind::prepare && !request->fields[0].empty()
+            && (request->fields[1] != attempt_ || unix_now <= 0 || unix_now >= *positive_number(request->fields[5])))
+            return reject();
         Time hard_until = 0;
         if (request->kind == Kind::begin) {
             const auto expires = *positive_number(request->fields[5]);

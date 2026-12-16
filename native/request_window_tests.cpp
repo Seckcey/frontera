@@ -127,6 +127,13 @@ bool captions_fit(HWND window, const panel::Rect& work) {
             std::fprintf(stderr, "No-sharing and Pause caption fit failed at %u DPI.\n", dpi);
             passed = false;
         }
+        for (const auto caption : {L"Admin #105 00:00", L"Tech #8888 29:59"}) {
+            if (!panel::verified_layout(work, dpi, false, Stage::staff_sharing, dc, font,
+                                        panel::tunnel_pause_caption, caption)) {
+                std::fprintf(stderr, "Approved staff identity did not fit at %u DPI.\n", dpi);
+                passed = false;
+            }
+        }
         for (unsigned digit = 0; digit < 10; ++digit) {
             const auto title = panel::staff_title(60 * digit + digit);
             if (!panel::verified_layout(work, dpi, false, Stage::staff_sharing, dc, font,
