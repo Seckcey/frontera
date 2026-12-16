@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <limits>
+#include <source_location>
 #include <utility>
 
 namespace frontera::staff_panel {
@@ -1134,10 +1135,11 @@ struct StaffPanelLink::Core {
         return peer;
     }
 
-    bool latch_stop_locked(StopReason reason, Clocks at, bool close_transport) {
+    bool latch_stop_locked(StopReason reason, Clocks at, bool close_transport,
+                           std::source_location site = std::source_location::current()) {
         const bool newly_stopped = !stopped_.exchange(true, std::memory_order_acq_rel);
         if (newly_stopped) {
-            stop_info_ = StopInfo{config_.generation, reason, at, close_transport};
+            stop_info_ = StopInfo{config_.generation, reason, at, close_transport, site.line()};
             if (!close_transport) {
                 const auto candidate_cleanup = tunnel_web::checked_add(at.mono, config_.cleanup_timeout_ms);
                 const Time default_deadline = candidate_cleanup.value_or(std::numeric_limits<Time>::max());

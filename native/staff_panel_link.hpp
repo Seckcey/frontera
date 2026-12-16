@@ -92,6 +92,7 @@ struct StopInfo {
     StopReason reason = StopReason::none;
     Clocks at{};
     bool transport_closed = false;
+    unsigned site = 0;
 };
 
 struct ConnectedEvent {

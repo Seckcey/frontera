@@ -44,7 +44,10 @@ void check_support_authority() {
 
 struct Scenario {
     unsigned reports = 0;
-    void report_stop(unsigned site, unsigned, unsigned, unsigned, unsigned, unsigned progress, unsigned cleanup, bool web_failed, bool) {
+    void report_stop(unsigned site, unsigned, unsigned link_reason, unsigned, unsigned, unsigned progress, unsigned cleanup,
+                     bool web_failed, bool, unsigned, unsigned limit_kind, unsigned, unsigned) {
+        check(limit_kind >= 1 && limit_kind <= 6, "service deadline category recorded");
+        if (slow_layout) check(link_reason == 0, "link expired despite a committed renewal");
         check(site != 0 && !web_failed && ++reports == 1, "one fixed-code termination observation");
         check((cleanup & 129u) == 129u && bool(cleanup & 2u) == interrupt, "resource and write observations");
         check((progress & 7u) == 7u, "first capture reached the browser bridge");
@@ -99,6 +102,17 @@ struct Scenario {
     bool policy = false, identified = false, prompted = false;
     bool nested = false;
     bool interrupt = false;
+    bool slow_layout = false, layout_delayed = false;
+    bool panel_visible() {
+        // The new transport grant and the second CHECK have both committed.
+        // Model a slow window inspection crossing the previous grant's cutoff.
+        if (slow_layout && !layout_delayed && step == 20 && factory->latest()->renew_count == 2) {
+            layout_delayed = true;
+            pipe->advance_clock(500);
+            Sleep(10);
+        }
+        return visible;
+    }
     bool peer = false;
     bool delayed = false, early = false;
     std::uint64_t ticks() { return static_cast<std::uint64_t>(clock()->mono); }
@@ -309,7 +323,7 @@ struct Scenario {
         nested = during_post;
         LinkConfig cfg{1, std::string(kAttempt), std::string(kRendezvous), kHelperProcess, kConsoleSession, 900};
         sp::Controls controls{reinterpret_cast<HWND>(1), reinterpret_cast<HWND>(2),
-            [this]{ return visible = true; }, [this]{ return visible; }, [this]{ return allowed; },
+            [this]{ return visible = true; }, [this]{ return panel_visible(); }, [this]{ return allowed; },
             [this]{ return stop; }, [this]{ visible = false; }, [this](Time staff, std::string_view role) {
                 check(policy && visible && !stop && !allowed && staff == 105 && role == "admin" && !cb.message,
                       "one approved staff identity before the surface starts");
@@ -321,6 +335,7 @@ struct Scenario {
             }};
         const int result = std::make_shared<sp::Session<Scenario>>(*this, cfg, controls)->run();
         check(reports == 1, "one termination summary after shutdown");
+        if (slow_layout) check(layout_delayed && step == 23, "a committed renewal survives a slow layout check");
         if (interrupt) {
             check(result != 0 && step == 25 && closed && !visible, "incomplete cleanup stays a fault");
             return;
@@ -346,6 +361,9 @@ int main() try {
     Scenario interrupted;
     interrupted.interrupt = interrupted.early = true;
     interrupted.exercise(false, false, true);
+    Scenario layout;
+    layout.slow_layout = true;
+    layout.exercise(false, false, true);
     CoUninitialize();
     std::cout << "Staff session composition passed " << g_checks << " checks.\n";
     return 0;

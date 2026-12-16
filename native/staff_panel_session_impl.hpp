@@ -95,6 +95,9 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     unsigned stop_site_ = 0, stop_media_ = 0, stop_link_ = 0, stop_desktop_ = 0, stop_worker_ = 0;
     unsigned milestones_ = 0;
     unsigned cleanup_steps_ = 0;
+    unsigned link_site_ = 0, cutoff_kind_ = 0;
+    Time last_active_ = 0;
+    unsigned check_age_ = 0, active_age_ = 0;
     bool surface_failed_ = false;
 
     bool live() const {
@@ -119,7 +122,16 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         stopping_ = true;
         stop_site_ = site.line();
         stop_media_ = static_cast<unsigned>(state_.stop_facts().first_reason);
-        if (const auto info = link_->stop_info()) stop_link_ = static_cast<unsigned>(info->reason);
+        if (const auto info = link_->stop_info()) {
+            stop_link_ = static_cast<unsigned>(info->reason);
+            link_site_ = info->site;
+            const auto age = [&](Time when) -> unsigned {
+                if (when <= 0 || when > info->at.mono) return 9999u;
+                return static_cast<unsigned>(std::min<Time>(9998, info->at.mono - when));
+            };
+            check_age_ = age(visible_until_ - fg::visibility_ms);
+            active_age_ = age(last_active_);
+        }
         if (desktop_) {
             const auto status = desktop_->settlement();
             stop_desktop_ = static_cast<unsigned>(status.reason);
@@ -472,6 +484,20 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     void event(const MediaActiveEvent& e) {
         const auto deadline = state_.accept_service(e.active, observe());
         if (!deadline) { stop(true); return; }
+        last_active_ = deadline->receipt.mono;
+        const auto limit = deadline->effective_mono_cutoff();
+        cutoff_kind_ = limit == deadline->visible_until ? 1u
+            : deadline->transport && limit == deadline->transport->until.mono ? 2u
+            : limit == deadline->native_until ? 3u : limit == deadline->poll_until ? 4u
+            : limit == deadline->offer_until ? 5u : 6u;
+        // Publish the verified cutoff to the independent pipe thread before
+        // the desktop or window APIs can block. The previous grant may be
+        // nearly spent. The link still rejects any renewal after expiry.
+        const auto now = local_clocks();
+        const auto cutoff = now ? state_.effective_cutoff(*now) : std::nullopt;
+        if (!cutoff) { stop(true); return; }
+        link_->set_live_deadline(std::min(visible_until_, cutoff->mono));
+        if (!live()) { stop(); return; }
         if (!state_.begin_post_succeeded()) {
             if (e.active.transport || !post(media::OutgoingPost::begin, state_.begin_begin_post(observe()))) {
                 stop(!state_.revoked());
@@ -638,7 +664,8 @@ public:
             | (facts.drained_post_succeeded ? 64u : 0u) | (settled_written_ ? 128u : 0u)
             | (facts.bridge_ended ? 256u : 0u) | (facts.cleanup_failed ? 512u : 0u);
         backend_.report_stop(stop_site_, stop_media_, stop_link_, stop_desktop_, stop_worker_,
-                             milestones_, cleanup_steps_, surface_failed_, bad_);
+                             milestones_, cleanup_steps_, surface_failed_, bad_,
+                             link_site_, cutoff_kind_, check_age_, active_age_);
         if (surface_) {
             surface_->close();
             const auto limit = GetTickCount64() + 10000;

@@ -13,11 +13,13 @@ struct WindowsBackend {
     }
     static void pump(auto dispatch, bool&) { dispatch(); }
     static void report_stop(unsigned site, unsigned media_reason, unsigned link_reason, unsigned desktop_reason,
-                            unsigned worker_reason, unsigned progress, unsigned cleanup, bool surface_failed, bool fault) noexcept {
-        wchar_t message[192]{};
-        if (swprintf_s(message, L"Frontera v1 site=%u media=%u link=%u desktop=%u worker=%u steps=%u cleanup=%u web=%u fault=%u",
+                            unsigned worker_reason, unsigned progress, unsigned cleanup, bool surface_failed, bool fault,
+                            unsigned link_site, unsigned limit, unsigned check_age, unsigned active_age) noexcept {
+        wchar_t message[288]{};
+        if (swprintf_s(message, L"Frontera v2 site=%u media=%u link=%u desktop=%u worker=%u steps=%u cleanup=%u web=%u fault=%u"
+                                L" origin=%u limit=%u check=%u active=%u",
                        site, media_reason, link_reason, desktop_reason, worker_reason, progress, cleanup,
-                       unsigned(surface_failed), unsigned(fault)) < 0) return;
+                       unsigned(surface_failed), unsigned(fault), link_site, limit, check_age, active_age) < 0) return;
         const auto log = RegisterEventSourceW(nullptr, L"8 West Frontera");
         if (!log) return;
         LPCWSTR strings[]{message};
