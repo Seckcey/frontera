@@ -45,7 +45,12 @@ void check_support_authority() {
 struct Scenario {
     unsigned reports = 0;
     void report_stop(unsigned site, unsigned, unsigned link_reason, unsigned, unsigned, unsigned progress, unsigned cleanup,
-                     bool web_failed, bool, unsigned, unsigned limit_kind, unsigned, unsigned) {
+                     bool web_failed, bool, unsigned, unsigned limit_kind, unsigned, unsigned,
+                     unsigned frame_age, unsigned pixel_age, unsigned close_reason) {
+        check(frame_age < 9999, "record the last frame request");
+        check(pixel_age < 9999 && pixel_age >= frame_age, "record the committed pixel post before Stop");
+        check(close_reason == static_cast<unsigned>(interrupt ? sp::StopReason::peer_eof : sp::StopReason::none),
+              "distinguish EOF during teardown from normal completion");
         check(limit_kind >= 1 && limit_kind <= 6, "service deadline category recorded");
         if (slow_layout) check(link_reason == 0, "link expired despite a committed renewal");
         check(site != 0 && !web_failed && ++reports == 1, "one fixed-code termination observation");

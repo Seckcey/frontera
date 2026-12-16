@@ -2428,6 +2428,14 @@ function runTunnelSession(
     processInboundMediaPacket(packet);
   };
 
+  /* production-host:begin */
+  // The Windows host can request fresh pixels on the next capture tick. Leave
+  // room for the signed lease behind a slow upload. Never queue stale captures
+  // or skip an encrypted record once the stream sequence has advanced.
+  const hostUploadBusy = (): boolean =>
+    !!callbacks.hostProof && !!mediaWs && mediaWs.bufferedAmount > MAX_HOST_MEDIA_BYTES;
+  /* production-host:end */
+
   const sendFrame = (jpegBytes: Uint8Array): boolean => {
     if (
       role !== 'host' ||
@@ -2436,6 +2444,9 @@ function runTunnelSession(
       !isForwardingLive() ||
       !txStream ||
       !mediaWs ||
+      /* production-host:begin */
+      hostUploadBusy() ||
+      /* production-host:end */
       sentFrames.size >= MAX_UNACKED_HOST_FRAMES
     ) {
       return false;
@@ -2531,7 +2542,8 @@ function runTunnelSession(
       localLeaseRemainingMs: localRemainingMs(),
       peerLeaseRemainingMs: peerRemainingMs(),
       firstFrameReady: role === 'viewer' ? viewerFirstFramePainted : hostFirstFrameAcked,
-      canSendFrame: role === 'host' && live && sentFrames.size < MAX_UNACKED_HOST_FRAMES,
+      canSendFrame: role === 'host' && live && sentFrames.size < MAX_UNACKED_HOST_FRAMES
+        /* production-host:begin */ && !hostUploadBusy()/* production-host:end */,
       canSendInput: role === 'viewer' && live && viewerFirstFramePainted,
       end: endStatus,
     });

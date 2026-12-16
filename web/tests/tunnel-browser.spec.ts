@@ -1607,6 +1607,63 @@ test.describe('Tunnel transport unit contracts', () => {
     );
   });
 
+  test('skips a screen update during a short upload backlog and resumes with the next frame after renewal', async () => {
+    await sodium.ready;
+    const frames: TunnelFrame[] = [];
+    const sent: number[] = [];
+    const painted: number[] = [];
+    const jpeg = new Uint8Array(220_000);
+    jpeg.set([0xff, 0xd8, 0xff, 0xe0]);
+    jpeg.set([0xff, 0xd9], jpeg.length - 2);
+    await withPairedLoopbackHarness({
+      initialViewerTtlMs: 2_400,
+      initialHostTtlMs: 2_400,
+      allowClientStop: true,
+      makeCallbacks: () => ({
+        viewer: { onFrame: (frame) => { frames.push(frame); } },
+        host: { hostProof: {
+          onEvidence: () => true,
+          onFrameSent: (sequence) => { sent.push(sequence); return true; },
+          onFrameAcknowledged: (sequence) => { painted.push(sequence); return true; },
+        } },
+      }),
+    }, async (harness) => {
+      const { hostSession, viewerSession } = harness;
+      const paint = (seq: number): void => {
+        expect(hostSession.sendFrame(jpeg)).toBe(true);
+        harness.drainInboundQueue();
+        expect(frames).toHaveLength(seq);
+        expect(frames.at(-1)?.sequence).toBe(seq);
+        expect(frames.at(-1)?.present(() => true)).toBe(true);
+        harness.drainInboundQueue();
+      };
+      paint(1);
+      harness.setHostBufferedBytes(900_000);
+      const available = hostSession.getSnapshot().canSendFrame;
+      expect(hostSession.sendFrame(jpeg)).toBe(false);
+      expect(hostSession.state).toBe('active');
+      expect(available).toBe(false);
+      expect(harness.stopRequests).toHaveLength(0);
+      await new Promise((resolve) => setTimeout(resolve, 830));
+      harness.sendChallenge('host');
+      harness.drainInboundQueue();
+      harness.sendChallenge('viewer');
+      harness.drainInboundQueue();
+      expect(viewerSession.getSnapshot().peerLeaseSeq).toBe(2);
+      expect(hostSession.getSnapshot().peerLeaseSeq).toBe(2);
+      expect(hostSession.getSnapshot().canSendFrame).toBe(false);
+      harness.setHostBufferedBytes(0);
+      expect(hostSession.getSnapshot().canSendFrame).toBe(true);
+      paint(2);
+      expect(sent).toEqual([1, 2]);
+      expect(painted).toEqual([1, 2]);
+      expect(viewerSession.getSnapshot().canSendInput).toBe(true);
+      hostSession.stop();
+      expect(hostSession.getSnapshot().canSendFrame).toBe(false);
+      expect(hostSession.sendFrame(jpeg)).toBe(false);
+    });
+  });
+
   test('rejects peer and local lease renewals whose validation pauses across the previous lease cutoff', async () => {
     await sodium.ready;
 
@@ -1875,6 +1932,7 @@ test.describe('Tunnel transport unit contracts', () => {
 });
 
 interface PairedLoopbackHarness {
+  readonly setHostBufferedBytes: (size: number) => void;
   readonly viewerSession: TunnelSession;
   readonly hostSession: TunnelSession;
   readonly vControl: { readonly closeFromServer: () => void };
@@ -2250,6 +2308,7 @@ async function withPairedLoopbackHarness(
     await fn({
       viewerSession,
       hostSession,
+      setHostBufferedBytes: (size) => { hMedia.bufferedAmount = size; },
       vControl,
       hControl,
       stopRequests,

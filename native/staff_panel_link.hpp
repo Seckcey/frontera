@@ -161,6 +161,9 @@ struct LinkClosedEvent {
     StopReason reason = StopReason::none;
     Clocks closed_at{};
     bool cleanup_overflow = false;
+    // The first stop reason is preserved above. A later pipe failure can
+    // independently prevent the service from receiving cleanup evidence.
+    StopReason transport_reason = StopReason::none;
 };
 
 struct LinkEvent {

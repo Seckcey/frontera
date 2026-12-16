@@ -1315,6 +1315,7 @@ struct StaffPanelLink::Core {
                     final_reason,
                     at,
                     cleanup_overflow_,
+                    reason,
                 };
                 if (overflow_cleanup_events_.empty() && cleanup_events_.size() < config_.max_cleanup_queue) {
                     cleanup_events_.push_back(LinkEvent{closed_ev});

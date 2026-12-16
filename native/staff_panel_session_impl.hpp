@@ -97,8 +97,8 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     unsigned milestones_ = 0;
     unsigned cleanup_steps_ = 0;
     unsigned link_site_ = 0, cutoff_kind_ = 0;
-    Time last_active_ = 0;
-    unsigned check_age_ = 0, active_age_ = 0;
+    Time last_active_ = 0, last_pixels_ = 0, last_frame_ = 0;
+    unsigned check_age_ = 0, active_age_ = 0, pixel_age_ = 0, frame_age_ = 0, close_reason_ = 0;
     bool surface_failed_ = false;
 
     bool live() const {
@@ -123,16 +123,23 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         stopping_ = true;
         stop_site_ = site.line();
         stop_media_ = static_cast<unsigned>(state_.stop_facts().first_reason);
-        if (const auto info = link_->stop_info()) {
+        const auto info = link_->stop_info();
+        if (info) {
             stop_link_ = static_cast<unsigned>(info->reason);
             link_site_ = info->site;
-            const auto age = [&](Time when) -> unsigned {
-                if (when <= 0 || when > info->at.mono) return 9999u;
-                return static_cast<unsigned>(std::min<Time>(9998, info->at.mono - when));
-            };
-            check_age_ = age(visible_until_ - fg::visibility_ms);
-            active_age_ = age(last_active_);
         }
+        // A browser-initiated drain precedes the pipe stop. Sample its ages
+        // here too so it is distinguishable from an expired service grant.
+        const auto sampled = local_clocks();
+        const Time at = info ? info->at.mono : sampled ? sampled->mono : 0;
+        const auto age = [at](Time when) -> unsigned {
+            if (when <= 0 || when > at) return 9999u;
+            return static_cast<unsigned>(std::min<Time>(9998, at - when));
+        };
+        check_age_ = age(visible_until_ - fg::visibility_ms);
+        active_age_ = age(last_active_);
+        pixel_age_ = age(last_pixels_);
+        frame_age_ = age(last_frame_);
         if (desktop_) {
             const auto status = desktop_->settlement();
             stop_desktop_ = static_cast<unsigned>(status.reason);
@@ -271,6 +278,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         }
         case K::frame:
             if (state_.accept_frame_request(wire, sample) == media::Decision::fail) stop(true);
+            else last_frame_ = sample.now.mono;
             break;
         case K::released:
             if (!state_.accept_released(wire, sample)) stop(true);
@@ -390,6 +398,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             return desk::CommitResult::failed;
         }
         pixel_ = meta.frame_id;
+        if (const auto now = local_clocks()) last_pixels_ = now->mono;
         milestones_ |= 8u;
         return desk::CommitResult::committed_retained;
     }
@@ -540,6 +549,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     }
     void event(const LinkClosedEvent& e) {
         closed_ = true;
+        close_reason_ = static_cast<unsigned>(e.transport_reason);
         stop(e.cleanup_overflow || !stopping_);
     }
 
@@ -684,7 +694,7 @@ public:
             | (facts.bridge_ended ? 256u : 0u) | (facts.cleanup_failed ? 512u : 0u);
         backend_.report_stop(stop_site_, stop_media_, stop_link_, stop_desktop_, stop_worker_,
                              milestones_, cleanup_steps_, surface_failed_, bad_,
-                             link_site_, cutoff_kind_, check_age_, active_age_);
+                             link_site_, cutoff_kind_, check_age_, active_age_, frame_age_, pixel_age_, close_reason_);
         if (surface_) {
             surface_->close();
             const auto limit = GetTickCount64() + 10000;
