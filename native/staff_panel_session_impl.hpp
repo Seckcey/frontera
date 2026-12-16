@@ -94,6 +94,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     // Fixed codes only. Never retain wire text, frame contents, peer IDs or input.
     unsigned stop_site_ = 0, stop_media_ = 0, stop_link_ = 0, stop_desktop_ = 0, stop_worker_ = 0;
     unsigned milestones_ = 0;
+    unsigned cleanup_steps_ = 0;
     bool surface_failed_ = false;
 
     bool live() const {
@@ -560,12 +561,20 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             if (!post(media::OutgoingPost::stop, state_.begin_stop_post(observe()))) bad_ = true;
         }
         complete_close();
-        const bool quiet = !desktop_ || (settlement.drained() && !settlement.missing_buffer && !settlement.missing_frame);
+        // Stop may cancel a requested frame before its worker returns. Once
+        // joined, a lost frame still precludes DRAINED, but the independently
+        // verified input and buffer facts must reach the service before its
+        // 2.5 s deadline (also the link's own cleanup cutoff).
+        const bool released = !desktop_ || (settlement.drained() && !settlement.missing_buffer);
+        cleanup_steps_ = (released ? 1u : 0u) | (settlement.missing_frame ? 2u : 0u)
+            | (settlement.missing_buffer ? 4u : 0u) | (settlement.worker_blocked ? 8u : 0u);
+        if (released && settlement.missing_frame) bad_ = true;
+        const bool quiet = released && !settlement.missing_frame;
         if (quiet && !bad_ && surface_ && state_.can_begin_drained_post(observe())) {
             if (!post(media::OutgoingPost::drained, state_.begin_drained_post(observe()))) bad_ = true;
         }
         const bool timed_out = GetTickCount64() >= finish_by_;
-        if (!settled_ && !closed_ && (timed_out || (quiet && !state_.buffer_open() &&
+        if (!settled_ && !closed_ && (timed_out || (released && !state_.buffer_open() &&
             (state_.stop_facts().drained_post_succeeded || state_.phase() == media::MediaPhase::ended || bad_)))) {
             if (auto msg = state_.settled_message()) {
                 msg->work_settled &= !bad_ && !timed_out && quiet && state_.stop_facts().drained_post_succeeded;
@@ -624,8 +633,12 @@ public:
             if (stopping_ && cleanup()) break;
         }
         link_->shutdown();
+        const auto& facts = state_.stop_facts();
+        cleanup_steps_ |= (facts.stop_post_succeeded ? 16u : 0u) | (facts.peer_drain_received ? 32u : 0u)
+            | (facts.drained_post_succeeded ? 64u : 0u) | (settled_written_ ? 128u : 0u)
+            | (facts.bridge_ended ? 256u : 0u) | (facts.cleanup_failed ? 512u : 0u);
         backend_.report_stop(stop_site_, stop_media_, stop_link_, stop_desktop_, stop_worker_,
-                             milestones_, surface_failed_, bad_);
+                             milestones_, cleanup_steps_, surface_failed_, bad_);
         if (surface_) {
             surface_->close();
             const auto limit = GetTickCount64() + 10000;

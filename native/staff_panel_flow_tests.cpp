@@ -44,10 +44,12 @@ void check_support_authority() {
 
 struct Scenario {
     unsigned reports = 0;
-    void report_stop(unsigned site, unsigned, unsigned, unsigned, unsigned, unsigned progress, bool web_failed, bool) {
+    void report_stop(unsigned site, unsigned, unsigned, unsigned, unsigned, unsigned progress, unsigned cleanup, bool web_failed, bool) {
         check(site != 0 && !web_failed && ++reports == 1, "one fixed-code termination observation");
+        check((cleanup & 129u) == 129u && bool(cleanup & 2u) == interrupt, "resource and write observations");
         check((progress & 7u) == 7u, "first capture reached the browser bridge");
-        if (!nested) check(progress == 127u, "handoff, buffer return, paint and idle all observed");
+        if (interrupt) check(progress == 63u, "4K capture, return and paint before interrupted demand");
+        else if (!nested) check(progress == 127u, "handoff, buffer return, paint and idle all observed");
     }
     struct Surface {
         Scenario& test;
@@ -76,7 +78,7 @@ struct Scenario {
         }
         tunnel_web::PixelPost post_pixels(std::string_view wire, std::shared_ptr<const std::vector<std::uint8_t>> bytes) {
             check(test.cb.authorize(sw::Action::pixels, {1,true}, wire), "pixel authorization");
-            check(bytes && bytes->size() == 16 * 12 * 4, "pixel count");
+            check(bytes && bytes->size() == (test.interrupt ? 1920 * 1080 : 16 * 12) * 4u, "pixel count");
             test.posts.emplace_back(wire);
             if (test.nested) {
                 test.stop = true;
@@ -96,6 +98,7 @@ struct Scenario {
     bool allowed = false, visible = false, stop = false, revoked = false, closed = false;
     bool policy = false, identified = false, prompted = false;
     bool nested = false;
+    bool interrupt = false;
     bool peer = false;
     bool delayed = false, early = false;
     std::uint64_t ticks() { return static_cast<std::uint64_t>(clock()->mono); }
@@ -123,6 +126,7 @@ struct Scenario {
         deps.clock = std::make_unique<FakeClock>(time);
         auto env = std::make_shared<FakeDesktopState>();
         env->active_session = kConsoleSession;
+        if (interrupt) env->primary = make_screen(0x1001, 3840, 2160);
         deps.desktop = std::make_unique<FakeDesktopEnvironment>(env);
         deps.input = std::make_unique<FakeInputBackend>(input);
         factory->finish_on_stop_default = true;
@@ -212,7 +216,7 @@ struct Scenario {
             ++step;
         } break;
         case 11: if (worker && worker->request_count == 1) {
-            worker->stage_pixels(std::vector<std::uint8_t>(16 * 12 * 4, 100));
+            worker->stage_pixels(std::vector<std::uint8_t>((interrupt ? 3840 * 2160 : 16 * 12) * 4, 100));
             capture = true;
             step = nested ? 21 : 12;
         } break;
@@ -225,6 +229,12 @@ struct Scenario {
             ++step;
         } break;
         case 13: if (worker && worker->request_count == 2) {
+            if (interrupt) {
+                stop = true;
+                step = 24;
+                limit = GetTickCount64() + 1500;
+                break;
+            }
             worker->stage_idle();
             capture = true;
             ++step;
@@ -284,6 +294,13 @@ struct Scenario {
             if (delayed) pipe->release_stalled_write();
             delayed = true;
             break;
+        case 24: if (has(" SETTLED ")) {
+            check(worker->joined_cleanly && input->empty() && posted("H2 STOP "), "resources released before report");
+            check(has(" SETTLED " + std::string(kAttempt) + " " + run + " " + std::string(kBeginNonce) + " 0 1 1\n")
+                && !posted("H2 DRAINED "), "interrupted frame stays unconfirmed");
+            pipe->push_eof();
+            ++step;
+        } break;
         }
     }
     void exercise(bool during_post, bool remote = false, bool approved = false) {
@@ -304,6 +321,10 @@ struct Scenario {
             }};
         const int result = std::make_shared<sp::Session<Scenario>>(*this, cfg, controls)->run();
         check(reports == 1, "one termination summary after shutdown");
+        if (interrupt) {
+            check(result != 0 && step == 25 && closed && !visible, "incomplete cleanup stays a fault");
+            return;
+        }
         check(result == 0 && step == 23 && closed && !visible, "session finish at step " + std::to_string(step));
         check(delayed && has(" STOP Yg") && has(" ENDED Yw") && has(" SETTLED ") && has(" 1 1 1\n"), "cleanup records");
         check(factory->latest()->joined_cleanly && input->empty(), "worker joined and input released");
@@ -322,6 +343,9 @@ int main() try {
     Scenario early;
     early.early = true;
     early.exercise(false, false, true);
+    Scenario interrupted;
+    interrupted.interrupt = interrupted.early = true;
+    interrupted.exercise(false, false, true);
     CoUninitialize();
     std::cout << "Staff session composition passed " << g_checks << " checks.\n";
     return 0;
