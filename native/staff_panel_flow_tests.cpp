@@ -43,6 +43,12 @@ void check_support_authority() {
 }
 
 struct Scenario {
+    unsigned reports = 0;
+    void report_stop(unsigned site, unsigned, unsigned, unsigned, unsigned, unsigned progress, bool web_failed, bool) {
+        check(site != 0 && !web_failed && ++reports == 1, "one fixed-code termination observation");
+        check((progress & 7u) == 7u, "first capture reached the browser bridge");
+        if (!nested) check(progress == 127u, "handoff, buffer return, paint and idle all observed");
+    }
     struct Surface {
         Scenario& test;
         bool start() {
@@ -91,7 +97,7 @@ struct Scenario {
     bool policy = false, identified = false, prompted = false;
     bool nested = false;
     bool peer = false;
-    bool delayed = false;
+    bool delayed = false, early = false;
     std::uint64_t ticks() { return static_cast<std::uint64_t>(clock()->mono); }
     unsigned step = 0;
     ULONGLONG limit = GetTickCount64() + 4500;
@@ -198,10 +204,11 @@ struct Scenario {
         } break;
         case 9: if (has(" GRANT ") && has(" MANIFEST ")) {
             check(!worker, "no desktop before approval");
+            if (early) deliver("H2 FRAME " + run + " 1 1");
             send(make_active_wire(kAttempt, kRun, kBeginNonce, 3, *clock(), 1, 2450, expiry));
         } break;
         case 10: if (worker) {
-            deliver("H2 FRAME " + run + " 1 1");
+            if (!early) deliver("H2 FRAME " + run + " 1 1");
             ++step;
         } break;
         case 11: if (worker && worker->request_count == 1) {
@@ -296,6 +303,7 @@ struct Scenario {
                 return prompted = true;
             }};
         const int result = std::make_shared<sp::Session<Scenario>>(*this, cfg, controls)->run();
+        check(reports == 1, "one termination summary after shutdown");
         check(result == 0 && step == 23 && closed && !visible, "session finish at step " + std::to_string(step));
         check(delayed && has(" STOP Yg") && has(" ENDED Yw") && has(" SETTLED ") && has(" 1 1 1\n"), "cleanup records");
         check(factory->latest()->joined_cleanly && input->empty(), "worker joined and input released");
@@ -311,6 +319,9 @@ int main() try {
     Scenario{}.exercise(false, true);
     Scenario{}.exercise(false, false, true);
     Scenario{}.exercise(true, false, true);
+    Scenario early;
+    early.early = true;
+    early.exercise(false, false, true);
     CoUninitialize();
     std::cout << "Staff session composition passed " << g_checks << " checks.\n";
     return 0;

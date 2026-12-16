@@ -6,6 +6,7 @@
 
 #include <bcrypt.h>
 #include <objbase.h>
+#include <source_location>
 #include <utility>
 
 namespace frontera::staff_panel {
@@ -90,6 +91,10 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     bool stopping_ = false, closed_ = false, ready_ = false, prepared_ = false;
     bool page_complete_ = false, capture_ready_ = false, service_stop_ = false;
     bool bad_ = false, desktop_stopped_ = false, settled_written_ = false;
+    // Fixed codes only. Never retain wire text, frame contents, peer IDs or input.
+    unsigned stop_site_ = 0, stop_media_ = 0, stop_link_ = 0, stop_desktop_ = 0, stop_worker_ = 0;
+    unsigned milestones_ = 0;
+    bool surface_failed_ = false;
 
     bool live() const {
         if (approved_) {
@@ -107,10 +112,19 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
                 consent, visible, visible};
     }
 
-    void stop(bool failed = false) {
+    void stop(bool failed = false, std::source_location site = std::source_location::current()) {
         bad_ |= failed;
         if (stopping_) return;
         stopping_ = true;
+        stop_site_ = site.line();
+        stop_media_ = static_cast<unsigned>(state_.stop_facts().first_reason);
+        if (const auto info = link_->stop_info()) stop_link_ = static_cast<unsigned>(info->reason);
+        if (desktop_) {
+            const auto status = desktop_->settlement();
+            stop_desktop_ = static_cast<unsigned>(status.reason);
+            stop_worker_ = static_cast<unsigned>(status.worker_end);
+        }
+        surface_failed_ = surface_ && surface_->failure();
         renewal_.reset();
         finish_by_ = GetTickCount64() + 2500;
         if (!state_.revoked()) state_.request_stop(observe());
@@ -185,6 +199,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             const auto pixel = frames_.paint(msg.capture_grant, msg.native_frame);
             if (!pixel) { stop(true); return; }
             last_paint_seq_ = msg.wire_frame_sequence;
+            milestones_ |= 32u;
             paint_ = {desk::FrameAck::painted, true, true, config_.generation,
                       static_cast<std::uint64_t>(msg.capture_grant), pixel};
             return;
@@ -229,6 +244,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             break;
         case K::released:
             if (!state_.accept_released(wire, sample)) stop(true);
+            else milestones_ |= 16u;
             break;
         case K::input: {
             if (!desktop_ || !live()) break;
@@ -329,6 +345,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
 
     desk::CommitResult post_pixels(const desk::FrameMetadata& meta,
                                    const std::shared_ptr<std::vector<std::uint8_t>>& bytes) {
+        milestones_ |= 4u;
         if (pixel_ || posting_ || !frame_matches(meta) || !copy_allowed()) return desk::CommitResult::failed;
         const auto wire = state_.begin_pixels_post(request_, meta.width, meta.height, bytes->size(), observe());
         if (!wire) return desk::CommitResult::failed;
@@ -343,10 +360,12 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             return desk::CommitResult::failed;
         }
         pixel_ = meta.frame_id;
+        milestones_ |= 8u;
         return desk::CommitResult::committed_retained;
     }
 
     bool post_idle(const desk::FrameMetadata& meta) {
+        milestones_ |= 64u;
         if (!live() || !frame_matches(meta)) return false;
         const bool ok = post(media::OutgoingPost::idle, state_.begin_idle_post(request_, observe()));
         request_ = 0;
@@ -459,7 +478,10 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             }
             if (const auto grant = state_.take_deferred_grant(); grant && !link_->send_media_grant(*grant)) stop(true);
         }
-        if (e.active.transport && live() && !arm_desktop()) stop(true);
+        if (e.active.transport && live()) {
+            if (!arm_desktop()) stop(true);
+            else milestones_ |= 1u;
+        }
     }
     void event(const ServiceRevokeEvent& e) {
         service_stop_ = true;
@@ -518,6 +540,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         }
         if (!live() || !frame || frame->is_early || frame->stage != media::FrameStage::requested || request_) return;
         request_ = frame->frame_id;
+        milestones_ |= 2u;
         if (!state_.begin_frame_capture(request_, observe()) ||
             desktop_->request_frame() != desk::FrameRequestResult::requested) stop(true);
     }
@@ -601,6 +624,8 @@ public:
             if (stopping_ && cleanup()) break;
         }
         link_->shutdown();
+        backend_.report_stop(stop_site_, stop_media_, stop_link_, stop_desktop_, stop_worker_,
+                             milestones_, surface_failed_, bad_);
         if (surface_) {
             surface_->close();
             const auto limit = GetTickCount64() + 10000;
