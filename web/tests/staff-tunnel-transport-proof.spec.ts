@@ -95,6 +95,7 @@ async function startTransport(sockets: MemorySocket[], rejectedEvidence?: HostEv
   const evidence = { manifest: raw(manifest) };
   const order: string[] = [];
   const sent: number[] = [];
+  const grants: number[] = [];
   const acknowledged: number[] = [];
   const envelopes: Partial<Record<HostEvidenceKind, string>> = {};
   let terminal: TunnelEndStatus | undefined;
@@ -106,6 +107,7 @@ async function startTransport(sockets: MemorySocket[], rejectedEvidence?: HostEv
     role: 'host', ...scope, sourceOrigin: HOST, socketTarget: 'wss://relay.example.net',
     authorityPublicKey: toBase64Url(authority.publicKey), tickets: { control: token(3), media: token(4) },
   }, {
+    onGrant: (seq) => grants.push(seq),
     hostProof: {
       onEvidence: (kind, rawText) => {
         order.push(kind);
@@ -127,8 +129,8 @@ async function startTransport(sockets: MemorySocket[], rejectedEvidence?: HostEv
   function activate() {
     control.receive(evidence.manifest);
     const expiresMs = Date.now() + 2_500;
-    const lease = (role: 'host' | 'viewer', nonce: string) => sign({
-      type: TYPE_LEASE, digest, role, seq: 1, nonce, ttlMs: 2_500, expiresMs,
+    const lease = (role: 'host' | 'viewer', nonce: string, seq = 1) => sign({
+      type: TYPE_LEASE, digest, role, seq, nonce, ttlMs: 2_500, expiresMs,
     });
     control.receive(JSON.stringify({ type: 'challenge', nonce: token(5) }));
     control.receive(lease('host', token(5)));
@@ -142,6 +144,14 @@ async function startTransport(sockets: MemorySocket[], rejectedEvidence?: HostEv
     const rx = RecordStreamRx.open(new Uint8Array(header!), viewerKeys.sharedRx, digestBytes, StreamDirection.HostToViewer, MAX_HOST_MEDIA_BYTES)!;
     expect(rx.decrypt(new Uint8Array(ready!))?.kind).toBe(RecordKind.Ready);
     return {
+      grants,
+      renewHost() {
+        control.receive(JSON.stringify({ type: 'challenge', nonce: token(11) }));
+        control.receive(lease('host', token(11), 2));
+      },
+      renewViewer() {
+        media.receive(asBuffer(tx.encrypt(RecordKind.Lease, 2, encodeUtf8(lease('viewer', token(12), 2)))!));
+      },
       sendFrame() {
         expect(session.sendFrame(Uint8Array.of(0xff, 0xd8, 0xff, 0xd9))).toBe(true);
         const decrypted = rx.decrypt(new Uint8Array(media.records().at(-1)!));
@@ -162,6 +172,30 @@ async function startTransport(sockets: MemorySocket[], rejectedEvidence?: HostEv
     get terminal() { return terminal; },
     get stoppedBeforeEvidence() { return stoppedBeforeEvidence; },
   };
+}
+
+for (const first of ['host', 'viewer'] as const) {
+  test(`emits one native grant per pair of renewals with ${first} first`, async () => {
+    let now = 1000;
+    const restore = replaceGlobal('performance', { now: () => now });
+    try {
+      await withTransport((fx) => {
+        const wire = fx.activate();
+        expect(wire.grants).toEqual([1]);
+        now += 810;
+        if (first === 'host') wire.renewHost();
+        else wire.renewViewer();
+        expect(wire.grants).toEqual([1]);
+        now += 1;
+        if (first === 'host') wire.renewViewer();
+        else wire.renewHost();
+        expect(wire.grants).toEqual([1, 2]);
+        expect(fx.session.state).toBe('active');
+      });
+    } finally {
+      restore();
+    }
+  });
 }
 
 for (const initiator of ['host', 'viewer'] as const) {

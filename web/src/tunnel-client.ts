@@ -546,6 +546,10 @@ function runTunnelSession(
   let peerLeaseMonoDeadline = 0;
   let peerLeaseWallDeadline = 0;
   let lastEmittedGrantSeq = 0;
+  /* production-host:begin */
+  let grantedLocalSeq = 0;
+  let grantedPeerSeq = 0;
+  /* production-host:end */
 
   let txStream: RecordStreamTx | null = null;
   let rxStream: RecordStreamRx | null = null;
@@ -1276,6 +1280,16 @@ function runTunnelSession(
       checkDeadlinesNow();
       return;
     }
+    /* production-host:begin */
+    // The Windows helper waits for a service acknowledgement per grant.
+    // Separate control and media renewals can arrive in the same event loop
+    // turn. Keep the previous cutoff until both signed leases have advanced.
+    if (role === 'host' && callbacks.hostProof) {
+      if (localLeaseSeq <= grantedLocalSeq || peerLeaseSeq <= grantedPeerSeq) return;
+      grantedLocalSeq = localLeaseSeq;
+      grantedPeerSeq = peerLeaseSeq;
+    }
+    /* production-host:end */
     const nextGrantSeq = lastEmittedGrantSeq + 1;
     if (!isSafePositiveInt(nextGrantSeq)) {
       enterStopping('sequence_overflow', true);
