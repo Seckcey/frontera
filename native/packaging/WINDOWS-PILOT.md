@@ -1,5 +1,29 @@
 # Private Windows pilot preparation
 
+## Recovery after a connection timeout
+
+The installed tower helper is 0.1.15. The next candidate changes the helper's
+cleanup after a link deadline. If the browser never sends DRAIN, the helper
+reserves the last second of the existing 2.5-second window to report verified
+input release and screen buffer return. It reports incomplete work. A normal
+DRAIN still uses the full confirmation path. This change does not renew access,
+alter a signed deadline, or turn an unconfirmed Stop into a confirmed one.
+
+For an early disconnect, compare the Windows clock with the relay and Milepost.
+The signed transport lease lasts at most three seconds. A tower clock 2.65 seconds
+ahead leaves at most 350 milliseconds before network and processing delays.
+Check Windows Time with `w32tm /query /status` and measure the offset with
+`w32tm /stripchart /computer:time.windows.com /samples:5 /dataonly` on a
+standalone PC using that provider. Use the organization's configured source on
+managed devices. Correct the clock while idle and verify the offset again.
+
+Before accepting the candidate, test normal Stop and an interrupted connection.
+Check that the helper exits, held input is released, Milepost returns to Ready,
+and a fresh connection succeeds without restarting the Agent. Keep the previous
+signed installer available. The missing-DRAIN test covers one teardown failure.
+It does not prove recovery if the service closes the pipe before local evidence
+arrives.
+
 ## Staff pilot on 17 December 2026
 
 The tower received 0.1.14 with Agent 1.33.5 and Companion 0.1.30. The old and new signing certificates differ. Keep all three programs on the same verified certificate. If an upgrade needs to release the signature library, wait for the Agent process to exit and recheck the files exclusively before running the helper installer.

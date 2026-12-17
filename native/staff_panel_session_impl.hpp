@@ -637,11 +637,19 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         if (quiet && !bad_ && surface_ && state_.can_begin_drained_post(observe())) {
             if (!post(media::OutgoingPost::drained, state_.begin_drained_post(observe()))) bad_ = true;
         }
-        const bool timed_out = GetTickCount64() >= finish_by_;
+        const auto now = GetTickCount64();
+        const bool timed_out = now >= finish_by_;
+        // A transport timeout can strand a healthy local teardown behind a
+        // missing DRAIN. The Agent stops accepting local evidence at 2.5 s,
+        // as does the link. Reserve the last second for the authenticated
+        // write. Never report completed work without the peer handshake.
+        const bool missing_drain = stop_link_ == static_cast<unsigned>(StopReason::deadline_expired)
+            && !state_.stop_facts().peer_drain_received && now + 1000 >= finish_by_;
         if (!settled_ && !closed_ && (timed_out || (released && !state_.buffer_open() &&
-            (state_.stop_facts().drained_post_succeeded || state_.phase() == media::MediaPhase::ended || bad_)))) {
+            (state_.stop_facts().drained_post_succeeded || state_.phase() == media::MediaPhase::ended
+                || bad_ || missing_drain)))) {
             if (auto msg = state_.settled_message()) {
-                msg->work_settled &= !bad_ && !timed_out && quiet && state_.stop_facts().drained_post_succeeded;
+                msg->work_settled &= !bad_ && !timed_out && !missing_drain && quiet && state_.stop_facts().drained_post_succeeded;
                 msg->held_released &= !desktop_ || settlement.release_settled();
                 msg->buffers_returned &= !desktop_ || (!settlement.buffer_outstanding && !settlement.missing_buffer);
                 settled_ = link_->send_media_settled(*msg);
@@ -651,7 +659,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         // ENDED evidence may arrive after SETTLED has already been written.
         // Preserve the ordered cleanup stream until its final write completes.
         if (closed_ || timed_out) {
-            bad_ |= last_evidence_ != 0 || (state_.scope() && !settled_written_);
+            bad_ |= last_evidence_ != 0 || (state_.scope() && (!settled_written_ || !state_.stop_facts().drained_post_succeeded));
             return true;
         }
         return settled_written_ && !last_evidence_ && state_.phase() == media::MediaPhase::ended;

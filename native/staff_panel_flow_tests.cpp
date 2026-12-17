@@ -53,8 +53,10 @@ struct Scenario {
         check(panel_loss == (cover_panel ? 4u : 0u), "only an actual panel failure is attributed to the panel");
         check(frame_age < 9999, "record the last frame request");
         check(pixel_age < 9999 && pixel_age >= frame_age, "record the committed pixel post before Stop");
-        check(close_reason == static_cast<unsigned>(interrupt ? sp::StopReason::peer_eof : sp::StopReason::none),
+        check(close_reason == static_cast<unsigned>((interrupt || lost_drain) ? sp::StopReason::peer_eof : sp::StopReason::none),
               "distinguish EOF during teardown from normal completion");
+        if (expire_link) check(link_reason == static_cast<unsigned>(sp::StopReason::deadline_expired),
+                              "the transport deadline caused the stop");
         check(limit_kind >= 1 && limit_kind <= 6, "service deadline category recorded");
         if (slow_layout) check(link_reason == 0, "link expired despite a committed renewal");
         check(site != 0 && !web_failed && ++reports == 1, "one fixed-code termination observation");
@@ -112,6 +114,9 @@ struct Scenario {
     bool policy = false, identified = false, prompted = false;
     bool nested = false;
     bool interrupt = false;
+    bool lost_drain = false;
+    bool expire_link = false;
+    StaffPanelLink* test_link = nullptr;
     bool slow_start = false;
     unsigned pulses = 0;
     Time service_prepare = 0, browser_prepare = 0, grant_one_expiry = 0;
@@ -147,7 +152,9 @@ struct Scenario {
     Time expiry = 0;
     std::optional<Clocks> clock() { return pipe->current_clock(); }
     auto link(LinkConfig config, WakeCallback) {
-        return StaffPanelLink::create_with_transport(config, [](auto, auto){}, std::make_unique<FakeTransport>(pipe));
+        auto result = StaffPanelLink::create_with_transport(config, [](auto, auto){}, std::make_unique<FakeTransport>(pipe));
+        test_link = result.get();
+        return result;
     }
     auto surface(HWND, HWND, std::uint64_t generation, std::string attempt, sw::Callbacks callbacks) {
         check(generation == 1 && attempt == kAttempt, "surface binding");
@@ -318,6 +325,17 @@ struct Scenario {
             send(make_active_wire(kAttempt, kRun, kBeginNonce, 5, *clock(), 2, 2450, expiry));
         } break;
         case 20: if (worker && worker->renew_count == 2) {
+            if (expire_link) {
+                // The independent link expires while the UI is between pumps.
+                // Test both a prompt DRAIN and a missing one. Local input and
+                // buffer facts must reach the Agent before its read window ends.
+                pipe->advance_clock(2501);
+                while (!test_link->stopped() && GetTickCount64() < limit) Sleep(1);
+                check(test_link->stopped(), "link must stop before the panel pumps");
+                step = lost_drain ? 24 : 21;
+                limit = GetTickCount64() + 2200;
+                break;
+            }
             if (peer) {
                 cleanup_message("H2 DRAIN " + run + " " + drain);
                 step = 22;
@@ -350,7 +368,7 @@ struct Scenario {
         case 24: if (has(" SETTLED ")) {
             check(worker->joined_cleanly && input->empty() && posted("H2 STOP "), "resources released before report");
             check(has(" SETTLED " + std::string(kAttempt) + " " + run + " " + std::string(kBeginNonce) + " 0 1 1\n")
-                && !posted("H2 DRAINED "), "interrupted frame stays unconfirmed");
+                && !posted("H2 DRAINED "), "missing frame or drain stays unconfirmed");
             pipe->push_eof();
             ++step;
         } break;
@@ -377,7 +395,7 @@ struct Scenario {
         const int result = std::make_shared<sp::Session<Scenario>>(*this, cfg, controls)->run();
         check(reports == 1, "one termination summary after shutdown");
         if (slow_layout) check(layout_delayed && step == 23, "a committed renewal survives a slow layout check");
-        if (interrupt) {
+        if (interrupt || lost_drain) {
             check(result != 0 && step == 25 && closed && !visible, "incomplete cleanup stays a fault");
             return;
         }
@@ -405,6 +423,12 @@ int main() try {
     Scenario interrupted;
     interrupted.interrupt = interrupted.early = true;
     interrupted.exercise(false, false, true);
+    Scenario expiry;
+    expiry.expire_link = true;
+    expiry.exercise(false, false, true);
+    Scenario timeout;
+    timeout.expire_link = timeout.lost_drain = true;
+    timeout.exercise(false, false, true);
     Scenario layout;
     layout.slow_layout = true;
     layout.exercise(false, false, true);
