@@ -9,8 +9,8 @@ if (!('Frontera.Packaging.NativeReview' -as [type])) {
 
 $reviewPayloadPaths = @('Frontera.exe', 'BouncyCastle.Cryptography.dll', 'ui/index.html', 'ui/main.js', 'ui/style.css')
 $reviewDllSha256 = '4f96977e9c67334742c683410b3a361258219f0d3084a5e0bc10fba96cf23a0d'
-$reviewScriptSha256 = '9ba50cc23a16e344fa1232eee493bb0391fb78afe821dd1fa95e65af6d30903c'
-$reviewScriptLength = 592164
+$reviewScriptSha256 = 'e88c1930b67da4d7e56eef22d3c306e3e90d494ce8e66710dd852c94be3bbaa9'
+$reviewScriptLength = 592213
 $reviewUtf8 = [Text.UTF8Encoding]::new($false, $true)
 
 function New-ReviewLocks {

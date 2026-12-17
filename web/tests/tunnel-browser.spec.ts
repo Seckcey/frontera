@@ -1664,6 +1664,88 @@ test.describe('Tunnel transport unit contracts', () => {
     });
   });
 
+  test('renews before the native cutoff when the two signed leases drift apart on a fast Windows clock', async () => {
+    await sodium.ready;
+    const epoch = Date.now();
+    const clock = Object.getOwnPropertyDescriptor(globalThis.performance, 'now');
+    const wall = Object.getOwnPropertyDescriptor(Date, 'now')!;
+    const originalSchedule = globalThis.setTimeout;
+    const originalCancel = globalThis.clearTimeout;
+    const timers = new Map<number, { due: number; callback: () => void }>();
+    let now = 0;
+    let serial = 0;
+    let cutoff = 0;
+    let smallestMargin = Infinity;
+    const grants: number[] = [];
+    const jpeg = Uint8Array.of(0xff, 0xd8, 0xff, 0xd9);
+    try {
+      Object.defineProperty(Date, 'now', { configurable: true, value: () => epoch + now });
+      Object.defineProperty(globalThis.performance, 'now', { configurable: true, value: () => 10_000 + now });
+      globalThis.setTimeout = ((callback: () => void, delay = 0) => {
+        timers.set(++serial, { due: now + Math.max(1, delay), callback });
+        return serial;
+      }) as unknown as typeof setTimeout;
+      globalThis.clearTimeout = ((id: number) => { timers.delete(id); }) as typeof clearTimeout;
+      await withPairedLoopbackHarness({
+        initialHostTtlMs: 3_000,
+        initialViewerTtlMs: 3_000,
+        authorityBehindMs: 1_565,
+        allowClientStop: true,
+        makeCallbacks: () => ({
+          viewer: { onFrame: (frame) => { frame.present(() => true); } },
+          host: {
+            hostProof: {
+              onEvidence: () => true,
+              onFrameSent: () => true,
+              onFrameAcknowledged: () => true,
+            },
+            onGrant: (seq, ttl) => {
+              if (cutoff) smallestMargin = Math.min(smallestMargin, cutoff - now);
+              cutoff = now + ttl;
+              grants.push(seq);
+            },
+          },
+        }),
+      }, (h) => {
+        let requested = 0;
+        // A challenge is available shortly after each host response. Viewer
+        // work adds 102 ms per cycle, enough to drift through a whole period.
+        for (now = 0; now <= 18_040; now += 2) {
+          for (const [id, timer] of timers) {
+            if (timer.due > now) continue;
+            timers.delete(id);
+            timer.callback();
+            h.drainInboundQueue();
+          }
+          const seq = h.hostSession.getSnapshot().localLeaseSeq;
+          if (seq > requested) {
+            requested = seq;
+            h.sendChallenge('host');
+          }
+          if (now && now % 902 === 0) h.sendChallenge('viewer');
+          h.drainInboundQueue();
+          if (now % 400 === 0) {
+            expect(h.hostSession.sendFrame(jpeg)).toBe(true);
+            h.drainInboundQueue();
+          }
+          if (cutoff <= now || cutoff > now + 1_435) {
+            throw new Error(`Invalid native deadline ${cutoff} at ${now} ms`);
+          }
+        }
+        expect(grants).toEqual(Array.from({ length: 21 }, (_, i) => i + 1));
+        expect(smallestMargin).toBeGreaterThan(100);
+        expect(h.stopRequests).toHaveLength(0);
+        h.hostSession.stop();
+      });
+    } finally {
+      globalThis.setTimeout = originalSchedule;
+      globalThis.clearTimeout = originalCancel;
+      Object.defineProperty(Date, 'now', wall);
+      if (clock) Object.defineProperty(globalThis.performance, 'now', clock);
+      else delete (globalThis.performance as unknown as Record<string, unknown>)['now'];
+    }
+  });
+
   test('keeps signed renewals moving through a slow relay even with an empty local socket queue', async () => {
     await sodium.ready;
     const clock = Object.getOwnPropertyDescriptor(globalThis.performance, 'now');
@@ -2034,6 +2116,7 @@ interface PairedLoopbackHarness {
 }
 
 interface PairedLoopbackOptions {
+  readonly authorityBehindMs?: number;
   readonly forwardHostMedia?: (bytes: number, deliver: () => void) => void;
   readonly initialViewerTtlMs?: number;
   readonly initialHostTtlMs?: number;
@@ -2321,7 +2404,7 @@ async function withPairedLoopbackHarness(
             seq,
             nonce,
             ttlMs,
-            expiresMs: Math.min(hardExpiryMs, Date.now() + ttlMs),
+            expiresMs: Math.min(hardExpiryMs, Date.now() + ttlMs - (opts.authorityBehindMs ?? 0)),
           },
           authorityKeys.privateKey,
         );

@@ -2,9 +2,19 @@
 
 ## Staff pilot on 17 December 2026
 
+The tower received 0.1.14 with Agent 1.33.5 and Companion 0.1.30. The old and new signing certificates differ. Keep all three programs on the same verified certificate. If an upgrade needs to release the signature library, wait for the Agent process to exit and recheck the files exclusively before running the helper installer.
+
+Typing and repeated Windows Start clicks worked. The connection ended after 86 seconds with a capture deadline while a renewed grant was arriving. The tower clock measured about 1.56 seconds ahead of the gateway. A simulated fast clock and independently paced renewals reproduced a missed deadline. The test cannot establish the exact timing of every message on the live connection.
+
+The 0.1.15 candidate requests a host lease every 400 ms instead of 800 ms when less than two seconds of the signed lease are usable at the host. The helper still needs both signed leases to renew before it can issue the next native grant. Neither clock can extend an expired grant. The current pilot still has a separate 30-minute session ceiling.
+
+Repeat the laptop Start and typing checks, stay idle for at least three minutes, and confirm Stop at both ends. Keep the signed 0.1.14 installer for recovery. Do not expand the pilot while the live check is open.
+
+### Earlier 0.1.14 candidate
+
 Helper 0.1.13 installed on the tower. The first live Start test ended on a transport deadline with a clear panel and an unconfirmed Stop. A slow downstream link reproduced a failure in the lab even with an empty local send queue. The incident log by itself cannot establish network speed or identify the failing hop.
 
-The 0.1.14 candidate waits for an authenticated paint acknowledgement before sending another picture after a large update. It permits at most two unacknowledged pictures, and only when the first is 64 KiB or smaller on the wire. The receiver still verifies the frame and lease. Renewal and Stop records remain independent of picture admission. No deadline or authority changed. Event 8201 adds the ages of the last acknowledged paint and accepted browser grant, and its original time to live, in milliseconds. An age of 9999 means unavailable.
+The 0.1.14 candidate waits for an authenticated paint acknowledgement before sending another picture after a large update. It permits at most two unacknowledged pictures, and only when the first is 64 KiB or smaller on the wire. The receiver still verifies the frame and lease. Renewal and Stop records remain independent of picture admission. No deadline or authority changed. Event 8201 records the ages of the initial native paint proof and latest accepted browser grant, and the grant's original time to live, in milliseconds. An age of 9998 means at least 9998 ms. An age of 9999 means unavailable. The initial proof alone cannot measure ongoing viewer activity.
 
 Repeat the laptop Start, typing, idle and Stop checks before wider release. Keep the signed 0.1.13 installer as the rollback copy.
 

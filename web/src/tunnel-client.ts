@@ -1402,7 +1402,16 @@ function runTunnelSession(
       return;
     }
     const elapsed = performance.now() - lastChallengeSentMonoMs;
-    const delayMs = Math.max(0, Math.ceil(CHALLENGE_PACE_MS - elapsed));
+    /* production-host:begin */
+    // Windows publishes a grant only after both signed leases advance. If
+    // the local clock is ahead, the signed wall expiry can leave less than
+    // two challenge periods. Keep a fresher host lease available when the
+    // viewer renews out of phase. The gateway permits four requests/second.
+    // This changes request timing only, never the TTL or the expiry checks.
+    const shortWindow = role === 'host' && callbacks.hostProof &&
+      elapsed + localRemainingMs() < CHALLENGE_PACE_MS * 2.5;
+    /* production-host:end */
+    const delayMs = Math.max(0, Math.ceil(CHALLENGE_PACE_MS /* production-host:begin */ / (shortWindow ? 2 : 1) /* production-host:end */ - elapsed));
     if (delayMs === 0) {
       sendChallengeNow(nonce);
       return;
