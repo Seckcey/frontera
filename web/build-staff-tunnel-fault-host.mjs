@@ -3,7 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { withoutProductionHostProof } from './build-without-production-host-proof.mjs';
+import { withoutProductionRoles } from './build-without-production-host-proof.mjs';
 
 const outputDirectory = process.argv[2];
 if (process.argv.length !== 3 || !outputDirectory) throw new Error('Supply a private fault bundle output directory');
@@ -11,7 +11,7 @@ const directory = dirname(fileURLToPath(import.meta.url));
 const bundleName = 'staff-tunnel-fault-host.js';
 const { metafile, outputFiles } = await build({
   entryPoints: [join(directory, 'fixtures', 'staff-tunnel-fault-host.ts')],
-  plugins: [withoutProductionHostProof],
+  plugins: [withoutProductionRoles],
   outfile: bundleName,
   bundle: true,
   platform: 'browser',

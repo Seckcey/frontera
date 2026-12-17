@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { withoutStaffViewer } from './build-without-production-host-proof.mjs';
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 export const PRODUCTION_HOST_MAX_BYTES = 1024 * 1024;
@@ -99,6 +100,7 @@ export async function buildStaffTunnelProductionHost(outputDirectory = DEFAULT_P
 
   const { metafile, outputFiles } = await build({
     absWorkingDir: scriptDirectory,
+    plugins: [withoutStaffViewer],
     entryPoints: [join(scriptDirectory, 'src', 'staff-tunnel-production-host.ts')],
     outfile: PRODUCTION_HOST_BUNDLE_NAME,
     bundle: true,

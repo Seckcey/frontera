@@ -1746,6 +1746,93 @@ test.describe('Tunnel transport unit contracts', () => {
     }
   });
 
+  test('staff viewer renews in time for a fast host across a short delay and stops on a longer outage', async () => {
+    await sodium.ready;
+    const epoch = Date.now();
+    const clock = Object.getOwnPropertyDescriptor(globalThis.performance, 'now');
+    const wall = Object.getOwnPropertyDescriptor(Date, 'now')!;
+    const originalSchedule = globalThis.setTimeout;
+    const originalCancel = globalThis.clearTimeout;
+    const timers = new Map<number, { due: number; callback: () => void }>();
+    const held: Array<() => void> = [];
+    const challenges: number[] = [];
+    let now = 0;
+    let serial = 0;
+    let cutoff = 0;
+    try {
+      Object.defineProperty(Date, 'now', { configurable: true, value: () => epoch + now });
+      Object.defineProperty(globalThis.performance, 'now', { configurable: true, value: () => 10_000 + now });
+      globalThis.setTimeout = ((callback: () => void, delay = 0) => {
+        timers.set(++serial, { due: now + Math.max(1, delay), callback });
+        return serial;
+      }) as unknown as typeof setTimeout;
+      globalThis.clearTimeout = ((id: number) => { timers.delete(id); }) as typeof clearTimeout;
+      await withPairedLoopbackHarness({
+        initialHostTtlMs: 3_000, initialViewerTtlMs: 3_000, authorityBehindMs: 1_610,
+        allowClientStop: true,
+        forwardViewerMedia: (deliver) => {
+          if ((now >= 3_760 && now < 4_660) || now >= 6_100) held.push(deliver);
+          else deliver();
+        },
+        makeCallbacks: () => ({
+          viewer: {
+            staffViewer: true,
+            onFrame: (frame) => { frame.present(() => true); },
+          },
+          host: {
+            hostProof: { onEvidence: () => true, onFrameSent: () => true, onFrameAcknowledged: () => true },
+            onGrant: (_, ttl) => { cutoff = now + ttl; },
+          },
+        }),
+      }, (h) => {
+        const requested = { host: 0, viewer: 0 };
+        for (now = 0; now <= 7_600; now += 10) {
+          if (now === 4_660) {
+            expect(held.length).toBeGreaterThan(0);
+            for (const deliver of held.splice(0)) deliver();
+            h.drainInboundQueue();
+          }
+          for (const [id, timer] of timers) {
+            if (timer.due > now) continue;
+            timers.delete(id);
+            timer.callback();
+            h.drainInboundQueue();
+          }
+          if (h.hostSession.state !== 'active') break;
+          for (const s of [h.hostSession, h.viewerSession]) {
+            const seq = s.getSnapshot().localLeaseSeq;
+            if (seq <= requested[s.role]) continue;
+            requested[s.role] = seq;
+            if (s.role === 'viewer') challenges.push(now);
+            h.sendChallenge(s.role);
+            h.drainInboundQueue();
+          }
+          if (now % 500 === 0) {
+            expect(h.hostSession.sendFrame(Uint8Array.of(0xff, 0xd8, 0xff, 0xd9))).toBe(true);
+            h.drainInboundQueue();
+          }
+          if (now < 6_100 && (cutoff <= now || cutoff > now + 1_390)) {
+            throw new Error(`Native deadline ${cutoff} at ${now} ms`);
+          }
+        }
+        expect(now).toBe(7_390);
+        expect(h.stopRequests).toEqual(['host']);
+        expect(challenges.every((t, i) => !i || t - challenges[i - 1]! >= 400)).toBe(true);
+        // The host has already closed the media socket. The relay must drop
+        // the backlog, and no new frame can be sent after the cutoff.
+        expect(held.length).toBeGreaterThan(0);
+        expect(h.hostSession.sendFrame(Uint8Array.of(0xff, 0xd8, 0xff, 0xd9))).toBe(false);
+        expect(h.hostSession.getSnapshot().canSendFrame).toBe(false);
+      });
+    } finally {
+      globalThis.setTimeout = originalSchedule;
+      globalThis.clearTimeout = originalCancel;
+      Object.defineProperty(Date, 'now', wall);
+      if (clock) Object.defineProperty(globalThis.performance, 'now', clock);
+      else delete (globalThis.performance as unknown as Record<string, unknown>)['now'];
+    }
+  });
+
   test('keeps signed renewals moving through a slow relay even with an empty local socket queue', async () => {
     await sodium.ready;
     const clock = Object.getOwnPropertyDescriptor(globalThis.performance, 'now');
@@ -2117,6 +2204,7 @@ interface PairedLoopbackHarness {
 
 interface PairedLoopbackOptions {
   readonly authorityBehindMs?: number;
+  readonly forwardViewerMedia?: (deliver: () => void) => void;
   readonly forwardHostMedia?: (bytes: number, deliver: () => void) => void;
   readonly initialViewerTtlMs?: number;
   readonly initialHostTtlMs?: number;
@@ -2328,7 +2416,8 @@ async function withPairedLoopbackHarness(
       if (!vMediaAdmitted || !hMediaAdmitted) {
         throw recordError('Viewer sent media binary before both media lanes were admitted');
       }
-      hMedia.enqueueFromServer(data);
+      if (opts.forwardViewerMedia) opts.forwardViewerMedia(() => hMedia.enqueueFromServer(data));
+      else hMedia.enqueueFromServer(data);
     };
     hMedia.onClientSend = (data) => {
       if (typeof data === 'string') {

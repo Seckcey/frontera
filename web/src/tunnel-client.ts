@@ -106,11 +106,12 @@ interface HostProofCallbacks {
 /* production-host:end */
 
 export interface TunnelCallbacks {
+  readonly staffViewer?: true;
   readonly onActive?: () => void;
   readonly onGrant?: (sequence: number, ttlRemainingMs: number) => void;
   readonly onFrame?: (frame: TunnelFrame) => boolean | void | Promise<boolean | void>;
   readonly onInput?: (input: RemoteInput) => void;
-  readonly onCleanup?: () => boolean | void | Promise<boolean | void>;
+  readonly onCleanup?: (trigger?: string) => boolean | void | Promise<boolean | void>;
   readonly onEnd?: (status: TunnelEndStatus) => void;
   /* production-host:begin */
   readonly hostProof?: HostProofCallbacks;
@@ -844,7 +845,12 @@ function runTunnelSession(
       return;
     }
     try {
-      const res = callbacks.onCleanup();
+      // Report the first local observation separately from signed Stop evidence.
+      const res = callbacks.onCleanup(
+        /* staff-viewer:begin */
+        role === 'viewer' && callbacks.staffViewer ? endStatus?.reason ?? initialStopReason : undefined
+        /* staff-viewer:end */
+      );
       if (isPromiseLike(res)) {
         if (!allowHostConfirm) {
           zeroSignSecret();
@@ -1411,7 +1417,14 @@ function runTunnelSession(
     const shortWindow = role === 'host' && callbacks.hostProof &&
       elapsed + localRemainingMs() < CHALLENGE_PACE_MS * 2.5;
     /* production-host:end */
-    const delayMs = Math.max(0, Math.ceil(CHALLENGE_PACE_MS /* production-host:begin */ / (shortWindow ? 2 : 1) /* production-host:end */ - elapsed));
+    const delayMs = Math.max(0, Math.ceil(
+      /* staff-viewer:begin */
+      // The viewer cannot measure the Windows clock. Leave room for a delayed
+      // delivery on that leg even when our own signed lease looks long.
+      role === 'viewer' && callbacks.staffViewer ? CHALLENGE_PACE_MS / 2 - elapsed :
+      /* staff-viewer:end */
+      CHALLENGE_PACE_MS /* production-host:begin */ / (shortWindow ? 2 : 1) /* production-host:end */ - elapsed
+    ));
     if (delayMs === 0) {
       sendChallengeNow(nonce);
       return;

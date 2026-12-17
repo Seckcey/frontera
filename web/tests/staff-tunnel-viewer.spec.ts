@@ -365,6 +365,9 @@ async function buildFakeTransportBundle(options?: {
         }
         await promise;
       },
+      emitCleanup(trigger) {
+        if (state.callbacks?.staffViewer) state.callbacks.onCleanup(trigger);
+      },
       emitEnd(endStatus) {
         state.canSendInput = false;
         state.tunnelState = endStatus.state;
@@ -1310,7 +1313,7 @@ test('transport expiry clears pixels, keeps Stop live, and reports unconfirmed o
   });
 
   await expect(page.locator('#ft-screen')).toBeHidden();
-  await expect(page.locator('#ft-status')).toHaveText('Session expired — stop unconfirmed.');
+  await expect(page.locator('#ft-status')).toHaveText('Connection renewal timed out — stop unconfirmed.');
   await expect(page.locator('#ft-stop')).toBeVisible();
   await expect(page.locator('#ft-stop')).toBeEnabled();
   expect(posts.filter((p) => p.action === 'stop').length).toBe(1);
@@ -1393,6 +1396,38 @@ async function emitSignedStopConfirmation(page: Page): Promise<void> {
       digest: 'fake-digest',
       endedMs: Date.now(),
     });
+  });
+}
+
+for (const [trigger, message] of [
+  ['lease_expired', 'Connection renewal timed out'],
+  ['progress_timeout', 'Screen updates timed out'],
+  ['lane_dropped', 'Connection lost'],
+  ['remote_stop', 'Stop received from the service'],
+  ['hard_expiry', 'Session time limit reached'],
+  ['untrusted input must never appear', 'Viewer ended the connection'],
+] as const) {
+  test(`preserves the first viewer observation after a signed stop for ${trigger}`, async ({ page }) => {
+    const posts = await routeViewerHarness(page, {
+      stop: (route) => route.abort('failed'),
+    });
+    await page.goto(ENDPOINT_URL);
+    await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+    await page.evaluate((reason) => {
+      const fake = (globalThis as unknown as {
+        __ftFakeTransport: { emitCleanup: (reason: string) => void };
+      }).__ftFakeTransport;
+      fake.emitCleanup(reason);
+      fake.emitCleanup('first_frame_timeout');
+    }, trigger);
+    const status = page.locator('#ft-status');
+    await expect(status).toHaveText(`${message} — stop unconfirmed.`);
+    await emitSignedStopConfirmation(page);
+    await expect(status).toHaveText(`${message} — stop confirmed.`);
+    await expect(page.locator('#ft-screen')).toBeHidden();
+    await expect(page.locator('#ft-stop')).toBeVisible();
+    expect(posts.filter((post) => post.action === 'stop').length).toBe(1);
+    expect((await getHarnessSummary(page)).stopCalls).toBe(1);
   });
 }
 

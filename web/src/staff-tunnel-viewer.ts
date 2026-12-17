@@ -23,6 +23,29 @@ const HANDLE_RE = /^[0-9a-f]{64}$/;
 const CANONICAL_KEY_32_RE = /^[A-Za-z0-9_-]{43}$/;
 
 type TerminalReason = 'user_stop' | 'remote_stop' | 'expired' | 'unavailable' | 'lifecycle';
+
+// Use fixed viewer observations only. Never display wire data or interpret a
+// confirmed shutdown as evidence that a person requested it.
+function stopDescription(trigger?: string): string {
+  switch (trigger) {
+    case 'lease_expired': return 'Connection renewal timed out';
+    case 'progress_timeout': return 'Screen updates timed out';
+    case 'first_frame_timeout': return 'The first screen update timed out';
+    case 'join_timeout': return 'Connection setup timed out';
+    case 'hard_expiry': return 'Session time limit reached';
+    case 'control_send_failed':
+    case 'media_send_failed':
+    case 'lane_dropped': return 'Connection lost';
+    case 'pagehide':
+    case 'freeze': return 'Viewer page suspended';
+    case 'remote_stop': return 'Stop received from the service';
+    case 'local_stop':
+    case 'stop_confirmed':
+    case 'stop_unconfirmed':
+    case undefined: return '';
+    default: return 'Viewer ended the connection';
+  }
+}
 type ServerStopOutcome =
   | 'none'
   | 'pending'
@@ -445,6 +468,7 @@ function bootStaffTunnelViewer(): void {
   let tunnelSession: TunnelSession | null = null;
   let preClaimTimer: ReturnType<typeof setTimeout> | undefined;
   let terminalReason: TerminalReason | null = null;
+  let stopDetail = '';
   let transportStopConfirmed = false;
   let serverStopOutcome: ServerStopOutcome = credentials ? 'pending' : 'none';
 
@@ -488,13 +512,15 @@ function bootStaffTunnelViewer(): void {
       return;
     }
 
-    if (reason === 'expired') {
+    const detail = reason === 'lifecycle' ? 'Viewer page suspended' : stopDetail;
+    if (detail || reason === 'expired') {
+      const prefix = detail || 'Session expired';
       if (serverStopOutcome === 'pending') {
-        setStatusText('Session expired — stopping…');
+        setStatusText(`${prefix} — stopping…`);
       } else if (confirmed) {
-        setStatusText('Session expired — stop confirmed.');
+        setStatusText(`${prefix} — stop confirmed.`);
       } else {
-        setStatusText('Session expired — stop unconfirmed.');
+        setStatusText(`${prefix} — stop unconfirmed.`);
       }
       return;
     }
@@ -808,8 +834,9 @@ function bootStaffTunnelViewer(): void {
     }
   };
 
-  const handleTunnelCleanup = (): void => {
+  const handleTunnelCleanup = (trigger?: string): void => {
     if (!cleanedUp) {
+      stopDetail = stopDescription(trigger);
       cleanup('remote_stop');
     }
   };
@@ -818,6 +845,7 @@ function bootStaffTunnelViewer(): void {
     transportStopConfirmed ||=
       status.confirmed === true && status.signedEnded === true && status.reason === 'stop_confirmed';
     if (!cleanedUp) {
+      stopDetail = stopDescription(status.reason);
       cleanup(status.state === 'expired' ? 'expired' : 'remote_stop');
       return;
     }
@@ -929,6 +957,7 @@ function bootStaffTunnelViewer(): void {
       startedSession = claimingPrepared.start(
         viewerReply.body.bootstrap as unknown as TunnelBootstrap,
         {
+          staffViewer: true,
           onActive: handleTunnelActive,
           onFrame: handleTunnelFrame,
           onCleanup: handleTunnelCleanup,
