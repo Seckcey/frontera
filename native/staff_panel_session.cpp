@@ -15,13 +15,15 @@ struct WindowsBackend {
     static void report_stop(unsigned site, unsigned media_reason, unsigned link_reason, unsigned desktop_reason,
                             unsigned worker_reason, unsigned progress, unsigned cleanup, bool surface_failed, bool fault,
                             unsigned link_site, unsigned limit, unsigned check_age, unsigned active_age,
-                            unsigned frame_age, unsigned pixel_age, unsigned close_reason, unsigned panel_loss) noexcept {
-        wchar_t message[352]{};
+                            unsigned frame_age, unsigned pixel_age, unsigned close_reason, unsigned panel_loss,
+                            unsigned paint_age, unsigned grant_age, unsigned grant_ttl) noexcept {
+        wchar_t message[448]{};
         if (swprintf_s(message, L"Frontera v2 site=%u media=%u link=%u desktop=%u worker=%u steps=%u cleanup=%u web=%u fault=%u"
-                                L" origin=%u limit=%u check=%u active=%u frame=%u pixels=%u closed=%u panel=%u",
+                                L" origin=%u limit=%u check=%u active=%u frame=%u pixels=%u closed=%u panel=%u"
+                                L" paint=%u grant=%u ttl=%u",
                        site, media_reason, link_reason, desktop_reason, worker_reason, progress, cleanup,
                        unsigned(surface_failed), unsigned(fault), link_site, limit, check_age, active_age,
-                       frame_age, pixel_age, close_reason, panel_loss) < 0) return;
+                       frame_age, pixel_age, close_reason, panel_loss, paint_age, grant_age, grant_ttl) < 0) return;
         const auto log = RegisterEventSourceW(nullptr, L"8 West Frontera");
         if (!log) return;
         LPCWSTR strings[]{message};

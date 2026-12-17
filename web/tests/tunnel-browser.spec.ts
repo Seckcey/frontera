@@ -1664,6 +1664,93 @@ test.describe('Tunnel transport unit contracts', () => {
     });
   });
 
+  test('keeps signed renewals moving through a slow relay even with an empty local socket queue', async () => {
+    await sodium.ready;
+    const clock = Object.getOwnPropertyDescriptor(globalThis.performance, 'now');
+    const wall = Object.getOwnPropertyDescriptor(Date, 'now')!;
+    const epoch = Date.now();
+    const queue: Array<{ arrival: number; deliver: () => void }> = [];
+    const jpeg = new Uint8Array(220_000);
+    jpeg.set([0xff, 0xd8, 0xff, 0xe0]);
+    jpeg.set([0xff, 0xd9], jpeg.length - 2);
+    let now = 0;
+    let slow = false;
+    let sent = 0;
+    let painted = 0;
+    let acknowledged = 0;
+    let peak = 0;
+    try {
+      Object.defineProperty(Date, 'now', { configurable: true, value: () => epoch + now });
+      Object.defineProperty(globalThis.performance, 'now', { configurable: true, value: () => 10_000 + now });
+      await withPairedLoopbackHarness({
+        initialViewerTtlMs: 2_400,
+        initialHostTtlMs: 2_400,
+        allowClientStop: true,
+        // Model a 3.2 Mbit/s downstream hop. The relay accepts the whole packet
+        // immediately. It forwards the encrypted lease and picture records in order.
+        forwardHostMedia: (bytes, deliver) => {
+          if (!slow) return deliver();
+          const start = Math.max(now, queue.at(-1)?.arrival ?? 0);
+          queue.push({ arrival: start + Math.ceil(bytes / 400), deliver });
+        },
+        makeCallbacks: () => ({
+          viewer: { onFrame: (frame) => { frame.present(() => { painted = frame.sequence; return true; }); } },
+          host: { hostProof: {
+            onEvidence: () => true,
+            onFrameSent: (seq) => { sent = seq; return true; },
+            onFrameAcknowledged: (seq) => { acknowledged = seq; return true; },
+          } },
+        }),
+      }, (h) => {
+        const host = h.hostSession;
+        const viewer = h.viewerSession;
+        expect(host.sendFrame(jpeg)).toBe(true);
+        h.drainInboundQueue();
+        expect(acknowledged).toBe(1);
+        slow = true;
+        for (now = 20; now <= 10_800; now += 20) {
+          while (queue.length && queue[0]!.arrival <= now) {
+            queue.shift()!.deliver();
+            h.drainInboundQueue();
+          }
+          if (now % 900 === 0) {
+            h.sendChallenge('host');
+            h.sendChallenge('viewer');
+            h.drainInboundQueue();
+          }
+          // A menu animation produces fresh full-screen updates at each capture tick.
+          if (now % 120 === 0 && now <= 9_000) {
+            const available = host.getSnapshot().canSendFrame;
+            expect(host.sendFrame(jpeg)).toBe(available);
+            peak = Math.max(peak, sent - acknowledged);
+          }
+          if (viewer.state !== 'active' || host.state !== 'active') break;
+        }
+        expect(viewer.state).toBe('active');
+        expect(host.state).toBe('active');
+        expect(viewer.getSnapshot().peerLeaseSeq).toBeGreaterThanOrEqual(12);
+        expect(host.getSnapshot().peerLeaseSeq).toBeGreaterThanOrEqual(12);
+        expect(peak).toBe(1);
+        expect(acknowledged).toBeGreaterThan(10);
+        expect(acknowledged).toBe(sent);
+        expect(painted).toBe(sent);
+        expect(viewer.getSnapshot().canSendInput).toBe(true);
+        expect(h.stopRequests).toHaveLength(0);
+        const small = Uint8Array.of(0xff, 0xd8, 0xff, 0xd9);
+        expect(host.sendFrame(small)).toBe(true);
+        expect(host.sendFrame(small)).toBe(true);
+        expect(host.getSnapshot().canSendFrame).toBe(false);
+        expect(host.sendFrame(small)).toBe(false);
+        host.stop();
+        expect(host.sendFrame(jpeg)).toBe(false);
+      });
+    } finally {
+      Object.defineProperty(Date, 'now', wall);
+      if (clock) Object.defineProperty(globalThis.performance, 'now', clock);
+      else delete (globalThis.performance as unknown as Record<string, unknown>)['now'];
+    }
+  });
+
   test('rejects peer and local lease renewals whose validation pauses across the previous lease cutoff', async () => {
     await sodium.ready;
 
@@ -1947,6 +2034,7 @@ interface PairedLoopbackHarness {
 }
 
 interface PairedLoopbackOptions {
+  readonly forwardHostMedia?: (bytes: number, deliver: () => void) => void;
   readonly initialViewerTtlMs?: number;
   readonly initialHostTtlMs?: number;
   readonly allowClientStop?: boolean;
@@ -2174,7 +2262,8 @@ async function withPairedLoopbackHarness(
       if (!vMediaAdmitted || !hMediaAdmitted) {
         throw recordError('Host sent media binary before both media lanes were admitted');
       }
-      vMedia.enqueueFromServer(data);
+      if (opts.forwardHostMedia) opts.forwardHostMedia(data.byteLength, () => vMedia.enqueueFromServer(data));
+      else vMedia.enqueueFromServer(data);
     };
 
     let nextViewerTtlMs = opts.initialViewerTtlMs ?? 2_400;

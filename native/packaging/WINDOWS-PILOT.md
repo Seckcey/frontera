@@ -1,5 +1,13 @@
 # Private Windows pilot preparation
 
+## Staff pilot on 17 December 2026
+
+Helper 0.1.13 installed on the tower. The first live Start test ended on a transport deadline with a clear panel and an unconfirmed Stop. A slow downstream link reproduced a failure in the lab even with an empty local send queue. The incident log by itself cannot establish network speed or identify the failing hop.
+
+The 0.1.14 candidate waits for an authenticated paint acknowledgement before sending another picture after a large update. It permits at most two unacknowledged pictures, and only when the first is 64 KiB or smaller on the wire. The receiver still verifies the frame and lease. Renewal and Stop records remain independent of picture admission. No deadline or authority changed. Event 8201 adds the ages of the last acknowledged paint and accepted browser grant, and its original time to live, in milliseconds. An age of 9999 means unavailable.
+
+Repeat the laptop Start, typing, idle and Stop checks before wider release. Keep the signed 0.1.13 installer as the rollback copy.
+
 ## Staff pilot on 16 December 2026
 
 On the tower, helper 0.1.12 ended a session when the operator opened Windows Start. The last frame was recent and cleanup completed. A separate local check with no sharing found that Windows diverted both button hits for about 47 ms while the panel remained unobscured. This reproduced a reason to stop in the old code. The previous event cannot identify which panel check failed.

@@ -219,6 +219,9 @@ interface PendingStopChallenge {
 interface SentFrameEntry {
   readonly nonce: Uint8Array;
   readonly sentMonoMs: number;
+  /* production-host:begin */
+  readonly wireBytes: number;
+  /* production-host:end */
 }
 
 interface ViewerFrameCandidate {
@@ -2429,11 +2432,17 @@ function runTunnelSession(
   };
 
   /* production-host:begin */
-  // The Windows host can request fresh pixels on the next capture tick. Leave
-  // room for the signed lease behind a slow upload. Never queue stale captures
-  // or skip an encrypted record once the stream sequence has advanced.
-  const hostUploadBusy = (): boolean =>
-    !!callbacks.hostProof && !!mediaWs && mediaWs.bufferedAmount > MAX_HOST_MEDIA_BYTES;
+  // bufferedAmount only covers the first hop. A fast relay can accept every
+  // frame while its slower downstream link queues seconds of stale pictures
+  // ahead of the signed lease. Allow one more capture behind a small update,
+  // but wait for the viewer's authenticated paint ACK after a large one.
+  // Lease records and Stop never wait for a picture.
+  const hostUploadBusy = (): boolean => {
+    if (!callbacks.hostProof) return false;
+    if (sentFrames.size >= 2 || (mediaWs && mediaWs.bufferedAmount > MAX_HOST_MEDIA_BYTES)) return true;
+    const oldest = sentFrames.values().next();
+    return !oldest.done && oldest.value.wireBytes > MAX_HOST_MEDIA_BYTES / 4;
+  };
   /* production-host:end */
 
   const sendFrame = (jpegBytes: Uint8Array): boolean => {
@@ -2487,6 +2496,9 @@ function runTunnelSession(
     sentFrames.set(nextSeq, {
       nonce: encoded.frameNonce,
       sentMonoMs: performance.now(),
+      /* production-host:begin */
+      wireBytes,
+      /* production-host:end */
     });
     /* production-host:begin */
     if (!notifyHostProof((proof) => proof.onFrameSent(nextSeq))) return false;

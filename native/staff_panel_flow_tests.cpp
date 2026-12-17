@@ -46,7 +46,10 @@ struct Scenario {
     unsigned reports = 0;
     void report_stop(unsigned site, unsigned, unsigned link_reason, unsigned, unsigned, unsigned progress, unsigned cleanup,
                      bool web_failed, bool, unsigned, unsigned limit_kind, unsigned, unsigned,
-                     unsigned frame_age, unsigned pixel_age, unsigned close_reason, unsigned panel_loss) {
+                     unsigned frame_age, unsigned pixel_age, unsigned close_reason, unsigned panel_loss,
+                     unsigned paint_age, unsigned grant_age, unsigned grant_ttl) {
+        check(grant_ttl == 2500 && grant_age < 9999, "record the accepted transport grant age and original TTL");
+        check((progress & 32u) ? paint_age < 9999 : paint_age == 9999, "only acknowledged paints have an age");
         check(panel_loss == (cover_panel ? 4u : 0u), "only an actual panel failure is attributed to the panel");
         check(frame_age < 9999, "record the last frame request");
         check(pixel_age < 9999 && pixel_age >= frame_age, "record the committed pixel post before Stop");

@@ -98,6 +98,8 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     unsigned cleanup_steps_ = 0;
     unsigned link_site_ = 0, cutoff_kind_ = 0;
     Time last_active_ = 0, last_pixels_ = 0, last_frame_ = 0;
+    Time last_paint_ = 0, last_grant_ = 0;
+    unsigned paint_age_ = 0, grant_age_ = 0, grant_ttl_ = 0;
     unsigned check_age_ = 0, active_age_ = 0, pixel_age_ = 0, frame_age_ = 0, close_reason_ = 0;
     PanelLoss panel_loss_ = PanelLoss::none;
     bool surface_failed_ = false;
@@ -142,6 +144,8 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         active_age_ = age(last_active_);
         pixel_age_ = age(last_pixels_);
         frame_age_ = age(last_frame_);
+        paint_age_ = age(last_paint_);
+        grant_age_ = age(last_grant_);
         if (desktop_) {
             const auto status = desktop_->settlement();
             stop_desktop_ = static_cast<unsigned>(status.reason);
@@ -222,6 +226,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             const auto pixel = frames_.paint(msg.capture_grant, msg.native_frame);
             if (!pixel) { stop(true); return; }
             last_paint_seq_ = msg.wire_frame_sequence;
+            if (const auto now = local_clocks()) last_paint_ = now->mono;
             milestones_ |= 32u;
             paint_ = {desk::FrameAck::painted, true, true, config_.generation,
                       static_cast<std::uint64_t>(msg.capture_grant), pixel};
@@ -270,6 +275,8 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
                 if (!state_.has_deferred_begin_grant()) stop(true);
                 break;
             }
+            last_grant_ = sample.now.mono;
+            grant_ttl_ = static_cast<unsigned>(grant->ttl_ms);
             // An echo rotates the adapter immediately. Finish the current
             // capture on its original grant before asking for that echo.
             // Both deadlines continue to run while the renewal waits.
@@ -697,7 +704,7 @@ public:
         backend_.report_stop(stop_site_, stop_media_, stop_link_, stop_desktop_, stop_worker_,
                              milestones_, cleanup_steps_, surface_failed_, bad_,
                              link_site_, cutoff_kind_, check_age_, active_age_, frame_age_, pixel_age_, close_reason_,
-                             static_cast<unsigned>(panel_loss_));
+                             static_cast<unsigned>(panel_loss_), paint_age_, grant_age_, grant_ttl_);
         if (surface_) {
             surface_->close();
             const auto limit = GetTickCount64() + 10000;
