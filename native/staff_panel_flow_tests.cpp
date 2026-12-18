@@ -44,8 +44,8 @@ void check_support_authority() {
 
 struct Scenario {
     unsigned reports = 0;
-    void report_stop(unsigned site, unsigned, unsigned link_reason, unsigned, unsigned, unsigned progress, unsigned cleanup,
-                     bool web_failed, bool, unsigned, unsigned limit_kind, unsigned, unsigned,
+    void report_stop(unsigned site, unsigned, unsigned link_reason, unsigned desktop, unsigned worker, unsigned progress, unsigned cleanup,
+                     bool web_failed, bool fault, unsigned, unsigned limit_kind, unsigned, unsigned,
                      unsigned frame_age, unsigned pixel_age, unsigned close_reason, unsigned panel_loss,
                      unsigned paint_age, unsigned grant_age, unsigned grant_ttl, const sw::PulseSample& pulse) {
         check(pulse.age == 17, "the timing snapshot was taken before browser revocation");
@@ -54,8 +54,15 @@ struct Scenario {
         check(panel_loss == (cover_panel ? 4u : 0u), "only an actual panel failure is attributed to the panel");
         check(frame_age < 9999, "record the last frame request");
         check(pixel_age < 9999 && pixel_age >= frame_age, "record the committed pixel post before Stop");
-        check(close_reason == static_cast<unsigned>((interrupt || lost_drain) ? sp::StopReason::peer_eof : sp::StopReason::none),
+        check(close_reason == static_cast<unsigned>((interrupt || lost_drain || worker_fault) ? sp::StopReason::peer_eof : sp::StopReason::none),
               "distinguish EOF during teardown from normal completion");
+        if (worker_expired) {
+            check(desktop == static_cast<unsigned>(sd::StopReason::grant_expired) &&
+                  worker == static_cast<unsigned>(frontera::CaptureEnd::deadline), "capture deadline remains observable");
+            if (lost_drain || interrupt) check(fault && !(cleanup & 64u), "never acknowledge lost work or a lost drain");
+            else check(!fault && (cleanup & 480u) == 480u, "a deadline still needs a real browser drain and termination");
+        }
+        if (worker_fault) check(fault && !(cleanup & 64u), "a worker failure cannot produce DRAINED");
         if (expire_link) check(link_reason == static_cast<unsigned>(sp::StopReason::deadline_expired),
                               "the transport deadline caused the stop");
         check(limit_kind >= 1 && limit_kind <= 6, "service deadline category recorded");
@@ -123,6 +130,7 @@ struct Scenario {
     bool interrupt = false;
     bool lost_drain = false;
     bool expire_link = false;
+    bool worker_expired = false, worker_fault = false;
     StaffPanelLink* test_link = nullptr;
     bool slow_start = false;
     unsigned pulses = 0;
@@ -295,7 +303,10 @@ struct Scenario {
         } break;
         case 13: if (worker && worker->request_count == 2) {
             if (interrupt) {
-                stop = true;
+                if (worker_expired) {
+                    worker->fail_with(frontera::CaptureEnd::deadline);
+                    capture = true;
+                } else stop = true;
                 step = 24;
                 limit = GetTickCount64() + 1500;
                 break;
@@ -332,6 +343,16 @@ struct Scenario {
             send(make_active_wire(kAttempt, kRun, kBeginNonce, 5, *clock(), 2, 2450, expiry));
         } break;
         case 20: if (worker && worker->renew_count == 2) {
+            if (worker_expired || worker_fault) {
+                // The capture thread can reach its cutoff before the pipe
+                // watchdog. No frame is outstanding but a key is still held.
+                check(input->keys[65], "key down before worker stop");
+                worker->fail_with(worker_expired ? frontera::CaptureEnd::deadline : frontera::CaptureEnd::internal);
+                capture = true;
+                step = lost_drain || worker_fault ? 24 : 21;
+                limit = GetTickCount64() + 2200;
+                break;
+            }
             if (expire_link) {
                 // The independent link expires while the UI is between pumps.
                 // Test both a prompt DRAIN and a missing one. Local input and
@@ -402,7 +423,7 @@ struct Scenario {
         const int result = std::make_shared<sp::Session<Scenario>>(*this, cfg, controls)->run();
         check(reports == 1, "one termination summary after shutdown");
         if (slow_layout) check(layout_delayed && step == 23, "a committed renewal survives a slow layout check");
-        if (interrupt || lost_drain) {
+        if (interrupt || lost_drain || worker_fault) {
             check(result != 0 && step == 25 && closed && !visible, "incomplete cleanup stays a fault");
             return;
         }
@@ -436,6 +457,18 @@ int main() try {
     Scenario timeout;
     timeout.expire_link = timeout.lost_drain = true;
     timeout.exercise(false, false, true);
+    Scenario capture_deadline;
+    capture_deadline.worker_expired = true;
+    capture_deadline.exercise(false, false, true);
+    Scenario capture_no_drain;
+    capture_no_drain.worker_expired = capture_no_drain.lost_drain = true;
+    capture_no_drain.exercise(false, false, true);
+    Scenario capture_in_progress;
+    capture_in_progress.worker_expired = capture_in_progress.interrupt = true;
+    capture_in_progress.exercise(false, false, true);
+    Scenario capture_failure;
+    capture_failure.worker_fault = true;
+    capture_failure.exercise(false, false, true);
     Scenario layout;
     layout.slow_layout = true;
     layout.exercise(false, false, true);

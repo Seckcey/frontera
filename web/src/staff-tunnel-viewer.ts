@@ -27,15 +27,26 @@ type TerminalReason = 'user_stop' | 'remote_stop' | 'expired' | 'unavailable' | 
 
 // Use fixed viewer observations only. Never display wire data or interpret a
 // confirmed shutdown as evidence that a person requested it.
+function viewerTiming(sample: RenewalObservation['viewer']): string {
+  if (!sample || typeof sample.hidden !== 'boolean' ||
+      ![sample.sentMs, sample.peerMs, sample.displayGapMs, sample.queuedKiB].every(
+        (value) => Number.isSafeInteger(value) && value >= 0 && value <= 9999)) return '';
+  const stage = sample.waiting === 'challenge' ? 'waiting for challenge' :
+    sample.waiting === 'timer' ? 'timer pending' : sample.waiting === 'reply' ? 'waiting for reply' : '';
+  if (!stage) return '';
+  return ` [${stage}, sent ${sample.sentMs} ms ago, peer ${sample.peerMs} ms ago, display gap ${sample.displayGapMs} ms, ` +
+    `${sample.queuedKiB} KiB queued, ${sample.hidden ? 'hidden' : 'visible'}]`;
+}
+
 function stopDescription(trigger?: string, renewal?: RenewalObservation): string {
   if (trigger === 'lease_expired' && renewal &&
       Number.isSafeInteger(renewal.elapsedMs) && renewal.elapsedMs >= 0 && renewal.elapsedMs <= 60_000 &&
       Number.isSafeInteger(renewal.windowMs) && renewal.windowMs >= 0 && renewal.windowMs <= 3_000) {
-    const timing = `(${renewal.elapsedMs} ms elapsed, ${renewal.windowMs} ms available)`;
+    const timing = `(${renewal.elapsedMs} ms elapsed, ${renewal.windowMs} ms available)` + viewerTiming(renewal.viewer);
     switch (renewal.source) {
       case 'computer': return `Computer renewal timed out ${timing}`;
       case 'viewer': return `Viewer renewal timed out ${timing}`;
-      case 'both': return `Both renewals timed out (viewer waited ${renewal.elapsedMs} ms)`;
+      case 'both': return `Both renewals timed out (viewer waited ${renewal.elapsedMs} ms)` + viewerTiming(renewal.viewer);
       case 'late_reply': return `Viewer renewal arrived late ${timing}`;
     }
   }

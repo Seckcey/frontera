@@ -114,6 +114,14 @@ export interface RenewalObservation {
   readonly source: 'viewer' | 'computer' | 'both' | 'late_reply';
   readonly elapsedMs: number;
   readonly windowMs: number;
+  readonly viewer?: {
+    readonly waiting: 'challenge' | 'timer' | 'reply';
+    readonly sentMs: number;
+    readonly peerMs: number;
+    readonly displayGapMs: number;
+    readonly queuedKiB: number;
+    readonly hidden: boolean;
+  };
 }
 
 export interface TunnelCallbacks {
@@ -573,6 +581,12 @@ function runTunnelSession(
   let peerLeaseMonoDeadline = 0;
   let peerLeaseWallDeadline = 0;
   /* staff-viewer:begin */
+  // The relay accepts four responses per second. Leave a scheduling margin
+  // above 250 ms and keep one real authority challenge outstanding at most.
+  const viewerPaceMs = 260;
+  let viewerTick: number | null = null;
+  let lastDisplayAt = 0;
+  let worstDisplayGap = 0;
   let viewerClock: StaffLeaseClock | null = null;
   let lastLocalCommit = 0;
   let lastPeerCommit = 0;
@@ -581,10 +595,19 @@ function runTunnelSession(
   // participate in any deadline, signed outcome or network message.
   const observeRenewal = (source: RenewalObservation['source'], now: number, start: number, until: number): void => {
     if (role !== 'viewer' || !callbacks.staffViewer || renewalObservation) return;
+    const bounded = (ms: number) => Math.max(0, Math.min(9999, Math.round(ms)));
     renewalObservation = {
       source,
       elapsedMs: Math.max(0, Math.round(now - start)),
       windowMs: Math.max(0, Math.round(until - start)),
+      ...(viewerTick === null ? {} : { viewer: {
+        waiting: inflightChallenge ? 'reply' : scheduledNonce !== null ? 'timer' : 'challenge',
+        sentMs: bounded(now - lastChallengeSentMonoMs),
+        peerMs: hasPeerLease ? bounded(now - lastPeerCommit) : 9999,
+        displayGapMs: bounded(Math.max(worstDisplayGap, now - lastDisplayAt)),
+        queuedKiB: bounded(Math.ceil(((controlWs?.bufferedAmount ?? 0) + (mediaWs?.bufferedAmount ?? 0)) / 1024)),
+        hidden: document.hidden,
+      } }),
     };
   };
   /* staff-viewer:end */
@@ -646,6 +669,10 @@ function runTunnelSession(
   };
 
   const clearOperationalTimers = (): void => {
+    /* staff-viewer:begin */
+    if (viewerTick !== null) cancelAnimationFrame(viewerTick);
+    viewerTick = null;
+    /* staff-viewer:end */
     joinTimer = clearTimer(joinTimer);
     firstFrameTimer = clearTimer(firstFrameTimer);
     frameLivenessTimer = clearTimer(frameLivenessTimer);
@@ -1451,6 +1478,32 @@ function runTunnelSession(
   };
   /* production-host:end */
 
+  /* staff-viewer:begin */
+  // A browser can postpone timers while still delivering paint callbacks or
+  // peer renewals. All three paths consume the same nonce once. They do not
+  // create authority or move a signed cutoff.
+  const serviceViewerChallenge = (): void => {
+    if (role !== 'viewer' || !callbacks.staffViewer || scheduledNonce === null ||
+        inflightChallenge !== null || isStoppingOrTerminal() ||
+        performance.now() - lastChallengeSentMonoMs < viewerPaceMs) return;
+    checkDeadlinesNow();
+    if (isStoppingOrTerminal() || scheduledNonce === null) return;
+    const pending = scheduledNonce;
+    scheduledNonce = null;
+    challengePaceTimer = clearTimer(challengePaceTimer);
+    sendChallengeNow(pending);
+  };
+
+  const onViewerDisplay = (): void => {
+    if (isStoppingOrTerminal()) return;
+    const now = performance.now();
+    worstDisplayGap = Math.max(worstDisplayGap, now - lastDisplayAt);
+    lastDisplayAt = now;
+    serviceViewerChallenge();
+    if (!isStoppingOrTerminal()) viewerTick = requestAnimationFrame(onViewerDisplay);
+  };
+  /* staff-viewer:end */
+
   const handleServerChallenge = (nonce: string): void => {
     if (!manifest) {
       if (getState() === 'stopping') {
@@ -1484,16 +1537,14 @@ function runTunnelSession(
     const elapsed = performance.now() - lastChallengeSentMonoMs;
     /* production-host:begin */
     // Host renewals travel to the viewer in order behind screen updates.
-    // A full local lease says nothing about delays in that direction. Match
-    // the staff viewer's pace so a short upload stall has the same headroom
-    // on both legs. The signed expiry and the gateway limit still apply.
+    // Retain the 400 ms host cadence and its existing signed cutoff.
     const staffHost = role === 'host' && callbacks.hostProof;
     /* production-host:end */
     const delayMs = Math.max(0, Math.ceil(
       /* staff-viewer:begin */
       // The viewer cannot measure the Windows clock. Leave room for a delayed
       // delivery on that leg even when our own signed lease looks long.
-      role === 'viewer' && callbacks.staffViewer ? CHALLENGE_PACE_MS / 2 - elapsed :
+      role === 'viewer' && callbacks.staffViewer ? viewerPaceMs - elapsed :
       /* staff-viewer:end */
       CHALLENGE_PACE_MS /* production-host:begin */ / (staffHost ? 2 : 1) /* production-host:end */ - elapsed
     ));
@@ -1503,6 +1554,21 @@ function runTunnelSession(
     }
     scheduledNonce = nonce;
     challengePaceTimer = clearTimer(challengePaceTimer);
+    /* staff-viewer:begin */
+    if (role === 'viewer' && callbacks.staffViewer) {
+      const wake = (): void => {
+        if (scheduledNonce !== nonce || isStoppingOrTerminal()) return;
+        const remaining = viewerPaceMs - (performance.now() - lastChallengeSentMonoMs);
+        if (remaining > 0) {
+          challengePaceTimer = setTimeout(wake, Math.ceil(remaining));
+          return;
+        }
+        serviceViewerChallenge();
+      };
+      challengePaceTimer = setTimeout(wake, delayMs);
+      return;
+    }
+    /* staff-viewer:end */
     challengePaceTimer = setTimeout(() => {
       /* production-host:begin */
       if (callbacks.hostProof && role === 'host') {
@@ -1539,6 +1605,13 @@ function runTunnelSession(
     state = 'active';
 
     const nowMono = performance.now();
+    /* staff-viewer:begin */
+    if (role === 'viewer' && callbacks.staffViewer && typeof document !== 'undefined' &&
+        typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function') {
+      lastDisplayAt = nowMono;
+      viewerTick = requestAnimationFrame(onViewerDisplay);
+    }
+    /* staff-viewer:end */
     const nowWall = Date.now();
     const remHard = hardRemainingMs(nowMono, nowWall);
     const cappedFirstFrameMs = Math.min(FIRST_FRAME_BUDGET_MS, remHard);
@@ -1953,16 +2026,7 @@ function runTunnelSession(
         return;
       }
       /* staff-viewer:begin */
-      // A browser may defer the pacing timer while still dispatching socket
-      // traffic. Use a verified peer renewal to service an already due nonce.
-      // Never generate a new challenge, send twice or shorten the pace.
-      if (role === 'viewer' && callbacks.staffViewer && scheduledNonce !== null &&
-          performance.now() - lastChallengeSentMonoMs >= CHALLENGE_PACE_MS / 2) {
-        const pending = scheduledNonce;
-        scheduledNonce = null;
-        challengePaceTimer = clearTimer(challengePaceTimer);
-        sendChallengeNow(pending);
-      }
+      serviceViewerChallenge();
       /* staff-viewer:end */
       /* production-host:begin */
       serviceHostChallenge();
@@ -2441,6 +2505,8 @@ function runTunnelSession(
       /* production-host:end */
       /* staff-viewer:begin */
       lastLocalCommit = commitMono;
+      worstDisplayGap = 0;
+      lastDisplayAt = commitMono;
       /* staff-viewer:end */
       currentLocalLeaseWire = frame.rawText;
 

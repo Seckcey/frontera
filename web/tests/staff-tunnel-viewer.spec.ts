@@ -1459,6 +1459,29 @@ for (const [source, elapsedMs, windowMs, message] of [
   });
 }
 
+for (const waiting of ['reply', 'untrusted stage'] as const) {
+  test(`renewal details accept only a known viewer stage (${waiting})`, async ({ page }) => {
+    const posts = await routeViewerHarness(page, { stop: route => route.abort('failed') });
+    await page.goto(ENDPOINT_URL);
+    await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+    await page.evaluate((stage) => {
+      const fake = (globalThis as unknown as {
+        __ftFakeTransport: { emitCleanup: (trigger: string, data: unknown) => void };
+      }).__ftFakeTransport;
+      fake.emitCleanup('lease_expired', {
+        source: 'viewer', elapsedMs: 2803, windowMs: 2801,
+        viewer: { waiting: stage, sentMs: 2490, peerMs: 31, displayGapMs: 20, queuedKiB: 0, hidden: false },
+      });
+    }, waiting);
+    const detail = waiting === 'reply' ?
+      ' [waiting for reply, sent 2490 ms ago, peer 31 ms ago, display gap 20 ms, 0 KiB queued, visible]' : '';
+    await expect(page.locator('#ft-status')).toHaveText(
+      `Viewer renewal timed out (2803 ms elapsed, 2801 ms available)${detail} — stop unconfirmed.`);
+    await expect(page.locator('#ft-screen')).toBeHidden();
+    expect(posts.filter(post => post.action === 'stop').length).toBe(1);
+  });
+}
+
 test('HTTP loopback does not prepare viewer keys or send a POST', async ({ page }) => {
   const loopback = 'http://127.0.0.1';
   const posts = await routeViewerHarness(page, {}, loopback);

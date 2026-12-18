@@ -1,5 +1,37 @@
 # Private Windows pilot preparation
 
+## Viewer timing and capture shutdown in Helper 0.1.19
+
+The laptop lost its own renewal after 12 minutes and 42 seconds on
+December 18. The Windows helper was still receiving its own signed replies.
+At the last sample the computer had waited 2,460 ms for the viewer's
+renewal and 2,598 ms for a picture acknowledgment. These measurements do
+not establish whether the delay began in the laptop or on the network.
+
+The staff viewer can now answer a fresh challenge after 260 ms. This stays
+below the relay's limit of four answers per second. A timer, a display update
+or an authenticated computer renewal can wake the same pending answer. Only
+one can send it. Each signed deadline, the single outstanding challenge and
+the 400 ms Windows timing remain in force. If a timeout occurs, copy the
+entire status message before closing the tab. It can include the wait stage,
+time since the request and computer renewal, largest display callback gap
+since the last local renewal, queued bytes in KiB and tab visibility. Those
+measurements remain local and cannot confirm Stop.
+
+An idle capture thread can expire just before the Windows link watchdog.
+Both paths stop sharing immediately. When no capture or buffer is outstanding,
+the helper can complete the existing cleanup handshake in either order.
+Missing work, an actual worker fault, a missing drain or missing signed
+evidence still precludes confirmation.
+
+Use this private upgrade on the pilot tower only. Verify publisher and
+receipt matches with Agent 1.33.7 and Companion 0.1.32 before upgrading the
+helper. Retain the signed 0.1.18 installer, its verification records and
+the previous viewer files and configuration together for supervised recovery.
+Do not change the enrollment or update holds. Verify the new helper, its
+UI files, the Agent check-in and the original device selection. Follow the
+live acceptance checks below before any wider rollout.
+
 ## Windows renewals in the 0.1.18 helper
 
 At 21:13 UTC on December 18 the laptop reported a computer renewal timeout
@@ -32,11 +64,47 @@ names or session identifiers are logged.
   is 0 for idle, 1 for capture, 2 for encoding or 3 for awaiting paint.
   `hidden` records the browser's document visibility flag.
 
-Use the existing private helper-only upgrade procedure on the pilot tower
-with Agent 1.33.6 and Companion 0.1.31. Keep the signed 0.1.17 installer
-and its matched verification files for supervised recovery. Do not publish
-this build. Verify real laptop idle time, a screen change, mouse and keyboard,
-visible Stop, confirmed cleanup and reconnect without a service restart.
+### Install and recover the matched private pair
+
+The publisher certificate changed when Microsoft signed Helper 0.1.18.
+Keep the requirement for the same publisher certificate across all three
+programs. This release pairs Helper 0.1.18 at `076be60d` with Agent 1.33.7
+and Companion 0.1.32 at `7437e772`. Only version numbers and the corresponding
+test expectation changed in the Agent and Companion source. The pilot viewer
+remains at `934f7b75`. Keep these installers private.
+
+1. Use the supervised Windows upgrade on the pilot tower only. Verify both
+   installers against their receipts, the existing enrollment, the idle
+   desktop, zero queued or running tower jobs and no open support attempt.
+   Keep the previous two signed installers and their verification receipts
+   together. Check RustDesk is running and leave it running.
+2. After Windows elevation, recheck the tower and exit the old Agent service
+   process before verifying the files. Install the core package first.
+   Wait for the new service to start, then stop it and wait for its process
+   to exit. Check the two new executables and all five installed helper
+   files before the helper upgrade. Use the no-restart option for both
+   installers. Record each result and verify the Agent is running again.
+3. Verify the three installed executables, helper UI, publisher, product
+   registrations, Agent check-in and the original device in Milepost. Keep
+   the pilot scope unchanged. If an installer fails, preserve its result,
+   check the actual versions and keep Frontera out of service until a
+   matched set verifies. For supervised recovery use the original Agent
+   1.33.6 and Companion 0.1.31 core with Helper 0.1.17 and their original
+   certificate pin. Preserve enrollment. Never accept a mixed set.
+
+The old host reproduced a computer timeout and an unconfirmed Stop when
+screen and renewal timers were both delayed. The new host ran for over
+15 minutes with 54 simulated viewer interruptions, 1,894 grants and 335
+pictures. The test used two browser clients and a simulated Windows
+bridge. Delayed confirmation passed when delivered in order. A missing
+receipt correctly left Stop unconfirmed.
+
+For live acceptance connect through Milepost on the laptop. Check the
+picture, Start menu, typing and mouse input. Include at least three idle
+minutes in a 15-minute run, check a screen change, use visible Stop, and
+verify confirmation, helper exit and Ready. Reconnect and Stop a second
+time without restarting the Agent. Leave fleet rollout on hold until
+these live checks pass.
 
 ## Viewer renewal with the installed 0.1.17 helper
 

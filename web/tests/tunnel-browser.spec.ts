@@ -1908,6 +1908,73 @@ test.describe('Tunnel transport unit contracts', () => {
     });
   });
 
+  test('the viewer renews early enough for a 2500 ms reply gap and charges the full gap', async () => {
+    await withFastViewer((h, at, release) => {
+      at(260);
+      h.sendChallenge('viewer');
+      h.drainInboundQueue();
+      expect(h.viewerSession.getSnapshot().localLeaseSeq).toBe(2);
+      at(520);
+      h.sendChallenge('viewer');
+      h.sendChallenge('host');
+      h.drainInboundQueue();
+      expect(h.viewerSession.getSnapshot().localLeaseSeq).toBe(2);
+      at(3_020);
+      release();
+      const v = h.viewerSession.getSnapshot();
+      expect(v.state).toBe('active');
+      expect(v.localLeaseSeq).toBe(3);
+      expect(v.localLeaseRemainingMs).toBe(400);
+      expect(h.stopRequests).toEqual([]);
+    });
+  });
+
+  test('a visible viewer can wake a deferred timer exactly once and cannot outlive Stop', async () => {
+    const originals = ['document', 'requestAnimationFrame', 'cancelAnimationFrame'].map(
+      (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
+    const ticks = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    try {
+      Object.defineProperties(globalThis, {
+        document: { configurable: true, value: { hidden: false } },
+        requestAnimationFrame: { configurable: true, value: (cb: FrameRequestCallback) => {
+          ticks.set(++id, cb);
+          return id;
+        } },
+        cancelAnimationFrame: { configurable: true, value: (key: number) => ticks.delete(key) },
+      });
+      await withFastViewer((h, at) => {
+        const paint = (ms: number) => {
+          at(ms);
+          expect(ticks.size).toBe(1);
+          const callback = ticks.get(id)!;
+          ticks.delete(id);
+          callback(ms);
+          h.drainInboundQueue();
+        };
+        at(40);
+        h.sendChallenge('viewer');
+        h.drainInboundQueue();
+        paint(259);
+        expect(h.viewerSession.getSnapshot().localLeaseSeq).toBe(1);
+        paint(260);
+        paint(530);
+        expect(h.viewerSession.getSnapshot().localLeaseSeq).toBe(2);
+        const stale = ticks.get(id)!;
+        h.viewerSession.stop();
+        expect(ticks.size).toBe(0);
+        stale(560);
+        expect(ticks.size).toBe(0);
+        expect(h.stopRequests).toEqual(['viewer']);
+      });
+    } finally {
+      for (const [name, original] of originals) {
+        if (original) Object.defineProperty(globalThis, name, original);
+        else Reflect.deleteProperty(globalThis, name);
+      }
+    }
+  });
+
   test('an authenticated peer renewal services a deferred viewer timer once at the normal pace', async () => {
     await withFastViewer((h, at) => {
       // No timers run during this synchronous test.
@@ -1938,7 +2005,9 @@ test.describe('Tunnel transport unit contracts', () => {
     const holdAt = downstream ? 3_950 : 3_760;
     const releaseAt = downstream ? 6_350 : 4_660;
     const outageAt = downstream ? 7_900 : 6_100;
-    const expectedStopAt = downstream ? 10_550 : 7_390;
+    // Under the long outage the final pre-outage viewer lease was issued at
+    // 5980. The fast host must still stop at the exact 1390 ms cutoff.
+    const expectedStopAt = downstream ? 10_550 : 7_370;
     const observations: unknown[] = [];
     await sodium.ready;
     const epoch = Date.now();
@@ -2020,7 +2089,9 @@ test.describe('Tunnel transport unit contracts', () => {
           reason: 'lease_expired',
           observation: { source: 'computer', elapsedMs: 2_950, windowMs: 2_950 },
         }]);
-        expect(challenges.every((t, i) => !i || t - challenges[i - 1]! >= 400)).toBe(true);
+        const pace = downstream ? 400 : 260;
+        expect(challenges.every((t, i) => !i || t - challenges[i - 1]! >= pace)).toBe(true);
+        expect(challenges.every((t, i) => i < 4 || t - challenges[i - 4]! > 1000)).toBe(true);
         // The receiver is stopped. Drop the backlog and check that it cannot
         // send a frame or an input after its cutoff.
         expect(held.length).toBeGreaterThan(0);

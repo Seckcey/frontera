@@ -91,6 +91,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     std::string run_;
     bool stopping_ = false, closed_ = false, ready_ = false, prepared_ = false;
     bool page_complete_ = false, capture_ready_ = false, service_stop_ = false;
+    bool idle_capture_expiry_ = false;
     bool bad_ = false, desktop_stopped_ = false, settled_written_ = false;
     // Fixed codes only. Never retain wire text, frame contents, peer IDs or input.
     unsigned stop_site_ = 0, stop_media_ = 0, stop_link_ = 0, stop_desktop_ = 0, stop_worker_ = 0;
@@ -592,7 +593,15 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
             const auto result = desktop_->handle_capture();
             if (result != desk::CaptureHandleResult::issued_pixels &&
                 result != desk::CaptureHandleResult::forwarded_idle && result != desk::CaptureHandleResult::none) {
-                stop(true);
+                // An idle capture worker can reach its grant cutoff before the
+                // link watchdog. Revoke immediately in either order. An expiry
+                // without lost work still permits the normal drain handshake.
+                const auto status = desktop_->settlement();
+                idle_capture_expiry_ = result == desk::CaptureHandleResult::worker_failed &&
+                    status.reason == desk::StopReason::grant_expired && status.worker_end == CaptureEnd::deadline &&
+                    !request_ && !state_.buffer_open() && !status.missing_frame && !status.missing_buffer &&
+                    !status.buffer_outstanding && !status.worker_blocked;
+                stop(!idle_capture_expiry_);
                 return;
             }
             complete_close();
@@ -645,7 +654,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         // missing DRAIN. The Agent stops accepting local evidence at 2.5 s,
         // as does the link. Reserve the last second for the authenticated
         // write. Never report completed work without the peer handshake.
-        const bool missing_drain = stop_link_ == static_cast<unsigned>(StopReason::deadline_expired)
+        const bool missing_drain = (idle_capture_expiry_ || stop_link_ == static_cast<unsigned>(StopReason::deadline_expired))
             && !state_.stop_facts().peer_drain_received && now + 1000 >= finish_by_;
         if (!settled_ && !closed_ && (timed_out || (released && !state_.buffer_open() &&
             (state_.stop_facts().drained_post_succeeded || state_.phase() == media::MediaPhase::ended
