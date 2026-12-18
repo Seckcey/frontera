@@ -1,5 +1,43 @@
 # Private Windows pilot preparation
 
+## Windows renewals in the 0.1.18 helper
+
+At 21:13 UTC on December 18 the laptop reported a computer renewal timeout
+after 2,747 ms with 2,746 ms available. The final transport grant on Windows
+was 2,438 ms old. The last screen request was 2,604 ms old. The Agent was
+still responding. Windows released input but the service did not confirm
+Stop. The existing event cannot identify the cause of the gap.
+
+With the old host, delaying the browser's renewal and screen timers together
+reproduced a computer timeout. The live Windows panel now posts a wake-up at
+most every 100 ms. A verified viewer renewal can also wake a pending response.
+The host answers only an existing challenge after the normal 400 ms interval.
+It requests a frame only if one is due. The original deadlines, consent
+checks, input release, signed Stop evidence and independent watchdog remain
+in effect. A wake-up cannot start a session or extend a grant.
+
+On Stop, Windows Application event 8201 adds the following measurements.
+The values are local to the helper. No screen contents, input, keys, device
+names or session identifiers are logged.
+
+* `pulseAge` is the age in ms of the last timing report from the embedded
+  browser. Other values describe that sample. Ages saturate and 9999 can
+  mean no measurement.
+* `local`, `peer`, `sent` and `ack` measure ms since the computer renewal,
+  viewer renewal, challenge response and acknowledged picture respectively.
+* `queueKB` and `frameKB` give the local media queue and oldest unacknowledged
+  picture sizes in KiB. They do not measure a queue elsewhere on the route.
+* `paceLate` and `frameLate` are peak timer delays in ms. `pending` is 0 for
+  no challenge, 1 for scheduled or 2 for awaiting a response. `frameState`
+  is 0 for idle, 1 for capture, 2 for encoding or 3 for awaiting paint.
+  `hidden` records the browser's document visibility flag.
+
+Use the existing private helper-only upgrade procedure on the pilot tower
+with Agent 1.33.6 and Companion 0.1.31. Keep the signed 0.1.17 installer
+and its matched verification files for supervised recovery. Do not publish
+this build. Verify real laptop idle time, a screen change, mouse and keyboard,
+visible Stop, confirmed cleanup and reconnect without a service restart.
+
 ## Viewer renewal with the installed 0.1.17 helper
 
 On December 18 the laptop stopped after 78 seconds. The viewer had 1,523 ms
