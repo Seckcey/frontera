@@ -1,5 +1,24 @@
 # Private Windows pilot preparation
 
+## Staff host renewal after the second laptop timeout
+
+After the clock correction, the laptop reported a renewal timeout at 11 minutes
+38 seconds. This time Windows completed cleanup and the tower returned to Ready.
+The event showed a recent grant but no new screen request for about two seconds.
+The live record cannot distinguish a delayed host message from a viewer delay.
+
+The lab reproduced the message by holding the tower's outbound screen and
+renewal messages in order for 2.4 seconds. The new staff host requests renewal
+every 400 milliseconds even when its own clock is accurate. Previously it could
+wait 800 milliseconds. The signed three-second maximum and the separate
+30-minute session limit still apply. An interruption that runs past a signed
+deadline must still end the connection and clear the picture.
+
+The change is in the host script embedded in the Windows helper. It requires
+a new reviewed, signed helper. The browser viewer has the same bytes as the
+pilot release. Verify both prompt and interrupted Stop, a fresh connection
+without an Agent restart, and idle time beyond 15 minutes on the laptop.
+
 ## Recovery after a connection timeout
 
 The installed tower helper is 0.1.15. The next candidate changes the helper's

@@ -1409,13 +1409,11 @@ function runTunnelSession(
     }
     const elapsed = performance.now() - lastChallengeSentMonoMs;
     /* production-host:begin */
-    // Windows publishes a grant only after both signed leases advance. If
-    // the local clock is ahead, the signed wall expiry can leave less than
-    // two challenge periods. Keep a fresher host lease available when the
-    // viewer renews out of phase. The gateway permits four requests/second.
-    // This changes request timing only, never the TTL or the expiry checks.
-    const shortWindow = role === 'host' && callbacks.hostProof &&
-      elapsed + localRemainingMs() < CHALLENGE_PACE_MS * 2.5;
+    // Host renewals travel to the viewer in order behind screen updates.
+    // A full local lease says nothing about delays in that direction. Match
+    // the staff viewer's pace so a short upload stall has the same headroom
+    // on both legs. The signed expiry and the gateway limit still apply.
+    const staffHost = role === 'host' && callbacks.hostProof;
     /* production-host:end */
     const delayMs = Math.max(0, Math.ceil(
       /* staff-viewer:begin */
@@ -1423,7 +1421,7 @@ function runTunnelSession(
       // delivery on that leg even when our own signed lease looks long.
       role === 'viewer' && callbacks.staffViewer ? CHALLENGE_PACE_MS / 2 - elapsed :
       /* staff-viewer:end */
-      CHALLENGE_PACE_MS /* production-host:begin */ / (shortWindow ? 2 : 1) /* production-host:end */ - elapsed
+      CHALLENGE_PACE_MS /* production-host:begin */ / (staffHost ? 2 : 1) /* production-host:end */ - elapsed
     ));
     if (delayMs === 0) {
       sendChallengeNow(nonce);

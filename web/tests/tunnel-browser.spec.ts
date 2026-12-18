@@ -1746,7 +1746,18 @@ test.describe('Tunnel transport unit contracts', () => {
     }
   });
 
-  test('staff viewer renews in time for a fast host across a short delay and stops on a longer outage', async () => {
+  test('staff viewer renews in time for a fast host across a short delay and stops on a longer outage',
+    () => checkStaffRenewal('viewer'));
+  test('staff host renews across a 2400 ms one-way delay but the viewer still expires on a longer outage',
+    () => checkStaffRenewal('host'));
+
+  async function checkStaffRenewal(sender: 'viewer' | 'host') {
+    const downstream = sender === 'host';
+    const skew = downstream ? 50 : 1_610;
+    const holdAt = downstream ? 3_950 : 3_760;
+    const releaseAt = downstream ? 6_350 : 4_660;
+    const outageAt = downstream ? 7_900 : 6_100;
+    const expectedStopAt = downstream ? 10_550 : 7_390;
     await sodium.ready;
     const epoch = Date.now();
     const clock = Object.getOwnPropertyDescriptor(globalThis.performance, 'now');
@@ -1757,6 +1768,10 @@ test.describe('Tunnel transport unit contracts', () => {
     const held: Array<() => void> = [];
     const challenges: number[] = [];
     let now = 0;
+    const forward = (deliver: () => void) => {
+      if ((now >= holdAt && now < releaseAt) || now >= outageAt) held.push(deliver);
+      else deliver();
+    };
     let serial = 0;
     let cutoff = 0;
     try {
@@ -1768,12 +1783,10 @@ test.describe('Tunnel transport unit contracts', () => {
       }) as unknown as typeof setTimeout;
       globalThis.clearTimeout = ((id: number) => { timers.delete(id); }) as typeof clearTimeout;
       await withPairedLoopbackHarness({
-        initialHostTtlMs: 3_000, initialViewerTtlMs: 3_000, authorityBehindMs: 1_610,
+        initialHostTtlMs: 3_000, initialViewerTtlMs: 3_000, authorityBehindMs: skew,
         allowClientStop: true,
-        forwardViewerMedia: (deliver) => {
-          if ((now >= 3_760 && now < 4_660) || now >= 6_100) held.push(deliver);
-          else deliver();
-        },
+        forwardViewerMedia: (deliver) => downstream ? deliver() : forward(deliver),
+        forwardHostMedia: (_, deliver) => downstream ? forward(deliver) : deliver(),
         makeCallbacks: () => ({
           viewer: {
             staffViewer: true,
@@ -1786,8 +1799,9 @@ test.describe('Tunnel transport unit contracts', () => {
         }),
       }, (h) => {
         const requested = { host: 0, viewer: 0 };
-        for (now = 0; now <= 7_600; now += 10) {
-          if (now === 4_660) {
+        const receiver = downstream ? h.viewerSession : h.hostSession;
+        for (now = 0; now <= expectedStopAt + 200; now += 10) {
+          if (now === releaseAt) {
             expect(held.length).toBeGreaterThan(0);
             for (const deliver of held.splice(0)) deliver();
             h.drainInboundQueue();
@@ -1798,31 +1812,36 @@ test.describe('Tunnel transport unit contracts', () => {
             timer.callback();
             h.drainInboundQueue();
           }
-          if (h.hostSession.state !== 'active') break;
+          if (receiver.state !== 'active') break;
           for (const s of [h.hostSession, h.viewerSession]) {
             const seq = s.getSnapshot().localLeaseSeq;
             if (seq <= requested[s.role]) continue;
             requested[s.role] = seq;
-            if (s.role === 'viewer') challenges.push(now);
+            if (s.role === sender) challenges.push(now);
             h.sendChallenge(s.role);
             h.drainInboundQueue();
           }
-          if (now % 500 === 0) {
+          // The downstream case holds the picture along with the renewal.
+          // A stalled receiver cannot acknowledge additional pictures.
+          if (now % 500 === 0 && (!downstream || h.hostSession.getSnapshot().canSendFrame)) {
             expect(h.hostSession.sendFrame(Uint8Array.of(0xff, 0xd8, 0xff, 0xd9))).toBe(true);
             h.drainInboundQueue();
           }
-          if (now < 6_100 && (cutoff <= now || cutoff > now + 1_390)) {
+          if (now < outageAt && (cutoff <= now || cutoff > now + 3_000 - skew)) {
             throw new Error(`Native deadline ${cutoff} at ${now} ms`);
           }
         }
-        expect(now).toBe(7_390);
-        expect(h.stopRequests).toEqual(['host']);
+        expect(now).toBe(expectedStopAt);
+        expect(h.stopRequests).toEqual([receiver.role]);
         expect(challenges.every((t, i) => !i || t - challenges[i - 1]! >= 400)).toBe(true);
-        // The host has already closed the media socket. The relay must drop
-        // the backlog, and no new frame can be sent after the cutoff.
+        // The receiver is stopped. Drop the backlog and check that it cannot
+        // send a frame or an input after its cutoff.
         expect(held.length).toBeGreaterThan(0);
-        expect(h.hostSession.sendFrame(Uint8Array.of(0xff, 0xd8, 0xff, 0xd9))).toBe(false);
-        expect(h.hostSession.getSnapshot().canSendFrame).toBe(false);
+        if (downstream) expect(receiver.getSnapshot().canSendInput).toBe(false);
+        else {
+          expect(receiver.sendFrame(Uint8Array.of(0xff, 0xd8, 0xff, 0xd9))).toBe(false);
+          expect(receiver.getSnapshot().canSendFrame).toBe(false);
+        }
       });
     } finally {
       globalThis.setTimeout = originalSchedule;
@@ -1831,7 +1850,7 @@ test.describe('Tunnel transport unit contracts', () => {
       if (clock) Object.defineProperty(globalThis.performance, 'now', clock);
       else delete (globalThis.performance as unknown as Record<string, unknown>)['now'];
     }
-  });
+  }
 
   test('keeps signed renewals moving through a slow relay even with an empty local socket queue', async () => {
     await sodium.ready;
