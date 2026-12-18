@@ -273,9 +273,9 @@ test('a laptop with 1636 ms left can receive an idle update and the next renewal
       const id = wire.sendFrame(bytes);
       expect(snapshot().canSendFrame).toBe(false);
       // At 680 kbit/s, allow for the encrypted headers, a small update
-      // already in flight and one 400 ms challenge interval.
+      // already in flight and one 260 ms challenge interval.
       const deliveryMs = Math.ceil((bytes + 8192 + 1024) / 85);
-      expect(deliveryMs + 400).toBeLessThan(1636);
+      expect(deliveryMs + 260).toBeLessThan(1636);
       now += 410;
       wire.renewHost();
       wire.renewViewer();

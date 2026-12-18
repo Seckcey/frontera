@@ -363,7 +363,7 @@ namespace Frontera.Packaging
                     {
                         // Bind the production viewer and relay origins as well as the embedded script.
                         RequireStaffResource(entries[4], 768, "B820398A13C6D180A9688538D803E9CF7339E4790EB182B8D53E45EB5B544A7F");
-                        RequireStaffResource(entries[5], 594684, "AE4E73AA079A116B285A70249BD34FA731ED14959B70AAFB9B1FD466CE9BE588");
+                        RequireStaffResource(entries[5], 594753, "D12170C1845C0AEAD9EC2AA644CD8430BF763DA655C21748D2F02713E3807B7F");
                     }
                 }
             }

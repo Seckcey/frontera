@@ -613,6 +613,9 @@ function runTunnelSession(
   /* staff-viewer:end */
   let lastEmittedGrantSeq = 0;
   /* production-host:begin */
+  // A delayed viewer reply can leave less than one coalesced 400 ms host
+  // interval in a paired grant. Keep both staff lanes below four replies/s.
+  const hostPaceMs = 260;
   let grantedLocalSeq = 0;
   let grantedPeerSeq = 0;
   let hostLocalAt = 0;
@@ -1468,7 +1471,7 @@ function runTunnelSession(
   const serviceHostChallenge = (): void => {
     if (role !== 'host' || !callbacks.hostProof || scheduledNonce === null ||
         inflightChallenge !== null || !isForwardingLive()) return;
-    const late = performance.now() - lastChallengeSentMonoMs - CHALLENGE_PACE_MS / 2;
+    const late = performance.now() - lastChallengeSentMonoMs - hostPaceMs;
     if (late < 0 || scheduledNonce === null) return;
     peakPaceDelay = Math.max(peakPaceDelay, late);
     const nonce = scheduledNonce;
@@ -1537,7 +1540,7 @@ function runTunnelSession(
     const elapsed = performance.now() - lastChallengeSentMonoMs;
     /* production-host:begin */
     // Host renewals travel to the viewer in order behind screen updates.
-    // Retain the 400 ms host cadence and its existing signed cutoff.
+    // Preserve the signed cutoff even if the previous reply arrived late.
     const staffHost = role === 'host' && callbacks.hostProof;
     /* production-host:end */
     const delayMs = Math.max(0, Math.ceil(
@@ -1546,7 +1549,7 @@ function runTunnelSession(
       // delivery on that leg even when our own signed lease looks long.
       role === 'viewer' && callbacks.staffViewer ? viewerPaceMs - elapsed :
       /* staff-viewer:end */
-      CHALLENGE_PACE_MS /* production-host:begin */ / (staffHost ? 2 : 1) /* production-host:end */ - elapsed
+      /* production-host:begin */ staffHost ? hostPaceMs - elapsed : /* production-host:end */ CHALLENGE_PACE_MS - elapsed
     ));
     if (delayMs === 0) {
       sendChallengeNow(nonce);
@@ -1569,11 +1572,16 @@ function runTunnelSession(
       return;
     }
     /* staff-viewer:end */
-    challengePaceTimer = setTimeout(() => {
+    challengePaceTimer = setTimeout(function /* production-host:begin */ wakeChallenge /* production-host:end */() {
       /* production-host:begin */
       if (callbacks.hostProof && role === 'host') {
-        if (scheduledNonce !== nonce) return;
-        peakPaceDelay = Math.max(peakPaceDelay, performance.now() - lastChallengeSentMonoMs - CHALLENGE_PACE_MS / 2);
+        if (scheduledNonce !== nonce || isStoppingOrTerminal()) return;
+        const late = performance.now() - lastChallengeSentMonoMs - hostPaceMs;
+        if (late < 0) {
+          challengePaceTimer = setTimeout(wakeChallenge, Math.ceil(-late));
+          return;
+        }
+        peakPaceDelay = Math.max(peakPaceDelay, late);
       }
       /* production-host:end */
       /* staff-viewer:begin */

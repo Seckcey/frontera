@@ -8,13 +8,18 @@ At the last sample the computer had waited 2,460 ms for the viewer's
 renewal and 2,598 ms for a picture acknowledgment. These measurements do
 not establish whether the delay began in the laptop or on the network.
 
-The staff viewer can now answer a fresh challenge after 260 ms. This stays
-below the relay's limit of four answers per second. A timer, a display update
-or an authenticated computer renewal can wake the same pending answer. Only
-one can send it. Each signed deadline, the single outstanding challenge and
-the 400 ms Windows timing remain in force. If a timeout occurs, copy the
-entire status message before closing the tab. It can include the wait stage,
-time since the request and computer renewal, largest display callback gap
+Both the staff viewer and Windows host can answer a fresh challenge after
+260 ms. This keeps each side below the relay's limit of four answers per
+second. With the old 400 ms Windows interval, a delayed reply with 475 ms
+left sometimes expired before the next 100 ms wake could send a response.
+The host still needs both signed renewals to advance for each new grant.
+A timer, a native wake on Windows, a viewer display update or a verified
+peer renewal can service the same pending challenge only once. None changes
+the signed deadline or revives an expired grant.
+
+If a timeout occurs, copy the entire status message before closing the tab.
+It can include the wait stage, time since the request and computer
+renewal, largest display callback gap
 since the last local renewal, queued bytes in KiB and tab visibility. Those
 measurements remain local and cannot confirm Stop.
 

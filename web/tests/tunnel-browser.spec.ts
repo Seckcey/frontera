@@ -1773,7 +1773,7 @@ test.describe('Tunnel transport unit contracts', () => {
 
   async function withFastViewer(
     fn: (h: PairedLoopbackHarness, at: (ms: number) => void, release: () => void,
-         onHost: <T>(read: () => T) => T) => void,
+         onHost: <T>(read: () => T) => T, nativeUntil: () => number) => void,
   ) {
     await sodium.ready;
     const epoch = Date.now();
@@ -1786,6 +1786,7 @@ test.describe('Tunnel transport unit contracts', () => {
       try { return read(); } finally { hostClock = false; }
     };
     let delayed: (() => void) | undefined;
+    let until = 0;
     try {
       Object.defineProperty(Date, 'now', { configurable: true, value: () => epoch + now + (hostClock ? 0 : 1_477) });
       Object.defineProperty(globalThis.performance, 'now', { configurable: true, value: () => 10_000 + now });
@@ -1799,14 +1800,14 @@ test.describe('Tunnel transport unit contracts', () => {
         },
         makeCallbacks: () => ({
           viewer: { staffViewer: true, onFrame: (frame) => { frame.present(() => true); } },
-          host: { hostProof: { onEvidence: () => true, onFrameSent: () => true, onFrameAcknowledged: () => true } },
+          host: { onGrant: (_, ttl) => { until = now + ttl; }, hostProof: { onEvidence: () => true, onFrameSent: () => true, onFrameAcknowledged: () => true } },
         }),
       }, (h) => fn(h, (ms) => { now = ms; }, () => {
         expect(delayed).toBeDefined();
         delayed!();
         delayed = undefined;
         h.drainInboundQueue();
-      }, onHost));
+      }, onHost, () => until));
     } finally {
       Object.defineProperty(Date, 'now', wall);
       if (mono) Object.defineProperty(globalThis.performance, 'now', mono);
@@ -1821,11 +1822,11 @@ test.describe('Tunnel transport unit contracts', () => {
       at(40);
       h.sendChallenge('host');
       h.drainInboundQueue();
-      at(399);
+      at(259);
       expect(service()?.pending).toBe(1);
       expect(snapshot().localLeaseSeq).toBe(1);
       at(450);
-      expect(service()?.lateMs).toBe(50);
+      expect(service()?.lateMs).toBe(190);
       h.drainInboundQueue();
       expect(service()?.pending).toBe(0);
       expect(snapshot().localLeaseSeq).toBe(2);
@@ -1837,6 +1838,40 @@ test.describe('Tunnel transport unit contracts', () => {
       expect(service()).toBeNull();
       expect(snapshot().state).toBe('stopping');
       expect(h.stopRequests).toEqual(['host']);
+    });
+  });
+
+  test('a short grant after a 2400 ms return delay can be replaced before the next 500 ms wake', async () => {
+    await withFastViewer((h, at, release, onHost, nativeUntil) => {
+      const service = () => onHost(() => h.hostSession.serviceHostTimers!());
+      at(400);
+      h.sendChallenge('host');
+      h.sendChallenge('viewer');
+      h.drainInboundQueue();
+      at(660);
+      h.setLeaseTtlMs(2_875);
+      h.sendChallenge('viewer');
+      h.drainInboundQueue();
+      at(3_050);
+      h.setLeaseTtlMs(3_000);
+      h.sendChallenge('host');
+      h.drainInboundQueue();
+      at(3_060);
+      release();
+      expect(nativeUntil()).toBe(3_535);
+      at(3_070);
+      h.sendChallenge('viewer');
+      h.sendChallenge('host');
+      h.drainInboundQueue();
+      expect(nativeUntil()).toBe(3_535);
+      // A coalesced timer may not run. Only bridge wakes are available.
+      for (const time of [3_149, 3_249, 3_349, 3_449]) {
+        at(time);
+        service();
+        h.drainInboundQueue();
+      }
+      expect(nativeUntil()).toBe(6_070);
+      expect(h.stopRequests).toEqual([]);
     });
   });
 
@@ -2005,9 +2040,9 @@ test.describe('Tunnel transport unit contracts', () => {
     const holdAt = downstream ? 3_950 : 3_760;
     const releaseAt = downstream ? 6_350 : 4_660;
     const outageAt = downstream ? 7_900 : 6_100;
-    // Under the long outage the final pre-outage viewer lease was issued at
-    // 5980. The fast host must still stop at the exact 1390 ms cutoff.
-    const expectedStopAt = downstream ? 10_550 : 7_370;
+    // The last replies before the outages were issued at 7800 and 5980.
+    // Their original budgets of 2950 and 1390 ms still apply exactly.
+    const expectedStopAt = downstream ? 10_750 : 7_370;
     const observations: unknown[] = [];
     await sodium.ready;
     const epoch = Date.now();
@@ -2089,7 +2124,7 @@ test.describe('Tunnel transport unit contracts', () => {
           reason: 'lease_expired',
           observation: { source: 'computer', elapsedMs: 2_950, windowMs: 2_950 },
         }]);
-        const pace = downstream ? 400 : 260;
+        const pace = 260;
         expect(challenges.every((t, i) => !i || t - challenges[i - 1]! >= pace)).toBe(true);
         expect(challenges.every((t, i) => i < 4 || t - challenges[i - 4]! > 1000)).toBe(true);
         // The receiver is stopped. Drop the backlog and check that it cannot
