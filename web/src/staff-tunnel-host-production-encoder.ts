@@ -2,8 +2,12 @@ import { MAX_HOST_JPEG_BYTES } from './staff-tunnel-host-core-protocol';
 
 const JPEG_ATTEMPTS = [
   { scale: 1, quality: 0.72 },
-  { scale: 0.75, quality: 0.58 },
+  { scale: 1, quality: 0.50 },
+  { scale: 0.8, quality: 0.50 },
+  { scale: 0.65, quality: 0.46 },
   { scale: 0.5, quality: 0.42 },
+  { scale: 0.375, quality: 0.37 },
+  { scale: 0.25, quality: 0.30 },
 ] as const;
 
 export async function encodeHostFrame(
@@ -11,8 +15,10 @@ export async function encodeHostFrame(
   width: number,
   height: number,
   current: () => boolean,
+  budgetBytes = MAX_HOST_JPEG_BYTES,
 ): Promise<Uint8Array | null> {
   if (!current()) return null;
+  const limit = Math.min(MAX_HOST_JPEG_BYTES, budgetBytes);
   const source = document.createElement('canvas');
   const resized = document.createElement('canvas');
   try {
@@ -34,7 +40,7 @@ export async function encodeHostFrame(
       }
       const blob = await new Promise<Blob | null>((resolve) => target.toBlob(resolve, 'image/jpeg', quality));
       if (!current()) return null;
-      if (!blob || blob.type !== 'image/jpeg' || blob.size < 1 || blob.size > MAX_HOST_JPEG_BYTES) continue;
+      if (!blob || blob.type !== 'image/jpeg' || blob.size < 1 || blob.size > limit) continue;
       const bytes = new Uint8Array(await blob.arrayBuffer());
       if (current() && bytes.byteLength === blob.size) return bytes;
       bytes.fill(0);

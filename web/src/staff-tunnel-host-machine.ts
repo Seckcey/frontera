@@ -66,6 +66,7 @@ export interface StaffTunnelHostDependencies {
     width: number,
     height: number,
     current: () => boolean,
+    budgetBytes?: number,
   ) => Promise<Uint8Array | null>;
   readonly clock: () => HostTime;
   readonly setTimer: (callback: () => void, delayMs: number) => number;
@@ -451,8 +452,11 @@ export class StaffTunnelHost {
     let jpeg: Uint8Array | null = null;
     try {
       if (!current()) return;
-      jpeg = await this.dependencies.encode(pixels, width, height, current);
-      if (jpeg && jpeg.byteLength > 0 && jpeg.byteLength <= MAX_HOST_JPEG_BYTES && current()) this.session?.sendFrame(jpeg);
+      const budget = this.session?.getSnapshot().frameBudgetBytes ?? MAX_HOST_JPEG_BYTES;
+      jpeg = await this.dependencies.encode(pixels, width, height, current, budget);
+      if (jpeg && jpeg.byteLength > 0 && jpeg.byteLength <= Math.min(budget, MAX_HOST_JPEG_BYTES) && current()) {
+        this.session?.sendFrame(jpeg);
+      }
     } catch {
       this.fail();
     } finally {

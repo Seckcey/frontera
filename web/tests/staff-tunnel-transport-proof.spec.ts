@@ -152,8 +152,11 @@ async function startTransport(sockets: MemorySocket[], rejectedEvidence?: HostEv
       renewViewer() {
         media.receive(asBuffer(tx.encrypt(RecordKind.Lease, 2, encodeUtf8(lease('viewer', token(12), 2)))!));
       },
-      sendFrame() {
-        expect(session.sendFrame(Uint8Array.of(0xff, 0xd8, 0xff, 0xd9))).toBe(true);
+      sendFrame(size = 4) {
+        const jpeg = new Uint8Array(size);
+        jpeg.set([0xff, 0xd8]);
+        jpeg.set([0xff, 0xd9], size - 2);
+        expect(session.sendFrame(jpeg)).toBe(true);
         const decrypted = rx.decrypt(new Uint8Array(media.records().at(-1)!));
         return decodeFramePayload(decrypted!.payload)!.frameIdBytes;
       },
@@ -256,6 +259,36 @@ test('never relays malformed, wrong-scope, or unsupported signed outcomes', asyn
     expect(fx.order).toEqual(['MANIFEST', 'cleanup', 'STOP', 'end']);
     expect(fx.terminal).toMatchObject({ signedEnded: false, confirmed: false });
   }, 'STOP');
+});
+
+test('a laptop with 1636 ms left can receive an idle update and the next renewal on a slow link', async () => {
+  let now = 1000;
+  const restore = replaceGlobal('performance', { now: () => now });
+  try {
+    await withTransport((fx) => {
+      const wire = fx.activate();
+      const snapshot = () => fx.session.getSnapshot();
+      const bytes = snapshot().frameBudgetBytes!;
+      expect(bytes).toBe(56 * 1024);
+      const id = wire.sendFrame(bytes);
+      expect(snapshot().canSendFrame).toBe(false);
+      // At 680 kbit/s, allow for the encrypted headers, a small update
+      // already in flight and one 400 ms challenge interval.
+      const deliveryMs = Math.ceil((bytes + 8192 + 1024) / 85);
+      expect(deliveryMs + 400).toBeLessThan(1636);
+      now += 410;
+      wire.renewHost();
+      wire.renewViewer();
+      expect(wire.grants).toEqual([1, 2]);
+      expect(snapshot().canSendFrame).toBe(false);
+      now += deliveryMs - 410;
+      wire.ack(id, 2);
+      expect(snapshot().canSendFrame).toBe(true);
+      expect(snapshot().frameBudgetBytes).toBe(32 * 1024);
+    });
+  } finally {
+    restore();
+  }
 });
 
 test('only notifies the exact sequence after the peer lease and nonce pass encrypted ACK validation', async () => {

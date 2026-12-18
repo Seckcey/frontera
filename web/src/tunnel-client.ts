@@ -96,6 +96,8 @@ export interface TunnelEndStatus {
 }
 
 /* production-host:begin */
+import { StaffFrameBudget } from './staff-frame-budget';
+
 export type HostEvidenceKind = 'MANIFEST' | 'STOP' | 'ENDED';
 
 interface HostProofCallbacks {
@@ -134,6 +136,9 @@ export interface TunnelSnapshot {
   readonly peerLeaseRemainingMs: number;
   readonly firstFrameReady: boolean;
   readonly canSendFrame: boolean;
+  /* production-host:begin */
+  readonly frameBudgetBytes?: number;
+  /* production-host:end */
   readonly canSendInput: boolean;
   readonly end: TunnelEndStatus | null;
 }
@@ -574,6 +579,7 @@ function runTunnelSession(
   /* production-host:begin */
   let grantedLocalSeq = 0;
   let grantedPeerSeq = 0;
+  const frameBudget = role === 'host' && callbacks.hostProof ? new StaffFrameBudget() : null;
   /* production-host:end */
 
   let txStream: RecordStreamTx | null = null;
@@ -1959,6 +1965,7 @@ function runTunnelSession(
         firstFrameTimer = clearTimer(firstFrameTimer);
       }
       /* production-host:begin */
+      frameBudget?.painted(ackMono, ackMono - expectedEntry.sentMonoMs, expectedEntry.wireBytes);
       if (!notifyHostProof((proof) => proof.onFrameAcknowledged(ack.frameSeq))) return;
       /* production-host:end */
       scheduleFrameLivenessTimer();
@@ -2499,7 +2506,7 @@ function runTunnelSession(
     if (!callbacks.hostProof) return false;
     if (sentFrames.size >= 2 || (mediaWs && mediaWs.bufferedAmount > MAX_HOST_MEDIA_BYTES)) return true;
     const oldest = sentFrames.values().next();
-    return !oldest.done && oldest.value.wireBytes > MAX_HOST_MEDIA_BYTES / 4;
+    return !oldest.done && oldest.value.wireBytes > 8 * 1024;
   };
   /* production-host:end */
 
@@ -2614,6 +2621,9 @@ function runTunnelSession(
       firstFrameReady: role === 'viewer' ? viewerFirstFramePainted : hostFirstFrameAcked,
       canSendFrame: role === 'host' && live && sentFrames.size < MAX_UNACKED_HOST_FRAMES
         /* production-host:begin */ && !hostUploadBusy()/* production-host:end */,
+      /* production-host:begin */
+      frameBudgetBytes: frameBudget?.limit(performance.now()),
+      /* production-host:end */
       canSendInput: role === 'viewer' && live && viewerFirstFramePainted,
       end: endStatus,
     });

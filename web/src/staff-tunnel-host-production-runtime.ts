@@ -60,6 +60,7 @@ export interface ProductionHostEnvironment {
     width: number,
     height: number,
     current: () => boolean,
+    budgetBytes?: number,
   ) => Promise<Uint8Array | null>;
   readonly clock: () => HostTime;
   readonly setTimer: (callback: () => void, delayMs: number) => number;

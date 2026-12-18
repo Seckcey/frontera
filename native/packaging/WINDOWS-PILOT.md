@@ -1,5 +1,33 @@
 # Private Windows pilot preparation
 
+## Screen delivery in the 0.1.17 candidate
+
+The laptop reported a computer renewal timeout with 1,636 ms available.
+Milepost confirmed the remote Stop. Windows separately logged a pipe closure
+before it could confirm its final cleanup write. Check the helper exit, local
+cleanup and availability for a new session independently of the viewer result.
+
+Screen updates and computer renewals share an ordered connection. Even one
+large image can hold a renewal past its deadline. The production helper starts
+with a 56 KiB JPEG budget and limits it to that size after a second without
+a paint acknowledgement. It uses authenticated paint round trips to adjust
+between 32 and 96 KiB. It tries the full resolution first and reduces quality
+and dimensions as needed. A picture larger than 8 KiB on the wire must be
+acknowledged before another picture can follow. Small pictures still have
+a two-picture limit. Stop and signed renewals do not wait for a paint.
+
+Validate both a slow connection and an outage. The synthetic 680 kbit/s test
+with a viewer clock 1.35 seconds ahead reproduced a computer renewal timeout
+on 0.1.16. A 231,606-byte update queued for 2,725 ms. The new helper sent a
+48,461-byte update in 570 ms. These are lab conditions. The laptop's actual
+clock offset and delivery rate are unknown. A longer interruption must still
+clear the picture and stop the connection. No signed cutoff changes.
+
+For pilot acceptance, check the laptop for at least 15 minutes, including
+idle time, legible text, a visible response to input, deliberate Stop and
+a fresh connection without an Agent restart. Retain signed helper 0.1.16
+and its verification receipt for supervised rollback on an idle tower.
+
 ## Laptop renewal observations with helper 0.1.16
 
 The signed tower update installed on December 18 at 00:12 UTC. The next
