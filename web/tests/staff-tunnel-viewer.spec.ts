@@ -365,8 +365,8 @@ async function buildFakeTransportBundle(options?: {
         }
         await promise;
       },
-      emitCleanup(trigger) {
-        if (state.callbacks?.staffViewer) state.callbacks.onCleanup(trigger);
+      emitCleanup(trigger, renewal) {
+        if (state.callbacks?.staffViewer) state.callbacks.onCleanup(trigger, renewal);
       },
       emitEnd(endStatus) {
         state.canSendInput = false;
@@ -1428,6 +1428,34 @@ for (const [trigger, message] of [
     await expect(page.locator('#ft-stop')).toBeVisible();
     expect(posts.filter((post) => post.action === 'stop').length).toBe(1);
     expect((await getHarnessSummary(page)).stopCalls).toBe(1);
+  });
+}
+
+for (const [source, elapsedMs, windowMs, message] of [
+  ['computer', 2008, 2000, 'Computer renewal timed out (2008 ms elapsed, 2000 ms available)'],
+  ['viewer', 2401, 2400, 'Viewer renewal timed out (2401 ms elapsed, 2400 ms available)'],
+  ['both', 3420, 2950, 'Both renewals timed out (viewer waited 3420 ms)'],
+  ['late_reply', 3101, 3000, 'Viewer renewal arrived late (3101 ms elapsed, 3000 ms available)'],
+  ['untrusted text', 2, 2, 'Connection renewal timed out'],
+  ['viewer', -1, 3001, 'Connection renewal timed out'],
+] as const) {
+  test(`shows only bounded local renewal timing for ${source} at ${elapsedMs} ms`, async ({ page }) => {
+    const posts = await routeViewerHarness(page, { stop: (route) => route.abort('failed') });
+    await page.goto(ENDPOINT_URL);
+    await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+    await page.evaluate((observation) => {
+      const fake = (globalThis as unknown as {
+        __ftFakeTransport: { emitCleanup: (trigger: string, data?: unknown) => void };
+      }).__ftFakeTransport;
+      fake.emitCleanup('lease_expired', observation);
+      fake.emitCleanup('first_frame_timeout');
+    }, { source, elapsedMs, windowMs });
+    const status = page.locator('#ft-status');
+    await expect(status).toHaveText(`${message} — stop unconfirmed.`);
+    await emitSignedStopConfirmation(page);
+    await expect(status).toHaveText(`${message} — stop confirmed.`);
+    await expect(page.locator('#ft-screen')).toBeHidden();
+    expect(posts.filter((post) => post.action === 'stop').length).toBe(1);
   });
 }
 

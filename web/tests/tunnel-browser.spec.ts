@@ -1758,6 +1758,7 @@ test.describe('Tunnel transport unit contracts', () => {
     const releaseAt = downstream ? 6_350 : 4_660;
     const outageAt = downstream ? 7_900 : 6_100;
     const expectedStopAt = downstream ? 10_550 : 7_390;
+    const observations: unknown[] = [];
     await sodium.ready;
     const epoch = Date.now();
     const clock = Object.getOwnPropertyDescriptor(globalThis.performance, 'now');
@@ -1790,6 +1791,7 @@ test.describe('Tunnel transport unit contracts', () => {
         makeCallbacks: () => ({
           viewer: {
             staffViewer: true,
+            onCleanup: (reason, observation) => { observations.push({ reason, observation }); },
             onFrame: (frame) => { frame.present(() => true); },
           },
           host: {
@@ -1833,6 +1835,10 @@ test.describe('Tunnel transport unit contracts', () => {
         }
         expect(now).toBe(expectedStopAt);
         expect(h.stopRequests).toEqual([receiver.role]);
+        if (downstream) expect(observations).toEqual([{
+          reason: 'lease_expired',
+          observation: { source: 'computer', elapsedMs: 2_950, windowMs: 2_950 },
+        }]);
         expect(challenges.every((t, i) => !i || t - challenges[i - 1]! >= 400)).toBe(true);
         // The receiver is stopped. Drop the backlog and check that it cannot
         // send a frame or an input after its cutoff.

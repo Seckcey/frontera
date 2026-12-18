@@ -105,13 +105,19 @@ interface HostProofCallbacks {
 }
 /* production-host:end */
 
+export interface RenewalObservation {
+  readonly source: 'viewer' | 'computer' | 'both' | 'late_reply';
+  readonly elapsedMs: number;
+  readonly windowMs: number;
+}
+
 export interface TunnelCallbacks {
   readonly staffViewer?: true;
   readonly onActive?: () => void;
   readonly onGrant?: (sequence: number, ttlRemainingMs: number) => void;
   readonly onFrame?: (frame: TunnelFrame) => boolean | void | Promise<boolean | void>;
   readonly onInput?: (input: RemoteInput) => void;
-  readonly onCleanup?: (trigger?: string) => boolean | void | Promise<boolean | void>;
+  readonly onCleanup?: (trigger?: string, renewal?: RenewalObservation) => boolean | void | Promise<boolean | void>;
   readonly onEnd?: (status: TunnelEndStatus) => void;
   /* production-host:begin */
   readonly hostProof?: HostProofCallbacks;
@@ -549,6 +555,21 @@ function runTunnelSession(
   let peerLeaseSeq = 0;
   let peerLeaseMonoDeadline = 0;
   let peerLeaseWallDeadline = 0;
+  /* staff-viewer:begin */
+  let lastLocalCommit = 0;
+  let lastPeerCommit = 0;
+  let renewalObservation: RenewalObservation | undefined;
+  // Keep the first observation local to the viewer. These values do not
+  // participate in any deadline, signed outcome or network message.
+  const observeRenewal = (source: RenewalObservation['source'], now: number, start: number, until: number): void => {
+    if (role !== 'viewer' || !callbacks.staffViewer || renewalObservation) return;
+    renewalObservation = {
+      source,
+      elapsedMs: Math.max(0, Math.round(now - start)),
+      windowMs: Math.max(0, Math.round(until - start)),
+    };
+  };
+  /* staff-viewer:end */
   let lastEmittedGrantSeq = 0;
   /* production-host:begin */
   let grantedLocalSeq = 0;
@@ -848,7 +869,8 @@ function runTunnelSession(
       // Report the first local observation separately from signed Stop evidence.
       const res = callbacks.onCleanup(
         /* staff-viewer:begin */
-        role === 'viewer' && callbacks.staffViewer ? endStatus?.reason ?? initialStopReason : undefined
+        role === 'viewer' && callbacks.staffViewer ? endStatus?.reason ?? initialStopReason : undefined,
+        renewalObservation
         /* staff-viewer:end */
       );
       if (isPromiseLike(res)) {
@@ -1238,10 +1260,17 @@ function runTunnelSession(
     }
     if (curState === 'joining' || curState === 'active') {
       if (hasLocalLease && !isLocalLeaseLive(nowMono, nowWall)) {
+        /* staff-viewer:begin */
+        observeRenewal(hasPeerLease && !isPeerLeaseLive(nowMono, nowWall) ? 'both' : 'viewer',
+          nowMono, lastLocalCommit, localLeaseMonoDeadline);
+        /* staff-viewer:end */
         enterStopping('lease_expired', true);
         return;
       }
       if (hasPeerLease && !isPeerLeaseLive(nowMono, nowWall)) {
+        /* staff-viewer:begin */
+        observeRenewal('computer', nowMono, lastPeerCommit, peerLeaseMonoDeadline);
+        /* staff-viewer:end */
         enterStopping('lease_expired', true);
         return;
       }
@@ -1557,6 +1586,9 @@ function runTunnelSession(
     peerLeaseSeq = lease.seq;
     peerLeaseMonoDeadline = monoDeadline;
     peerLeaseWallDeadline = wallDeadline;
+    /* staff-viewer:begin */
+    lastPeerCommit = commitMono;
+    /* staff-viewer:end */
 
     const timerDelay = Math.max(1, Math.ceil(Math.min(monoDeadline - commitMono, wallDeadline - commitWall)));
     peerLeaseTimer = clearTimer(peerLeaseTimer);
@@ -2300,6 +2332,9 @@ function runTunnelSession(
         commitMono >= monoDeadline ||
         commitWall >= wallDeadline
       ) {
+        /* staff-viewer:begin */
+        observeRenewal('late_reply', commitMono, sentMonoMs, monoDeadline);
+        /* staff-viewer:end */
         enterStopping('lease_expired', true);
         return;
       }
@@ -2311,6 +2346,9 @@ function runTunnelSession(
       lastAcceptedOrDrainedLeaseSeq = lease.seq;
       localLeaseMonoDeadline = monoDeadline;
       localLeaseWallDeadline = wallDeadline;
+      /* staff-viewer:begin */
+      lastLocalCommit = commitMono;
+      /* staff-viewer:end */
       currentLocalLeaseWire = frame.rawText;
 
       const timerDelay = Math.max(1, Math.ceil(Math.min(monoDeadline - commitMono, wallDeadline - commitWall)));

@@ -1,5 +1,21 @@
 # Private Windows pilot preparation
 
+## Laptop renewal observations with helper 0.1.16
+
+The signed tower update installed on December 18 at 00:12 UTC. The next
+laptop connection lasted 8 minutes 7 seconds. The viewer reported a renewal
+timeout and confirmed Stop. Windows had a 340 ms old grant and had waited
+2,008 ms since the last frame request. Faster renewals alone did not prevent
+the failure. These numbers do not establish which renewal expired.
+
+The viewer now distinguishes a missing computer renewal, a missing viewer
+renewal, both deadlines passing, and a reply arriving too late. Elapsed time
+starts at the last accepted renewal on that side, or at the request for a
+late reply. The available time is the remaining monotonic deadline at that
+point. The wall clock may also end the session. The viewer displays this
+information locally. It never sends it with Stop. Copy the full message if
+a session ends early. Confirmation describes the shutdown only.
+
 ## Staff host renewal after the second laptop timeout
 
 After the clock correction, the laptop reported a renewal timeout at 11 minutes

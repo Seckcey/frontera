@@ -1,6 +1,7 @@
 import {
   prepareTunnel,
   type PreparedTunnel,
+  type RenewalObservation,
   type TunnelBootstrap,
   type TunnelEndStatus,
   type TunnelFrame,
@@ -26,7 +27,18 @@ type TerminalReason = 'user_stop' | 'remote_stop' | 'expired' | 'unavailable' | 
 
 // Use fixed viewer observations only. Never display wire data or interpret a
 // confirmed shutdown as evidence that a person requested it.
-function stopDescription(trigger?: string): string {
+function stopDescription(trigger?: string, renewal?: RenewalObservation): string {
+  if (trigger === 'lease_expired' && renewal &&
+      Number.isSafeInteger(renewal.elapsedMs) && renewal.elapsedMs >= 0 && renewal.elapsedMs <= 60_000 &&
+      Number.isSafeInteger(renewal.windowMs) && renewal.windowMs >= 0 && renewal.windowMs <= 3_000) {
+    const timing = `(${renewal.elapsedMs} ms elapsed, ${renewal.windowMs} ms available)`;
+    switch (renewal.source) {
+      case 'computer': return `Computer renewal timed out ${timing}`;
+      case 'viewer': return `Viewer renewal timed out ${timing}`;
+      case 'both': return `Both renewals timed out (viewer waited ${renewal.elapsedMs} ms)`;
+      case 'late_reply': return `Viewer renewal arrived late ${timing}`;
+    }
+  }
   switch (trigger) {
     case 'lease_expired': return 'Connection renewal timed out';
     case 'progress_timeout': return 'Screen updates timed out';
@@ -834,9 +846,9 @@ function bootStaffTunnelViewer(): void {
     }
   };
 
-  const handleTunnelCleanup = (trigger?: string): void => {
+  const handleTunnelCleanup = (trigger?: string, renewal?: RenewalObservation): void => {
     if (!cleanedUp) {
-      stopDetail = stopDescription(trigger);
+      stopDetail = stopDescription(trigger, renewal);
       cleanup('remote_stop');
     }
   };
