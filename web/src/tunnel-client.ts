@@ -150,6 +150,12 @@ export interface TunnelSession {
   readonly role: Role;
   readonly state: TunnelState;
   readonly getSnapshot: () => TunnelSnapshot;
+  /* production-host:begin */
+  readonly serviceHostTimers?: () => {
+    localAge: number; peerAge: number; sentAge: number; ackAge: number;
+    queuedKiB: number; frameKiB: number; lateMs: number; pending: number;
+  } | null;
+  /* production-host:end */
   readonly stop: () => void;
   readonly sendFrame: (jpegBytes: Uint8Array) => boolean;
   readonly sendInput: (input: RemoteInput) => boolean;
@@ -586,6 +592,9 @@ function runTunnelSession(
   /* production-host:begin */
   let grantedLocalSeq = 0;
   let grantedPeerSeq = 0;
+  let hostLocalAt = 0;
+  let hostPeerAt = 0;
+  let peakPaceDelay = 0;
   const frameBudget = role === 'host' && callbacks.hostProof ? new StaffFrameBudget() : null;
   /* production-host:end */
 
@@ -1425,6 +1434,23 @@ function runTunnelSession(
     };
   };
 
+  /* production-host:begin */
+  // A timer can be deferred independently of the native message pump and
+  // network dispatches. Neither source supplies authority. The only work
+  // eligible here is a previously scheduled response to a real nonce.
+  const serviceHostChallenge = (): void => {
+    if (role !== 'host' || !callbacks.hostProof || scheduledNonce === null ||
+        inflightChallenge !== null || !isForwardingLive()) return;
+    const late = performance.now() - lastChallengeSentMonoMs - CHALLENGE_PACE_MS / 2;
+    if (late < 0 || scheduledNonce === null) return;
+    peakPaceDelay = Math.max(peakPaceDelay, late);
+    const nonce = scheduledNonce;
+    scheduledNonce = null;
+    challengePaceTimer = clearTimer(challengePaceTimer);
+    sendChallengeNow(nonce);
+  };
+  /* production-host:end */
+
   const handleServerChallenge = (nonce: string): void => {
     if (!manifest) {
       if (getState() === 'stopping') {
@@ -1478,6 +1504,12 @@ function runTunnelSession(
     scheduledNonce = nonce;
     challengePaceTimer = clearTimer(challengePaceTimer);
     challengePaceTimer = setTimeout(() => {
+      /* production-host:begin */
+      if (callbacks.hostProof && role === 'host') {
+        if (scheduledNonce !== nonce) return;
+        peakPaceDelay = Math.max(peakPaceDelay, performance.now() - lastChallengeSentMonoMs - CHALLENGE_PACE_MS / 2);
+      }
+      /* production-host:end */
       /* staff-viewer:begin */
       if (scheduledNonce !== nonce) return;
       /* staff-viewer:end */
@@ -1613,6 +1645,9 @@ function runTunnelSession(
     peerLeaseSeq = lease.seq;
     peerLeaseMonoDeadline = monoDeadline;
     peerLeaseWallDeadline = wallDeadline;
+    /* production-host:begin */
+    hostPeerAt = commitMono;
+    /* production-host:end */
     /* staff-viewer:begin */
     lastPeerCommit = commitMono;
     /* staff-viewer:end */
@@ -1929,6 +1964,9 @@ function runTunnelSession(
         sendChallengeNow(pending);
       }
       /* staff-viewer:end */
+      /* production-host:begin */
+      serviceHostChallenge();
+      /* production-host:end */
       emitGrantIfLive();
       return;
     }
@@ -2398,6 +2436,9 @@ function runTunnelSession(
       lastAcceptedOrDrainedLeaseSeq = lease.seq;
       localLeaseMonoDeadline = monoDeadline;
       localLeaseWallDeadline = wallDeadline;
+      /* production-host:begin */
+      hostLocalAt = commitMono;
+      /* production-host:end */
       /* staff-viewer:begin */
       lastLocalCommit = commitMono;
       /* staff-viewer:end */
@@ -2552,6 +2593,22 @@ function runTunnelSession(
     if (sentFrames.size >= 2 || (mediaWs && mediaWs.bufferedAmount > MAX_HOST_MEDIA_BYTES)) return true;
     const oldest = sentFrames.values().next();
     return !oldest.done && oldest.value.wireBytes > 8 * 1024;
+  };
+
+  const serviceHostTimers = () => {
+    if (role !== 'host' || !callbacks.hostProof || !isForwardingLive()) return null;
+    serviceHostChallenge();
+    if (!isForwardingLive()) return null;
+    const now = performance.now();
+    const age = (time: number) => time > 0 ? Math.max(0, now - time) : 9_999;
+    return {
+      localAge: age(hostLocalAt), peerAge: age(hostPeerAt),
+      sentAge: age(lastChallengeSentMonoMs), ackAge: age(lastHostAckMonoMs),
+      queuedKiB: Math.ceil((mediaWs?.bufferedAmount ?? 0) / 1024),
+      frameKiB: Math.ceil((sentFrames.values().next().value?.wireBytes ?? 0) / 1024),
+      lateMs: peakPaceDelay,
+      pending: inflightChallenge ? 2 : scheduledNonce !== null ? 1 : 0,
+    };
   };
   /* production-host:end */
 
@@ -2799,6 +2856,9 @@ function runTunnelSession(
       return getState();
     },
     getSnapshot,
+    /* production-host:begin */
+    serviceHostTimers,
+    /* production-host:end */
     stop: (): void => {
       if (isStoppingOrTerminal()) return;
       enterStopping('local_stop', true);

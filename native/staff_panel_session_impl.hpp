@@ -100,6 +100,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
     Time last_active_ = 0, last_pixels_ = 0, last_frame_ = 0;
     Time last_paint_ = 0, last_grant_ = 0;
     unsigned paint_age_ = 0, grant_age_ = 0, grant_ttl_ = 0;
+    web::PulseSample pulse_sample_;
     unsigned check_age_ = 0, active_age_ = 0, pixel_age_ = 0, frame_age_ = 0, close_reason_ = 0;
     PanelLoss panel_loss_ = PanelLoss::none;
     bool surface_failed_ = false;
@@ -146,6 +147,7 @@ class Session final : public std::enable_shared_from_this<Session<Backend>> {
         frame_age_ = age(last_frame_);
         paint_age_ = age(last_paint_);
         grant_age_ = age(last_grant_);
+        if (surface_) pulse_sample_ = surface_->sample();
         if (desktop_) {
             const auto status = desktop_->settlement();
             stop_desktop_ = static_cast<unsigned>(status.reason);
@@ -701,6 +703,7 @@ public:
             });
             complete_close();
             if (live()) drive();
+            if (live() && last_grant_ && surface_ && !posting_) surface_->pulse();
             if (!live()) stop();
             if (stopping_ && cleanup()) break;
         }
@@ -712,7 +715,7 @@ public:
         backend_.report_stop(stop_site_, stop_media_, stop_link_, stop_desktop_, stop_worker_,
                              milestones_, cleanup_steps_, surface_failed_, bad_,
                              link_site_, cutoff_kind_, check_age_, active_age_, frame_age_, pixel_age_, close_reason_,
-                             static_cast<unsigned>(panel_loss_), paint_age_, grant_age_, grant_ttl_);
+                             static_cast<unsigned>(panel_loss_), paint_age_, grant_age_, grant_ttl_, pulse_sample_);
         if (surface_) {
             surface_->close();
             const auto limit = GetTickCount64() + 10000;

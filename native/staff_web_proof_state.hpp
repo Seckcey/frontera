@@ -414,6 +414,11 @@ public:
         return !failed_ && observe_time(now_unix_ms) && active_sharing_allowed();
     }
 
+    bool pulse_allowed(Time now) const {
+        return loaded_ && !failed_ && !uncertain_post_ && !post_busy() && begin_written_ &&
+            manifest_seen() && grant_seen_ && active_sharing_allowed() && !run_expired(now) && current_grant_live(now);
+    }
+
     void revoke() {
         revoked_ = true;
         allow_pre_terminal_manifest_ = false;

@@ -153,8 +153,13 @@ function createRuntimeHarness(options: RuntimeHarnessOptions = {}) {
     endedMs: null,
   });
 
+  let pulses = 0;
   const session: TunnelSession = {
     role: 'host',
+    serviceHostTimers: () => {
+      pulses++;
+      return { localAge: 40, peerAge: 51, sentAge: 12, ackAge: 15_000, queuedKiB: 0, frameKiB: 0, lateMs: 19, pending: 1 };
+    },
     get state() { return transportState; },
     getSnapshot: () => ({
       role: 'host',
@@ -329,6 +334,9 @@ function createRuntimeHarness(options: RuntimeHarnessOptions = {}) {
     messageListeners,
     pixelListeners,
     advance,
+    holdTimers: (delay: number) => { mono += delay; },
+    pendingTimer: () => [...scheduled.values()][0]?.callback,
+    get pulses() { return pulses; },
     finishPrepare,
     dispatchMessage,
     dispatchPixels,
@@ -977,6 +985,50 @@ test('forwards the exact bounded evidence after local revocation for both Stop i
     expect(await fx.stopResult).toBe(false);
     expect(fx.messages.some((msg) => msg.startsWith('H2 EVIDENCE '))).toBe(false);
   }
+});
+
+test('a native wake services only overdue work on this live run and records numeric timings', async () => {
+  const fx = createRuntimeHarness();
+  const wake = (n: number) => `H2 PULSE ${RUN} ${n}`;
+  await fx.begin();
+  fx.dispatchMessage(wake(1));
+  expect(fx.pulses).toBe(0);
+  fx.grant(1, 1_500);
+  const delayed = fx.pendingTimer()!;
+  fx.holdTimers(99);
+  fx.dispatchMessage(wake(1), { source: {} });
+  fx.dispatchMessage(wake(1).replace(RUN, 'f'.repeat(32)));
+  fx.dispatchMessage(wake(1) + ' ');
+  fx.dispatchMessage(wake(1_000_000));
+  expect(fx.pulses).toBe(0);
+  fx.dispatchMessage(wake(1));
+  expect(fx.pulses).toBe(1);
+  expect(fx.messages.some(m => m.startsWith('H2 FRAME'))).toBe(false);
+  fx.holdTimers(220);
+  fx.dispatchMessage(wake(2));
+  expect(fx.messages.slice(-2)).toEqual([
+    `H2 FRAME ${RUN} 1 1`, `H2 SAMPLE ${RUN} 2 40 51 12 9999 0 0 19 219 1 1 0`,
+  ]);
+  fx.dispatchMessage(`H2 IDLE ${RUN} 1 1`);
+  delayed();
+  fx.dispatchMessage(wake(2));
+  fx.dispatchMessage(wake(1));
+  expect(fx.pulses).toBe(2);
+  expect(fx.messages.filter(m => m.startsWith('H2 FRAME'))).toHaveLength(1);
+  fx.advance(100);
+  expect(fx.messages.at(-1)).toBe(`H2 FRAME ${RUN} 1 2`);
+  fx.dispatchMessage(STOP);
+  fx.dispatchMessage(wake(4));
+  expect(fx.pulses).toBe(2);
+  expect(fx.stops).toBe(1);
+
+  const expired = createRuntimeHarness();
+  await expired.begin();
+  expired.grant(1, 500);
+  expired.holdTimers(500);
+  expired.dispatchMessage(wake(2));
+  expect(expired.pulses).toBe(0);
+  expect(expired.messages.some(m => /^H2 (SAMPLE|FRAME)/.test(m))).toBe(false);
 });
 
 test('clears matching production idle pending frame and reschedules at 100ms without buffer, RELEASED, paint, or input', async () => {

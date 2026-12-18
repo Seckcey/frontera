@@ -2,6 +2,8 @@
 
 #include "staff_web_resources.hpp"
 
+#include <array>
+#include <charconv>
 #include <functional>
 
 namespace frontera::staff_web {
@@ -18,6 +20,62 @@ inline constexpr int viewport_left = -viewport_width - 1;
 struct Page {
     std::uint64_t generation;
     bool completed;
+};
+
+// Local timing observations only. A reply can neither renew a grant nor
+// satisfy any of the browser, desktop or service cleanup obligations.
+struct PulseSample {
+    unsigned age = 9999;
+    std::array<unsigned, 11> fields{9999, 9999, 9999, 9999, 9999, 9999, 9999, 9999, 9999, 9999, 9999};
+};
+
+class PulseTracker {
+    std::uint64_t sent_at_ = 0, received_at_ = 0;
+    unsigned sent_ = 0, received_ = 0;
+    PulseSample last_;
+public:
+    bool due(std::uint64_t now) const {
+        return sent_ < 999999 && (!sent_ || (now >= sent_at_ && now - sent_at_ >= 100));
+    }
+
+    std::string next(std::string_view run, std::uint64_t now) {
+        if (run.size() != 32 || !due(now)) return {};
+        sent_at_ = now;
+        return "H2 PULSE " + std::string(run) + " " + std::to_string(++sent_);
+    }
+
+    bool record(std::string_view wire, std::string_view run, std::uint64_t now) {
+        constexpr std::string_view prefix = "H2 SAMPLE ";
+        if (run.size() != 32 || !wire.starts_with(prefix) || now < sent_at_) return false;
+        wire.remove_prefix(prefix.size());
+        if (!wire.starts_with(run)) return false;
+        wire.remove_prefix(run.size());
+        const auto number = [&wire](unsigned& value, unsigned limit) {
+            if (wire.size() < 2 || wire.front() != ' ') return false;
+            wire.remove_prefix(1);
+            const char* first = wire.data();
+            const auto [end, ec] = std::from_chars(first, first + wire.size(), value);
+            if (ec != std::errc{} || value > limit || (end - first > 1 && *first == '0')) return false;
+            wire.remove_prefix(static_cast<std::size_t>(end - first));
+            return true;
+        };
+        unsigned ordinal = 0;
+        if (!number(ordinal, sent_) || ordinal <= received_ || ordinal % 2 || sent_ - ordinal > 1) return false;
+        PulseSample sample;
+        for (auto& field : sample.fields) if (!number(field, 9999)) return false;
+        if (!wire.empty() || sample.fields[8] > 2 || sample.fields[9] > 3 || sample.fields[10] > 1) return false;
+        received_ = ordinal;
+        received_at_ = now;
+        last_ = sample;
+        return true;
+    }
+
+    PulseSample sample(std::uint64_t now) const {
+        auto result = last_;
+        if (received_ && now >= received_at_)
+            result.age = static_cast<unsigned>(std::min<std::uint64_t>(9998, now - received_at_));
+        return result;
+    }
 };
 
 struct BufferClosed {
@@ -201,6 +259,8 @@ public:
     // dispatched records the actual COM result even when a nested Stop
     // invalidates the operation before the caller regains control.
     bool post(std::string_view command, bool* dispatched = nullptr);
+    void pulse();
+    PulseSample sample() const;
     std::string socket_origin() const;
     tunnel_web::PixelPost post_pixels(std::string_view metadata, std::shared_ptr<const std::vector<std::uint8_t>> rgba);
     void revoke();

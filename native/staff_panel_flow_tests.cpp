@@ -47,7 +47,8 @@ struct Scenario {
     void report_stop(unsigned site, unsigned, unsigned link_reason, unsigned, unsigned, unsigned progress, unsigned cleanup,
                      bool web_failed, bool, unsigned, unsigned limit_kind, unsigned, unsigned,
                      unsigned frame_age, unsigned pixel_age, unsigned close_reason, unsigned panel_loss,
-                     unsigned paint_age, unsigned grant_age, unsigned grant_ttl) {
+                     unsigned paint_age, unsigned grant_age, unsigned grant_ttl, const sw::PulseSample& pulse) {
+        check(pulse.age == 17, "the timing snapshot was taken before browser revocation");
         check(grant_ttl == 2500 && grant_age < 9999, "record the accepted transport grant age and original TTL");
         check((progress & 32u) ? paint_age < 9999 : paint_age == 9999, "only acknowledged paints have an age");
         check(panel_loss == (cover_panel ? 4u : 0u), "only an actual panel failure is attributed to the panel");
@@ -75,6 +76,12 @@ struct Scenario {
             return true;
         }
         const char* failure() const { return nullptr; }
+        void pulse() { check(test.allowed && !test.revoked && !test.closed, "no wake outside live sharing"); }
+        sw::PulseSample sample() const {
+            sw::PulseSample value;
+            if (!test.revoked) value.age = 17;
+            return value;
+        }
         std::string socket_origin() const { return "wss://media.example.com"; }
         bool post(std::string_view cmd, bool* sent = nullptr) {
             const auto kind = cmd.starts_with("H2 PREPARE ") ? sw::Action::prepare :

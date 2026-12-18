@@ -111,6 +111,20 @@ public:
 
     std::string socket_origin() const { return on_sta() ? package_.manifest.socket : std::string{}; }
 
+    void pulse() {
+        if (!on_sta() || !pulses_.due(GetTickCount64()) || !open() || !proof_.pulse_allowed(current_unix_ms())) return;
+        const auto view = view_;
+        const auto checked = current();
+        if (!checked || !checked->completed || !allow(Action::message, true, {}) ||
+            !open() || view_.Get() != view.Get() || !proof_.pulse_allowed(current_unix_ms())) return;
+        const auto wire = pulses_.next(proof_.run(), GetTickCount64());
+        // A missed wake-up is harmless. The existing timers and independent
+        // expiry watchdog continue to run even if the renderer never replies.
+        if (!wire.empty()) (void)view->PostWebMessageAsString(wide(wire).c_str());
+    }
+
+    PulseSample sample() const { return on_sta() ? pulses_.sample(GetTickCount64()) : PulseSample{}; }
+
     bool post(std::string_view wire, bool* dispatched) {
         if (dispatched) *dispatched = false;
         if (!on_sta()) return false;
@@ -485,6 +499,7 @@ private:
     std::shared_ptr<std::atomic<Cleanup>> retirement_;
     EventRegistrationToken exit_token_{};
     ProofState proof_;
+    PulseTracker pulses_;
     const char* failure_ = nullptr;
     UINT64 navigation_id_ = 0, close_deadline_ = 0;
     UINT32 browser_pid_ = 0, exited_pid_ = 0;
@@ -620,6 +635,15 @@ void Surface::State::receive(ICoreWebView2WebMessageReceivedEventArgs* args) {
             return;
         }
     }
+    if (wire->starts_with("H2 SAMPLE ")) {
+        if (!proof_.pulse_allowed(current_unix_ms())) return;
+        const auto checked = current();
+        if (checked && checked->completed && allow(Action::message, true, *wire) &&
+            open() && proof_.pulse_allowed(current_unix_ms())) {
+            pulses_.record(*wire, proof_.run(), GetTickCount64());
+        }
+        return;
+    }
     accept(*wire);
 }
 
@@ -728,6 +752,8 @@ bool Surface::start() { const auto state = state_; return state->start(); }
 std::optional<Page> Surface::current() const { const auto state = state_; return state->current(); }
 const char* Surface::failure() const { return state_->failure(); }
 std::string Surface::socket_origin() const { return state_->socket_origin(); }
+void Surface::pulse() { const auto state = state_; state->pulse(); }
+PulseSample Surface::sample() const { return state_->sample(); }
 bool Surface::post(std::string_view command, bool* dispatched) {
     const auto state = state_;
     return state->post(std::string(command), dispatched);

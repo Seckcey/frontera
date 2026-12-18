@@ -90,6 +90,9 @@ export class StaffTunnelHost {
   private frame: FrameRequest | null = null;
   private drain: Drain | null = null;
   private frameTimer?: number;
+  private frameDue = 0;
+  private lastPulse = 0;
+  private peakFrameDelay = 0;
   private nextFrame = 1;
   private preparing = false;
   private starting = false;
@@ -118,6 +121,10 @@ export class StaffTunnelHost {
     }
     const now = this.time();
     if (!now) return;
+    if (this.dependencies.productionProof && typeof value === 'string' && value.startsWith('H2 PULSE ')) {
+      this.servicePulse(value, now);
+      return;
+    }
     const command = parseHostCommandWithPolicy(value, this.dependencies.policy, now.wall);
     if (!command) {
       if (this.dependencies.productionProof === true) {
@@ -365,13 +372,49 @@ export class StaffTunnelHost {
     if (!this.post(`H2 INPUT ${this.run} ${grant.sequence} ${nativeCommand(input)}`)) this.fail();
   }
 
+  // A pulse carries only a per-run ordinal, never a grant. WebView2 may
+  // service its bridge even while it coalesces or delays window timers.
+  private servicePulse(wire: string, now: HostTime): void {
+    if (this.phase !== 'running' || !this.run || !this.session || !this.liveGrant(now) ||
+        !this.dependencies.policy.validPins() || wire.length > 48) return;
+    const match = /^H2 PULSE ([a-f0-9]{32}) ([1-9][0-9]{0,5})$/.exec(wire);
+    if (!match || match[0] !== wire || match[1] !== this.run) return;
+    const ordinal = Number(match[2]);
+    if (ordinal <= this.lastPulse) return;
+    this.lastPulse = ordinal;
+    const status = this.session.serviceHostTimers?.();
+    if (!status || this.phase !== 'running') return;
+    if (this.frameTimer !== undefined && now.mono >= this.frameDue) {
+      this.dependencies.clearTimer(this.frameTimer);
+      this.fireFrameTimer(now);
+    }
+    if (this.phase !== 'running' || !this.dependencies.trusted() || ordinal % 2 !== 0) return;
+    const frameState = this.encoding ? 2 : this.frame?.awaitingPixels ? 1 : status.frameKiB > 0 ? 3 : 0;
+    const metrics = [
+      status.localAge, status.peerAge, status.sentAge, status.ackAge, status.queuedKiB, status.frameKiB,
+      status.lateMs, this.peakFrameDelay, status.pending, frameState,
+      typeof document !== 'undefined' && document.hidden ? 1 : 0,
+    ].map(v => Number.isFinite(v) ? Math.min(9_999, Math.max(0, Math.floor(v))) : 9_999);
+    // A measurement cannot grant access, prove cleanup or change the outcome.
+    this.post(`H2 SAMPLE ${this.run} ${ordinal} ${metrics.join(' ')}`);
+  }
+
+  private fireFrameTimer(now: HostTime): void {
+    this.peakFrameDelay = Math.max(this.peakFrameDelay, now.mono - this.frameDue);
+    this.frameTimer = undefined;
+    this.requestFrame();
+  }
+
   private scheduleFrame(): void {
     const now = this.time();
     if (this.frame || this.frameTimer !== undefined || !this.session || !now || !this.liveGrant(now)) return;
-    this.frameTimer = this.dependencies.setTimer(() => {
-      this.frameTimer = undefined;
-      this.requestFrame();
+    this.frameDue = now.mono + FRAME_INTERVAL_MS;
+    const id = this.dependencies.setTimer(() => {
+      if (this.frameTimer !== id) return;
+      const fired = this.time();
+      if (fired) this.fireFrameTimer(fired);
     }, FRAME_INTERVAL_MS);
+    this.frameTimer = id;
   }
 
   private requestFrame(): void {

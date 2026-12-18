@@ -767,6 +767,40 @@ void post_and_release_frame(ProofHarness& h, Time grant_seq, Time frame_id, Time
     check(h.receive(released_wire(frame_id)) == Decision::accept, "frame released and closed");
 }
 
+void pulse_timing() {
+    const auto pkg = parse_manifest(manifest());
+    check(pkg.has_value(), "pulse test manifest");
+    ProofHarness h(*pkg);
+    check(!h.state.pulse_allowed(h.now), "no wake before consent and navigation");
+    bring_to_active(h);
+    check(!h.state.pulse_allowed(h.now), "manifest alone cannot enable wake");
+    check(h.receive(grant_wire()) == Decision::accept && h.state.pulse_allowed(h.now), "live grant permits wake");
+    check(!h.state.pulse_allowed(103'000), "no wake at exact expiry");
+    PulseTracker tracker;
+    check(tracker.sample(0).age == 9999 && tracker.next(run, 0) == "H2 PULSE " + std::string(run) + " 1",
+          "first wake has no sample");
+    check(tracker.next(run, 99).empty() && tracker.next(run, 100) == "H2 PULSE " + std::string(run) + " 2",
+          "at most one wake per 100 ms");
+    const std::string prefix = "H2 SAMPLE " + std::string(run) + " ";
+    const std::string fields = " 12 15 99 9999 0 3 4 50 2 3 1";
+    const auto sample = prefix + "2" + fields;
+    check(!tracker.record(sample, other_run, 101) && !tracker.record(prefix + "1" + fields, run, 101) &&
+          !tracker.record(prefix + "4" + fields, run, 101) && !tracker.record(prefix + "02" + fields, run, 101),
+          "run, cadence and sent ordinal required");
+    for (const auto* bad : {"", " ", " 10000 15 99 0 0 3 4 50 2 3 1", " 0 0 0 0 0 0 0 0 3 3 1",
+                            " 0 0 0 0 0 0 0 0 2 4 1", " 0 0 0 0 0 0 0 0 2 3 2", " -1 0 0 0 0 0 0 0 0 0 0"}) {
+        check(!tracker.record(prefix + "2" + bad, run, 101), "malformed sample rejected");
+    }
+    check(!tracker.record(sample + " 0", run, 101) && tracker.sample(101).age == 9999, "no partial observations");
+    check(tracker.record(sample, run, 102) && !tracker.record(sample, run, 103) &&
+          tracker.sample(120).age == 18 && tracker.sample(120).fields[7] == 50, "valid sample ages once");
+    check(!tracker.next(run, 200).empty() && !tracker.next(run, 300).empty() && !tracker.next(run, 400).empty() &&
+          !tracker.next(run, 500).empty() && !tracker.record(prefix + "4" + fields, run, 510) &&
+          tracker.sample(20'000).age == 9998, "late delivery cannot refresh stale timing");
+    h.state.revoke();
+    check(!h.state.pulse_allowed(h.now), "stop disables wake regardless of lease time");
+}
+
 void proof_readiness_and_manifest() {
     const auto pkg = parse_manifest(manifest());
     check(pkg.has_value(), "manifest for readiness tests");
@@ -4079,6 +4113,7 @@ int wmain(int argc, const wchar_t* const* argv) {
     idle_protocol();
     identity();
     buffers();
+    pulse_timing();
     proof_readiness_and_manifest();
     proof_paint_and_input();
     proof_evidence_and_shutdown_directions();

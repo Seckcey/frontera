@@ -1814,6 +1814,47 @@ test.describe('Tunnel transport unit contracts', () => {
     }
   }
 
+  test('a host wake services one due nonce, never early or after the peer lease expires', async () => {
+    await withFastViewer((h, at, _release, onHost) => {
+      const service = () => onHost(() => h.hostSession.serviceHostTimers!());
+      const snapshot = () => onHost(() => h.hostSession.getSnapshot());
+      at(40);
+      h.sendChallenge('host');
+      h.drainInboundQueue();
+      at(399);
+      expect(service()?.pending).toBe(1);
+      expect(snapshot().localLeaseSeq).toBe(1);
+      at(450);
+      expect(service()?.lateMs).toBe(50);
+      h.drainInboundQueue();
+      expect(service()?.pending).toBe(0);
+      expect(snapshot().localLeaseSeq).toBe(2);
+      expect(h.viewerSession.getSnapshot().peerLeaseSeq).toBe(2);
+      at(470);
+      h.sendChallenge('host');
+      h.drainInboundQueue();
+      at(3_000);
+      expect(service()).toBeNull();
+      expect(snapshot().state).toBe('stopping');
+      expect(h.stopRequests).toEqual(['host']);
+    });
+  });
+
+  test('a verified viewer renewal can wake a delayed host response without a native pulse', async () => {
+    await withFastViewer((h, at, _release, onHost) => {
+      at(50);
+      h.sendChallenge('host');
+      h.drainInboundQueue();
+      at(600);
+      h.sendChallenge('viewer');
+      h.drainInboundQueue();
+      const host = onHost(() => h.hostSession.getSnapshot());
+      expect([host.localLeaseSeq, host.peerLeaseSeq]).toEqual([2, 2]);
+      expect(h.viewerSession.getSnapshot().peerLeaseSeq).toBe(2);
+      expect(h.stopRequests).toEqual([]);
+    });
+  });
+
   test('a 1523 ms viewer window survives one delayed reply without granting a fresh TTL on arrival', async () => {
     await withFastViewer((h, at, release, onHost) => {
       expect(h.viewerSession.getSnapshot().localLeaseRemainingMs).toBe(1_523);
