@@ -1,6 +1,9 @@
 import sodium from 'libsodium-wrappers-sumo';
 import { type RemoteInput } from './input';
 import { type Role } from './protocol';
+/* staff-viewer:begin */
+import { StaffLeaseClock } from './staff-lease-clock';
+/* staff-viewer:end */
 import {
   ACK_PACE_MS,
   CHALLENGE_PACE_MS,
@@ -220,6 +223,9 @@ interface InflightChallenge {
   readonly seq: number;
   readonly nonce: string;
   readonly sentMonoMs: number;
+  /* staff-viewer:begin */
+  readonly sentWallMs: number;
+  /* staff-viewer:end */
 }
 
 interface PendingStopChallenge {
@@ -561,6 +567,7 @@ function runTunnelSession(
   let peerLeaseMonoDeadline = 0;
   let peerLeaseWallDeadline = 0;
   /* staff-viewer:begin */
+  let viewerClock: StaffLeaseClock | null = null;
   let lastLocalCommit = 0;
   let lastPeerCommit = 0;
   let renewalObservation: RenewalObservation | undefined;
@@ -1397,6 +1404,9 @@ function runTunnelSession(
     }
 
     const sentMonoMs = performance.now();
+    /* staff-viewer:begin */
+    const sentWallMs = Date.now();
+    /* staff-viewer:end */
     if (!sendControlText(envelope)) {
       enterStopping('control_send_failed', false);
       finalizeUnconfirmedNow('control_send_failed');
@@ -1409,6 +1419,9 @@ function runTunnelSession(
       seq: nextSeq,
       nonce,
       sentMonoMs,
+      /* staff-viewer:begin */
+      sentWallMs,
+      /* staff-viewer:end */
     };
   };
 
@@ -1465,6 +1478,9 @@ function runTunnelSession(
     scheduledNonce = nonce;
     challengePaceTimer = clearTimer(challengePaceTimer);
     challengePaceTimer = setTimeout(() => {
+      /* staff-viewer:begin */
+      if (scheduledNonce !== nonce) return;
+      /* staff-viewer:end */
       challengePaceTimer = null;
       const pending = scheduledNonce;
       scheduledNonce = null;
@@ -1568,16 +1584,21 @@ function runTunnelSession(
       checkDeadlinesNow();
       return false;
     }
-    if (recvWall >= lease.expiresMs || commitWall >= lease.expiresMs || isHardExpired(recvMono, recvWall)) {
+    const wallDeadline = Math.min(
+      /* staff-viewer:begin */
+      viewerClock?.wallDeadline(lease.expiresMs, recvMono, recvWall) ??
+      /* staff-viewer:end */
+      lease.expiresMs, cfg.hardExpiryMs,
+    );
+    if (recvWall >= wallDeadline || commitWall >= wallDeadline || isHardExpired(recvMono, recvWall)) {
       return false;
     }
 
-    const wallRem = Math.min(lease.expiresMs, cfg.hardExpiryMs) - recvWall;
+    const wallRem = wallDeadline - recvWall;
     const cappedRem = Math.min(lease.ttlMs, MAX_LEASE_TTL_MS, wallRem);
     if (cappedRem < 1) return false;
 
     const monoDeadline = Math.min(recvMono + cappedRem, cfg.hardExpiryMonoDeadline);
-    const wallDeadline = Math.min(lease.expiresMs, cfg.hardExpiryMs);
     if (
       recvMono >= monoDeadline ||
       recvWall >= wallDeadline ||
@@ -1896,6 +1917,18 @@ function runTunnelSession(
         }
         return;
       }
+      /* staff-viewer:begin */
+      // A browser may defer the pacing timer while still dispatching socket
+      // traffic. Use a verified peer renewal to service an already due nonce.
+      // Never generate a new challenge, send twice or shorten the pace.
+      if (role === 'viewer' && callbacks.staffViewer && scheduledNonce !== null &&
+          performance.now() - lastChallengeSentMonoMs >= CHALLENGE_PACE_MS / 2) {
+        const pending = scheduledNonce;
+        scheduledNonce = null;
+        challengePaceTimer = clearTimer(challengePaceTimer);
+        sendChallengeNow(pending);
+      }
+      /* staff-viewer:end */
       emitGrantIfLive();
       return;
     }
@@ -2317,13 +2350,20 @@ function runTunnelSession(
         drainOnDeadlineStop();
         return;
       }
-      if (recvWall >= lease.expiresMs) {
+      const wallDeadline = Math.min(
+        /* staff-viewer:begin */
+        // Charge time spent asleep even if the monotonic clock paused.
+        viewerClock ? challengeSnapshot.sentWallMs + lease.ttlMs : cfg.hardExpiryMs,
+        viewerClock?.wallDeadline(lease.expiresMs, recvMono, recvWall) ??
+        /* staff-viewer:end */
+        lease.expiresMs, cfg.hardExpiryMs,
+      );
+      if (recvWall >= wallDeadline) {
         enterStopping('invalid_lease', true);
         return;
       }
 
       const sentMonoMs = challengeSnapshot.sentMonoMs;
-      const wallDeadline = Math.min(lease.expiresMs, cfg.hardExpiryMs);
       const monoSinceSent = sentMonoMs + Math.min(lease.ttlMs, MAX_LEASE_TTL_MS);
       const monoFromRecvWall = recvMono + (wallDeadline - recvWall);
       const monoFromCommitWall = commitMono + (wallDeadline - commitWall);
@@ -2346,6 +2386,11 @@ function runTunnelSession(
         return;
       }
 
+      /* staff-viewer:begin */
+      if (!hasLocalLease && role === 'viewer' && callbacks.staffViewer) {
+        viewerClock = StaffLeaseClock.fromFirstReply(lease, sentMonoMs, challengeSnapshot.sentWallMs);
+      }
+      /* staff-viewer:end */
       inflightChallenge = null;
       hasLocalLease = true;
       hadLocalLeaseOrDrained = true;

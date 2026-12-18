@@ -1,5 +1,35 @@
 # Private Windows pilot preparation
 
+## Viewer renewal with the installed 0.1.17 helper
+
+On December 18 the laptop stopped after 78 seconds. The viewer had 1,523 ms
+available and observed expiry at 1,537 ms. The portal confirmed Stop and the
+tower returned to Ready on the same Agent process. A synthetic viewer clock
+1,475 ms ahead combined with a 1,350 ms delay sending a renewal reproduced
+the 1,523 ms window. Either condition alone passed. The laptop clock and
+the actual path delay were not measured.
+
+The first signed viewer reply has to pass the original deadlines. The viewer
+uses the request time and the verified gateway expiry minus the signed
+remaining lifetime to estimate how far its clock is ahead. The estimate
+charges the whole outbound delay, reserves another 100 ms and corrects at
+most two seconds. It is fixed for that connection. Later signed renewals
+use the same time reference for the two parties. A verified computer renewal
+can also wake a deferred viewer timer once its normal 400 ms wait has passed.
+
+The gateway still sets expiry. The viewer still counts time from the request,
+honors shorter grants, and stops if either previous deadline has passed.
+The separate session limit, visible Stop, signed confirmation and Windows
+clock settings stay unchanged. A stale or missing receipt must never produce
+a confirmed Stop.
+
+Deploy only the private viewer script, its matching manifest and script hash
+under the existing release locks. Keep the prior three files together for
+rollback. The installed helper, Agent and Companion stay in place. Open a
+fresh viewer from the computer page after the change. Check readable text,
+input, idle time beyond 15 minutes, deliberate Stop and a new connection
+without restarting the Agent. Record the live result separately from lab tests.
+
 ## Screen delivery in the 0.1.17 candidate
 
 The laptop reported a computer renewal timeout with 1,636 ms available.

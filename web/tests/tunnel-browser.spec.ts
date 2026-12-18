@@ -14,6 +14,7 @@ import * as readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import sodium from 'libsodium-wrappers-sumo';
+import { StaffLeaseClock } from '../src/staff-lease-clock';
 import {
   prepareTunnel,
   type Role,
@@ -1746,6 +1747,145 @@ test.describe('Tunnel transport unit contracts', () => {
     }
   });
 
+  test('viewer time uses the signed issue bound and charges the entire trip, sleep and clock changes', () => {
+    const server = 1_900_000_000_000;
+    const first = { seq: 1, nonce: 'verified', expiresMs: server + 2_999, ttlMs: 2_999 };
+    expect(StaffLeaseClock.fromFirstReply(first, 500, server - 500)).toBeNull();
+    expect(StaffLeaseClock.fromFirstReply(first, 500, server + 100)).toBeNull();
+    const fast = server + 1_477;
+    const clock = StaffLeaseClock.fromFirstReply(first, 500, fast)!;
+    // A later signed lease is clipped by policy to 710 ms after the sample.
+    // Receipt 200 ms after send leaves at most 410 ms, never another full TTL.
+    const expires = server + 710;
+    const budget = (mono: number, wall: number) =>
+      clock.wallDeadline(expires, 500 + mono, fast + wall) - (fast + wall);
+    expect(budget(200, 200)).toBe(410);
+    expect(budget(200, -1_277)).toBe(410);
+    expect(budget(200, 610)).toBe(0);
+    expect(budget(610, 200)).toBe(0);
+    expect(budget(611, 611)).toBeLessThan(0);
+    const capped = StaffLeaseClock.fromFirstReply(first, 500, server + 2_500)!;
+    expect(capped.wallDeadline(expires, 500, server + 2_500)).toBe(expires + 2_000);
+    // Extra transit before issuance can only reduce the observed clock lead.
+    const delayed = StaffLeaseClock.fromFirstReply({ ...first, expiresMs: first.expiresMs + 250 }, 500, fast)!;
+    expect(delayed.wallDeadline(expires, 700, fast + 200)).toBe(fast + 360);
+  });
+
+  async function withFastViewer(
+    fn: (h: PairedLoopbackHarness, at: (ms: number) => void, release: () => void,
+         onHost: <T>(read: () => T) => T) => void,
+  ) {
+    await sodium.ready;
+    const epoch = Date.now();
+    const wall = Object.getOwnPropertyDescriptor(Date, 'now')!;
+    const mono = Object.getOwnPropertyDescriptor(globalThis.performance, 'now');
+    let now = 0;
+    let hostClock = false;
+    const onHost = <T>(read: () => T): T => {
+      hostClock = true;
+      try { return read(); } finally { hostClock = false; }
+    };
+    let delayed: (() => void) | undefined;
+    try {
+      Object.defineProperty(Date, 'now', { configurable: true, value: () => epoch + now + (hostClock ? 0 : 1_477) });
+      Object.defineProperty(globalThis.performance, 'now', { configurable: true, value: () => 10_000 + now });
+      await withPairedLoopbackHarness({
+        initialHostTtlMs: 3_000, initialViewerTtlMs: 3_000, allowClientStop: true,
+        authorityNow: () => epoch + now,
+        deliverOnHostClock: onHost,
+        forwardViewerLease: (seq, deliver) => {
+          if (seq === 3) delayed = deliver;
+          else deliver();
+        },
+        makeCallbacks: () => ({
+          viewer: { staffViewer: true, onFrame: (frame) => { frame.present(() => true); } },
+          host: { hostProof: { onEvidence: () => true, onFrameSent: () => true, onFrameAcknowledged: () => true } },
+        }),
+      }, (h) => fn(h, (ms) => { now = ms; }, () => {
+        expect(delayed).toBeDefined();
+        delayed!();
+        delayed = undefined;
+        h.drainInboundQueue();
+      }, onHost));
+    } finally {
+      Object.defineProperty(Date, 'now', wall);
+      if (mono) Object.defineProperty(globalThis.performance, 'now', mono);
+      else delete (globalThis.performance as unknown as Record<string, unknown>)['now'];
+    }
+  }
+
+  test('a 1523 ms viewer window survives one delayed reply without granting a fresh TTL on arrival', async () => {
+    await withFastViewer((h, at, release, onHost) => {
+      expect(h.viewerSession.getSnapshot().localLeaseRemainingMs).toBe(1_523);
+      at(400);
+      h.sendChallenge('viewer');
+      h.drainInboundQueue();
+      expect(h.viewerSession.getSnapshot().localLeaseRemainingMs).toBe(2_900);
+      at(800);
+      h.sendChallenge('viewer');
+      h.sendChallenge('host');
+      h.drainInboundQueue();
+      expect(h.viewerSession.getSnapshot().localLeaseSeq).toBe(2);
+      at(2_150);
+      release();
+      const v = h.viewerSession.getSnapshot();
+      expect(v.state).toBe('active');
+      expect(v.localLeaseSeq).toBe(3);
+      expect(v.localLeaseRemainingMs).toBe(1_550);
+      expect(v.peerLeaseRemainingMs).toBe(1_550);
+      expect(onHost(() => h.hostSession.getSnapshot().peerLeaseRemainingMs)).toBe(1_650);
+      expect(h.stopRequests).toEqual([]);
+      // A shorter signed grant is still binding.
+      at(2_200);
+      h.setLeaseTtlMs(610);
+      h.sendChallenge('viewer');
+      h.drainInboundQueue();
+      expect(h.viewerSession.getSnapshot().localLeaseRemainingMs).toBe(510);
+      at(2_710);
+      expect(h.viewerSession.getSnapshot().state).toBe('stopping');
+      expect(h.stopRequests).toEqual(['viewer']);
+    });
+  });
+
+  test('a delayed renewal cannot revive an expired viewer or use the remaining peer budget', async () => {
+    await withFastViewer((h, at, release) => {
+      at(400);
+      h.sendChallenge('viewer');
+      h.drainInboundQueue();
+      at(800);
+      h.sendChallenge('viewer');
+      h.sendChallenge('host');
+      h.drainInboundQueue();
+      at(3_300);
+      release();
+      const v = h.viewerSession.getSnapshot();
+      expect(v.state).toBe('stopping');
+      expect(v.localLeaseSeq).toBe(2);
+      expect(v.localLeaseRemainingMs).toBe(0);
+      expect(v.canSendInput).toBe(false);
+      expect(h.stopRequests).toEqual(['viewer']);
+    });
+  });
+
+  test('an authenticated peer renewal services a deferred viewer timer once at the normal pace', async () => {
+    await withFastViewer((h, at) => {
+      // No timers run during this synchronous test.
+      at(40);
+      h.sendChallenge('viewer');
+      h.drainInboundQueue();
+      expect(h.viewerSession.getSnapshot().localLeaseSeq).toBe(1);
+      at(450);
+      h.sendChallenge('host');
+      h.drainInboundQueue();
+      expect(h.viewerSession.getSnapshot().localLeaseSeq).toBe(2);
+      at(900);
+      h.sendChallenge('host');
+      h.drainInboundQueue();
+      expect(h.viewerSession.getSnapshot().localLeaseSeq).toBe(2);
+      expect(h.stopRequests).toEqual([]);
+    });
+  });
+
   test('staff viewer renews in time for a fast host across a short delay and stops on a longer outage',
     () => checkStaffRenewal('viewer'));
   test('staff host renews across a 2400 ms one-way delay but the viewer still expires on a longer outage',
@@ -2229,6 +2369,9 @@ interface PairedLoopbackHarness {
 
 interface PairedLoopbackOptions {
   readonly authorityBehindMs?: number;
+  readonly authorityNow?: () => number;
+  readonly deliverOnHostClock?: (deliver: () => void) => void;
+  readonly forwardViewerLease?: (seq: number, deliver: () => void) => void;
   readonly forwardViewerMedia?: (deliver: () => void) => void;
   readonly forwardHostMedia?: (bytes: number, deliver: () => void) => void;
   readonly initialViewerTtlMs?: number;
@@ -2352,7 +2495,11 @@ async function withPairedLoopbackHarness(
         steps++;
         const next = inboundQueue.shift();
         if (!next) break;
-        next.socket.deliverQueuedNow(next.data);
+        if (opts.deliverOnHostClock && PairedLoopbackSocket.instances.indexOf(next.socket) >= 2) {
+          opts.deliverOnHostClock(() => next.socket.deliverQueuedNow(next.data));
+        } else {
+          next.socket.deliverQueuedNow(next.data);
+        }
         if (callbackOrWireError) {
           throw callbackOrWireError;
         }
@@ -2518,11 +2665,15 @@ async function withPairedLoopbackHarness(
             seq,
             nonce,
             ttlMs,
-            expiresMs: Math.min(hardExpiryMs, Date.now() + ttlMs - (opts.authorityBehindMs ?? 0)),
+            expiresMs: Math.min(hardExpiryMs, (opts.authorityNow?.() ?? Date.now()) + ttlMs - (opts.authorityBehindMs ?? 0)),
           },
           authorityKeys.privateKey,
         );
-        sock.enqueueFromServer(signedLease);
+        if (expectedRole === 'viewer' && opts.forwardViewerLease) {
+          opts.forwardViewerLease(seq, () => sock.enqueueFromServer(signedLease));
+        } else {
+          sock.enqueueFromServer(signedLease);
+        }
       };
     };
 
