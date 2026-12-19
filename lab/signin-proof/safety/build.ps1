@@ -1,0 +1,22 @@
+# Builds the isolated peer fixture. Output goes to the folder given, never into the repository.
+param([Parameter(Mandatory)][string]$Out, [switch]$Test,
+    [string]$VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools')
+$ErrorActionPreference = 'Stop'
+$repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..')).TrimEnd('\') + '\'
+$Out = [IO.Path]::GetFullPath($Out)
+if (($Out + '\').StartsWith($repository, [StringComparison]::OrdinalIgnoreCase)) { throw 'Build outside the repository.' }
+New-Item -ItemType Directory -Force $Out | Out-Null
+& (Join-Path $VisualStudioPath 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+$link = Join-Path $PSScriptRoot '..\..\..\native\staff_peer_link.cpp'
+$flags = '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/permissive-', '/utf-8', '/O2', '/MT', '/DUNICODE', '/D_UNICODE'
+Push-Location $Out
+try {
+    foreach ($name in 'peer_fixture', 'peer_tests') {
+        & cl.exe @flags (Join-Path $PSScriptRoot "$name.cpp") $link "/Fe$name.exe" /link advapi32.lib
+        if ($LASTEXITCODE -ne 0) { throw "$name did not build." }
+    }
+    if ($Test) {
+        & .\peer_tests.exe (Join-Path $PSScriptRoot 'peer_vectors.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'The peer tests failed.' }
+    }
+} finally { Pop-Location }
