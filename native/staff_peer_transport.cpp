@@ -304,7 +304,7 @@ void PeerTransport::grant() {
     const Limit until{std::min({local_->monotonic, peer_->monotonic, hard_.monotonic}), std::min({local_->wall, peer_->wall, hard_.wall})};
     if (const auto* reason = overdue(port_.now())) return leave(reason, true);
     granted_ = until;
-    const TransportGrant grant{++grant_sequence_, granted_local_, granted_peer_, until.monotonic, until.wall};
+    const TransportGrant grant{++grant_sequence_, granted_local_, granted_peer_, until.monotonic, until.wall, lease_wire_, peer_wire_};
     if (!observer_.granted(grant)) leave("callback_error", true);
 }
 
@@ -327,6 +327,7 @@ bool PeerTransport::accept_peer_lease(const Bytes& payload, std::int64_t sequenc
     peer_nonces_.insert(lease->nonce);
     peer_ = until;
     peer_sequence_ = lease->sequence;
+    peer_wire_ = text_of(payload);
     return true;
 }
 
@@ -669,8 +670,8 @@ void PeerTransport::confirm_stop() {
     stopped_sent_ = true;
 }
 
-void PeerTransport::stop() {
-    if (running()) return leave("local_stop", true);
+void PeerTransport::stop(std::string reason) {
+    if (running()) return leave(std::move(reason), true);
     if (phase_ != TransportPhase::prepared) return;
     phase_ = TransportPhase::ended;
     drop_secrets();

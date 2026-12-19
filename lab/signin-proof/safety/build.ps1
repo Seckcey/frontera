@@ -32,6 +32,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'control_tests did not build.' }
     & cl.exe @flags (Join-Path $PSScriptRoot 'encoder_tests.cpp') "$native\staff_console_encoder.cpp" "$native\staff_peer_transport.cpp" "$native\staff_peer_records.cpp" "$native\secure_console_capture.cpp" "$native\secure_console_observation.cpp" $page (Join-Path $PSScriptRoot 'fake_crypto.cpp') /Feencoder_tests.exe /link bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
     if ($LASTEXITCODE -ne 0) { throw 'encoder_tests did not build.' }
+    & cl.exe @flags (Join-Path $PSScriptRoot 'attempt_tests.cpp') "$native\staff_console_attempt.cpp" "$native\staff_peer_control.cpp" "$native\staff_console_encoder.cpp" "$native\staff_peer_transport.cpp" "$native\staff_peer_records.cpp" "$native\secure_console_capture.cpp" "$native\secure_console_observation.cpp" $page (Join-Path $PSScriptRoot 'fake_crypto.cpp') /Feattempt_tests.exe /link bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
+    if ($LASTEXITCODE -ne 0) { throw 'attempt_tests did not build.' }
     if ($Test) {
         & .\page_tests.exe (Join-Path $PSScriptRoot 'page_vectors.txt')
         if ($LASTEXITCODE -ne 0) { throw 'The page tests failed.' }
@@ -39,6 +41,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'The capture tests failed.' }
         & .\encoder_tests.exe
         if ($LASTEXITCODE -ne 0) { throw 'The encoder tests failed.' }
+        & .\attempt_tests.exe
+        if ($LASTEXITCODE -ne 0) { throw 'The attempt tests failed.' }
         & .\transport_tests.exe (Join-Path $PSScriptRoot 'transport_vectors.txt')
         if ($LASTEXITCODE -ne 0) { throw 'The transport tests failed.' }
         & .\control_tests.exe (Join-Path $PSScriptRoot 'control_vectors.txt')

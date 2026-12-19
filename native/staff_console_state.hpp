@@ -99,6 +99,9 @@ public:
     bool control() const { return phase_ == Phase::controlling && control_ && now_ - acquired_at_ < fresh_ms; }
     bool confirmed() const { return confirmed_; }
     Stamp stamp() const { return stamp_; }
+    unsigned owed() const { return owed_; } // Bits of Owed, all from one earlier screen.
+    std::uint32_t owed_generation() const { return owed_ ? owed_generation_ : 0; }
+    bool lost() const { return lost_; }     // Something will never come back.
 
     // A quiet screen still needs genuine new captures, also while a picture waits for its acknowledgment.
     // Give back an unpublished capture before starting the next one.

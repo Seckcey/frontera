@@ -55,6 +55,7 @@ struct TransportGrant {
     std::int64_t sequence = 0, local_lease = 0, peer_lease = 0;
     double monotonic_cutoff = 0;
     std::int64_t wall_cutoff = 0;
+    std::string_view local_wire, peer_wire; // The two signed leases that it comes from. Only for the length of the call.
 };
 
 struct TransportEnd {
@@ -123,7 +124,7 @@ public:
     void tick();
     std::optional<double> next_wake(); // On the monotonic clock. Call tick then.
 
-    void stop();
+    void stop(std::string reason = "local_stop");
     void cleaned_up(bool complete);
 
     std::size_t picture_room(); // The largest picture that may be sent now, or zero.
@@ -210,7 +211,7 @@ private:
     double last_challenge_ = 0;
     std::int64_t challenge_sequence_ = 0, local_sequence_ = 0, drained_sequence_ = 0, peer_sequence_ = 0;
     std::optional<Limit> local_, peer_, granted_; // The last grant ends by itself, even while newer leases are live.
-    std::string lease_wire_;
+    std::string lease_wire_, peer_wire_;
     std::int64_t grant_sequence_ = 0, granted_local_ = 0, granted_peer_ = 0;
 
     std::unique_ptr<RecordSender> sender_;

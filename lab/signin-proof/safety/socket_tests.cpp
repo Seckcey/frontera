@@ -56,7 +56,7 @@ void PeerTransport::binary(Lane lane, View packet) { recorder.events.push_back({
 void PeerTransport::closed(Lane lane) { recorder.events.push_back({lane, 'c', {}}); }
 void PeerTransport::tick() {}
 std::optional<double> PeerTransport::next_wake() { return recorder.runs ? std::optional(port_.now().monotonic + 1'000) : std::nullopt; }
-void PeerTransport::stop() { phase_ = TransportPhase::ended; }
+void PeerTransport::stop(std::string) { phase_ = TransportPhase::ended; }
 } // namespace frontera::staff_peer
 
 namespace {

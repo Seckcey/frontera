@@ -2,10 +2,7 @@
 // real state machine, the real connection logic and a viewer played by the test. Drawn pictures only.
 
 #include "../../../native/staff_console_encoder.hpp"
-#include "../../../native/staff_peer_transport.hpp"
-
-#include <wincodec.h>
-#include <wrl/client.h>
+#include "fake_viewer.hpp"
 
 #include <atomic>
 #include <iostream>
@@ -14,6 +11,10 @@
 
 using namespace frontera;
 using namespace frontera::staff_peer;
+using testing::Port;
+using testing::decode_jpeg;
+using testing::token;
+using testing::view_of;
 
 namespace {
 
@@ -42,26 +43,6 @@ Picture draw(std::uint32_t width, std::uint32_t height, Kind kind, int seed = 0)
     return picture;
 }
 
-struct Decoded { UINT width = 0, height = 0; std::vector<std::uint8_t> bgr; };
-Decoded decode(std::span<const std::uint8_t> jpeg) {
-    using Microsoft::WRL::ComPtr;
-    ComPtr<IWICImagingFactory> factory;
-    ComPtr<IWICStream> stream;
-    ComPtr<IWICBitmapDecoder> decoder;
-    ComPtr<IWICBitmapFrameDecode> frame;
-    ComPtr<IWICFormatConverter> converter;
-    Decoded out;
-    std::vector<std::uint8_t> copy(jpeg.begin(), jpeg.end());
-    const bool read = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->CreateStream(&stream)) &&
-                      SUCCEEDED(stream->InitializeFromMemory(copy.data(), static_cast<DWORD>(copy.size()))) && SUCCEEDED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) &&
-                      SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&out.width, &out.height)) && SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
-                      SUCCEEDED(converter->Initialize(frame.Get(), GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
-    if (!read) throw std::runtime_error("A JPEG could not be read");
-    out.bgr.resize(std::size_t{out.width} * out.height * 3);
-    if (FAILED(converter->CopyPixels(nullptr, out.width * 3, static_cast<UINT>(out.bgr.size()), out.bgr.data()))) throw std::runtime_error("A JPEG could not be read");
-    return out;
-}
-
 constexpr auto always = [] { return true; };
 
 void sizes() {
@@ -77,7 +58,7 @@ void sizes() {
                 check(made.jpeg.size() <= room && made.steps >= 1 && made.steps <= 9, "a picture fits its room");
                 const auto& step = jpeg_steps[made.steps - 1];
                 check(made.width == static_cast<std::uint32_t>(width * step.scale) && made.height == static_cast<std::uint32_t>(height * step.scale), "at one of the known sizes");
-                const auto back = decode(made.jpeg.view());
+                const auto back = decode_jpeg(made.jpeg.view());
                 check(back.width == made.width && back.height == made.height, "and can be read");
                 // Even a plain full HD picture takes 33 KB at full size, so the smallest room makes it step down.
                 if (kind == Kind::flat) check((made.steps == 1 || (made.steps <= 3 && room < 33 * 1024 && width * height > 1'100'000)) && std::abs(back.bgr[0] - 120) < 4 && std::abs(back.bgr[1] - 60) < 4 && std::abs(back.bgr[2] - 30) < 4, "a simple screen keeps its full size and its colors: step " + std::to_string(made.steps) + ", " + std::to_string(back.bgr[0]) + " " + std::to_string(back.bgr[1]) + " " + std::to_string(back.bgr[2]));
@@ -169,22 +150,6 @@ void hangs() {
 
 // ---- A whole attempt: state machine, encoder and connection on one side, a careful viewer on the other.
 
-struct Port final : TransportPort {
-    Clock time{5'000, 1'700'000'000'000};
-    std::vector<Bytes> media;
-    std::size_t waiting = 0;
-    int jump_at = 0; // At this question the clock has reached `jump_to`. Every question counts, also the one for the buffer.
-    double jump_to = 0;
-    void asked() { if (jump_at && !--jump_at) pass(jump_to - time.monotonic); }
-    Clock now() override { asked(); return time; }
-    bool connect(Lane, const SocketAddress&, std::string_view, std::string_view) override { return true; }
-    bool send(Lane lane, bool text, Bytes data) override { if (lane == Lane::media && !text) media.push_back(std::move(data)); else if (lane == Lane::control) last_text.assign(data.begin(), data.end()); return true; }
-    std::size_t buffered(Lane lane) override { asked(); return lane == Lane::media ? waiting : 0; }
-    void close(Lane) override {}
-    void pass(double ms) { time.monotonic += ms; time.wall += static_cast<std::int64_t>(ms); }
-    std::string last_text;
-};
-
 struct Owner final : TransportObserver {
     std::function<bool(const staff_console::Message&)> take = [](const staff_console::Message&) { return true; };
     std::vector<staff_console::Message> got;
@@ -198,79 +163,16 @@ struct Owner final : TransportObserver {
     std::string reason;
 };
 
-} // namespace
-
-namespace frontera::staff_peer::crypto { bool viewer_keys(Secret<32>& receive, Secret<32>& send, const KeyPair& own, const Key& host); }
-
-namespace {
-
-std::string token(std::uint8_t fill, std::size_t size = 32) { return to_base64url(Bytes(size, fill)); }
-View view_of(std::string_view text) { return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}; }
-
-struct Session {
-    Port port;
+struct OwnPort { Port own; }; // There before the relay that uses it.
+struct Session : OwnPort, testing::Relay {
     Owner owner;
-    crypto::SigningPair authority, viewer_signing;
-    crypto::KeyPair viewer;
-    std::unique_ptr<PeerTransport> host;
-    TransportScope scope;
-    std::string digest;
-    RecordSender to_host;
-    RecordReceiver from_host;
-    std::size_t read = 1; // The stream's header was first.
-    std::int64_t host_lease = 0, viewer_lease = 0, nonces = 0;
+    std::unique_ptr<PeerTransport> connection;
 
-    explicit Session(Payload payload = Payload::console) {
-        crypto::make(authority); crypto::make(viewer); crypto::make(viewer_signing);
-        scope = {token(1, 16), token(2), "https://viewer.example.com", fixed_host_origin, "wss://relay.example.net", to_base64url(authority.open), port.time.wall + 600'000};
-        host = std::make_unique<PeerTransport>(std::move(*HostKeys::make()), port, owner, payload);
-        check(host->start(scope, {scope, token(3), token(4)}), "a connection starts");
-        host->opened(Lane::control);
-        host->opened(Lane::media);
-        const auto body = "{\"type\":\"frontera-manifest-v2\",\"sid\":\"" + scope.session + "\",\"binding\":\"" + scope.binding + "\",\"purpose\":\"staff\",\"viewerOrigin\":\"" + scope.viewer_origin + "\",\"hostOrigin\":\"" +
-            scope.host_origin + "\",\"viewerKx\":\"" + to_base64url(viewer.open) + "\",\"hostKx\":\"" + host->exchange_key() + "\",\"viewerSign\":\"" + to_base64url(viewer_signing.open) + "\",\"hostSign\":\"" +
-            host->signing_key() + "\",\"hardExpiryMs\":" + std::to_string(scope.hard_expiry) + "}";
-        host->text(Lane::control, *sign_envelope(body, authority.secret));
-        const auto manifest = crypto::sha256(view_of(body));
-        digest = to_base64url(manifest);
-        renew_host();
-        host->text(Lane::control, "{\"type\":\"ready\"}");
-        crypto::Secret<32> receive, send;
-        crypto::Key key{};
-        const auto own = from_base64url(host->exchange_key(), 32);
-        std::copy(own->begin(), own->end(), key.begin());
-        crypto::viewer_keys(receive, send, viewer, key);
-        crypto::StreamHeader header{}, theirs{};
-        std::copy(port.media.at(0).begin(), port.media.at(0).end(), theirs.begin());
-        check(from_host.start(theirs, receive, manifest, StreamDirection::host_to_viewer, max_host_media_bytes) && to_host.start(header, send, manifest, StreamDirection::viewer_to_host, max_viewer_media_bytes), "streams");
-        host->binary(Lane::media, header);
-        renew_viewer(RecordKind::ready);
-        check(host->phase() == TransportPhase::active, "both sides are ready");
+    explicit Session(Payload payload = Payload::console) : Relay(own) {
+        connection = std::make_unique<PeerTransport>(std::move(*HostKeys::make()), port, owner, payload);
+        check(connection->start(scope, {scope, token(3), token(4)}), "a connection starts");
+        join(*connection);
         messages();
-    }
-    std::string lease(const char* role, std::int64_t sequence, const std::string& nonce) {
-        return *sign_envelope("{\"type\":\"frontera-lease-v2\",\"digest\":\"" + digest + "\",\"role\":\"" + role + "\",\"seq\":" + std::to_string(sequence) + ",\"nonce\":\"" + nonce + "\",\"ttlMs\":3000,\"expiresMs\":" +
-            std::to_string(port.time.wall + 3'000) + "}", authority.secret);
-    }
-    std::string nonce() { Bytes bytes(32, 9); ++nonces; for (int at = 0; at < 8; ++at) bytes[at] = static_cast<std::uint8_t>(nonces >> (8 * at) & 0xFF); return to_base64url(bytes); }
-    double renewed = 0;
-    void renew_host() { renewed = port.time.monotonic; const auto own = nonce(); host->text(Lane::control, "{\"type\":\"challenge\",\"nonce\":\"" + own + "\"}"); host->text(Lane::control, lease("host", ++host_lease, own)); }
-    void record(RecordKind kind, View plain) { host->binary(Lane::media, *to_host.seal(kind, viewer_lease, plain)); }
-    void renew_viewer(RecordKind kind = RecordKind::lease) { ++viewer_lease; record(kind, view_of(lease("viewer", viewer_lease, nonce()))); }
-    void pass(double ms) { for (double left = ms; left > 0; left -= 1'000) { port.pass(std::min(left, 1'000.0)); host->tick(); if (host->phase() == TransportPhase::active) { renew_host(); renew_viewer(); } } }
-    std::optional<staff_console::FrameRef> show(staff_console::Stamp stamp, View jpeg) { return host->send_console_picture(stamp, jpeg, port.time.monotonic + 2'000, [](const staff_console::FrameRef&) { return true; }); }
-    void answer(const staff_console::Message& message) { record(message.op == staff_console::Op::input ? RecordKind::input : RecordKind::frame_ack, *staff_console::encode(message, staff_console::Direction::viewer_to_host)); }
-    std::vector<staff_console::Message> messages() {
-        std::vector<staff_console::Message> list;
-        for (; read < port.media.size(); ++read) {
-            const auto record = from_host.open(port.media[read]);
-            check(record.has_value(), "the viewer reads every record");
-            if (record->kind != RecordKind::frame) continue;
-            const auto message = staff_console::decode(record->payload, staff_console::Direction::host_to_viewer);
-            check(message.has_value(), "and every console message");
-            list.push_back(*message);
-        }
-        return list;
     }
 };
 
@@ -454,7 +356,7 @@ void attempts() {
                     received.reset();
                 } else if (got.op == Op::frame) {
                     check(got.generation == viewer_generation, "a picture only ever comes for the screen that the viewer was told");
-                    const auto picture = decode(got.body);
+                    const auto picture = decode_jpeg(got.body);
                     check(picture.bgr[0] / 16 == static_cast<int>(got.generation % 16), "and it shows that screen");
                     received = staff_console::FrameRef{stamp, got.frame};
                     if (paints) { it.answer(message(Op::ack, stamp, got.frame)); ++shown; }

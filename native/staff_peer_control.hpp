@@ -83,6 +83,16 @@ std::optional<Message> decode(std::span<const std::uint8_t> bytes, const LaunchI
 // The whole size of the record that begins with these 8 bytes, or zero.
 std::size_t record_size(std::span<const std::uint8_t, 8> start);
 
+// One end of a link that is already verified. Calls return at once.
+class Port {
+public:
+    virtual ~Port() = default;
+    virtual std::optional<Message> next() = 0;
+    virtual bool send(const Message& message) = 0; // False when it may not be sent now, or when the other end does not listen.
+    virtual bool failed() const = 0;
+    virtual const std::optional<Id>& attempt() const = 0; // Known once Open was taken.
+};
+
 // Which record may come next. Both ends ask for what they send and for what they receive.
 class Order {
 public:

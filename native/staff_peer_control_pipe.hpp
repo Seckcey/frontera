@@ -12,23 +12,23 @@
 
 namespace frontera::staff_peer::control {
 
-class ControlPipe {
+class ControlPipe final : public Port {
 public:
     static constexpr std::size_t max_waiting = 256; // Records in one direction that nobody has taken yet.
 
     ControlPipe(HANDLE pipe, const LaunchId& launch);
-    ~ControlPipe(); // Ends whatever is in progress. Nothing uses the pipe afterwards.
+    ~ControlPipe() override; // Ends whatever is in progress. Nothing uses the pipe afterwards.
     ControlPipe(const ControlPipe&) = delete;
     ControlPipe& operator=(const ControlPipe&) = delete;
 
     HANDLE ready() const { return ready_.get(); } // Signaled while a message waits, and for good once the link has failed.
-    std::optional<Message> next();
+    std::optional<Message> next() override;
     // False when it may not be sent now, or when the Agent has stopped listening.
-    bool send(const Message& message);
-    bool failed() const;
+    bool send(const Message& message) override;
+    bool failed() const override;
     // Waits until everything that was accepted has left, and Finish was read. Then the pipe is free for FPL1.
     bool finished(DWORD wait_ms);
-    const std::optional<Id>& attempt() const { return attempt_; } // Known once Open was taken.
+    const std::optional<Id>& attempt() const override { return attempt_; } // Known once Open was taken.
 
 private:
     struct CloseLater { void operator()(HANDLE handle) const { if (handle) CloseHandle(handle); } };
