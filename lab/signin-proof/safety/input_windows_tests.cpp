@@ -292,8 +292,19 @@ void typing(int rounds) {
         for (const auto& [letter, code] : {std::pair<const char*, int>{"a", 65}, {"B", 66}, {"7", 55}, {"\xC3\xA4", 222}}) check(it.say(key(letter, code)) == InputOutcome::delivered, "a letter");
         check(until([&] { return here.read() == L"aB7\u00E4"; }), "arrives exactly as it was meant, whatever the layout");
         here.clear();
-        check(it.say(key("Shift", 16)) == InputOutcome::delivered && it.say(key("ArrowLeft", 37)) == InputOutcome::delivered && it.input->account().held == 2 && (GetAsyncKeyState(VK_LSHIFT) & 0x8000), "two keys are really down");
-        check(it.settle().inputs_released && !(GetAsyncKeyState(VK_LSHIFT) & 0x8000) && !(GetAsyncKeyState(VK_LEFT) & 0x8000) && until([&] { return here.ups == 2; }), "and up again after a withdrawal");
+        // Two keys are really down, and up again after a withdrawal. Many times, because it must never depend on luck.
+        for (int round = 1; round <= 40; ++round) {
+            const auto when = ", time " + std::to_string(round);
+            here.clear();
+            check(it.say(key("Shift", 16)) == InputOutcome::delivered && it.say(key("ArrowLeft", 37)) == InputOutcome::delivered && it.input->account().held == 2, "two keys are held" + when);
+            check(until([&] { return here.downs == 2 && (GetAsyncKeyState(VK_LSHIFT) & 0x8000) && (GetAsyncKeyState(VK_LEFT) & 0x8000); }), "and really down" + when);
+            const auto account = it.settle();
+            check(account.inputs_released && !account.delivery_doubted, "the account says that they are up" + when + ": held " + std::to_string(account.held) + ", in doubt " + std::to_string(account.delivery_doubted));
+            // Windows takes them at once, and tells this thread and this window a moment later.
+            check(until([&] { return here.ups == 2; }), "both ends arrive" + when + ": " + std::to_string(here.ups));
+            check(until([&] { return !(GetAsyncKeyState(VK_LSHIFT) & 0x8000) && !(GetAsyncKeyState(VK_LEFT) & 0x8000); }), "and they are up for Windows too" + when);
+            it.next_screen();
+        }
 
         it.next_screen();
         RECT box{};
@@ -343,7 +354,7 @@ void typing(int rounds) {
                     // After delivery Windows has it, but the desktop changes before this window has read it. It can still arrive, and it can be lost.
                     // The account calls it unknown either way. It never comes twice, and never to the other desktop.
                     if (stage == 4) static_cast<void>(until([&] { return here.ups == 1; }, 100));
-                    check(!here.downs && here.ups <= (stage < 4 ? 0 : 1), "Windows was asked once or never, " + when);
+                    check(!here.downs && here.ups <= (stage < 4 ? 0 : 1), "Windows was asked once or never, " + when + ", way " + std::to_string(way) + ", round " + std::to_string(round) + ": " + std::to_string(here.downs) + " down, " + std::to_string(here.ups) + " up");
                     arrived += here.ups;
                 } else if (stage < 4) check(outcome == InputOutcome::refused && here.empty() && account.inputs_released && !account.delivery_doubted, "nothing was typed after a switch, " + when);
                 else check(outcome != InputOutcome::delivered, "nobody vouches for an event, " + when);
