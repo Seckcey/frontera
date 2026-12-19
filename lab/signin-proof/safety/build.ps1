@@ -19,7 +19,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'observation_tests did not build.' }
     & cl.exe @flags (@('safety_tests', 'safety_race', 'safety_marker', 'safety_results') | ForEach-Object { Join-Path $PSScriptRoot "$_.cpp" }) /Fesafety_tests.exe /link user32.lib
     if ($LASTEXITCODE -ne 0) { throw 'safety_tests did not build.' }
+    $native = Join-Path $PSScriptRoot '..\..\..\native'
+    $transport = (Join-Path $PSScriptRoot 'transport_tests.cpp'), "$native\staff_peer_transport.cpp", "$native\staff_peer_records.cpp"
+    & cl.exe @flags $transport (Join-Path $PSScriptRoot 'fake_crypto.cpp') /Fetransport_tests.exe /link bcrypt.lib
+    if ($LASTEXITCODE -ne 0) { throw 'transport_tests did not build.' }
     if ($Test) {
+        & .\transport_tests.exe (Join-Path $PSScriptRoot 'transport_vectors.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'The transport tests failed.' }
         & .\peer_tests.exe (Join-Path $PSScriptRoot 'peer_vectors.txt')
         if ($LASTEXITCODE -ne 0) { throw 'The peer tests failed.' }
         & .\observation_tests.exe (Join-Path $PSScriptRoot 'observation_vectors.txt')

@@ -1,0 +1,207 @@
+#pragma once
+
+// The host's end of one Frontera v2 connection, for the media peer. It follows the host paths of web/src/tunnel-client.ts, so the
+// browser viewer and the relay cannot tell the two apart. One owner calls it from one thread and tells it what the sockets did.
+// It keeps every deadline on both clocks. Nothing reconnects, and nothing here shows or controls a screen.
+
+#include "staff_peer_records.hpp"
+
+#include <map>
+#include <memory>
+#include <set>
+
+namespace frontera::staff_peer {
+
+enum class TransportPhase { prepared, joining, active, stopping, ended };
+enum class Lane { control, media };
+enum class Evidence { manifest, stop, ended };
+
+struct Clock { double monotonic = 0; std::int64_t wall = 0; }; // Milliseconds. The first never goes back.
+
+inline constexpr double join_ms = 12'000, first_frame_ms = 8'000, outstanding_frame_ms = 3'500, visible_frame_ms = 4'000, stop_confirm_ms = 3'000, challenge_pace_ms = 260;
+inline constexpr std::int64_t pilot_lifetime_ms = 30 * 60 * 1'000;
+inline constexpr std::size_t max_control_buffered = 65'536, max_media_buffered = 1'048'576;
+inline constexpr std::size_t early_packets = 4, early_packet_bytes = 2'048, early_total_bytes = 4'096;
+inline constexpr char fixed_host_origin[] = "https://frontera-host.invalid";
+
+// Keys for one attempt. The Agent registers the open halves before it receives the bootstrap.
+struct HostKeys {
+    crypto::KeyPair exchange;
+    crypto::SigningPair signing;
+    static std::optional<HostKeys> make();
+};
+
+// What the relay handed out for this attempt. Used once.
+struct TransportBootstrap {
+    TransportScope scope;
+    std::string control_ticket, media_ticket;
+    static std::optional<TransportBootstrap> parse(std::string_view json);
+};
+
+struct SocketAddress { std::string host; std::uint16_t port = 443; };
+std::optional<SocketAddress> socket_address(std::string_view target); // wss://host or wss://host:port
+
+// Leave to send and to accept, until both cutoffs. Each one replaces the one before.
+struct TransportGrant {
+    std::int64_t sequence = 0, local_lease = 0, peer_lease = 0;
+    double monotonic_cutoff = 0;
+    std::int64_t wall_cutoff = 0;
+};
+
+struct TransportEnd {
+    std::string reason;
+    bool expired = false;    // A limit passed, as opposed to a Stop.
+    bool signed_end = false; // The authority signed how it ended.
+    bool confirmed = false;  // It signed a clean Stop, after our own signed one.
+    std::string digest;
+    std::int64_t ended_at = 0;
+};
+
+// The sockets and the clocks. Calls return at once. Answers come back through PeerTransport.
+class TransportPort {
+public:
+    virtual ~TransportPort() = default;
+    virtual Clock now() = 0;
+    virtual bool connect(Lane lane, const SocketAddress& address, std::string_view path, std::string_view origin) = 0;
+    virtual bool send(Lane lane, bool text, Bytes data) = 0;
+    virtual std::size_t buffered(Lane lane) = 0; // Accepted here and not yet given to the network.
+    virtual void close(Lane lane) = 0;           // Nothing about this lane is reported afterwards.
+};
+
+// Every answer of false ends the attempt.
+class TransportObserver {
+public:
+    virtual ~TransportObserver() = default;
+    virtual bool evidence(Evidence kind, std::string_view envelope) = 0; // The exact signed bytes.
+    virtual bool granted(const TransportGrant& grant) = 0;
+    virtual bool painted(std::int64_t picture) = 0;
+    virtual bool input(View payload) = 0;
+    virtual void clean_up() = 0; // Once, when media has stopped for good. Answer with cleaned_up, also much later.
+    virtual void ended(const TransportEnd& end) = 0;
+};
+
+// How large a picture may be, from how long the last ones took to be painted. Same numbers as web/src/staff-frame-budget.ts.
+class FrameBudget {
+public:
+    std::size_t limit(double now) const;
+    void painted(double now, double elapsed, std::size_t bytes);
+
+private:
+    std::size_t bytes_ = 40 * 1024;
+    std::optional<double> last_;
+};
+
+class PeerTransport {
+public:
+    PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer);
+    ~PeerTransport();
+    PeerTransport(const PeerTransport&) = delete;
+    PeerTransport& operator=(const PeerTransport&) = delete;
+
+    const std::string& exchange_key() const { return exchange_key_; }
+    const std::string& signing_key() const { return signing_key_; }
+
+    // Once. The bootstrap must match what the Agent verified on its own.
+    bool start(const TransportScope& expected, TransportBootstrap bootstrap);
+
+    void opened(Lane lane);
+    void text(Lane lane, std::string_view message);
+    void binary(Lane lane, View packet);
+    void closed(Lane lane);
+    void tick();
+    std::optional<double> next_wake(); // On the monotonic clock. Call tick then.
+
+    void stop();
+    void cleaned_up(bool complete);
+
+    std::size_t picture_room(); // The largest picture that may be sent now, or zero.
+    std::optional<std::int64_t> send_picture(View picture);
+
+    TransportPhase phase() const { return phase_; }
+    const std::optional<TransportEnd>& end() const { return end_; }
+
+private:
+    struct Limit { double monotonic = 0; std::int64_t wall = 0; };
+    struct Challenge { std::int64_t sequence = 0; std::string nonce; double sent = 0; };
+    struct Sent { PictureId id{}; double at = 0; std::size_t bytes = 0; };
+    struct StopChallenge { std::string challenge; Limit until; };
+
+    bool running() const { return phase_ == TransportPhase::joining || phase_ == TransportPhase::active; }
+    bool both_open() const { return open_[0] && open_[1]; }
+    static bool within(const Limit& limit, const Clock& now) { return now.monotonic < limit.monotonic && now.wall < limit.wall; }
+    bool local_live(const Clock& now) const { return local_ && within(hard_, now) && within(*local_, now); }
+    bool peer_live(const Clock& now) const { return peer_ && within(hard_, now) && within(*peer_, now); }
+    std::optional<double> progress_deadline() const;
+
+    void check();
+    bool forwarding();
+    bool send_text(std::string_view text);
+    bool send_packet(Bytes packet);
+    bool send_record(RecordKind kind, View plain);
+    void answer_challenge(const std::string& nonce);
+    void serve_challenge();
+    void challenged(const std::string& nonce);
+    void shake_hands();
+    void activate();
+    void grant();
+    void received(View packet);
+    bool accept_peer_lease(const Bytes& payload, std::int64_t sequence, bool first);
+    void signed_message(std::string_view raw);
+    void on_manifest(const Envelope& envelope, std::string_view raw);
+    void on_lease(const Envelope& envelope, std::string_view raw, const Clock& arrived);
+    void drain_lease(const Envelope& envelope, bool required);
+    void on_stop(const Envelope& envelope, std::string_view raw);
+    void on_ended(const Envelope& envelope, std::string_view raw);
+    void confirm_stop();
+    bool tell(Evidence kind, std::string_view raw);
+    void refused();
+    void fail(const char* reason);       // Stops, or ends when already stopping.
+    void leave(std::string reason, bool tell_relay);
+    void finish(std::string reason);     // Ends without a signed end.
+    void crypto_failed(const char* reason);
+    void conclude(TransportEnd end, std::string_view raw);
+    void drop_media();
+    void drop_secrets();
+    bool upload_busy();
+
+    TransportPort& port_;
+    TransportObserver& observer_;
+    HostKeys keys_;
+    std::string exchange_key_, signing_key_;
+    TransportPhase phase_ = TransportPhase::prepared;
+    TransportBootstrap boot_;
+    crypto::Key authority_{};
+    std::optional<TransportEnd> end_;
+    std::string reason_;
+    Limit hard_;
+    double join_by_ = 0, first_frame_by_ = 0, stop_by_ = 0;
+    bool open_[2] = {}, media_admitted_ = false, server_ready_ = false, stop_seen_ = false;
+
+    std::optional<Manifest> manifest_;
+    crypto::Secret<32> receive_key_, send_key_;
+    std::optional<std::string> scheduled_;
+    std::optional<Challenge> inflight_, draining_;
+    std::set<std::string> challenge_nonces_, peer_nonces_;
+    bool challenge_sent_ = false;
+    double last_challenge_ = 0;
+    std::int64_t challenge_sequence_ = 0, local_sequence_ = 0, drained_sequence_ = 0, peer_sequence_ = 0;
+    std::optional<Limit> local_, peer_;
+    std::string lease_wire_;
+    std::int64_t grant_sequence_ = 0, granted_local_ = 0, granted_peer_ = 0;
+
+    std::unique_ptr<RecordSender> sender_;
+    std::unique_ptr<RecordReceiver> receiver_;
+    bool local_ready_ = false, peer_ready_ = false;
+    std::vector<Bytes> early_;
+    std::size_t early_bytes_ = 0;
+
+    std::map<std::int64_t, Sent> pictures_; // Sent and not yet painted.
+    std::int64_t last_sent_ = 0, last_painted_ = 0;
+    std::optional<double> first_painted_, painted_at_;
+    FrameBudget budget_;
+
+    bool cleanup_asked_ = false, cleanup_done_ = false, cleanup_broken_ = false, stopped_sent_ = false;
+    std::optional<StopChallenge> stop_challenge_;
+};
+
+} // namespace frontera::staff_peer
