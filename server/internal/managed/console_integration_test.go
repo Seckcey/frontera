@@ -133,9 +133,9 @@ func newIntegration(t *testing.T, dir, browser string) *integration {
 			_, _ = out.Write(content)
 		})
 	}
-	mux.Handle(tunnel.PathControl, lanesOfViewer)
-	mux.Handle(tunnel.PathMedia, lanesOfViewer)
-	w.viewer.Config.Handler, w.host.Config.Handler = mux, lanesOfHost
+	mux.Handle(tunnel.PathControl, w.lane("viewer", lanesOfViewer))
+	mux.Handle(tunnel.PathMedia, w.lane("viewer", lanesOfViewer))
+	w.viewer.Config.Handler, w.host.Config.Handler = mux, w.lane("pc", lanesOfHost)
 	w.viewer.StartTLS()
 	w.host.StartTLS()
 	about, _ := json.Marshal(map[string]any{"origin": w.origin, "bearer": w.bearer, "agent_id": w.scope.Destination.AgentID, "candidate": integrationCandidate})
@@ -143,6 +143,7 @@ func newIntegration(t *testing.T, dir, browser string) *integration {
 		t.Fatal(err)
 	}
 	w.say("ready")
+	go w.watch()
 	return w
 }
 
@@ -158,6 +159,47 @@ func (w *integration) close() {
 	_ = w.relay.Close()
 	w.say("end")
 	_ = w.log.Close()
+}
+
+// watch says what the relay thinks of the session: when it changes, why it ends, and when a lease of either end has nearly run out.
+func (w *integration) watch() {
+	var sess *tunnel.Session
+	var last tunnel.State
+	low := false
+	for ; ; time.Sleep(20 * time.Millisecond) {
+		w.broker.mu.Lock()
+		over := w.broker.closed
+		if w.broker.attempt != nil && w.broker.attempt.sess != nil && w.broker.attempt.sess != sess {
+			sess, last, low = w.broker.attempt.sess, "", false
+		}
+		w.broker.mu.Unlock()
+		if over {
+			return
+		}
+		if sess == nil {
+			continue
+		}
+		now := time.Now()
+		st := sess.Status(now)
+		viewer, pc := st.ViewerLeaseExpires.Sub(now).Milliseconds(), st.HostLeaseExpires.Sub(now).Milliseconds()
+		if st.State != last {
+			last = st.State
+			w.say(fmt.Sprintf("session is %v %s, viewer lease %d ms, pc lease %d ms", st.State, st.Reason, viewer, pc))
+		}
+		if now := st.State == tunnel.StateActive && (viewer < 900 || pc < 900); now != low {
+			low = now
+			w.say(fmt.Sprintf("leases low %v: viewer %d ms, pc %d ms, forwarding %v", low, viewer, pc, st.ForwardingAllowed))
+		}
+	}
+}
+
+// lane says when one of the four connections of a session ends, so that the first one can be told from the others.
+func (w *integration) lane(end string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		began := time.Now()
+		next.ServeHTTP(out, r)
+		w.say(fmt.Sprintf("lane of the %s over: %s after %d ms", end, filepath.Base(r.URL.Path), time.Since(began).Milliseconds()))
+	})
 }
 
 func (w *integration) say(line string) {

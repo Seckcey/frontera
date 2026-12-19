@@ -74,13 +74,19 @@ public:
         const bool same = it.allowed && it.allowed->stamp == permit.stamp;
         if (!permit.control || (it.allowed && !same)) it.close();
         if (!permit.control) return;
+        if (same && it.clock() >= it.allowed->until) {
+            it.lapse();
+            if (it.ended) return;
+        }
         if (!same) { // A new screen begins with nothing.
             it.sequence = it.elapsed = it.last_move = 0;
             it.pointer.reset();
             it.taps.clear();
             it.ended = false;
         }
+        if (same && !it.alike(*it.allowed, permit)) ++it.grounds;
         it.allowed = permit;
+        it.leave = permit.until;
     }
 
     void published(const InputPicture& picture) override {
@@ -146,6 +152,7 @@ public:
         const std::scoped_lock held(it_->lock);
         const auto& it = *it_;
         auto account = it.account;
+        account.started = it.started;
         account.work_settled = !it.executing && !it.waiting();
         account.held = static_cast<std::uint16_t>(std::min<std::size_t>(it.held.size(), 0xFFFF));
         account.inputs_released = !it.executing && it.held.empty();
@@ -166,13 +173,15 @@ public:
 
 private:
     static constexpr std::size_t max_pictures = 48, max_waiting = 32;
-    static constexpr std::uint64_t visible_us = 4'000'000, acquired_us = 2'000'000, transport_us = 250'000, clock_step_us = 5'000;
-    static constexpr int retry_ms = 20, retries = 10;
+    static constexpr std::uint64_t visible_us = 4'000'000, acquired_us = 2'000'000, clock_step_us = 5'000;
+    static constexpr std::uint64_t trip_us = 1'000'000; // For a picture on its way to the technician and an event on its way back, together.
+    static constexpr std::uint64_t local_us = 250'000;  // From the arrival of an event here until Windows is asked.
+    static constexpr int retry_ms = 20, retries = 10, answer_ms = 1'000; // Well within the time that a Stop has.
 
     struct Event {
         std::uint32_t dispatch = 0, last_move = 0; // The move before it, whatever became of that one.
         staff_console::Stamp stamp;
-        std::uint64_t until = 0; // Decided when it came. No later permit or picture ever extends it.
+        std::uint64_t until = 0; // Decided when it came. No later permit or picture ever extends it. The permission of the moment counts as well.
         InputPicture picture;    // What the technician saw. No later one ever takes its place.
         std::optional<InputAction> action;
         InputOutcome outcome = InputOutcome::none;
@@ -195,7 +204,11 @@ private:
         staff_console::InputRate rate{32}; // The peer lets 24 through at once. The rest is for what comes closer together on its way here.
         std::deque<Event> events;
         Event* running = nullptr; // A deque never moves what is in it, and only finished ones are taken out.
-        std::uint64_t epoch = 0;  // Goes up with every withdrawal. Whatever began before that is over.
+        // These can be asked without the lock. So right before Windows is asked, nobody has to wait for anything any more.
+        std::atomic<std::uint64_t> epoch = 0;   // Goes up with every withdrawal. Whatever began before that is over.
+        std::atomic<std::uint64_t> grounds = 0; // Goes up when the same screen is allowed as something else than before, for example another page.
+        std::atomic<std::uint64_t> leave = 0;   // Until when the permission of the moment lasts.
+        std::atomic<std::uint32_t> started = 0; // Counted for the account.
         bool executing = false, ended = false, stopped = false, thread_over = false;
         InputAccount account;
 
@@ -214,6 +227,11 @@ private:
                 ref.layout == allowed->layout && picture.page_revision == allowed->page_revision;
         }
 
+        static bool alike(const InputPermit& one, const InputPermit& other) { // In all that a picture is compared with.
+            return one.session == other.session && one.helper == other.helper && one.desktop == other.desktop && one.context == other.context && one.layout == other.layout &&
+                one.page_revision == other.page_revision;
+        }
+
         bool signed_by_viewer(const staff_console::ViewerProof& read, staff_console::Bytes proof) const {
             const staff_console::SignedText text(allowed->manifest, proof);
             return verify && records::any(allowed->viewer) && verify(allowed->viewer, text.view(), read.signature);
@@ -221,6 +239,7 @@ private:
 
         void close() {
             ++epoch;
+            leave = 0;
             allowed.reset();
             acknowledged.reset();
             pictures.clear();
@@ -234,6 +253,20 @@ private:
         void end_screen() {
             ended = true;
             close();
+        }
+        // The permission had run out before the next one came, if only for a moment. Nothing that was waiting then is ever typed. A
+        // key or a click among it is lost, so the screen ends with it.
+        void lapse() {
+            ++epoch;
+            bool lost = false;
+            for (auto& event : events) {
+                if (event.outcome != InputOutcome::none) continue;
+                lost = lost || event.action->kind != Kind::move;
+                if (&event == running) continue;
+                event.outcome = InputOutcome::refused;
+                event.action.reset();
+            }
+            if (lost) end_screen();
         }
         // Something went wrong in the middle of typing. Nobody may go on with half a password, so on a lock or sign-in screen the
         // technician has to look at it again first. On a desktop a key that is not possible is only not possible.
@@ -253,7 +286,7 @@ private:
 
         bool accept(Event& made, const staff_console::ViewerProof& read, const InputDispatch& event) {
             if (read.message.op != staff_console::Op::input || !open() || made.stamp != allowed->stamp || !signed_by_viewer(read, event.proof)) return false;
-            const auto now = clock();
+            const auto now = clock(), arrived = std::min(event.arrived, now); // Checking it has taken time, and that counts.
             if (read.message.input_sequence != sequence + 1) {
                 if (read.message.input_sequence > sequence) end_screen(); // Something is missing in between. Nothing after that may count.
                 return false;
@@ -264,14 +297,16 @@ private:
             elapsed = read.message.elapsed_ms;
             // The viewer says how long ago it painted the picture, and this helper knows when it took it. The difference is all the time
             // that the picture and the event have spent on their way together. A viewer alone cannot make an old event look young.
-            const auto taken = acknowledged->picture.began_at, painted = std::uint64_t{read.painted_ms} * 1'000;
-            if (painted > now - taken + clock_step_us) return false;
+            // It can be a second for somebody far away. What is left of it says nothing about how long the event may wait here.
+            if (arrived < acknowledged->picture.began_at) return false;
+            const auto since = arrived - acknowledged->picture.began_at, painted = std::uint64_t{read.painted_ms} * 1'000;
+            if (painted > since + clock_step_us || (painted < since && since - painted >= trip_us)) return false;
             if (waiting() >= max_waiting || !rate.take(*made.action, static_cast<double>(now) / 1'000)) {
                 end_screen();
                 return false;
             }
             made.picture = acknowledged->picture;
-            made.until = std::min({event.until, allowed->until, taken + painted + transport_us, acknowledged->at + visible_us, last_picture_at + acquired_us});
+            made.until = std::min({arrived + local_us, acknowledged->at + visible_us, last_picture_at + acquired_us});
             return now < made.until;
         }
 
@@ -310,7 +345,7 @@ private:
                 executing = true;
                 const auto event = *running;
                 const auto& action = *event.action;
-                const auto began = epoch;
+                const auto began = epoch.load();
                 const auto permit = allowed;
                 hold.unlock();
                 if (desk) desk->reached(InputStage::queued);
@@ -334,10 +369,23 @@ private:
         // ---- without the lock
 
         bool live(const Event& event, std::uint64_t began, const InputPermit& permit) {
-            if (!event.picture.unbroken || !event.picture.unbroken() || (permit.cancelled && permit.cancelled())) return false;
+            std::uint64_t ground = 0;
+            {
+                const std::scoped_lock hold(lock);
+                if (epoch != began || stopped || !allows(event.picture)) return false;
+                ground = grounds;
+            }
+            // What can wait longest comes first: Windows can take a while to say that its desktop has not changed, the panel has a lock, and
+            // the Agent's word is there at once.
+            if (!event.picture.unbroken || !event.picture.unbroken()) return false;
             if (permit.kind == ScreenKind::ordinary && !(permit.stop_visible && permit.stop_visible())) return false;
-            const std::scoped_lock hold(lock);
-            return epoch == began && !stopped && allows(event.picture) && clock() < event.until;
+            if (permit.cancelled && permit.cancelled()) return false;
+            // From here on nothing waits, also not for our own lock, because somebody who is withdrawing can have it. The order matters.
+            // Whoever withdraws or lets a permission lapse counts that first, and only then gives a new one. So whoever sees the new
+            // one here sees that count as well.
+            const auto until = std::min(event.until, leave.load());
+            const auto now = clock();
+            return now < until && grounds == ground && epoch == began;
         }
 
         bool holds(std::uint32_t slot) {
@@ -398,6 +446,21 @@ private:
             return desk.enter(permit.desktop) && live(event, began, permit) ? std::move(strokes) : std::nullopt;
         }
 
+        // Whether a character has reached the box that it was meant for. When another box has the keyboard now, nobody knows which of
+        // the two has got it. But a character can also end a page, for example the last one of a PIN. That has to be seen: the box
+        // says that it is closed, another control of the same page has the keyboard, or Windows has gone on to the desktop. A question
+        // without an answer says nothing. It is asked again for a while, and then nobody knows.
+        bool arrived(InputDesk& desk, const Event& event, const InputPermit& permit) {
+            const auto& box = *event.picture.focus;
+            for (const auto end = GetTickCount64() + answer_ms;; Sleep(retry_ms)) {
+                const auto now = desk.after(permit.layout);
+                const bool same_page = now.shape && now.shape->process == box.process;
+                if (now.shape && now.shape->edit && !now.shape->identity.empty()) return same_page && now.shape->identity == box.identity;
+                if (now.closed || (same_page && now.answered && !now.shape->edit) || (permit.desktop != Desktop::standard && desk.enter(Desktop::standard))) return true;
+                if (GetTickCount64() >= end) return false;
+            }
+        }
+
         InputOutcome deliver(InputDesk& desk, const Event& event, std::uint64_t began, const InputPermit& permit) {
             const auto& action = *event.action;
             desk.reached(InputStage::before_validation);
@@ -429,17 +492,11 @@ private:
             // Whatever was true a moment ago counts for nothing. After this nothing else happens before Windows is asked.
             const auto strokes = ready(desk, event, began, permit, tap);
             if (!strokes) return InputOutcome::refused;
-            {
-                const std::scoped_lock hold(lock);
-                ++account.started;
-            }
+            ++started; // Not under the lock. Waiting for it here would let something happen that nobody looks at any more.
             const auto taken = std::min(desk.send(*strokes), strokes->size());
             desk.reached(InputStage::after_delivery);
             bool still = desk.enter(permit.desktop) && event.picture.unbroken(); // The first one knows at once, the second one also knows what is over again.
-            // A character can end a page, for example the last one of a PIN. But when another box has the keyboard now, nobody knows
-            // which of the two has got it.
-            if (still && taken && permit.kind == ScreenKind::sign_in && action.character)
-                if (const auto focus = desk.focus(permit.layout)) still = !focus->edit || same_focus(*focus, *event.picture.focus);
+            if (still && taken && permit.kind == ScreenKind::sign_in && action.character) still = arrived(desk, event, permit);
             const std::scoped_lock hold(lock);
             ++account.finished;
             if (!taken) return InputOutcome::refused; // Certainly none of it.
@@ -583,7 +640,7 @@ bool InputLane::heard(const peer_link::Message& message, std::uint64_t now) {
         input_->painted({message.proof});
         return true;
     case Op::dispatch:
-        input_->dispatch({message.dispatch, message.until, message.proof});
+        input_->dispatch({message.dispatch, message.proof, now}); // Until when the peer had leave says nothing here. The Agent tells this helper itself, and sooner.
         return true;
     case Op::fence:
         if (!open_ && message.stamp.mapping > last_mapping_) begin(message.stamp);

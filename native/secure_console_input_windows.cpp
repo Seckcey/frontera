@@ -147,6 +147,8 @@ public:
         return reader_->read(layout);
     }
 
+    FocusReading after(const LayoutIdentity& layout) override { return reader_ ? reader_->after(layout) : FocusReading{}; }
+
     std::unique_ptr<Keyboard> keyboard() override {
         GUITHREADINFO info{sizeof(info)};
         if (!GetGUIThreadInfo(0, &info)) return nullptr;

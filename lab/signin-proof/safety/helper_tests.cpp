@@ -206,7 +206,7 @@ void slot_order() {
 struct Stage {
     std::atomic<int> front{1};          // What is on the screen. Its color, and the page's look.
     std::atomic<int> switches{0};       // How often Windows moved to another desktop.
-    std::atomic<bool> winlogon{true}, hangs{false}, fails{false};
+    std::atomic<bool> winlogon{true}, hangs{false}, fails{false}, amid{false}; // The last one: in_copy is running.
     std::function<void()> in_copy = [] {}; // On the capture thread, in the middle of a picture.
     HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<int> copies{0};
@@ -225,7 +225,9 @@ public:
         if (stage_->fails || !into.reserve(layout.width, layout.height)) return false;
         const auto color = static_cast<std::uint8_t>(stage_->front * 20);
         std::fill(into.pixels().begin(), into.pixels().end(), color);
+        stage_->amid = true;
         stage_->in_copy();
+        stage_->amid = false;
         return true;
     }
     std::optional<FocusShape> focus(const LayoutIdentity&) override { return FocusShape{7, {42}, 50004, true, true, {10, 10, 30, 20}}; }
@@ -387,6 +389,8 @@ struct World {
         step();
         moment();
         step();
+        // On a busy PC that thread can wait long for its turn. The clock of this test stands still meanwhile, unless it is held up on purpose.
+        for (const auto end = GetTickCount64() + 500; !helper->capture_rests() && !stage->hangs && !stage->amid && GetTickCount64() < end;) { moment(); step(); }
     }
     void run(std::uint64_t us) { for (std::uint64_t at = 0; at < us; at += 10'000) turn(); }
     CaptureAsk wanted() { return {stamp, ++number, context, layout_number, width, 48, desktop(), stage->winlogon.load()}; }
@@ -518,7 +522,8 @@ void permissions() {
         const auto none = late.picture();
         check(none && !none->picture, "a sign-in page is never shown without its name");
     }
-    for (const bool in_time : {false, true}) { // A page is being compared when newer leave and a request arrive. Its picture still ends with the leave that it was begun with.
+    // A page is being compared when newer leave and a request arrive. Its picture lives for half a second, as long as there is leave all the while.
+    for (const std::string what : {"renewed", "old", "old while it is copied", "no look", "no leave while it is copied"}) {
         World own;
         own.open().run(300'000);
         own.permitting = own.looking = false;
@@ -531,23 +536,40 @@ void permissions() {
         const auto first_end = *own.now + 100'000;
         const auto pages = own.count(AgentOp::page);
         check(own.until([&] { return own.stage->copies > copies; }, 30), "a page is being compared");
-        own.see();
-        own.step();
-        const auto second = own.permission(true, 250'000);
-        own.agent.send(second);
+        const std::uint64_t began = *own.now; // Or one turn before.
+        const auto renew = [&] { own.see(); own.step(); own.agent.send(own.permission(true, 900'000)); own.step(); }; // So a look counts for less.
+        renew();
         check(own.peer->begin(own.wanted()), "asked under the newer leave");
         own.step();
-        *own.now = in_time ? first_end - 5'000 : first_end;
+        std::uint64_t jump = 0;
+        own.in_clock = [&] { if (jump && !own.empty()) { *own.now = jump; jump = 0; } };
+        if (what == "no look") {
+            *own.now += 250'000; // To the microsecond. The next look comes with the same leave, which still holds.
+            own.see();
+            own.step();
+        } else {
+            const std::uint64_t age = what == "renewed" ? 480'000 : what == "old" ? 500'000 : 470'000;
+            while (*own.now < began + age) { *own.now += 10'000; if ((*own.now - began) % 100'000 == 0 || *own.now == began + age) renew(); else own.step(); }
+            if (what == "old while it is copied") jump = began + 500'000;
+            if (what == "no leave while it is copied") { // The last word of the Agent was shorter than the time that is left.
+                own.agent.send(own.permission(true, 5'000));
+                own.step();
+                jump = *own.now + 5'000;
+            }
+        }
         own.stage->hangs = false;
         SetEvent(own.stage->release);
         std::optional<staff_peer::CaptureAnswer> answer;
-        for (const auto real = GetTickCount64() + (in_time ? 300 : 50); !answer && GetTickCount64() < real;) { own.step(); answer = own.peer->finished(); SwitchToThread(); }
-        if (in_time) check(shows(answer, 1) && answer->until <= static_cast<double>(first_end) / 1'000 && answer->until > static_cast<double>(first_end) / 1'000 - 60, "in time it is given out, with its own end");
-        else {
-            check(!answer, "after that it is not given out for the newer one");
-            check(own.count(AgentOp::page) == pages + 1 && own.last(AgentOp::page)->comparison == PageComparison::same, "but the page was watched all the while");
-            const bool came = own.until([&] { answer = own.peer->finished(); return answer.has_value(); }, 60);
-            check(came && shows(answer, 1) && answer->until > static_cast<double>(first_end) / 1'000 && answer->until <= static_cast<double>(second.at) / 1'000, "the next one is, with the end of the newer leave: pages " + own.pages() + ", answer " + (answer ? answer->picture ? "picture" : "none" : "nothing") + " until " + std::to_string(answer ? answer->until : 0) + " of " + std::to_string(first_end / 1'000) + " and " + std::to_string(second.at / 1'000) + ", now " + std::to_string(*own.now / 1'000));
+        for (const auto real = GetTickCount64() + (what == "renewed" ? 300 : 50); !answer && GetTickCount64() < real;) { own.step(); answer = own.peer->finished(); SwitchToThread(); }
+        check(!jump, "the time went on in the middle of copying");
+        if (what == "renewed") check(shows(answer, 1) && answer->until > static_cast<double>(first_end) / 1'000 && answer->until <= static_cast<double>(began + 500'000) / 1'000 && answer->until > static_cast<double>(began + 470'000) / 1'000, "newer leave carries it on, with its own end");
+        // The next one can follow at once, and it ends half a second after now. No earlier one does.
+        const bool next = answer && answer->picture && answer->until >= static_cast<double>(*own.now + 500'000) / 1'000;
+        if (what != "renewed") check(next || ((!answer || !answer->picture) && own.empty()), "it is not given out: " + what);
+        if (what == "old") check(own.count(AgentOp::page) > pages && own.last(AgentOp::page)->comparison == PageComparison::same && own.pages().substr(1).find('I') == std::string::npos, "but the page was watched all the while");
+        if (what == "old" || what == "no look") { // The same leave goes on, so the next one comes by itself.
+            own.permitting = own.looking = true;
+            check((next || own.until([&] { answer = own.peer->finished(); return answer.has_value(); }, 60)) && shows(answer, 1), "the next one is: " + what + ", pages " + own.pages());
         }
     }
     { // Leave runs out without a word. What the page was compared with goes as well.

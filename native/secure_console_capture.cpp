@@ -187,10 +187,14 @@ private:
 struct FocusReader::Parts {
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     ComPtr<IUIAutomation> automation;
+    ComPtr<IUIAutomationElement> kept; // The last text box that somebody could use.
     ~Parts() {
+        kept.Reset();
         automation.Reset();
         if (com) CoUninitialize();
     }
+    std::optional<FocusShape> look(const LayoutIdentity& layout, ComPtr<IUIAutomationElement>& element, bool& usable);
+    bool box_closed() const;
 };
 
 FocusReader::FocusReader() : parts_(std::make_unique<Parts>()) {
@@ -204,7 +208,57 @@ FocusReader::~FocusReader() = default;
 
 std::optional<FocusShape> FocusReader::read(const LayoutIdentity& layout) {
     ComPtr<IUIAutomationElement> element;
-    if (!parts_->automation || FAILED(parts_->automation->GetFocusedElement(&element)) || !element) return std::nullopt;
+    bool usable = false;
+    auto shape = parts_->look(layout, element, usable);
+    if (!shape || !usable) return std::nullopt;
+    if (shape->edit) parts_->kept = element;
+    return shape;
+}
+
+namespace {
+
+// The page behind the window with the keyboard takes messages. While it does not, Windows answers in its place, and that looks like
+// an answer.
+bool page_answers() {
+    GUITHREADINFO info{sizeof(info)};
+    const HWND window = GetGUIThreadInfo(0, &info) && info.hwndFocus ? info.hwndFocus : GetForegroundWindow();
+    DWORD_PTR said = 0;
+    return window && SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 100, &said) != 0;
+}
+
+} // namespace
+
+FocusReading FocusReader::after(const LayoutIdentity& layout) {
+    ComPtr<IUIAutomationElement> element;
+    bool usable = false;
+    FocusReading now;
+    now.shape = parts_->look(layout, element, usable);
+    if (now.shape && now.shape->edit) return now; // Nearly always the same box as before. Then nobody has to wait for more.
+    const bool before = page_answers();
+    element.Reset();
+    now.shape = parts_->look(layout, element, usable);
+    now.closed = parts_->box_closed();
+    now.answered = before && page_answers();
+    return now;
+}
+
+// Only what the box itself says. Asked like this, Windows does not put in a value of its own when there is no answer.
+bool FocusReader::Parts::box_closed() const {
+    if (!kept) return false;
+    for (const auto& [property, open] : {std::pair<PROPERTYID, bool>{UIA_IsEnabledPropertyId, true}, {UIA_IsOffscreenPropertyId, false}}) {
+        VARIANT value;
+        VariantInit(&value);
+        const HRESULT asked = kept->GetCurrentPropertyValueEx(property, TRUE, &value);
+        const bool closed = asked == static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE) || (SUCCEEDED(asked) && value.vt == VT_BOOL && (value.boolVal != VARIANT_FALSE) != open);
+        VariantClear(&value);
+        if (closed) return true;
+    }
+    return false;
+}
+
+// What has the keyboard, also when nobody can use it.
+std::optional<FocusShape> FocusReader::Parts::look(const LayoutIdentity& layout, ComPtr<IUIAutomationElement>& element, bool& usable) {
+    if (!automation || FAILED(automation->GetFocusedElement(&element)) || !element) return std::nullopt;
     CONTROLTYPEID kind = 0;
     BOOL masked = FALSE, enabled = FALSE, hidden = TRUE;
     RECT box{};
@@ -226,7 +280,7 @@ std::optional<FocusShape> FocusReader::read(const LayoutIdentity& layout) {
         SafeArrayDestroy(numbers);
         if (!complete) shape.identity.clear();
     }
-    if (!enabled || hidden) return std::nullopt;
+    usable = enabled && !hidden;
     return shape;
 }
 

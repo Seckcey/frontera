@@ -111,6 +111,13 @@ std::uint64_t ConsoleHelper::limit() const {
     return ordinary_ ? std::min(end, attachment_.panel->now().at + panel_fresh_us) : end;
 }
 
+// Before anything renews it, and before a picture goes on. So a renewal that comes too late never hides the gap.
+void ConsoleHelper::follow_leave() {
+    const bool open = allowed();
+    if (!open || clock_() >= leave_until_) gap_ = true;
+    leave_until_ = open ? limit() : 0;
+}
+
 bool ConsoleHelper::serves(const agent_link::Message& leave) const {
     const auto& facts = latest_->facts;
     if (ordinary_) return leave.kind == staff_console::ScreenKind::ordinary && !leave.prelogon && facts.desktop == Desktop::standard && !facts.ui_access;
@@ -126,6 +133,7 @@ bool ConsoleHelper::wanted() const {
 
 // Tells the capture thread what holds now.
 void ConsoleHelper::refresh() {
+    follow_leave();
     if (!allowed()) return allowance_->close();
     Allowance::Now now;
     now.open = true;
@@ -401,10 +409,10 @@ void ConsoleHelper::take_capture() {
         else hide();
     }
     if (!result->taken) return;
-    // The page may be compared for as long as leave is renewed, because nobody sees anything of that. Its picture ends with the leave
-    // that it was begun with.
+    // The page may be compared for as long as leave is renewed, because nobody sees anything of that. Its picture has an end of its own.
+    follow_leave();
     const bool named = ref.desktop != Desktop::winlogon || (result->page && permit_ && result->page->revision == permit_->page_revision);
-    if (wanted() && named && clock_() < ref.until && ask_->stamp == ref.stamp && ask_->context == ref.context && !published_ && !attachment_.peer->failed()) publish(ref);
+    if (wanted() && !gap_ && named && clock_() < ref.until && ask_->stamp == ref.stamp && ask_->context == ref.context && !published_ && !attachment_.peer->failed()) publish(ref);
     else capture_.discard(ref);
 }
 
@@ -414,12 +422,14 @@ void ConsoleHelper::publish(const CaptureRef& ref) {
     if (!nonce) return capture_.discard(ref);
     CaptureWitness witness;
     const auto picture = capture_.hand_over(ref, &witness);
-    if (!picture || !*picture || clock_() >= ref.until) return;
+    follow_leave();
+    if (!picture || !*picture || gap_ || clock_() >= ref.until) return;
     const auto pixels = picture->pixels();
     if (slot_header_bytes + pixels.size() > attachment_.memory.size()) return answer_nothing();
     used_ = slot_header_bytes + pixels.size();
     std::memcpy(attachment_.memory.data() + slot_header_bytes, pixels.data(), pixels.size());
-    if (clock_() >= ref.until || !panel_holds()) { // Copying took too long, or somebody has pressed Stop meanwhile. Nobody has heard of it yet.
+    follow_leave();
+    if (gap_ || clock_() >= ref.until) { // Copying took too long, or somebody has pressed Stop meanwhile. Nobody has heard of it yet.
         SecureZeroMemory(attachment_.memory.data(), used_);
         used_ = 0;
         return;
@@ -443,13 +453,14 @@ void ConsoleHelper::begin_capture() {
     const bool page = latest_->facts.desktop == Desktop::winlogon;
     // The sign-in page is compared at a steady pace, because silence is doubt. Any other screen is looked at only when asked.
     if (page ? now - began_at_ < pace_us || (permit_->revision == began_revision_ && now - began_at_ < pace_us + renewal_us) : !wanted()) return;
-    const CaptureRef ref{{}, latest_->facts.session, helper_, latest_->facts.desktop, permit_->stamp, permit_->context, *latest_->facts.layout, number_ + 1, GetTickCount64(), limit()};
+    const CaptureRef ref{{}, latest_->facts.session, helper_, latest_->facts.desktop, permit_->stamp, permit_->context, *latest_->facts.layout, number_ + 1, GetTickCount64(), now + picture_us};
     if (!capture_.begin(ref, page)) return;
     ++number_;
     working_ = ref;
     began_at_ = now;
     began_revision_ = permit_->revision;
-    void_ = false;
+    void_ = gap_ = false;
+    leave_until_ = limit();
 }
 
 // After a withdrawal, once everything has ended. A part that never ends is named, not left out.
@@ -542,6 +553,12 @@ void ConsoleHelper::end() {
         agent_.send(news);
     }
     over_ = true;
+}
+
+bool ConsoleHelper::capture_rests() {
+    if (over_) return true;
+    if (working_) return false;
+    return finishing_ ? capture_.given_back(0) : !owes_account_ || (capture_.given_back(0) && capture_.page_forgotten());
 }
 
 std::uint64_t ConsoleHelper::next_wake() {

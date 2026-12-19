@@ -11,6 +11,7 @@
 #include "../../../native/secure_console_input.hpp"
 
 #include <atomic>
+#include <exception>
 #include <iostream>
 #include <map>
 #include <stdexcept>
@@ -53,6 +54,8 @@ void reading() {
         }
         const Stroke unknown{Stroke::Kind::button, 3, false, false, 0, 0};
         check(!desk->send({&unknown, 1}), "there is no fourth button");
+        const auto nothing = desk->after({});
+        check(!nothing.shape && !nothing.answered && !nothing.closed, "and nothing is known about a box that nobody has looked at");
 
         const auto facts = SurfaceObserver(5).read();
         check(facts.has_value(), "Windows says which session this is");
@@ -158,6 +161,7 @@ struct HookedDesk final : InputDesk { // The real one, held up where the test wa
     bool enter(Desktop desktop) override { return real->enter(desktop); }
     bool settled(const InputPermit& permit) override { return real->settled(permit); }
     std::optional<FocusShape> focus(const LayoutIdentity& layout) override { return real->focus(layout); }
+    FocusReading after(const LayoutIdentity& layout) override { return real->after(layout); }
     std::unique_ptr<Keyboard> keyboard() override { return real->keyboard(); }
     bool reachable(bool pointer) override { return real->reachable(pointer); }
     bool modifiers_down(bool shift_too) override { return real->modifiers_down(shift_too); }
@@ -231,7 +235,7 @@ struct Session {
     }
     InputOutcome say(const std::string& text) {
         renew();
-        input->dispatch({++dispatches, now_us() + 200'000, proof(staff_console::Op::input, text)});
+        input->dispatch({++dispatches, proof(staff_console::Op::input, text), now_us()});
         for (const auto end = GetTickCount64() + 5'000; GetTickCount64() < end; Sleep(0)) if (const auto result = input->completed()) { check(result->dispatch == dispatches, "its own result"); return result->outcome; }
         throw std::runtime_error("an event never ended");
     }
@@ -358,6 +362,83 @@ void typing(int rounds) {
     CloseDesktop(home);
 }
 
+// A page of our own with a box for a password and a button. Nothing is typed into it.
+struct Page {
+    HWND handle = nullptr, box = nullptr, button = nullptr;
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread thread;
+
+    Page() : thread([this] { run(); }) { WaitForSingleObject(ready, 5'000); }
+    ~Page() {
+        PostMessageW(handle, WM_CLOSE, 0, 0);
+        thread.join();
+        CloseHandle(ready);
+    }
+    enum Ask : UINT { focus = WM_APP, enable, destroy, hang };
+    void ask(Ask what, WPARAM with = 0, HWND whom = nullptr) const { SendMessageW(handle, what, with, reinterpret_cast<LPARAM>(whom)); }
+    void run() {
+        WNDCLASSW kind{};
+        kind.lpfnWndProc = [](HWND window, UINT message, WPARAM first, LPARAM second) -> LRESULT {
+            const auto whom = reinterpret_cast<HWND>(second);
+            switch (message) {
+            case focus: SetFocus(whom); return 0;
+            case enable: EnableWindow(whom, first != 0); return 0;
+            case destroy: DestroyWindow(whom); return 0;
+            case hang: Sleep(static_cast<DWORD>(first)); return 0;
+            case WM_DESTROY: PostQuitMessage(0); return 0;
+            }
+            return DefWindowProcW(window, message, first, second);
+        };
+        kind.hInstance = GetModuleHandleW(nullptr);
+        kind.lpszClassName = L"FronteraBoxTest";
+        kind.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        RegisterClassW(&kind);
+        handle = CreateWindowExW(WS_EX_TOPMOST, kind.lpszClassName, L"Frontera box test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 320, 200, nullptr, nullptr, kind.hInstance, nullptr);
+        box = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_PASSWORD, 10, 10, 200, 24, handle, nullptr, kind.hInstance, nullptr);
+        button = CreateWindowExW(0, L"BUTTON", L"-", WS_CHILD | WS_VISIBLE, 10, 50, 100, 24, handle, nullptr, kind.hInstance, nullptr);
+        SetForegroundWindow(handle);
+        SetFocus(box);
+        SetEvent(ready);
+        for (MSG message{}; GetMessageW(&message, nullptr, 0, 0) > 0;) { TranslateMessage(&message); DispatchMessageW(&message); }
+    }
+};
+
+// What Windows says about a box after a character: that it still has the keyboard, that it is closed, or nothing at all.
+void boxes() {
+    Page page;
+    std::exception_ptr wrong;
+    std::thread([&] {
+        try {
+            const auto desk = windows_input_desk();
+            const auto facts = SurfaceObserver(5).read();
+            check(facts && facts->layout && desk->enter(Desktop::standard), "the ordinary desktop is in front");
+            const auto& layout = *facts->layout;
+            std::optional<FocusShape> first;
+            const auto look = [&] { page.ask(Page::focus, 0, page.box); return until([&] { first = desk->focus(layout); return first && first->edit && first->masked && !first->identity.empty(); }); };
+            check(look(), "a box for a password has the keyboard. Start this from a window in front");
+            auto now = desk->after(layout);
+            check(now.shape && now.shape->process == first->process && now.shape->identity == first->identity, "and still has it");
+            page.ask(Page::focus, 0, page.button);
+            now = desk->after(layout);
+            check(now.shape && now.shape->process == first->process && !now.shape->edit && now.answered && !now.closed, "then a button of the same page has it");
+            check(look(), "the box again");
+            PostMessageW(page.handle, Page::hang, 2'500, 0);
+            Sleep(50);
+            now = desk->after(layout);
+            check(!now.answered && !now.closed, "a page that does not answer says nothing, whatever Windows says for it");
+            page.ask(Page::focus, 0, page.button); // Waits until the page is back.
+            page.ask(Page::enable, 0, page.box);
+            check(desk->after(layout).closed, "a box that is shut says so");
+            page.ask(Page::enable, 1, page.box);
+            check(!desk->after(layout).closed, "an open one does not");
+            page.ask(Page::destroy, 0, page.box);
+            check(desk->after(layout).closed, "and one that is gone is closed as well");
+        } catch (...) { wrong = std::current_exception(); }
+    }).join();
+    if (wrong) std::rethrow_exception(wrong);
+    std::cout << "a password box: still there, left, closed, gone and not answering are all told apart\n";
+}
+
 } // namespace
 
 int main(int count, char** values) {
@@ -366,7 +447,10 @@ int main(int count, char** values) {
         reading();
         const bool focus = count >= 2 && std::string(values[1]) == "--focus";
         if (count != 1 && !focus) throw std::runtime_error("Nothing, or --focus <rounds> on the isolated test machine");
-        if (focus) typing(count > 2 ? std::stoi(values[2]) : 100);
+        if (focus) {
+            typing(count > 2 ? std::stoi(values[2]) : 100);
+            boxes();
+        }
         std::cout << "Frontera input on this Windows (native) passed " << checks << " checks" << (focus ? ", with real keys and clicks" : ", without any key or click") << '\n';
         return 0;
     } catch (const std::exception& error) {

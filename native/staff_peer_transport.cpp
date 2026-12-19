@@ -472,7 +472,7 @@ std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff
     auto plain = staff_console::encode(message, staff_console::Direction::host_to_viewer);
     crypto::wipe(message.body.data(), message.body.size());
     if (!plain) return std::nullopt;
-    const bool accepted = forwarding() && accept(frame);
+    const bool accepted = forwarding() && port_.now().monotonic + hand_over_ms < fresh_until && accept(frame);
     const bool sent = accepted && timely() && forwarding() && stamp == stamp_ && send_record(RecordKind::frame, *plain, fresh_until);
     crypto::wipe(plain->data(), plain->size());
     if (accepted && !sent && running()) leave("media_send_failed", true);
