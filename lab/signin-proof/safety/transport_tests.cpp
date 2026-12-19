@@ -126,12 +126,12 @@ struct World {
     std::vector<MediaRecord> received;
     std::int64_t ttl = 3'000;
 
-    World() {
+    explicit World(Payload kind = Payload::pictures) : payload(kind) {
         check(crypto::make(authority) && crypto::make(viewer) && crypto::make(viewer_signing), "the test has keys");
         scope = {token(1, 16), token(2), "https://viewer.example.com", fixed_host_origin, "wss://relay.example.net", to_base64url(authority.open), port.time.wall + 600'000};
         auto keys = HostKeys::make();
         check(keys.has_value(), "the host has keys");
-        host = std::make_unique<PeerTransport>(std::move(*keys), port, seen);
+        host = std::make_unique<PeerTransport>(std::move(*keys), port, seen, payload);
         // Holds in every test: once the last grant has run out, nothing more is sent, granted or delivered.
         port.audit = seen.audit = [this](const char* what) {
             if (std::string_view(what) == "an end was kept") return; // Evidence may come after the last grant.
@@ -151,11 +151,13 @@ struct World {
         return sign("{\"type\":\"frontera-lease-v2\",\"digest\":\"" + digest + "\",\"role\":\"" + role + "\",\"seq\":" + std::to_string(sequence) + ",\"nonce\":\"" + of + "\",\"ttlMs\":" +
                     std::to_string(ms) + ",\"expiresMs\":" + std::to_string(std::min(port.time.wall + ms, scope.hard_expiry)) + "}");
     }
+    Payload payload;
     std::string manifest_body(const std::function<void(std::map<std::string, std::string>&)>& change = {}) const {
         std::map<std::string, std::string> fields{{"type", "\"frontera-manifest-v2\""}, {"sid", "\"" + scope.session + "\""}, {"binding", "\"" + scope.binding + "\""}, {"purpose", "\"staff\""},
             {"viewerOrigin", "\"" + scope.viewer_origin + "\""}, {"hostOrigin", "\"" + scope.host_origin + "\""}, {"viewerKx", "\"" + to_base64url(viewer.open) + "\""},
             {"hostKx", "\"" + host->exchange_key() + "\""}, {"viewerSign", "\"" + to_base64url(viewer_signing.open) + "\""}, {"hostSign", "\"" + host->signing_key() + "\""},
             {"hardExpiryMs", std::to_string(scope.hard_expiry)}};
+        if (payload == Payload::console) fields["payload"] = "\"frontera_console_v1\"";
         if (change) change(fields);
         std::string body = "{";
         for (const auto& [name, value] : fields) body += (body.size() > 1 ? ",\"" : "\"") + name + "\":" + value;
@@ -458,7 +460,7 @@ void wrong_messages() {
         {"another viewer", opened, manifest_with("viewerOrigin", "\"https://other.example.com\""), "invalid_manifest"}, {"another host key", opened, manifest_with("hostKx", "\"" + token(9) + "\""), "invalid_manifest"},
         {"another host signer", opened, manifest_with("hostSign", "\"" + token(9) + "\""), "invalid_manifest"}, {"an empty viewer key", opened, manifest_with("viewerKx", "\"" + token(0) + "\""), "invalid_manifest"},
         {"another expiry", opened, manifest_with("hardExpiryMs", "1700000000001"), "invalid_manifest"}, {"another purpose", opened, manifest_with("purpose", "\"guest\""), "invalid_manifest"},
-        {"an extra field", opened, manifest_with("more", "1"), "invalid_manifest"},
+        {"an extra field", opened, manifest_with("more", "1"), "invalid_manifest"}, {"the other kind of session", opened, manifest_with("payload", "\"frontera_console_v1\""), "invalid_manifest"},
         {"a key used twice", opened, [](World& world) { const auto key = "\"" + world.host->exchange_key() + "\""; world.host->text(Lane::control, world.sign(world.manifest_body([&](auto& fields) { fields["viewerKx"] = key; }))); }, "invalid_manifest"},
         {"a lost control lane", joined, [](World& world) { world.host->closed(Lane::control); }, "lane_dropped"},
     };
@@ -850,6 +852,23 @@ void sockets() {
 
 } // namespace
 
+// A session that follows the Windows screen says so in the signed manifest. Nothing else passes for one.
+void kinds() {
+    const auto manifest = [](World& world, const std::function<void(std::map<std::string, std::string>&)>& change = {}) {
+        world.begin();
+        world.open_lanes();
+        world.host->text(Lane::control, world.sign(world.manifest_body(change)));
+    };
+    World right(Payload::console);
+    manifest(right);
+    check(right.host->phase() == TransportPhase::joining && right.seen.shown.size() == 1, "the right kind is taken");
+    for (const auto* wrong : {"", "\"\"", "\"frontera_console_v2\"", "\"pictures\"", "1", "true", "null"}) {
+        World world(Payload::console);
+        manifest(world, [&](auto& fields) { if (*wrong) fields["payload"] = wrong; else fields.erase("payload"); });
+        check(world.host->phase() != TransportPhase::joining && world.seen.shown.empty(), std::string("another kind is refused: ") + wrong);
+    }
+}
+
 int main(int count, char** values) {
     try {
         if (count != 2) throw std::runtime_error("Give the shared cases file");
@@ -864,6 +883,7 @@ int main(int count, char** values) {
         crossings();
         pictures();
         sockets();
+        kinds();
         std::cout << "Frontera peer transport (native) passed " << checks << " checks\n";
         return 0;
     } catch (const std::exception& error) {

@@ -72,7 +72,7 @@ type staffTunnelRegistrationResponse struct {
 	HostOrigin         string `json:"hostOrigin"`
 	HostSocketTarget   string `json:"hostSocketTarget"`
 	Payload            string `json:"payload,omitempty"`
-	AdmissionRevision  uint64 `json:"admissionRevision,omitempty"`
+	AdmissionRevision  uint64 `json:"admission_revision,omitempty"`
 }
 
 type staffTunnelTickets struct {
@@ -313,6 +313,12 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 				return staffTunnelRequest{}, false
 			}
 			fieldCount += 3
+			if request.consoleState == staffTunnelConsoleStarting || request.consoleState == staffTunnelConsoleActive { // Which one.
+				if !unmarshalStaffTunnelHexNonzero(fields["attempt"], request.attempt[:]) {
+					return staffTunnelRequest{}, false
+				}
+				fieldCount++
+			}
 		case "connect":
 			request.admissionRevision = uint64(positiveMilepostID(fields["admission_revision"]))
 			if request.admissionRevision == 0 {

@@ -75,7 +75,9 @@ struct Relay {
     std::size_t read = 1; // The stream's header was first.
     std::int64_t host_lease = 0, viewer_lease = 0, nonces = 0;
 
-    explicit Relay(Port& to) : port(to) {
+    bool console;
+
+    explicit Relay(Port& to, bool screens = true) : port(to), console(screens) {
         crypto::make(authority); crypto::make(viewer); crypto::make(viewer_signing);
         scope = {token(1, 16), token(2), "https://viewer.example.com", fixed_host_origin, "wss://relay.example.net", to_base64url(authority.open), port.time.wall + 600'000};
     }
@@ -86,7 +88,7 @@ struct Relay {
         host->opened(Lane::media);
         const auto body = "{\"type\":\"frontera-manifest-v2\",\"sid\":\"" + scope.session + "\",\"binding\":\"" + scope.binding + "\",\"purpose\":\"staff\",\"viewerOrigin\":\"" + scope.viewer_origin + "\",\"hostOrigin\":\"" +
             scope.host_origin + "\",\"viewerKx\":\"" + to_base64url(viewer.open) + "\",\"hostKx\":\"" + host->exchange_key() + "\",\"viewerSign\":\"" + to_base64url(viewer_signing.open) + "\",\"hostSign\":\"" +
-            host->signing_key() + "\",\"hardExpiryMs\":" + std::to_string(scope.hard_expiry) + "}";
+            host->signing_key() + "\",\"hardExpiryMs\":" + std::to_string(scope.hard_expiry) + (console ? ",\"payload\":\"frontera_console_v1\"}" : "}");
         host->text(Lane::control, *sign_envelope(body, authority.secret));
         const auto manifest = crypto::sha256(view_of(body));
         digest = to_base64url(manifest);

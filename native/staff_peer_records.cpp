@@ -300,9 +300,11 @@ ServerMessage read_server_message(std::string_view raw) {
     return {};
 }
 
-std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now) {
+std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now, bool console) {
     const auto& fields = envelope.fields;
-    if (!fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs"}) ||
+    const bool shape = console ? fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs", "payload"}) && is(fields, "payload", "frontera_console_v1")
+                               : fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs"});
+    if (!shape ||
         !is(fields, "type", "frontera-manifest-v2") || !is(fields, "sid", expected.session) || !is(fields, "binding", expected.binding) || !is(fields, "purpose", "staff") ||
         !is(fields, "viewerOrigin", expected.viewer_origin) || !is(fields, "hostOrigin", expected.host_origin) || expected.viewer_origin == expected.host_origin ||
         fields.positive("hardExpiryMs") != expected.hard_expiry || expected.hard_expiry <= now || !is(fields, "hostKx", own_exchange) || !is(fields, "hostSign", own_signing))

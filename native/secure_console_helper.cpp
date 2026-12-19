@@ -109,6 +109,7 @@ void ConsoleHelper::step() {
     }
     take_looks();
     take_peer();
+    if (permit_ && clock_() >= permit_->at) withdraw(); // Before anything is collected that only counted while there was leave.
     take_capture();
     expire();
     begin_capture();

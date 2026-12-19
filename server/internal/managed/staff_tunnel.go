@@ -112,6 +112,7 @@ type staffTunnelAttempt struct {
 	console           bool
 	candidate         [staffTunnelKeyBytes]byte
 	admissionRevision uint64 // The number that it was asked for under.
+	begun             bool   // Console: the PC has said that this one runs. Until then it can be taken back.
 }
 
 func (a *staffTunnelAttempt) matchesIdentity(req staffTunnelRequest) bool {
@@ -456,6 +457,9 @@ func (h *StaffTunnelHandler) detachAttemptLocked(now time.Time, preservePreSessi
 	}
 	h.attempt = nil
 	cur.cancelled = true
+	if cur.console && h.online != nil {
+		h.online.report.at = time.Time{} // Said before this one ended. The next one needs a new word from the PC.
+	}
 	if cur.outcome != nil || cur.phase == attemptPhaseCreatingSession {
 		h.receipt = &staffTunnelReceipt{
 			attempt:         cur.id,

@@ -54,7 +54,8 @@ func staffTunnelPayload(console bool) string {
 }
 
 // acceptConsoleReportLocked takes one report in order. A session that has not begun yet ends with the number it was asked for, or
-// when the PC says that it may not begin. One that has begun asks for its own authority elsewhere.
+// when the PC says that it may not begin, or is busy with another one. It has begun when the PC says so and names it, which is later
+// than its keys. From then on it asks for its own authority elsewhere.
 func (h *StaffTunnelHandler) acceptConsoleReportLocked(now time.Time, req staffTunnelRequest) (staffTunnelRetireWork, bool) {
 	last := h.online.report
 	if req.reportSeq <= last.sequence || req.admissionRevision < last.revision {
@@ -62,10 +63,16 @@ func (h *StaffTunnelHandler) acceptConsoleReportLocked(now time.Time, req staffT
 	}
 	h.online.report = staffTunnelConsoleReport{state: req.consoleState, revision: req.admissionRevision, sequence: req.reportSeq, at: now}
 	cur := h.attempt
-	if cur == nil || !cur.console || cur.enrollment != h.online.enrollment || cur.hostRegistered() {
+	if cur == nil || !cur.console || cur.enrollment != h.online.enrollment || cur.begun {
 		return staffTunnelRetireWork{}, true
 	}
-	if cur.admissionRevision == req.admissionRevision && (h.online.report.admits() || req.consoleState == staffTunnelConsoleStarting) {
+	same, named := cur.admissionRevision == req.admissionRevision, cur.id == req.attempt
+	switch {
+	case req.consoleState == staffTunnelConsoleActive && named && cur.hostRegistered():
+		cur.begun = true
+		return staffTunnelRetireWork{}, true
+	case req.consoleState == staffTunnelConsoleStarting && named && same,
+		h.online.report.admits() && same && cur.phase <= attemptPhaseLaunch: // It may not have heard of it yet.
 		return staffTunnelRetireWork{}, true
 	}
 	return h.detachAttemptLocked(now, true), true
@@ -74,7 +81,7 @@ func (h *StaffTunnelHandler) acceptConsoleReportLocked(now time.Time, req staffT
 // consoleStateLocked is the one answer to whether a session may begin, for Milepost's page and for its request alike.
 func (h *StaffTunnelHandler) consoleStateLocked(now time.Time) (state string, ready bool) {
 	switch {
-	case h.attempt != nil && h.attempt.hostRegistered():
+	case h.attempt != nil && h.attempt.begun:
 		return staffTunnelConsoleActive, false
 	case h.attempt != nil:
 		return staffTunnelConsoleStarting, false

@@ -585,7 +585,7 @@ void PeerTransport::signed_message(std::string_view raw) {
 
 void PeerTransport::on_manifest(const Envelope& envelope, std::string_view raw) {
     if (manifest_ || phase_ != TransportPhase::joining || !keys_.exchange.secret) return fail("duplicate_manifest");
-    auto manifest = read_manifest(envelope, boot_.scope, exchange_key_, signing_key_, port_.now().wall);
+    auto manifest = read_manifest(envelope, boot_.scope, exchange_key_, signing_key_, port_.now().wall, payload_ == Payload::console);
     if (!manifest || raw.size() > max_evidence_bytes) return leave("invalid_manifest", true);
     const bool derived = crypto::host_keys(receive_key_, send_key_, keys_.exchange, manifest->viewer_exchange);
     keys_.exchange.secret.clear();

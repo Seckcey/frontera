@@ -78,7 +78,8 @@ struct Manifest {
     std::string digest_text;
     crypto::Key viewer_exchange{}, viewer_signing{};
 };
-std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now);
+// A session that follows the Windows screen names that in one more signed field. One kind is never taken for the other.
+std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now, bool console);
 
 struct Lease { std::int64_t sequence = 0, ttl_ms = 0, expires = 0; std::string nonce; };
 std::optional<Lease> read_lease(const JsonObject& fields, std::string_view digest, std::string_view role, std::int64_t hard_expiry, std::int64_t after);

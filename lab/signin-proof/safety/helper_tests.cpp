@@ -551,6 +551,25 @@ void permissions() {
         const auto since = uncollected.pages().substr(known);
         check(since.empty() || since[0] == 'I', "and what was compared before says nothing any more: " + since);
     }
+    { // The same, and nobody says anything. The time alone ends it, before the comparison is collected.
+        World silent;
+        silent.viewing = false;
+        silent.open().run(400'000);
+        silent.permitting = silent.looking = false;
+        silent.see();
+        silent.step();
+        silent.agent.send(silent.permission(false, 130'000));
+        const auto copies = silent.stage->copies.load();
+        for (int at = 0; at < 12 && silent.stage->copies == copies; ++at) { *silent.now += 10'000; silent.helper->step(); Sleep(1); }
+        check(silent.stage->copies == copies + 1, "a comparison has begun");
+        Sleep(30);
+        silent.listen();
+        const auto known = silent.pages().size();
+        *silent.now += 130'000;
+        for (int at = 0; at < 10; ++at) { silent.helper->step(); Sleep(1); }
+        silent.listen();
+        check(silent.pages().size() == known, "a comparison that nobody had leave for any more is not told: " + silent.pages());
+    }
     { // Windows would not say what is in front, and the Agent has hung. Nothing of the page stays here.
         World blind;
         blind.open().run(400'000);

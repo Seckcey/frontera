@@ -24,12 +24,13 @@ type consoleWorld struct {
 	candidate string
 	lease     string
 	seq       int64
+	working   string // What the PC names while it is busy.
 }
 
 func newConsoleWorld(t *testing.T) *consoleWorld {
 	t.Helper()
 	cfg, relay := defaultTestConfig(t)
-	w := &consoleWorld{t: t, cfg: cfg, relay: relay, clock: newTestTunnelClock(), dev: newTestDeviceIdentity(t), gen: 77, candidate: strings.Repeat("ab", 32)}
+	w := &consoleWorld{t: t, cfg: cfg, relay: relay, clock: newTestTunnelClock(), dev: newTestDeviceIdentity(t), gen: 77, candidate: strings.Repeat("ab", 32), working: strings.Repeat("77", milepostAttemptBytes)}
 	h, err := newStaffTunnelHandler(cfg, w.clock.Now, w.clock.Mono)
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +66,11 @@ func (w *consoleWorld) open() *consoleWorld {
 }
 
 func (w *consoleWorld) pollPayload(state string, revision, seq int64) map[string]any {
-	return w.payload("poll", map[string]any{"public_key": w.dev.pubHex, "lease": w.lease, "console_state": state, "admission_revision": revision, "report_seq": seq})
+	made := w.payload("poll", map[string]any{"public_key": w.dev.pubHex, "lease": w.lease, "console_state": state, "admission_revision": revision, "report_seq": seq})
+	if state == "starting" || state == "active" {
+		made["attempt"] = w.working
+	}
+	return made
 }
 
 // report says it in order, and expects the broker to take it.
@@ -260,13 +265,16 @@ func TestConsoleReservationEndsWithItsNumber(t *testing.T) {
 		state    string
 		revision int64
 		lives    bool
+		other    bool
 	}{
-		"the same":                      {"locked", 5, true},
-		"it is starting":                {"starting", 5, true},
-		"somebody unlocked it":          {"ordinary", 6, false},
-		"somebody paused it":            {"paused", 5, false},
-		"locked, but not all the while": {"locked", 6, false},
-		"nobody can tell":               {"unverified", 5, false},
+		"the same":                      {"locked", 5, true, false},
+		"another one is starting":       {"starting", 5, false, true},
+		"it runs, long before its keys": {"active", 5, false, false},
+		"it is starting":                {"starting", 5, true, false},
+		"somebody unlocked it":          {"ordinary", 6, false, false},
+		"somebody paused it":            {"paused", 5, false, false},
+		"locked, but not all the while": {"locked", 6, false, false},
+		"nobody can tell":               {"unverified", 5, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newConsoleWorld(t).open()
@@ -279,6 +287,10 @@ func TestConsoleReservationEndsWithItsNumber(t *testing.T) {
 			asked := w.connect(5)
 			if asked.State != "pending" {
 				t.Fatalf("connect = %+v", asked)
+			}
+			w.working = asked.Attempt
+			if test.other {
+				w.working = strings.Repeat("66", milepostAttemptBytes)
 			}
 			w.status("waiting", "starting")
 			if got := w.connect(5); got.State != staffTunnelUnavailableState {
@@ -303,6 +315,7 @@ func TestConsoleSessionCarriesItsPayloadToTheEnd(t *testing.T) {
 	w := newConsoleWorld(t).open()
 	w.report("prelogon", 9)
 	attempt := w.connect(9).Attempt
+	w.working = attempt
 	launch, _ := w.report("starting", 9)
 	if launch.State != "launch" {
 		t.Fatalf("poll = %+v", launch)
@@ -332,6 +345,12 @@ func TestConsoleSessionCarriesItsPayloadToTheEnd(t *testing.T) {
 		t.Fatalf("progress = %+v", got)
 	}
 
+	// Its keys are known, but it runs only when the PC says so.
+	w.status("waiting", "starting")
+	if launch, _ = w.report("starting", 9); launch.State != "registered" || w.h.attempt == nil {
+		t.Fatalf("poll = %+v", launch)
+	}
+	w.status("waiting", "starting")
 	// From here on the PC itself decides what may be seen. Another number, a pause or an open desktop ends nothing.
 	for _, state := range []string{"active", "ordinary", "paused", "active"} {
 		w.report(state, 12)
@@ -387,5 +406,94 @@ func TestConsoleScopeHasItsOwnDigest(t *testing.T) {
 	half.admissionRevision = 1
 	if half.valid() {
 		t.Fatal("an older scope has a number")
+	}
+}
+
+// prepare brings one session to where the host's keys are registered and the PC has not yet said that it runs.
+func (w *consoleWorld) prepare(revision int64) string {
+	w.t.Helper()
+	w.report("locked", revision)
+	attempt := w.connect(revision).Attempt
+	w.working = attempt
+	launch, _ := w.report("starting", revision)
+	proved, _ := w.post(w.payload("prove", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "signature": w.dev.signHexChallenge(w.t, launch.Challenge)}))
+	if proved.State != "register_required" {
+		w.t.Fatalf("prove = %+v", proved)
+	}
+	host := newTestEndpointKeys(w.t)
+	got, _ := w.post(w.payload("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "kx": host.kxB64, "sign": host.signB64,
+		"signature": w.dev.signHostRegistration(w.t, proved.Registration, host.kx, host.sign)}))
+	if got.State != "connected" {
+		w.t.Fatalf("register_host = %+v", got)
+	}
+	return attempt
+}
+
+// The keys of a session are registered before it begins. Until the PC says that it runs, whatever changes there still ends it.
+func TestConsoleSessionCanBeTakenBackUntilItRuns(t *testing.T) {
+	other := strings.Repeat("66", milepostAttemptBytes)
+	for name, test := range map[string]struct {
+		state    string
+		revision int64
+		working  string
+		lives    bool
+	}{
+		"still starting": {"starting", 5, "", true},
+		"it runs":        {"active", 5, "", true},
+		"it runs, and Windows was unlocked since": {"active", 6, "", true},
+		"unlocked":             {"ordinary", 6, "", false},
+		"paused":               {"paused", 6, "", false},
+		"under another number": {"starting", 6, "", false},
+		"another one starts":   {"starting", 5, other, false},
+		"another one runs":     {"active", 5, other, false},
+		"it was given up":      {"locked", 5, "", false},
+		"it is being cleaned":  {"cleanup", 5, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newConsoleWorld(t).open()
+			w.t = t
+			w.prepare(5)
+			if test.working != "" {
+				w.working = test.working
+			}
+			w.report(test.state, test.revision)
+			if (w.h.attempt != nil) != test.lives {
+				t.Fatalf("the session lives: %v", w.h.attempt != nil)
+			}
+			if test.lives {
+				w.status("waiting", test.state)
+			}
+		})
+	}
+}
+
+// What the PC said before a session ended does not let the next one in, and a late word about the last one never counts for the next.
+func TestConsoleNeedsANewReportAfterEachSession(t *testing.T) {
+	w := newConsoleWorld(t).open()
+	w.report("locked", 5)
+	first := w.connect(5).Attempt
+	if launch, _ := w.report("locked", 5); launch.Attempt != first {
+		t.Fatalf("poll = %+v", launch)
+	}
+	if got, _ := w.post(w.payload("stop", map[string]any{"binding": w.dev.bindingHex, "attempt": first})); got.State != "stopped" {
+		t.Fatalf("stop = %+v", got)
+	}
+	w.status("waiting", "checking")
+	if got := w.connect(5); got.State != staffTunnelUnavailableState {
+		t.Fatalf("connect on the old report = %+v", got)
+	}
+	if got, _ := w.post(w.pollPayload("locked", 5, w.seq)); got.State != staffTunnelUnavailableState {
+		t.Fatalf("the old report again = %+v", got)
+	}
+	w.working = first
+	w.report("starting", 5)
+	w.status("waiting", "starting")
+	w.report("locked", 5)
+	second := w.connect(5).Attempt
+	if second == "" || second == first {
+		t.Fatalf("the next one = %q", second)
+	}
+	if late, _ := w.report("starting", 5); late.State != "registered" || late.Attempt != "" {
+		t.Fatalf("a late word about the first one got %+v", late)
 	}
 }

@@ -168,7 +168,7 @@ struct Session : OwnPort, testing::Relay {
     Owner owner;
     std::unique_ptr<PeerTransport> connection;
 
-    explicit Session(Payload payload = Payload::console) : Relay(own) {
+    explicit Session(Payload payload = Payload::console) : Relay(own, payload == Payload::console) {
         connection = std::make_unique<PeerTransport>(std::move(*HostKeys::make()), port, owner, payload);
         check(connection->start(scope, {scope, token(3), token(4)}), "a connection starts");
         join(*connection);
