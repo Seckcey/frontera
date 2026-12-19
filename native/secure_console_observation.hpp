@@ -44,6 +44,14 @@ Desktop classify_desktop(std::wstring_view name, bool receives_input);
 // The only active display, when it is complete and within the size limits.
 std::optional<LayoutIdentity> only_display(std::span<const LayoutIdentity> active);
 
+// Whose program this is. The Agent has already verified it. This makes sure that a helper never does the work of the other one.
+enum class OwnToken { other, system, ordinary };
+OwnToken read_own_token();
+
+// Exactly this session has the physical console, its user has unlocked it, and the ordinary desktop has the input. This program
+// is on that desktop as well. False also when Windows would not say any of it.
+bool ordinary_desktop(std::uint32_t session);
+
 class SurfaceObserver {
 public:
     explicit SurfaceObserver(std::uint32_t helper) : helper_(helper) {}

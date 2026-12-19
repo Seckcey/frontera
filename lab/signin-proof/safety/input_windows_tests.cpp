@@ -91,7 +91,7 @@ void reading() {
             check(std::count_if(strokes->begin(), strokes->end(), [](const auto& stroke) { return stroke.up; }) * 2 == static_cast<std::ptrdiff_t>(strokes->size()) && strokes->back().up && !strokes->front().up, "whatever goes down comes up");
         }
         for (wchar_t digit = L'0'; digit <= L'9'; ++digit) check(strokes_for(*keyboard, digit).has_value(), "every layout has the digits of a PIN");
-        for (const std::uint16_t named : {8, 13, 16, 32, 35, 36, 37, 38, 39, 40, 46}) check((keyboard->scan(named) & 0xFF) != 0, "and the keys without a character");
+        for (const int named : {8, 13, 16, 32, 35, 36, 37, 38, 39, 40, 46}) check((keyboard->scan(static_cast<std::uint16_t>(named)) & 0xFF) != 0, "and the keys without a character");
         std::cout << "this layout makes " << possible << " characters with one key and Shift\n";
         check(possible >= 60, "enough for a password");
     }).join();

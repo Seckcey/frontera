@@ -174,7 +174,7 @@ struct World {
     std::map<std::uint64_t, int> permits;        // What each version said is in front.
     std::map<std::uint32_t, int> screens;        // What each generation showed, from the Agent's own list.
     std::uint32_t viewer_generation = 0, viewer_mapping = 0;
-    std::optional<staff_console::FrameRef> received;
+    std::optional<staff_console::FrameRef> received, acknowledged; // The last picture, and the last one that the viewer has painted and answered.
     int shown = 0, pictures = 0;
     bool stop_asked = false, joined = false, helpers_clean = true, releases = true, released = false;
     std::size_t heard = 0;
@@ -274,6 +274,7 @@ struct World {
                 viewer_generation = got.generation;
                 viewer_mapping = 0;
                 const auto left = std::exchange(received, std::nullopt);
+                acknowledged.reset();
                 if (left && clearing) answer(staff_console::Op::cleared, *left);
             } else if (got.op == staff_console::Op::screen) {
                 check(got.generation == viewer_generation && !viewer_mapping, "a screen follows its switch");
@@ -285,7 +286,7 @@ struct World {
                 colors.emplace_back(got.generation, picture.bgr[0]);
                 ++pictures;
                 received = staff_console::FrameRef{stamp, got.frame};
-                if (painting) { answer(staff_console::Op::ack, *received); ++shown; }
+                if (painting) { answer(staff_console::Op::ack, *received); acknowledged = received; ++shown; }
             }
         }
     }
@@ -298,14 +299,14 @@ struct World {
         made.frame = frame.id;
         relay.answer(made);
     }
-    bool may_type() const { return received && received->stamp == staff_console::Stamp{viewer_generation, viewer_mapping}; }
+    bool may_type() const { return acknowledged && acknowledged->stamp == staff_console::Stamp{viewer_generation, viewer_mapping}; }
     void say(const std::string& text, std::uint32_t skip = 0) { // For the picture that the viewer has painted last.
         check(may_type(), "the viewer has a picture to type on");
         staff_console::Message made;
         made.op = staff_console::Op::input;
-        made.generation = received->stamp.generation;
-        made.mapping = received->stamp.mapping;
-        made.frame = received->id;
+        made.generation = acknowledged->stamp.generation;
+        made.mapping = acknowledged->stamp.mapping;
+        made.frame = acknowledged->id;
         made.input_sequence = typed += 1 + skip;
         made.elapsed_ms = made.input_sequence;
         made.body.assign(text.begin(), text.end());
