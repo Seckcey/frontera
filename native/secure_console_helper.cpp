@@ -109,7 +109,6 @@ void ConsoleHelper::step() {
     }
     take_looks();
     take_peer();
-    if (permit_ && clock_() >= permit_->at) withdraw(); // Before anything is collected that only counted while there was leave.
     take_capture();
     expire();
     begin_capture();
@@ -290,6 +289,7 @@ void ConsoleHelper::take_capture() {
     const auto result = capture_.finished();
     if (!result) return;
     const auto ref = *std::exchange(working_, std::nullopt);
+    if (permit_ && clock_() >= permit_->at) withdraw(); // Now, because collecting can take a while. It only counts while there is leave.
     if (void_) { // It is of a time before the last break. Not even its comparison counts, because the page begins again.
         if (result->taken) capture_.discard(ref);
         return;

@@ -72,10 +72,18 @@ func (h *StaffTunnelHandler) acceptConsoleReportLocked(now time.Time, req staffT
 		cur.begun = true
 		return staffTunnelRetireWork{}, true
 	case req.consoleState == staffTunnelConsoleStarting && named && same,
-		h.online.report.admits() && same && cur.phase <= attemptPhaseLaunch: // It may not have heard of it yet.
+		h.online.report.admits() && same && !cur.heard && cur.phase <= attemptPhaseLaunch: // It may not have heard of it yet.
+		cur.heard = cur.heard || named
 		return staffTunnelRetireWork{}, true
 	}
 	return h.detachAttemptLocked(now, true), true
+}
+
+// voidConsoleReportLocked is called when a session ends, however far it got. What the PC said before that lets nobody in any more.
+func (h *StaffTunnelHandler) voidConsoleReportLocked(ended *staffTunnelAttempt) {
+	if ended.console && h.online != nil {
+		h.online.report.at = time.Time{}
+	}
 }
 
 // consoleStateLocked is the one answer to whether a session may begin, for Milepost's page and for its request alike.
