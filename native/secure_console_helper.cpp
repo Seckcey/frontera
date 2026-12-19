@@ -101,6 +101,7 @@ bool ConsoleHelper::allowed() const {
 
 bool ConsoleHelper::panel_holds() const {
     if (!ordinary_) return true;
+    if (panel_told_) return false; // Its end was said. Nothing that it says afterwards counts, also when it only hung.
     const auto panel = attachment_.panel->now();
     return proven(panel, clock_()) && panel.breaks == breaks_;
 }

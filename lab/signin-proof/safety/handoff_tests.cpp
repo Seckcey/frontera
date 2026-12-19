@@ -381,6 +381,11 @@ void ends() {
         check(answer && !answer->picture && it.stage->copies == copies && !it.count(AgentOp::panel_end), "after a quarter of a second nothing is shown, and it may still come back");
         quiet(last + 2'010'000);
         check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == agent_link::PanelEnd::hung, "after two seconds it is over");
+        it.proving = true; // It only hung, and goes on as if nothing had happened.
+        ++it.stamp.generation;
+        ++it.stamp.mapping;
+        it.run(300'000);
+        check(!it.picture() && it.stage->copies == copies && it.count(AgentOp::panel_end) == 1, "and it stays over");
     }
     { // Somebody presses Stop in the same moment in which the Agent takes everything back or ends the helper.
         for (const bool finish : {false, true}) {
