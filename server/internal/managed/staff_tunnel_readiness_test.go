@@ -120,7 +120,7 @@ func TestConsoleReadinessIsWhatThePCSays(t *testing.T) {
 			t.Fatalf("connect while %s = %+v", state, got)
 		}
 	}
-	for _, state := range []string{"prelogon", "locked"} {
+	for _, state := range []string{"prelogon", "locked", "desktop"} {
 		w.report(state, 6)
 		if got := w.status("ready", state); got.Binding != w.dev.bindingHex || got.AdmissionRevision != 6 {
 			t.Fatalf("ready = %+v", got)
@@ -128,6 +128,7 @@ func TestConsoleReadinessIsWhatThePCSays(t *testing.T) {
 	}
 
 	// It has to say so again and again. Then it counts again at once.
+	w.report("locked", 6)
 	w.clock.Advance(staffTunnelConsoleFreshness - time.Millisecond)
 	w.status("ready", "locked")
 	w.clock.Advance(time.Millisecond)
@@ -441,13 +442,14 @@ func TestConsoleSessionCanBeTakenBackUntilItRuns(t *testing.T) {
 		"still starting": {"starting", 5, "", true},
 		"it runs":        {"active", 5, "", true},
 		"it runs, and Windows was unlocked since": {"active", 6, "", true},
-		"unlocked":             {"ordinary", 6, "", false},
-		"paused":               {"paused", 6, "", false},
-		"under another number": {"starting", 6, "", false},
-		"another one starts":   {"starting", 5, other, false},
-		"another one runs":     {"active", 5, other, false},
-		"it was given up":      {"locked", 5, "", false},
-		"it is being cleaned":  {"cleanup", 5, "", false},
+		"unlocked, and it may be shown":           {"desktop", 6, "", false},
+		"unlocked":                                {"ordinary", 6, "", false},
+		"paused":                                  {"paused", 6, "", false},
+		"under another number":                    {"starting", 6, "", false},
+		"another one starts":                      {"starting", 5, other, false},
+		"another one runs":                        {"active", 5, other, false},
+		"it was given up":                         {"locked", 5, "", false},
+		"it is being cleaned":                     {"cleanup", 5, "", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newConsoleWorld(t).open()

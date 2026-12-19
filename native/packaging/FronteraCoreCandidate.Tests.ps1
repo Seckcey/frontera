@@ -34,7 +34,15 @@ $bodyCommands = @($ast.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'New-CoreCandidate'
 }, $true))
-Check-CoreTest ($bodyCommands.Count -eq 1 -and $bodyCommands[0].Extent.Text -eq 'New-CoreCandidate $verifiedSet $coreSpec') 'single verified callback'
+Check-CoreTest (($bodyCommands.Extent.Text -join '|') -ceq 'New-CoreCandidate $verifiedSet $coreSpec|New-CoreCandidate $verifiedSet $coreSpec $console') 'verified callback, without and with the console programs'
+Refuse-CoreTest {
+    $common = @{ ReviewedSourceId = 'a' * 40; MilepostSourceId = 'a' * 40 }
+    foreach ($name in 'ExpectedReviewManifestSha256', 'ExpectedSignedExeSha256', 'ExpectedUnsignedAgentExeSha256', 'ExpectedSignedAgentExeSha256',
+        'ExpectedUnsignedCompanionExeSha256', 'ExpectedSignedCompanionExeSha256', 'InventorySha256') { $common[$name] = 'a' * 64 }
+    foreach ($name in 'ReviewDirectory', 'SignedDirectory', 'UnsignedAgentExecutable', 'SignedAgentExecutable', 'UnsignedCompanionExecutable',
+        'SignedCompanionExecutable', 'MilepostRoot', 'InputDirectory', 'RustDeskInstaller', 'WixExe', 'UtilExtension', 'OutputParent') { $common[$name] = 'C:\none' }
+    & $builder @common -PayloadSha256 @{} -SignedConsoleDirectory 'C:\none'
+} 'console programs without their approved digests' 'together, or none'
 if (-not ('Frontera.Packaging.NativeReview' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'FronteraNativeReview.cs')
 }

@@ -22,7 +22,12 @@ param(
     [Parameter(Mandatory)][string]$RustDeskInstaller,
     [Parameter(Mandatory)][string]$WixExe,
     [Parameter(Mandatory)][string]$UtilExtension,
-    [Parameter(Mandatory)][string]$OutputParent
+    [Parameter(Mandatory)][string]$OutputParent,
+    # Together, for the private pilot that also carries the programs for the Windows screen: the folder `console` of the native
+    # build, the same two programs signed next to their manifest and its signed catalog, and their five approved digests.
+    [string]$UnsignedConsoleDirectory,
+    [string]$SignedConsoleDirectory,
+    [hashtable]$ConsoleSha256
 )
 
 Set-StrictMode -Version Latest
@@ -261,7 +266,9 @@ function Assert-CoreEmbeddedPe([string]$IconPath, [string]$UtilPath, [string]$Si
 }
 
 function Assert-CoreMedia([string]$Msi, $Spec, [System.Collections.IDictionary]$Members, [string]$Work) {
-    $proof = Test-MilepostMsi -Path $Msi -Version $Spec.MsiVersion
+    # An older Milepost source, as the way back has it, does not know the pilot's switch.
+    $pilot = if ($Spec.UnsignedConsole) { @{ FronteraConsole = $true } } else { @{} }
+    $proof = Test-MilepostMsi -Path $Msi -Version $Spec.MsiVersion @pilot
     $features = ConvertFrom-Json $proof.Seal.MP_PACKAGE_FEATURES
     $versions = ConvertFrom-Json $proof.Seal.MP_PACKAGE_VERSIONS
     if ($proof.Seal.MP_PACKAGE_SOURCE -cne $Spec.SourceId -or $features.source_inventory_sha256 -cne $Spec.Inventory -or
@@ -321,7 +328,7 @@ function Assert-CoreSignedSet($Receipt, $Spec) {
     }
 }
 
-function New-CoreCandidate($Receipt, $Spec) {
+function New-CoreCandidate($Receipt, $Spec, $Console) {
     Assert-CoreSignedSet $Receipt $Spec
     $files = [ordered]@{}
     $scratch = Join-Path $Spec.Parent ('.frontera-core-build-' + [guid]::NewGuid().ToString('N'))
@@ -385,6 +392,19 @@ function New-CoreCandidate($Receipt, $Spec) {
         foreach ($key in $Spec.Notices.Keys) {
             $members[$key] = Copy-CoreInput $files[$key] (Join-Path $scratch $Spec.NoticePaths[$key]) (Get-CoreHash $files[$key])
         }
+        $consoleDefine = @()
+        $sizeLimit = 30000000
+        if ($Console) {
+            $consoleBin = Join-Path $bin 'console'
+            [Frontera.Packaging.NativeReview]::CreateNewDirectory($consoleBin)
+            foreach ($entry in @('FronteraPeerExe', 'Frontera.Peer.exe'), @('FronteraConsoleExe', 'Frontera.Console.exe'),
+                @('FronteraConsoleManifest', 'frontera-console.json'), @('FronteraConsoleCatalog', 'frontera-console.cat'),
+                @('FronteraSodiumLicense', 'libsodium-LICENSE.txt')) {
+                $members[$entry[0]] = Copy-CoreInput $Console[$entry[1]] (Join-Path $consoleBin $entry[1]) (Get-CoreHash $Console[$entry[1]])
+            }
+            $consoleDefine = @('-d', "FronteraConsoleBin=$consoleBin")
+            $sizeLimit = 60000000
+        }
         Assert-MpSharpSnmpPublisher $members['SharpSnmpLibDll'].Path
         $null = & $Spec.RustDeskVerifier -Path $members['RustDeskSetup'].Path -ExpectedSha256 $Spec.RustDeskPin
 
@@ -399,12 +419,12 @@ function New-CoreCandidate($Receipt, $Spec) {
         try {
             # Preserve the production binder layout and definitions; use the explicit local Util extension.
             & $wix build -arch x64 $wxs -ext $Spec.Util '-d' "EnrollDefault=$($Spec.Placeholder)" '-d' "AgentVersion=$($Spec.MsiVersion)" `
-                '-d' "WestyBin=$westy" -b $bin -b $inst -intermediatefolder (Join-Path $scratch 'intermediate') -pdbtype none -o $msi | Out-Null
+                '-d' "WestyBin=$westy" @consoleDefine -b $bin -b $inst -intermediatefolder (Join-Path $scratch 'intermediate') -pdbtype none -o $msi | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Core candidate WiX build failed.' }
         } finally {
             Pop-Location
         }
-        if ((Get-Item -LiteralPath $msi).Length -ge 30000000) { throw 'Core MSI exceeds the reviewed size limit.' }
+        if ((Get-Item -LiteralPath $msi).Length -ge $sizeLimit) { throw 'Core MSI exceeds the reviewed size limit.' }
         Assert-CoreMsiUnsigned $msi
         . $Spec.Validator -MsiPath $msi
         $null = Set-MpCoreSeal -MsiPath $msi -AgentExe $members['EightWestAgentExe'].Path -CompanionExe $members['WestyDesktopExe'].Path `
@@ -428,6 +448,7 @@ function New-CoreCandidate($Receipt, $Spec) {
             milepost_source_id = $Spec.SourceId
             inventory_sha256 = $Spec.Inventory
             product_version = $Spec.MsiVersion
+            console_candidate_sha256 = if ($Console) { $members['FronteraConsoleManifest'].Hash } else { $null }
             companion_version = $Spec.CompanionVersion
             unsigned = $true
             not_for_distribution = $true
@@ -451,6 +472,9 @@ function New-CoreCandidate($Receipt, $Spec) {
 }
 
 
+if (@(@($UnsignedConsoleDirectory, $SignedConsoleDirectory, $ConsoleSha256) | Where-Object { $_ }).Count -notin 0, 3) {
+    throw 'Supply both console folders and their digests together, or none of them.'
+}
 $mpRoot = Get-CoreLocalPath $MilepostRoot -Directory
 $nativeRoot = Get-CoreLocalPath ([IO.Directory]::GetParent($PSScriptRoot).Parent.FullName) -Directory
 $inputRoot = Get-CoreLocalPath $InputDirectory -Directory
@@ -462,13 +486,14 @@ $agentSigned = Get-CoreLocalPath $SignedAgentExecutable
 $companionUnsigned = Get-CoreLocalPath $UnsignedCompanionExecutable
 $companionSigned = Get-CoreLocalPath $SignedCompanionExecutable
 $rustDesk = Get-CoreLocalPath $RustDeskInstaller
+$consoleRoots = @(@($UnsignedConsoleDirectory, $SignedConsoleDirectory) | Where-Object { $_ } | ForEach-Object { Get-CoreLocalPath $_ -Directory })
 $wix = Get-CoreLocalPath $WixExe
 $util = Get-CoreLocalPath $UtilExtension
 
 if ($MilepostSourceId -cnotmatch '\A[0-9a-f]{40}\z' -or $InventorySha256 -cnotmatch '\A[0-9a-f]{64}\z') {
     throw 'Supply the independently approved lowercase Milepost source and inventory hash.'
 }
-foreach ($protected in @($mpRoot, $nativeRoot, $inputRoot, $reviewRoot, $signedRoot,
+foreach ($protected in @($mpRoot, $nativeRoot, $inputRoot, $reviewRoot, $signedRoot) + $consoleRoots + @(
     [IO.Path]::GetDirectoryName($agentSigned), [IO.Path]::GetDirectoryName($companionSigned),
     [IO.Path]::GetDirectoryName($rustDesk), [IO.Path]::GetDirectoryName($wix), [IO.Path]::GetDirectoryName($util))) {
     if (Test-CoreWithin $parent $protected) { throw 'The output parent must be outside the source and input trees.' }
@@ -523,6 +548,9 @@ $coreSpec = [pscustomobject]@{
     Validator = Get-CoreLocalPath (Join-Path $mpRoot 'agent/Test-MilepostMsi.ps1')
     RustDeskVerifier = Get-CoreLocalPath (Join-Path $mpRoot 'agent/Test-RustDeskInstaller.ps1')
     RustDeskPin = $rustDeskPins[0].pinnedSha256.ToLowerInvariant()
+    UnsignedConsole = if ($consoleRoots.Count) { $consoleRoots[0] } else { $null }
+    SignedConsole = if ($consoleRoots.Count) { $consoleRoots[1] } else { $null }
+    ConsolePins = $ConsoleSha256
     Placeholder = '8WESTIT-ENROLLKEY-PLACEHOLDER-' + ('0' * 34)
 }
 $verify = @{
@@ -537,7 +565,13 @@ $verify = @{
     WithLockedPayload = {
         param($verifiedSet)
         # The verifier also holds both signed Milepost executables read-only for this callback.
-        New-CoreCandidate $verifiedSet $coreSpec
+        if (!$coreSpec.UnsignedConsole) { return New-CoreCandidate $verifiedSet $coreSpec }
+        . (Join-Path $PSScriptRoot 'FronteraConsoleSet.ps1')
+        Invoke-WithConsoleSet $coreSpec.UnsignedConsole $coreSpec.SignedConsole $coreSpec.ConsolePins $coreSpec.SignedAgentHash `
+            $verifiedSet.publisher_leaf_der_sha256 { param($agent, $peer, $helper) Get-MpFronteraConsoleManifest $agent $peer $helper } {
+            param($console)
+            New-CoreCandidate $verifiedSet $coreSpec $console
+        }
     }
 }
 & (Join-Path $PSScriptRoot 'FronteraNativeReview.ps1') @verify
