@@ -127,7 +127,7 @@ struct World {
     std::uint32_t viewer_generation = 0, viewer_mapping = 0;
     std::optional<staff_console::FrameRef> received;
     int shown = 0, pictures = 0;
-    bool stop_asked = false, joined = false;
+    bool stop_asked = false, joined = false, helpers_clean = true, releases = true, released = false;
     std::size_t heard = 0;
 
     World() {
@@ -141,7 +141,7 @@ struct World {
     }
     void permit(double age = 0, bool view = true) {
         auto made = message(Op::permit);
-        made.permit = {++version, static_cast<std::uint32_t>(age), static_cast<std::uint32_t>(valid), view, view, seen()};
+        made.permit = {++version, static_cast<std::uint64_t>((port.time.monotonic - age) * 1'000), static_cast<std::uint64_t>((port.time.monotonic + static_cast<double>(valid)) * 1'000), view, view, seen()};
         permits[version] = believed;
         last_permit = port.time.monotonic;
         agent.say(made);
@@ -261,10 +261,23 @@ struct World {
         for (const auto until = GetTickCount64() + ms; !done() && GetTickCount64() < until; Sleep(0)) attempt->step();
         return done();
     }
+    // The Agent's answer to the peer's account.
+    void release() {
+        const auto account = agent.last(Op::account);
+        if (!releases || released || !account || agent.gone) return;
+        released = true;
+        auto made = message(Op::release);
+        made.generation = account->generation;
+        made.complete = account->complete && helpers_clean;
+        agent.say(made);
+    }
     // The relay's part of a Stop. False when the peer never confirmed that it had cleaned up.
     bool relay_stops(bool confirms = true) {
-        wait_for([&] { return attempt->cleaned(); }, 300);
+        wait_for([&] { return attempt->accounted(); }, 300);
         relay.host->text(Lane::control, relay.stop_notice());
+        work();
+        check(!relay.stopped_signed(), "nothing is signed before the Agent has heard from the helpers itself");
+        release();
         work();
         const bool confirmed = relay.stopped_signed();
         relay.host->text(Lane::control, relay.ended_notice(confirmed && confirms ? "stop_confirmed" : "stop_unconfirmed", confirmed && confirms));
@@ -314,7 +327,7 @@ void whole() {
     it.turn();
     check(it.port.last_text == "{\"type\":\"stop\"}", "a Stop goes to the relay");
     check(it.relay_stops(), "the peer signs that it has cleaned up");
-    check(it.agent.last(Op::settled)->kinds == 15 && it.agent.last(Op::settled)->complete, "and gives the Agent its whole account");
+    check(it.agent.last(Op::account)->complete && it.agent.last(Op::account)->generation == it.viewer_generation && it.agent.count(Op::closing) == 1, "after it gave the Agent its whole account");
     const auto ended = it.agent.last(Op::ended);
     check(ended && ended->is_signed && ended->confirmed && !ended->expired && ended->why == "stop_confirmed" && it.agent.last(Op::evidence)->kind == 3, "the Agent hears the signed end with its evidence");
     it.finish();
@@ -393,6 +406,62 @@ void permissions() {
         it.port.pass(1);
         it.attempt->step();
         check(it.attempt->transport()->phase() == TransportPhase::stopping, "and not longer");
+    }
+    { // A permit that waited on its way has lost that time, and one that arrives after the one before ran out bridges nothing.
+        World it;
+        it.start().run(300);
+        it.talking = false;
+        it.permit();
+        it.attempt->step();
+        const auto generation = it.viewer_generation;
+        it.port.pass(150);
+        it.permit();               // Looked at now, but it stays in the pipe.
+        auto late = std::move(it.agent.waiting.back());
+        it.agent.waiting.pop_back();
+        it.port.pass(100);         // The first one has run out. Nobody has looked at the clock since.
+        it.agent.waiting.push_back(std::move(late));
+        it.attempt->step();
+        it.view();
+        check(it.viewer_generation == generation + 1 && it.viewer_mapping, "a gap ends the screen, also when the next permit is already there");
+        it.port.pass(149);
+        it.attempt->step();
+        it.view();
+        check(it.viewer_generation == generation + 1, "the late one counts from when Windows was looked at");
+        it.port.pass(1);
+        it.attempt->step();
+        it.view();
+        check(it.viewer_generation == generation + 2, "and not from when it arrived");
+        it.permit(-5);
+        it.attempt->step();
+        check(it.attempt->transport()->phase() == TransportPhase::stopping, "a look from the future ends the attempt");
+    }
+    { // The permit runs out at every single point of sending a picture. Then nothing leaves, or it left in time.
+        int late = 0, sent = 0;
+        for (int at = 1; at < 400; ++at) {
+            World it;
+            it.start().run(300);
+            it.talking = false;
+            it.port.pass(100); // So that the next picture may begin at once.
+            it.stage.front = it.believed = 2;
+            it.permit();
+            it.work();
+            it.view();
+            it.work();
+            it.port.pass(21); // The picture is taken. Now it is encoded and sent, and all of that asks the clock.
+            const auto end = it.last_permit + 250;
+            const auto before = it.port.media.size();
+            it.port.jump_at = at;
+            it.port.jump_to = end;
+            it.work();
+            const bool unused = it.port.jump_at > 0;
+            it.port.jump_at = 0;
+            std::size_t pictures = 0;
+            for (auto packet = before; packet < it.port.media.size(); ++packet) pictures += it.port.media[packet].size() > 400;
+            for (std::size_t packet = before; packet < it.port.media.size(); ++packet) if (it.port.media[packet].size() > 400) check(it.port.sent_at[packet] < end, "no picture leaves after its permit has run out");
+            (pictures ? sent : late) += 1;
+            if (unused) break;
+        }
+        check(late > 10 && sent > 0, "every point was tried: " + std::to_string(late) + ", " + std::to_string(sent));
     }
     for (const bool same : {true, false}) { // Versions only go up.
         World it;
@@ -496,7 +565,7 @@ void stops() {
         check(!it.viewer_mapping && !(it.agent.last(Op::settled)->kinds & 8), "the next screen waits for the receipt");
         it.stop();
         it.turn();
-        check(!it.relay_stops() && it.agent.last(Op::settled)->kinds == 15 && !it.agent.last(Op::settled)->complete && it.agent.last(Op::ended)->is_signed && !it.agent.last(Op::ended)->confirmed, "a lost receipt is never called a clean Stop");
+        check(!it.relay_stops() && !it.agent.last(Op::account)->complete && it.agent.last(Op::ended)->is_signed && !it.agent.last(Op::ended)->confirmed, "a lost receipt is never called a clean Stop");
         it.finish();
     }
     { // The viewer never answers after a switch at all.
@@ -514,6 +583,30 @@ void stops() {
         it.run(200);
         check(it.attempt->transport()->phase() == TransportPhase::stopping, "and not more");
     }
+    for (const bool answers : {true, false}) { // The peer is fine, but a helper kept something or never answered. The relay must not hear "clean".
+        World it;
+        it.start().run(300);
+        it.helpers_clean = false;
+        it.releases = answers;
+        it.stop();
+        it.turn();
+        check(!it.relay_stops() && it.agent.last(Op::account)->complete, "the relay never hears about a clean Stop that the helpers did not agree to");
+        check(it.agent.last(Op::ended)->is_signed && !it.agent.last(Op::ended)->confirmed, "and the technician is told that it is unconfirmed");
+        it.finish();
+    }
+    { // It names another screen than the peer's account.
+        World it;
+        it.start().run(300);
+        it.stop();
+        it.turn();
+        it.wait_for([&] { return it.attempt->accounted(); });
+        auto made = World::message(Op::release);
+        made.generation = it.agent.last(Op::account)->generation + 1;
+        made.complete = true;
+        it.agent.say(made);
+        it.releases = false;
+        check(!it.relay_stops(), "an answer about another screen releases nothing");
+    }
     { // The relay says something else than we signed.
         World it;
         it.start().run(300);
@@ -527,6 +620,7 @@ void stops() {
         it.start().run(300);
         it.agent.gone = true;
         it.attempt->step();
+        it.releases = false;
         check(it.attempt->transport()->phase() == TransportPhase::stopping && it.port.last_text == "{\"type\":\"stop\"}", "without the Agent it stops at once");
         it.relay_stops();
         it.run(50);

@@ -46,13 +46,14 @@ inline Decoded decode_jpeg(std::span<const std::uint8_t> jpeg) {
 struct Port final : TransportPort {
     Clock time{5'000, 1'700'000'000'000};
     std::vector<Bytes> media;
+    std::vector<double> sent_at; // For each of them.
     std::size_t waiting = 0;
     int jump_at = 0; // At this question the clock has reached `jump_to`. Every question counts, also the one for the buffer.
     double jump_to = 0;
     void asked() { if (jump_at && !--jump_at) pass(jump_to - time.monotonic); }
     Clock now() override { asked(); return time; }
     bool connect(Lane, const SocketAddress&, std::string_view, std::string_view) override { return true; }
-    bool send(Lane lane, bool text, Bytes data) override { if (lane == Lane::media && !text) media.push_back(std::move(data)); else if (lane == Lane::control) last_text.assign(data.begin(), data.end()); return true; }
+    bool send(Lane lane, bool text, Bytes data) override { if (lane == Lane::media && !text) { media.push_back(std::move(data)); sent_at.push_back(time.monotonic); } else if (lane == Lane::control) last_text.assign(data.begin(), data.end()); return true; }
     std::size_t buffered(Lane lane) override { asked(); return lane == Lane::media ? waiting : 0; }
     void close(Lane) override {}
     void pass(double ms) { time.monotonic += ms; time.wall += static_cast<std::int64_t>(ms); }

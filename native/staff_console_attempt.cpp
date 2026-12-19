@@ -85,11 +85,13 @@ void ConsoleAttempt::take(const control::Message& message) {
     case Op::open: return open(message);
     case Op::begin: return begin(message);
     case Op::permit: {
-        const auto at = sockets_.now().monotonic;
+        apply(); // If the one before has run out meanwhile, its screen ends here. A new permit never bridges that.
+        if (stopping_) return;
         if (message.permit.version <= (permit_ ? permit_->version : 0) || message.permit.version <= revoked_) return stop(End::revoked, "permit_order");
         permit_ = message.permit;
-        seen_at_ = at - permit_->age_ms; // From when Windows was looked at. Saying it again makes nothing younger.
-        until_ = at + permit_->valid_ms;
+        seen_at_ = static_cast<double>(permit_->seen_at) / 1'000; // When Windows was looked at, on our own clock. The way here has cost time.
+        until_ = static_cast<double>(permit_->until) / 1'000;
+        if (seen_at_ > sockets_.now().monotonic + 1) return stop(End::revoked, "permit_clock"); // Nobody can have looked later than now.
         return apply();
     }
     case Op::revoke:
@@ -112,6 +114,9 @@ void ConsoleAttempt::take(const control::Message& message) {
         if (state_) state_->helper_exited(now(), scope_, message.helper);
         return;
     case Op::stop: return stop(message.reason == 1 ? End::stop : End::revoked, message.reason == 1 ? "stop" : "revoked");
+    case Op::release:
+        if (message.generation != told_) return stop(End::revoked, "release_order");
+        return answer(message.complete);
     case Op::finish:
         finishing_ = true;
         return stop(End::stop, "finish");
@@ -149,7 +154,7 @@ void ConsoleAttempt::begin(const control::Message& message) {
     apply();
 }
 
-bool ConsoleAttempt::allowed(double at) const { return permit_ && permit_->version > revoked_ && at < seen_at_ + fresh_ms && at < until_ && !stopping_; }
+bool ConsoleAttempt::allowed(double at) const { return permit_ && permit_->version > revoked_ && at < cutoff() && !stopping_; }
 
 // Brings the state machine up to what is allowed now. Anything less closes the screen at once, and a new one needs a new permit.
 void ConsoleAttempt::apply() {
@@ -218,7 +223,7 @@ void ConsoleAttempt::follow() {
 // Gives back what is over, kind by kind.
 void ConsoleAttempt::settle() {
     const auto owed = state_->owed();
-    if (!owed) return;
+    if (!owed || accounted_) return;
     control::Message news;
     news.op = Op::settled;
     news.generation = state_->owed_generation();
@@ -271,7 +276,7 @@ void ConsoleAttempt::produce() {
 void ConsoleAttempt::publish(EncodedPicture& made) {
     const bool current = !stopping_ && made.ref.number == capture_ && made.ref.stamp == state_->stamp() && allowed(sockets_.now().monotonic);
     if (current && made.jpeg &&
-        transport_->send_console_picture(made.ref.stamp, made.jpeg.view(), begun_ + staff_console::ConsoleState::fresh_ms,
+        transport_->send_console_picture(made.ref.stamp, made.jpeg.view(), std::min(begun_ + staff_console::ConsoleState::fresh_ms, cutoff()),
                                          [&](const staff_console::FrameRef& frame) { return allowed(sockets_.now().monotonic) && state_->frame(now(), scope_, capture_, frame); })) {
         sent_picture_ = last_picture_;
         return;
@@ -290,11 +295,10 @@ bool ConsoleAttempt::evidence(Evidence kind, std::string_view envelope) {
 }
 
 bool ConsoleAttempt::granted(const TransportGrant& grant) {
-    const auto clock = sockets_.now();
     control::Message news;
     news.op = Op::granted;
     news.sequence = static_cast<std::uint64_t>(grant.sequence);
-    news.left_ms = static_cast<std::uint32_t>(std::clamp(std::floor(grant.monotonic_cutoff - clock.monotonic), 0.0, 3'000.0));
+    news.until = static_cast<std::uint64_t>(std::floor(grant.monotonic_cutoff * 1'000));
     news.wall = static_cast<std::uint64_t>(grant.wall_cutoff);
     news.envelope = grant.local_wire;
     news.other = grant.peer_wire;
@@ -321,9 +325,20 @@ void ConsoleAttempt::stop(End why, const char* reason) {
     if (std::exchange(stopping_, true)) return;
     generation_ = 0;
     reason_ = reason;
+    if (begun_told_) { // At once, so that the Agent shuts out its helpers before anything else is asked.
+        control::Message news;
+        news.op = Op::closing;
+        agent_.send(news);
+    }
     if (state_) state_->stop(now(), scope_, why == End::stop ? End::stop : End::revoked);
     if (transport_ && transport_->phase() != TransportPhase::ended) transport_->stop(reason);
     cleaning_ = true;
+}
+
+// The relay may hear "clean" only when this process and the helpers have both let go. The Agent asks the helpers itself.
+void ConsoleAttempt::answer(bool helpers_clean) {
+    if (!transport_ || transport_->phase() != TransportPhase::stopping || std::exchange(answered_, true)) return;
+    transport_->cleaned_up(clean_ && helpers_clean);
 }
 
 void ConsoleAttempt::clean_up() {
@@ -340,23 +355,21 @@ void ConsoleAttempt::clean() {
     const bool released = !capturing_ && encoder_.given_back(0) && (!helper_ || helper_->given_back());
     if (released) encoding_ = false;
     if (state_) settle();
-    if (released && !cleaned_ && transport_ && transport_->phase() == TransportPhase::stopping) {
+    if (released && !accounted_ && begun_told_) {
         // A picture that was on its way when its screen ended is paid for by the viewer's own receipt only. Media is closed now,
         // so a missing receipt never comes, and then this Stop is not called clean.
         const auto owed = state_ ? state_->owed() : 0;
         const bool receipt_lost = (owed & bit(Owed::viewer)) && state_->owed_generation() != state_->stamp().generation;
-        const bool clean = !receipt_lost && !(owed & ~bit(Owed::viewer)) && !(state_ && state_->lost());
-        cleaned_ = true;
-        if (begun_told_) { // All kinds at once: this is the whole account, and the Agent compares it with the helper's own.
-            control::Message news;
-            news.op = Op::settled;
-            news.generation = state_ ? state_->stamp().generation : 1;
-            news.kinds = 15;
-            news.complete = clean;
-            tell(news);
-        }
-        transport_->cleaned_up(clean);
+        clean_ = !receipt_lost && !(owed & ~bit(Owed::viewer)) && !(state_ && state_->lost());
+        accounted_ = true;
+        control::Message news;
+        news.op = Op::account;
+        news.generation = told_;
+        news.complete = clean_;
+        agent_.send(news);
+        if (!clean_) answer(false);
     }
+    if (agent_.failed()) answer(false); // Nobody can say any more whether the helpers let go.
     const bool closed = !transport_ || transport_->phase() == TransportPhase::prepared || transport_->phase() == TransportPhase::ended;
     if (!released || !closed) return;
     if (begun_told_ && !ended_told_) ended({reason_, false, false, false, {}, 0}); // It never got as far as a connection.

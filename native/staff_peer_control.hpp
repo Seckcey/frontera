@@ -4,6 +4,9 @@
 // names the launch and the attempt, and each direction counts its own records without gaps. No pictures, no typed characters and
 // no private keys ever go through here. The Agent has the same code in FronteraTunnel/FronteraPeerControl.cs, and both run the
 // same cases.
+//
+// Times are points on QueryPerformanceCounter in whole microseconds. That clock is one for the whole machine, so a record that
+// waited somewhere has lost that time, and nothing starts counting again when it arrives.
 
 #include "staff_console_state.hpp"
 #include "staff_peer_link.hpp"
@@ -30,7 +33,8 @@ enum class Op : std::uint8_t {
     helper,      // A verified helper and the memory it shares with the peer.
     helper_gone, // That helper has ended for certain.
     stop,
-    finish, // The last one.
+    release, // The helpers gave everything back, or not. Only now may the peer sign that the Stop was clean.
+    finish,  // The last one.
     // From the peer.
     keys = 65, // The open halves.
     begun,     // The bootstrap was taken.
@@ -38,14 +42,16 @@ enum class Op : std::uint8_t {
     granted,   // Leave to send and accept, with both signed leases that it comes from.
     screen,    // The screen that now counts, and the permit it came from. No mapping while switching.
     settled,   // What came back from an earlier screen.
+    closing,   // The peer has stopped, whoever wanted that. Nothing is sent or accepted any more.
+    account,   // Once, after that: everything that the peer itself held came back, or not.
     ended,
     finished, // The last one.
 };
 
 struct Permit {
     std::uint64_t version = 0;
-    std::uint32_t age_ms = 0;   // How old the observation was when this was sent.
-    std::uint32_t valid_ms = 0; // How much longer all of it may last.
+    std::uint64_t seen_at = 0; // When Windows was looked at.
+    std::uint64_t until = 0;   // When all of it ends, whatever else is still good.
     bool view = false, control = false;
     staff_console::Observation seen;
     bool operator==(const Permit&) const = default;
@@ -68,10 +74,10 @@ struct Message {
     std::uint8_t kind = 0;                            // evidence: 1 manifest, 2 stop, 3 ended
     std::string envelope, other;                      // evidence; granted: the host's lease and the viewer's
     std::uint64_t sequence = 0, wall = 0;             // granted; ended has the time
-    std::uint32_t left_ms = 0;                        // granted
-    std::uint32_t generation = 0, mapping = 0;        // screen; settled has the first one
+    std::uint64_t until = 0;                          // granted
+    std::uint32_t generation = 0, mapping = 0;        // screen; settled, account and release have the first one
     std::uint8_t kinds = 0;                           // settled: input 1, helper 2, peer 4, viewer 8
-    bool complete = false;                            // settled
+    bool complete = false;                            // settled, account, release
     bool expired = false, is_signed = false, confirmed = false; // ended
     std::string why;                                  // ended
     bool operator==(const Message&) const = default;
@@ -99,7 +105,7 @@ public:
     bool next(Op op);
 
 private:
-    bool opened_ = false, keyed_ = false, begin_ = false, begun_ = false, stopping_ = false, ended_ = false, finishing_ = false, finished_ = false;
+    bool opened_ = false, keyed_ = false, begin_ = false, begun_ = false, stopping_ = false, released_ = false, closing_ = false, accounted_ = false, ended_ = false, finishing_ = false, finished_ = false;
 };
 
 } // namespace frontera::staff_peer::control

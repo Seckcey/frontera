@@ -65,6 +65,7 @@ template <class F, class T> bool choice(F& fields, T& value, std::uint8_t larges
 template <class F, class M> bool walk(F& f, M& m) {
     const auto yes = [&](auto& value) { return choice(f, value, 1); };
     const auto word = [&](auto& value, std::size_t limit) { return f.text(value, limit) && !value.empty() && value.size() <= limit && printable(value); };
+    const auto moment = [&](auto& value) { return f.number(value) && value && value <= max_safe; };
     switch (m.op) {
     case Op::open: return f.number(m.enrollment) && m.enrollment && m.enrollment <= max_enrollment && f.raw(m.connection) && any(m.connection);
     case Op::begin:
@@ -73,7 +74,7 @@ template <class F, class M> bool walk(F& f, M& m) {
     case Op::permit: {
         auto& p = m.permit;
         auto& s = p.seen;
-        return f.number(p.version) && p.version && f.number(p.age_ms) && f.number(p.valid_ms) && yes(p.view) && yes(p.control) && (p.view || !p.control) && yes(s.console) && f.number(s.session) &&
+        return f.number(p.version) && p.version && moment(p.seen_at) && moment(p.until) && yes(p.view) && yes(p.control) && (p.view || !p.control) && yes(s.console) && f.number(s.session) &&
                choice(f, s.lock, 2) && f.number(s.logon) && yes(s.prelogon) && choice(f, s.desktop, 2) && yes(s.uac) && f.number(s.context) && f.number(s.helper) && f.number(s.layout) &&
                f.number(s.width) && f.number(s.height) && choice(f, s.coverage, 2);
     }
@@ -82,15 +83,18 @@ template <class F, class M> bool walk(F& f, M& m) {
         return f.number(m.helper) && m.helper && f.number(m.process) && m.process && f.number(m.section) && m.section && f.number(m.size) && m.size && f.number(m.channel) && m.channel && m.channel != m.section;
     case Op::helper_gone: return f.number(m.helper) && m.helper;
     case Op::stop: return choice(f, m.reason, 2) && m.reason;
+    case Op::closing:
     case Op::finish:
     case Op::finished: return true;
     case Op::keys: return f.raw(m.exchange_key) && any(m.exchange_key) && f.raw(m.signing_key) && any(m.signing_key) && m.exchange_key != m.signing_key;
     case Op::begun: return f.raw(m.begin) && any(m.begin);
     case Op::evidence: return choice(f, m.kind, 3) && m.kind && word(m.envelope, max_envelope);
     case Op::granted:
-        return f.number(m.sequence) && m.sequence && m.sequence <= max_safe && f.number(m.left_ms) && m.left_ms && m.left_ms <= 3'000 && f.number(m.wall) && m.wall && m.wall <= max_safe &&
+        return f.number(m.sequence) && m.sequence && m.sequence <= max_safe && moment(m.until) && f.number(m.wall) && m.wall && m.wall <= max_safe &&
                word(m.envelope, max_envelope) && word(m.other, max_envelope);
     case Op::screen: return f.number(m.version) && f.number(m.generation) && m.generation && f.number(m.mapping) && (m.version || !m.mapping);
+    case Op::account:
+    case Op::release: return f.number(m.generation) && yes(m.complete); // No generation when no screen was ever announced.
     case Op::settled: return f.number(m.generation) && m.generation && choice(f, m.kinds, 15) && m.kinds && yes(m.complete);
     case Op::ended: return yes(m.expired) && yes(m.is_signed) && yes(m.confirmed) && (m.is_signed || !m.confirmed) && f.number(m.wall) && m.wall <= max_safe && word(m.why, 64);
     }
@@ -141,14 +145,17 @@ bool Order::next(Op op) {
     case Op::revoke:
     case Op::helper_gone: return opened_ && !finishing_;
     case Op::stop: return once(stopping_, opened_ && !finishing_);
+    case Op::release: return once(released_, accounted_ && !finishing_);
     case Op::finish: return once(finishing_, opened_);
     case Op::keys: return once(keyed_, opened_);
     case Op::begun: return once(begun_, begin_);
-    case Op::evidence:
     case Op::granted:
-    case Op::screen: return begun_ && !ended_;
-    case Op::settled: return begun_;
-    case Op::ended: return once(ended_, begun_);
+    case Op::screen: return begun_ && !closing_;
+    case Op::evidence: return begun_ && !ended_;
+    case Op::settled: return begun_ && !accounted_;
+    case Op::closing: return once(closing_, begun_);
+    case Op::account: return once(accounted_, closing_);
+    case Op::ended: return once(ended_, closing_);
     case Op::finished: return once(finished_, finishing_);
     }
     return false;

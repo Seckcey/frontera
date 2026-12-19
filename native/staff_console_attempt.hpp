@@ -9,6 +9,7 @@
 #include "staff_peer_control.hpp"
 #include "staff_peer_transport.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -55,7 +56,7 @@ public:
     double next_wake(); // On the monotonic clock. Earlier when a message, a packet or a stop comes.
     bool listening() const { return !agent_.failed(); }
     bool encoding() const { return encoding_; }
-    bool cleaned() const { return cleaned_; } // After a Stop: the connection was told what came back.
+    bool accounted() const { return accounted_; } // After a Stop: the Agent was told what came back here.
     bool over() const { return over_; } // The last word is said, or nobody is left to say it to. Nothing is held any more.
     PeerTransport* transport() { return transport_.get(); } // For the sockets. Null before Open.
 
@@ -73,6 +74,7 @@ private:
     void produce();
     void publish(EncodedPicture& made);
     void clean();
+    void answer(bool helpers_clean);
     void stop(staff_console::End why, const char* reason);
     void tell(const control::Message& message);
 
@@ -93,6 +95,7 @@ private:
 
     std::optional<control::Permit> permit_;
     double seen_at_ = 0, until_ = 0;
+    double cutoff() const { return std::min(seen_at_ + fresh_ms, until_); } // Of the permit that holds now.
     std::uint64_t revoked_ = 0, applied_ = 0; // Nothing is applied while it is zero.
 
     std::unique_ptr<HelperPort> helper_;
@@ -108,7 +111,7 @@ private:
     std::uint64_t last_picture_ = 0, sent_picture_ = 0; // Fingerprints. They never leave this process.
     std::string reason_;
     bool begun_told_ = false, ended_told_ = false;
-    bool stopping_ = false, cleaning_ = false, cleaned_ = false, finishing_ = false, over_ = false;
+    bool stopping_ = false, cleaning_ = false, accounted_ = false, clean_ = false, answered_ = false, finishing_ = false, over_ = false;
 };
 
 // Runs one attempt on this thread until it is over. `message` is signaled while the Agent has said something.

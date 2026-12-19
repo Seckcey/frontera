@@ -47,7 +47,7 @@ std::string describe(const control::Message& m) {
     case Op::permit: {
         const auto& p = m.permit;
         const auto& s = p.seen;
-        put("version", p.version); put("age", p.age_ms); put("valid", p.valid_ms); put("view", p.view); put("control", p.control); put("console", s.console); put("session", s.session);
+        put("version", p.version); put("seen", p.seen_at); put("until", p.until); put("view", p.view); put("control", p.control); put("console", s.console); put("session", s.session);
         put("lock", static_cast<int>(s.lock)); put("logon", s.logon); put("prelogon", s.prelogon); put("desktop", static_cast<int>(s.desktop)); put("uac", s.uac); put("context", s.context);
         put("helper", s.helper); put("layout", s.layout); put("width", s.width); put("height", s.height); put("coverage", static_cast<int>(s.coverage)); break;
     }
@@ -58,8 +58,10 @@ std::string describe(const control::Message& m) {
     case Op::keys: put("exchange", hex(m.exchange_key)); put("signing", hex(m.signing_key)); break;
     case Op::begun: put("begin", hex(m.begin)); break;
     case Op::evidence: put("kind", static_cast<int>(m.kind)); put("envelope", m.envelope); break;
-    case Op::granted: put("sequence", m.sequence); put("left", m.left_ms); put("wall", m.wall); put("envelope", m.envelope); put("other", m.other); break;
+    case Op::granted: put("sequence", m.sequence); put("until", m.until); put("wall", m.wall); put("envelope", m.envelope); put("other", m.other); break;
     case Op::screen: put("version", m.version); put("generation", m.generation); put("mapping", m.mapping); break;
+    case Op::account:
+    case Op::release: put("generation", m.generation); put("complete", m.complete); break;
     case Op::settled: put("generation", m.generation); put("kinds", static_cast<int>(m.kinds)); put("complete", m.complete); break;
     case Op::ended: put("expired", m.expired); put("signed", m.is_signed); put("confirmed", m.confirmed); put("wall", m.wall); put("why", m.why); break;
     default: return "-";
@@ -145,7 +147,7 @@ control::Message message(Op op) {
     made.envelope = "a";
     made.other = "b";
     made.sequence = made.wall = made.generation = made.kinds = 1;
-    made.left_ms = 100;
+    made.until = made.permit.seen_at = made.permit.until = 1;
     made.why = "stopped";
     return made;
 }
