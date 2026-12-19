@@ -1047,7 +1047,11 @@ void real_agent_end() {
                 made.session = 1;
                 made.channel = 2;
                 made.cancel = 3;
-                agent.send(*agent_link::encode(made, agent_id, ++said));
+                made.role = agent_link::Role::secure;
+                made.input_cancel = 4;
+                auto record = agent_link::encode(made, agent_id, ++said);
+                check(record.has_value(), "a record that may be written: " + std::to_string(static_cast<int>(op)));
+                agent.send(std::move(*record));
             };
             const auto heard = [&](AgentOp op) { return WaitForSingleObject(helper.ready(), 2'000) == WAIT_OBJECT_0 && helper.next().value_or(World::message({})).op == op; };
             say(AgentOp::open);
@@ -1100,6 +1104,7 @@ void real_ends() {
             reply.ask = ask;
             reply.publication = number;
             reply.until = 5'000'000;
+            reply.nonce.fill(static_cast<std::uint8_t>(number));
             check(helper.send(reply), "answered");
             std::optional<staff_peer::CaptureAnswer> answer;
             for (const auto until = GetTickCount64() + 5'000; !answer && GetTickCount64() < until;) {
@@ -1112,6 +1117,7 @@ void real_ends() {
             }
             QueryPerformanceCounter(&ended);
             slowest = std::max<std::uint64_t>(slowest, (ended.QuadPart - began.QuadPart) * 1'000'000 / frequency.QuadPart);
+            check(answer && answer->nonce == reply.nonce, "with the number that only the helper could know");
             check(answer && answer->until == 5'000 && answer->picture && answer->picture.pixels()[0] == number && answer->picture.pixels().back() == number, "the whole picture arrives");
         }
         std::cout << "shared memory: 60 whole pictures of 1920x1080, slowest " << slowest << " us from one process end to the other\n";
