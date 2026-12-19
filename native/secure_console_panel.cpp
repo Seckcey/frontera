@@ -174,12 +174,15 @@ private:
         world_.news();
     }
 
-    // For good. The first reason stays, except that somebody who pressed Stop is always heard.
+    // What somebody has done there counts more than what has happened to it.
+    static int weight(PanelLoss reason) { return reason == PanelLoss::stop ? 2 : reason == PanelLoss::closed ? 1 : 0; }
+
+    // For good. The first reason stays, except that somebody who pressed Stop or closed it is always heard.
     void lose(PanelLoss reason) {
         {
             const std::scoped_lock held(shared_->lock);
             auto& now = shared_->evidence;
-            if (now.state == PanelState::lost && (reason != PanelLoss::stop || now.loss == PanelLoss::stop)) return;
+            if (now.state == PanelState::lost && weight(reason) <= weight(now.loss)) return;
             if (now.state == PanelState::visible) ++now.breaks;
             now.state = PanelState::lost;
             now.loss = reason;

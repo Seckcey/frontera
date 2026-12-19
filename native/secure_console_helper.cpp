@@ -101,7 +101,7 @@ bool ConsoleHelper::allowed() const {
 
 bool ConsoleHelper::panel_holds() const {
     if (!ordinary_) return true;
-    if (panel_told_) return false; // Its end was said. Nothing that it says afterwards counts, also when it only hung.
+    if (panel_told_ != PanelLoss::none) return false; // Its end was said. Nothing that it says afterwards counts, also when it only hung.
     const auto panel = attachment_.panel->now();
     return proven(panel, clock_()) && panel.breaks == breaks_;
 }
@@ -287,7 +287,8 @@ void ConsoleHelper::take_panel() {
     if (!panel.closed && panel.state != PanelState::lost && now > panel.beat && now - panel.beat >= panel_silent_us) panel.loss = PanelLoss::silent;
     if (permit_ && (!proven(panel, now) || panel.breaks != breaks_)) withdraw();
     breaks_ = panel.breaks;
-    if (panel.loss == PanelLoss::none || std::exchange(panel_told_, true)) return;
+    if (panel.loss == PanelLoss::none || panel_told_ != PanelLoss::none) return;
+    panel_told_ = panel.loss;
     agent_link::Message news;
     news.op = agent_link::Op::panel_end;
     news.helper = helper_;
@@ -295,6 +296,13 @@ void ConsoleHelper::take_panel() {
     news.at = now;
     news.panel_end = static_cast<agent_link::PanelEnd>(panel.loss);
     agent_.send(news);
+}
+
+// The Agent does not act on every reason while this helper is leaving, and it hears only the first one. So a panel that hung, or where
+// somebody has pressed Stop after that first reason, leaves something open. Then this helper never calls its end complete, and the Agent
+// ends the attempt without another helper.
+bool ConsoleHelper::panel_settled() const {
+    return !ordinary_ || (panel_told_ != PanelLoss::silent && attachment_.panel->now().loss == panel_told_);
 }
 
 void ConsoleHelper::take_looks() {
@@ -528,7 +536,7 @@ void ConsoleHelper::end() {
         take_panel();
     }
     if (used_) SecureZeroMemory(attachment_.memory.data(), used_); // Also when nobody gave it back. The peer has no business in it any more.
-    if (asked_to_finish_ && !late && !published_ && !owes_account_ && !kept && !waking) {
+    if (asked_to_finish_ && !late && panel_settled() && !published_ && !owes_account_ && !kept && !waking) {
         agent_link::Message news;
         news.op = agent_link::Op::finished;
         agent_.send(news);

@@ -284,6 +284,16 @@ void ends() {
         SendMessageW(World::window(), WM_CLOSE, 0, 0);
         check(it.now().loss == PanelLoss::stop, "and stays");
     }
+    { // It was already lost for another reason when somebody closes it.
+        World it;
+        it.shown();
+        SetWindowTextW(GetDlgItem(World::window(), 104), L"Help");
+        check(it.until([&] { return it.now().state == PanelState::lost; }) && it.now().loss == PanelLoss::structure, "lost");
+        SendMessageW(World::window(), WM_CLOSE, 0, 0);
+        check(it.now().loss == PanelLoss::closed, "closing it is heard as well");
+        press(104);
+        check(it.now().loss == PanelLoss::stop, "and so is Stop");
+    }
     { // Stop in the same moment as the lock.
         World it;
         it.shown();
