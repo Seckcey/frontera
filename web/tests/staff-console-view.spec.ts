@@ -1,0 +1,364 @@
+import { expect, test, type Page } from '@playwright/test';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import sodium from 'libsodium-wrappers-sumo';
+import { type ConsoleMessage, decodeConsole, encodeConsole } from '../src/staff-console-records';
+import { prepareTunnel, type TunnelEndStatus } from '../src/tunnel-client';
+import {
+  encodeUtf8, MAX_HOST_MEDIA_BYTES, MAX_VIEWER_MEDIA_BYTES, PURPOSE_STAFF, RecordKind, RecordStreamRx, RecordStreamTx, signJsonEnvelope,
+  StreamDirection, toBase64Url, TYPE_LEASE, TYPE_MANIFEST, verifySignedEnvelope,
+} from '../src/tunnel-records';
+
+const SOURCE = fileURLToPath(new URL('../src/staff-console-view.ts', import.meta.url));
+
+// ---- the page part, in a real browser with real pictures
+
+interface Harness {
+  sent: ConsoleMessage[];
+  status: string;
+  clears: number;
+  firstPaints: number;
+  live: boolean;
+  sendFails: boolean;
+  holdDecode: boolean;
+  bitmaps: { made: number; closed: number };
+  view: { receive: (message: ConsoleMessage) => void; close: () => void };
+  jpeg: (width: number, height: number, color: string) => Promise<Uint8Array>;
+  releaseDecode: () => void;
+  color: () => number[] | null;
+}
+declare global { interface Window { h: Harness } }
+
+async function open(page: Page): Promise<void> {
+  const bundle = await build({
+    stdin: {
+      contents: `
+        import { createConsoleView } from ${JSON.stringify(SOURCE)};
+        const canvas = document.querySelector('canvas');
+        const h = { sent: [], status: '', clears: 0, firstPaints: 0, live: true, sendFails: false, holdDecode: false, bitmaps: { made: 0, closed: 0 } };
+        const decode = window.createImageBitmap.bind(window);
+        let held = [];
+        window.createImageBitmap = async (blob) => {
+          const bitmap = await decode(blob);
+          h.bitmaps.made++;
+          const close = bitmap.close.bind(bitmap);
+          bitmap.close = () => { h.bitmaps.closed++; close(); };
+          if (h.holdDecode) await new Promise((resolve) => held.push(resolve));
+          return bitmap;
+        };
+        h.releaseDecode = () => { for (const go of held.splice(0)) go(); };
+        h.view = createConsoleView({
+          canvas, live: () => h.live, fillsStage: () => false, signal: new AbortController().signal,
+          send: (message) => { if (h.sendFails) return false; h.sent.push(message); return true; },
+          clearCanvas: (target) => { h.clears++; target.width = 0; target.height = 0; target.hidden = true; },
+          dimensions: (jpeg) => { for (let at = 2; at < jpeg.length - 9;) { const size = jpeg[at + 2] * 256 + jpeg[at + 3]; const mark = jpeg[at + 1];
+            if (mark >= 0xc0 && mark <= 0xc2) return { height: jpeg[at + 5] * 256 + jpeg[at + 6], width: jpeg[at + 7] * 256 + jpeg[at + 8] }; at += 2 + size; } return null; },
+          onStatus: (text) => { h.status = text; }, onFirstPaint: () => { h.firstPaints++; },
+        });
+        h.jpeg = async (width, height, color) => {
+          const drawing = new OffscreenCanvas(width, height); const context = drawing.getContext('2d'); context.fillStyle = color; context.fillRect(0, 0, width, height);
+          return new Uint8Array(await (await drawing.convertToBlob({ type: 'image/jpeg', quality: 1 })).arrayBuffer());
+        };
+        h.color = () => canvas.hidden || !canvas.width ? null : [...canvas.getContext('2d').getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data].slice(0, 3).map((part) => Math.round(part / 64));
+        window.h = h;
+      `, resolveDir: fileURLToPath(new URL('../src', import.meta.url)), loader: 'ts',
+    },
+    bundle: true, write: false, platform: 'browser', format: 'iife', target: 'es2022',
+  });
+  await page.goto('about:blank'); // A page of its own each time.
+  await page.setContent('<canvas tabindex="0" style="width:400px;height:250px"></canvas><button>elsewhere</button>');
+  await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+}
+
+const id = (sequence: number): number[] => [0, 0, 0, 0, 0, 0, 0, sequence, ...Array<number>(16).fill(sequence)];
+const red = [4, 0, 0], blue = [0, 0, 4];
+
+async function say(page: Page, message: 'switch' | 'screen', generation: number, mapping = 0, kind = 'locked', coverage = 'milepost'): Promise<void> {
+  await page.evaluate(({ message, generation, mapping, kind, coverage }) => window.h.view.receive((message === 'switch' ? { op: 'switch', generation, mapping: 0 }
+    : { op: 'screen', generation, mapping, kind, coverage, width: 400, height: 250 }) as ConsoleMessage), { message, generation, mapping, kind, coverage });
+}
+async function picture(page: Page, generation: number, mapping: number, sequence: number, color: string, width = 400, height = 250): Promise<void> {
+  await page.evaluate(async ({ generation, mapping, frame, color, width, height }) => {
+    window.h.view.receive({ op: 'frame', generation, mapping, frame: new Uint8Array(frame), jpeg: await window.h.jpeg(width, height, color) });
+  }, { generation, mapping, frame: id(sequence), color, width, height });
+}
+const look = (page: Page) => page.evaluate(() => ({
+  color: window.h.color(), status: window.h.status, sent: window.h.sent.map((it) => `${it.op} ${it.generation}.${it.mapping}${'frame' in it ? ` #${it.frame[7]}` : ''}${'sequence' in it ? ` ${it.sequence} ${it.input.type}` : ''}`),
+  open: window.h.bitmaps.made - window.h.bitmaps.closed, firstPaints: window.h.firstPaints,
+}));
+
+test('a screen is shown, controlled and replaced, and nothing of the old one survives', async ({ page }) => {
+  await open(page);
+  await say(page, 'switch', 1);
+  expect((await look(page)).status).toBe('Switching screens…');
+  await say(page, 'screen', 1, 1, 'sign_in');
+  expect((await look(page)).status).toBe('Waiting for remote screen…');
+  await picture(page, 1, 1, 1, '#f00');
+  await expect.poll(async () => (await look(page)).color).toEqual(red);
+  let now = await look(page);
+  expect(now.sent).toEqual(['ack 1.1 #1']);
+  expect(now.status).toBe('Windows sign-in — select screen to control. Stop works only from here on this screen.');
+  expect(now.firstPaints).toBe(1);
+
+  await page.locator('canvas').click();
+  await page.keyboard.press('a');
+  now = await look(page);
+  expect(now.status).toContain('input active.');
+  expect(now.sent.slice(1)).toEqual(['input 1.1 #1 1 move', 'input 1.1 #1 2 button', 'input 1.1 #1 3 move', 'input 1.1 #1 4 button', 'input 1.1 #1 5 key', 'input 1.1 #1 6 key']);
+
+  // Input always names the newest picture that was acknowledged, and keeps counting on the same screen.
+  await picture(page, 1, 1, 2, '#00f', 200, 125);
+  await expect.poll(async () => (await look(page)).color).toEqual(blue);
+  await page.keyboard.down('b');
+  expect((await look(page)).sent.slice(-2)).toEqual(['ack 1.1 #2', 'input 1.1 #2 7 key']);
+
+  // Windows goes to another account while a key is down. The key is not let go on the new page, and typing stops.
+  await say(page, 'switch', 2);
+  now = await look(page);
+  expect(now.color).toBeNull();
+  expect(now.sent.slice(-1)).toEqual(['cleared 1.1 #2']);
+  await page.keyboard.up('b');
+  await page.keyboard.press('c');
+  await say(page, 'screen', 2, 2, 'sign_in');
+  await page.keyboard.press('d');
+  await picture(page, 2, 2, 3, '#f00');
+  await expect.poll(async () => (await look(page)).color).toEqual(red);
+  await page.keyboard.press('e');
+  now = await look(page);
+  expect(now.sent.slice(-2)).toEqual(['cleared 1.1 #2', 'ack 2.2 #3']);
+  expect(now.status).toBe('Windows changed the sign-in page. Check the selected account before continuing.');
+  await page.locator('canvas').click();
+  expect((await look(page)).sent.slice(-4)).toEqual(['input 2.2 #3 1 move', 'input 2.2 #3 2 button', 'input 2.2 #3 3 move', 'input 2.2 #3 4 button']);
+  expect((await look(page)).status).toContain('Windows sign-in — input active.');
+
+  await say(page, 'switch', 3);
+  await say(page, 'screen', 3, 3, 'ordinary', 'local');
+  await picture(page, 3, 3, 4, '#00f');
+  await expect.poll(async () => (await look(page)).status).toBe('Live session — select screen to control.');
+  expect((await look(page)).open).toBe(0);
+});
+
+test('a slow picture never reaches a newer screen', async ({ page }) => {
+  for (const moment of ['switch', 'screen', 'picture', 'close', 'offline'] as const) {
+    await open(page);
+    await say(page, 'switch', 1);
+    await say(page, 'screen', 1, 1);
+    await page.evaluate(() => { window.h.holdDecode = true; });
+    await picture(page, 1, 1, 1, '#f00');
+    await expect.poll(() => page.evaluate(() => window.h.bitmaps.made)).toBe(1);
+    if (moment === 'offline') await page.evaluate(() => { window.h.live = false; });
+    else if (moment === 'close') await page.evaluate(() => window.h.view.close());
+    else {
+      await say(page, 'switch', 2);
+      if (moment !== 'switch') await say(page, 'screen', 2, 2);
+      if (moment === 'picture') await page.evaluate(() => { window.h.holdDecode = false; });
+      if (moment === 'picture') await picture(page, 2, 2, 2, '#00f');
+      if (moment === 'picture') await expect.poll(async () => (await look(page)).color).toEqual(blue);
+    }
+    await page.evaluate(() => window.h.releaseDecode());
+    await expect.poll(async () => (await look(page)).open, moment).toBe(0);
+    const now = await look(page);
+    expect(now.color, moment).toEqual(moment === 'picture' ? blue : null);
+    expect(now.sent.filter((it) => it.startsWith('ack')), moment).toEqual(moment === 'picture' ? ['ack 2.2 #2'] : []);
+    expect(now.sent.filter((it) => it.startsWith('cleared')), moment).toEqual(['close', 'offline'].includes(moment) ? [] : ['cleared 1.1 #1']);
+  }
+});
+
+test('a picture that fails leaves nothing that looks live', async ({ page }) => {
+  const wrong: [string, () => Promise<void>][] = [
+    ['another size', () => picture(page, 1, 1, 2, '#00f', 300, 250)], ['too large', () => picture(page, 1, 1, 2, '#00f', 800, 500)],
+    ['broken', () => page.evaluate((frame) => window.h.view.receive({ op: 'frame', generation: 1, mapping: 1, frame: new Uint8Array(frame), jpeg: new Uint8Array([255, 216, 255, 192, 0, 17, 8, 0, 250, 1, 144, 3, 1, 1, 1, 1, 1]) }), id(2))],
+    ['not a picture', () => page.evaluate((frame) => window.h.view.receive({ op: 'frame', generation: 1, mapping: 1, frame: new Uint8Array(frame), jpeg: new Uint8Array(40) }), id(2))],
+    ['an answer that cannot be sent', async () => { await page.evaluate(() => { window.h.sendFails = true; }); await picture(page, 1, 1, 2, '#00f'); }],
+  ];
+  for (const [what, act] of wrong) {
+    await open(page);
+    await say(page, 'switch', 1);
+    await say(page, 'screen', 1, 1);
+    await picture(page, 1, 1, 1, '#f00');
+    await expect.poll(async () => (await look(page)).color).toEqual(red);
+    await page.locator('canvas').click();
+    const before = (await look(page)).sent.length;
+    await act();
+    await expect.poll(async () => (await look(page)).color, what).toBeNull();
+    await page.keyboard.press('a');
+    const now = await look(page);
+    expect(now.sent, what).toHaveLength(before);
+    expect(now.open, what).toBe(0);
+  }
+});
+
+test('Stop clears at once and nothing follows it', async ({ page }) => {
+  await open(page);
+  await say(page, 'switch', 1);
+  await say(page, 'screen', 1, 1, 'ordinary', 'local');
+  await picture(page, 1, 1, 1, '#f00');
+  await expect.poll(async () => (await look(page)).color).toEqual(red);
+  await page.locator('canvas').click();
+  await page.keyboard.down('a');
+  await page.evaluate(() => window.h.view.close());
+  const now = await look(page);
+  expect(now.color).toBeNull();
+  expect(now.sent.at(-1), 'held keys are let go while that is still possible').toContain('release');
+  await page.keyboard.up('a');
+  await say(page, 'switch', 2);
+  await say(page, 'screen', 2, 2);
+  await picture(page, 2, 2, 2, '#00f');
+  await page.waitForTimeout(100);
+  expect(await look(page)).toEqual(now);
+});
+
+// ---- the connection part, with the real encryption and a host played by the test
+
+class MemorySocket {
+  static readonly OPEN = 1;
+  static readonly CONNECTING = 0;
+  readyState = 0;
+  bufferedAmount = 0;
+  onopen?: (() => void) | null;
+  onerror?: (() => void) | null;
+  onclose?: (() => void) | null;
+  onmessage?: ((event: { data: string | ArrayBuffer }) => void) | null;
+  readonly sent: Array<string | ArrayBuffer> = [];
+  open() { this.readyState = 1; this.onopen?.(); }
+  close() { this.readyState = 3; }
+  send(data: string | ArrayBuffer) { this.sent.push(data); }
+  receive(data: string | ArrayBuffer) { this.onmessage?.({ data }); }
+}
+
+async function connect(run: (world: Awaited<ReturnType<typeof start>>) => void | Promise<void>, console = true): Promise<void> {
+  await sodium.ready;
+  const sockets: MemorySocket[] = [];
+  const restore = (['WebSocket', 'location'] as const).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: class extends MemorySocket { constructor() { super(); sockets.push(this); } } });
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'https://viewer.example.com' } });
+  try {
+    await run(await start(sockets, console));
+  } finally {
+    sockets[0]?.onerror?.();
+    for (const [key, value] of restore) if (value) Object.defineProperty(globalThis, key, value); else Reflect.deleteProperty(globalThis, key);
+  }
+}
+
+async function start(sockets: MemorySocket[], console: boolean) {
+  const token = (byte: number, size = 32) => Buffer.alloc(size, byte).toString('base64url');
+  const viewer = await prepareTunnel('viewer');
+  const hostKx = sodium.crypto_kx_keypair();
+  const hostSign = sodium.crypto_sign_keypair();
+  const authority = sodium.crypto_sign_keypair();
+  const scope = { sid: token(1, 16), binding: token(2), purpose: PURPOSE_STAFF, viewerOrigin: 'https://viewer.example.com', hostOrigin: 'https://frontera-host.invalid', hardExpiryMs: Date.now() + 60_000 } as const;
+  const sign = (payload: Record<string, unknown>) => signJsonEnvelope(payload, authority.privateKey);
+  const messages: ConsoleMessage[] = [];
+  let end: TunnelEndStatus | undefined;
+  const session = viewer.start({ role: 'viewer', ...scope, sourceOrigin: scope.viewerOrigin, socketTarget: 'wss://viewer.example.com', authorityPublicKey: toBase64Url(authority.publicKey), tickets: { control: token(3), media: token(4) } },
+    { ...(console ? { staffConsole: { onMessage: (message: ConsoleMessage) => { messages.push(message); } } } : {}), onEnd: (status) => { end = status; } });
+  const [control, media] = sockets as [MemorySocket, MemorySocket];
+  control.open();
+  media.open();
+  const manifest = sign({ type: TYPE_MANIFEST, ...scope, viewerKx: viewer.kx, hostKx: toBase64Url(hostKx.publicKey), viewerSign: viewer.sign, hostSign: toBase64Url(hostSign.publicKey) });
+  control.receive(manifest);
+  const digestBytes = sodium.crypto_hash_sha256(verifySignedEnvelope(manifest, authority.publicKey)!.bodyBytes);
+  const digest = toBase64Url(digestBytes);
+  const lease = (role: string, seq: number, nonce: string) => sign({ type: TYPE_LEASE, digest, role, seq, nonce, ttlMs: 3_000, expiresMs: Math.min(Date.now() + 3_000, scope.hardExpiryMs) });
+  control.receive(JSON.stringify({ type: 'challenge', nonce: token(5) }));
+  control.receive(lease('viewer', 1, token(5)));
+  control.receive(JSON.stringify({ type: 'ready' }));
+  const keys = sodium.crypto_kx_server_session_keys(hostKx.publicKey, hostKx.privateKey, Buffer.from(viewer.kx, 'base64url'));
+  const tx = new RecordStreamTx(new Uint8Array(keys.sharedTx), digestBytes, StreamDirection.HostToViewer, MAX_HOST_MEDIA_BYTES);
+  const buffer = (bytes: Uint8Array) => Uint8Array.from(bytes).buffer;
+  media.receive(buffer(tx.header));
+  media.receive(buffer(tx.encrypt(RecordKind.Ready, 1, encodeUtf8(lease('host', 1, token(6))))!));
+  const records = media.sent.filter((data): data is ArrayBuffer => data instanceof ArrayBuffer);
+  const rx = RecordStreamRx.open(new Uint8Array(records[0]!), new Uint8Array(keys.sharedRx), digestBytes, StreamDirection.ViewerToHost, MAX_VIEWER_MEDIA_BYTES)!;
+  expect(rx.decrypt(new Uint8Array(records[1]!))?.kind).toBe(RecordKind.Ready);
+  let read = 2;
+  const raw = (kind: RecordKind, payload: Uint8Array) => media.receive(buffer(tx.encrypt(kind, 1, payload)!));
+  const screen = (generation: number, mapping: number): ConsoleMessage => ({ op: 'screen', generation, mapping, kind: 'sign_in', coverage: 'milepost', width: 1280, height: 800 });
+  return {
+    session, messages, raw, screen,
+    host: (message: ConsoleMessage) => raw(RecordKind.Frame, encodeConsole(message, 'host')!),
+    frame: (generation: number, mapping: number, sequence: number): ConsoleMessage => ({ op: 'frame', generation, mapping, frame: new Uint8Array(id(sequence)), jpeg: new Uint8Array([1, 2, 3]) }),
+    answers: () => {
+      const list = media.sent.filter((data): data is ArrayBuffer => data instanceof ArrayBuffer).slice(read).map((packet) => rx.decrypt(new Uint8Array(packet))!);
+      read += list.length;
+      return list.map((record) => ({ kind: record.kind, message: decodeConsole(record.payload, 'viewer') }));
+    },
+    end: () => end,
+  };
+}
+
+test('the connection carries screens, pictures, answers and input, each in its own record', async () => {
+  await connect(({ session, host, frame, screen, messages, answers }) => {
+    expect(session.state).toBe('active');
+    const first = frame(1, 1, 1) as Extract<ConsoleMessage, { op: 'frame' }>;
+    host({ op: 'switch', generation: 1, mapping: 0 });
+    host(screen(1, 1));
+    host(first);
+    expect(messages.map((it) => it.op)).toEqual(['switch', 'screen', 'frame']);
+    const about = { generation: 1, mapping: 1, frame: first.frame };
+    const press: ConsoleMessage = { op: 'input', ...about, sequence: 1, elapsedMs: 5, input: { type: 'release' } };
+    expect(session.sendConsole!(press), 'no input before a picture was answered').toBe(false);
+  });
+  await connect(({ session, host, frame, screen, messages, answers }) => {
+    const first = frame(1, 1, 1) as Extract<ConsoleMessage, { op: 'frame' }>;
+    host({ op: 'switch', generation: 1, mapping: 0 });
+    host(screen(1, 1));
+    host(first);
+    const about = { generation: 1, mapping: 1, frame: first.frame };
+    expect(session.sendConsole!({ op: 'ack', ...about })).toBe(true);
+    expect(session.sendConsole!({ op: 'input', ...about, sequence: 1, elapsedMs: 5, input: { type: 'move', x: 1, y: 2 } })).toBe(true);
+    expect(session.sendInput({ type: 'release' }), 'plain input is another payload').toBe(false);
+    expect(session.sendConsole!({ op: 'switch', generation: 2, mapping: 0 }), 'the viewer never switches').toBe(false);
+    host({ op: 'switch', generation: 2, mapping: 0 });
+    expect(session.sendConsole!({ op: 'cleared', ...about })).toBe(true);
+    expect(answers().map((it) => [it.kind, it.message?.op])).toEqual([[RecordKind.FrameAck, 'ack'], [RecordKind.Input, 'input'], [RecordKind.FrameAck, 'cleared']]);
+    expect(messages).toHaveLength(4);
+    session.stop();
+    expect(session.sendConsole!({ op: 'cleared', ...about }), 'nothing after Stop').toBe(false);
+  });
+});
+
+test('a console message out of order ends the connection', async () => {
+  const faults: [string, (world: Awaited<ReturnType<typeof start>>) => void][] = [
+    ['a screen before a switch', ({ host, screen }) => host(screen(1, 1))],
+    ['the same switch again', ({ host }) => { host({ op: 'switch', generation: 1, mapping: 0 }); host({ op: 'switch', generation: 1, mapping: 0 }); }],
+    ['a second screen', ({ host, screen }) => { host({ op: 'switch', generation: 1, mapping: 0 }); host(screen(1, 1)); host(screen(1, 2)); }],
+    ['a used screen number', ({ host, screen }) => { host({ op: 'switch', generation: 1, mapping: 0 }); host(screen(1, 5)); host({ op: 'switch', generation: 2, mapping: 0 }); host(screen(2, 5)); }],
+    ['a picture between screens', ({ host, frame }) => { host({ op: 'switch', generation: 1, mapping: 0 }); host(frame(1, 1, 1)); }],
+    ['a picture of another screen', ({ host, frame, screen }) => { host({ op: 'switch', generation: 2, mapping: 0 }); host(screen(2, 1)); host(frame(1, 1, 1)); }],
+    ['two pictures at once', ({ host, frame, screen }) => { host({ op: 'switch', generation: 1, mapping: 0 }); host(screen(1, 1)); host(frame(1, 1, 1)); host(frame(1, 1, 2)); }],
+    ['a skipped picture number', ({ host, frame, screen }) => { host({ op: 'switch', generation: 1, mapping: 0 }); host(screen(1, 1)); host(frame(1, 1, 2)); }],
+    ['a plain picture', ({ raw }) => raw(RecordKind.Frame, new Uint8Array([...id(1), 1, 2, 3]))],
+    ['a message from the wrong side', ({ raw }) => raw(RecordKind.Frame, encodeConsole({ op: 'ack', generation: 1, mapping: 1, frame: new Uint8Array(id(1)) }, 'viewer')!)],
+  ];
+  for (const [what, act] of faults) await connect((world) => { act(world); expect(world.session.state, what).not.toBe('active'); });
+  // Without the choice, the same client still refuses console messages and takes plain pictures.
+  await connect(({ session, host }) => { host({ op: 'switch', generation: 1, mapping: 0 }); expect(session.state).not.toBe('active'); }, false);
+  await connect(({ session, raw }) => { raw(RecordKind.Frame, new Uint8Array([...id(1), 1, 2, 3])); expect(session.state).toBe('active'); }, false);
+});
+
+test('each screen has its own limits, and between screens there is none', async () => {
+  const now = performance.now.bind(performance);
+  let ahead = 0;
+  performance.now = () => now() + ahead;
+  try {
+    await connect(({ session, host, frame, screen }) => {
+      const first = frame(1, 1, 1) as Extract<ConsoleMessage, { op: 'frame' }>;
+      host({ op: 'switch', generation: 1, mapping: 0 });
+      host(screen(1, 1));
+      host(first);
+      expect(session.sendConsole!({ op: 'ack', generation: 1, mapping: 1, frame: first.frame })).toBe(true);
+      ahead += 2_500;
+      expect(session.state, 'a painted picture lasts four seconds').toBe('active');
+    });
+    await connect(({ session, host, frame, screen }) => {
+      host({ op: 'switch', generation: 1, mapping: 0 });
+      host(screen(1, 1));
+      host(frame(1, 1, 1));
+      ahead += 3_600;
+      expect(session.state, 'a picture without an answer does not').not.toBe('active');
+    });
+  } finally {
+    performance.now = now;
+  }
+});

@@ -8,6 +8,7 @@
 # capture <generation> <mapping> gives the next capture number, then captured <capture> <succeeded> and returned <capture>
 # wants_capture asks whether a new capture is due
 # frame <capture> <generation> <mapping> <picture number> <nonce byte>, ack <generation> <mapping> <picture number> <nonce byte>
+# cleared <generation> <mapping> <picture number> <nonce byte> is the viewer saying that it dropped that picture after a switch
 # input <generation> <mapping> <picture number> <nonce byte> <sequence> <elapsed> <effect> <slot>, then done <dispatch> <delivery>
 message switch host ok 46433031010000000100000000
 message switch-last-generation host ok 4643303101ffffffff00000000
@@ -99,7 +100,13 @@ message input-short viewer bad 4643303105000000030000000200000000000000071111111
 message version-2 host bad 46433032010000000100000000
 message old-record host bad 46545632010000000100000000
 message opcode-0 host bad 46433031000000000100000000
-message opcode-6 viewer bad 46433031060000000100000001
+message cleared viewer ok 46433031060000000300000002000000000000000711111111111111111111111111111111
+message cleared-short viewer bad 464330310600000003000000020000000000000007111111111111111111111111111111
+message cleared-trailing viewer bad 4643303106000000030000000200000000000000071111111111111111111111111111111100
+message cleared-zero-mapping viewer bad 46433031060000000300000000000000000000000711111111111111111111111111111111
+message cleared-zero-frame viewer bad 46433031060000000300000002000000000000000000000000000000000000000000000000
+message cleared-from-host host bad 46433031060000000300000002000000000000000711111111111111111111111111111111
+message opcode-7 viewer bad 46433031070000000100000001
 message header-short host bad 464330310100000001000000
 message nothing host bad -
 trace lock-signin-desktop-uac-relock 0 100000 50000 1 0
@@ -1368,3 +1375,62 @@ trace last-mapping 0 100000 50000 1 4294967295
 0 authority 1 1 => ok switching 0 1 4294967295 none 0
 10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 4294967295 none 0
 20 screen => no stopping 0 1 4294967295 exhausted 0
+trace cleared-pays-only-for-the-viewer 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 capture 1 1 => ok await_frame 0 1 1 none 0
+30 captured 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+50 cleared 1 1 2 1 => no switching 0 2 1 none 0
+51 cleared 1 2 1 1 => no switching 0 2 1 none 0
+52 cleared 2 1 1 1 => no switching 0 2 1 none 0
+53 cleared 1 1 1 2 => no switching 0 2 1 none 0
+54 cleared 1 1 1 1 => ok switching 0 2 1 none 0
+55 cleared 1 1 1 1 => no switching 0 2 1 none 0
+56 settle 1 viewer 1 => no switching 0 2 1 none 0
+57 screen => no switching 0 2 1 none 0
+58 settle 1 helper 1 => ok switching 0 2 1 none 0
+59 settle 1 peer 1 => ok switching 0 2 1 none 0
+60 ack 1 1 1 1 => no switching 0 2 1 none 0
+61 screen => ok await_frame 0 2 2 none 0
+62 cleared 1 1 1 1 => no await_frame 0 2 2 none 0
+trace cleared-after-an-acknowledgment-says-nothing 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 capture 1 1 => ok await_frame 0 1 1 none 0
+30 captured 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 1 => ok await_ack 0 1 1 none 0
+35 cleared 1 1 1 1 => no await_ack 0 1 1 none 0
+36 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+37 cleared 1 1 1 1 => no controlling 1 1 1 none 0
+40 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+50 cleared 1 1 1 1 => no switching 0 2 1 none 0
+51 screen => ok await_frame 0 2 2 none 0
+trace cleared-too-late 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 capture 1 1 => ok await_frame 0 1 1 none 0
+30 captured 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+50 settle 1 helper 1 => ok switching 0 2 1 none 0
+51 settle 1 peer 1 => ok switching 0 2 1 none 0
+2540 cleared 1 1 1 1 => ok stopping 0 2 1 unsettled 0
+2541 receipt 1 => ok stopping 0 2 1 unsettled 0
+trace cleared-after-a-stop 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 capture 1 1 => ok await_frame 0 1 1 none 0
+30 captured 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 stop stop => ok stopping 0 1 1 stop 0
+50 receipt 1 => ok stopping 0 1 1 stop 0
+51 settle 1 helper 1 => ok stopping 0 1 1 stop 0
+52 settle 1 peer 1 => ok stopping 0 1 1 stop 0
+53 cleared 1 1 1 1 => ok ended 0 1 1 stop 1
+54 cleared 1 1 1 1 => no ended 0 1 1 stop 1

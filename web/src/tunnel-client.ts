@@ -4,6 +4,7 @@ import { type Role } from './protocol';
 /* staff-viewer:begin */
 import { StaffLeaseClock } from './staff-lease-clock';
 import { StaffRenewalReplies } from './staff-renewal-replies';
+import { type ConsoleMessage, decodeConsole, encodeConsole } from './staff-console-records';
 /* staff-viewer:end */
 import {
   ACK_PACE_MS,
@@ -130,6 +131,11 @@ export interface RenewalObservation {
 
 export interface TunnelCallbacks {
   readonly staffViewer?: true;
+  /* staff-viewer:begin */
+  // Chosen before connecting, never guessed. Every picture, answer and input record then carries frontera_console_v1: screens
+  // that change, one picture at a time. Without it this client works as it always has.
+  readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void };
+  /* staff-viewer:end */
   readonly onActive?: () => void;
   readonly onGrant?: (sequence: number, ttlRemainingMs: number) => void;
   readonly onFrame?: (frame: TunnelFrame) => boolean | void | Promise<boolean | void>;
@@ -171,6 +177,9 @@ export interface TunnelSession {
   readonly stop: () => void;
   readonly sendFrame: (jpegBytes: Uint8Array) => boolean;
   readonly sendInput: (input: RemoteInput) => boolean;
+  /* staff-viewer:begin */
+  readonly sendConsole?: (message: ConsoleMessage) => boolean;
+  /* staff-viewer:end */
   readonly present: (frameId: string, paint: () => boolean) => boolean;
 }
 
@@ -599,6 +608,12 @@ function runTunnelSession(
   let lastLocalCommit = 0;
   let lastPeerCommit = 0;
   let renewalObservation: RenewalObservation | undefined;
+  const staffConsole = role === 'viewer' ? callbacks.staffConsole : undefined;
+  let consoleGeneration = 0;
+  let consoleMapping = 0; // Zero between screens.
+  let consoleScreenAt: number | null = null;
+  let consoleReceivedAt: number | null = null;
+  let consolePaintedAt: number | null = null;
   // Keep the first observation local to the viewer. These values do not
   // participate in any deadline, signed outcome or network message.
   const observeRenewal = (source: RenewalObservation['source'], now: number, start: number, until: number): void => {
@@ -867,6 +882,14 @@ function runTunnelSession(
 
   const nextFrameLivenessMonoDeadline = (): number | null => {
     if (isStoppingOrTerminal() || getState() !== 'active') return null;
+    /* staff-viewer:begin */
+    // Each screen counts for itself. Between screens there is nothing to see.
+    if (staffConsole) {
+      if (consoleScreenAt === null) return null;
+      const by = consolePaintedAt === null ? consoleScreenAt + FIRST_FRAME_BUDGET_MS : consolePaintedAt + VISIBLE_FRAME_TIMEOUT_MS;
+      return consoleReceivedAt === null ? by : Math.min(by, consoleReceivedAt + OUTSTANDING_FRAME_TIMEOUT_MS);
+    }
+    /* staff-viewer:end */
     let earliest: number | null = null;
     const consider = (deadline: number): void => {
       if (earliest === null || deadline < earliest) {
@@ -1633,6 +1656,9 @@ function runTunnelSession(
     const remHard = hardRemainingMs(nowMono, nowWall);
     const cappedFirstFrameMs = Math.min(FIRST_FRAME_BUDGET_MS, remHard);
     firstFrameMonoDeadline = Math.min(nowMono + Math.max(0, cappedFirstFrameMs), cfg.hardExpiryMonoDeadline);
+    /* staff-viewer:begin */
+    if (staffConsole) firstFrameMonoDeadline = 0; // Counted from each screen instead.
+    /* staff-viewer:end */
     const firstFrameBudget = Math.max(1, Math.ceil(cappedFirstFrameMs));
     firstFrameTimer = clearTimer(firstFrameTimer);
     firstFrameTimer = setTimeout(() => {
@@ -1968,6 +1994,56 @@ function runTunnelSession(
     }
   };
 
+  /* staff-viewer:begin */
+  // The lane is ordered, so a message that does not follow from the one before is a fault and never just late.
+  const receiveConsole = (payload: Uint8Array): void => {
+    const message = decodeConsole(payload, 'host');
+    const now = performance.now();
+    const follows = message !== null && (
+      message.op === 'switch' ? message.generation > consoleGeneration :
+      message.generation === consoleGeneration && (
+        message.op === 'screen' ? consoleScreenAt === null && message.mapping > consoleMapping :
+        message.op === 'frame' && consoleScreenAt !== null && message.mapping === consoleMapping && consoleReceivedAt === null &&
+          decodeFrameAckPayload(message.frame)?.frameSeq === expectedRxFrameSeq));
+    if (!staffConsole || !message || !follows) {
+      enterStopping('invalid_console_message', true);
+      return;
+    }
+    if (message.op === 'frame') {
+      expectedRxFrameSeq++;
+      consoleReceivedAt = now;
+    } else {
+      consoleGeneration = message.generation;
+      if (message.op === 'screen') consoleMapping = message.mapping;
+      consoleScreenAt = message.op === 'screen' ? now : null;
+      consoleReceivedAt = null;
+      consolePaintedAt = null;
+    }
+    scheduleFrameLivenessTimer();
+    try {
+      staffConsole.onMessage(message);
+    } catch {
+      enterStopping('callback_error', true);
+    }
+  };
+
+  const sendConsole = (message: ConsoleMessage): boolean => {
+    const bytes = staffConsole && isForwardingLive() ? encodeConsole(message, 'viewer') : null;
+    if (!bytes) return false;
+    if (!sendEncryptedRecord(message.op === 'input' ? RecordKind.Input : RecordKind.FrameAck, bytes)) {
+      if (!isStoppingOrTerminal()) enterStopping('media_send_failed', true);
+      return false;
+    }
+    if (message.op === 'ack') {
+      consolePaintedAt = performance.now();
+      consoleReceivedAt = null;
+      viewerFirstFramePainted = true;
+      scheduleFrameLivenessTimer();
+    }
+    return true;
+  };
+  /* staff-viewer:end */
+
   const processInboundMediaPacket = (packet: Uint8Array): void => {
     if (isStoppingOrTerminal() || !manifest) return;
     checkDeadlinesNow();
@@ -2064,6 +2140,12 @@ function runTunnelSession(
         enterStopping('forbidden_host_record', true);
         return;
       }
+      /* staff-viewer:begin */
+      if (staffConsole) {
+        receiveConsole(decrypted.payload);
+        return;
+      }
+      /* staff-viewer:end */
       const frame = decodeFramePayload(decrypted.payload);
       if (!frame || frame.frameSeq !== expectedRxFrameSeq) {
         enterStopping('invalid_frame_record', true);
@@ -2804,6 +2886,9 @@ function runTunnelSession(
   };
 
   const sendInput = (input: RemoteInput): boolean => {
+    /* staff-viewer:begin */
+    if (staffConsole) return false; // Console input names the picture it belongs to.
+    /* staff-viewer:end */
     if (
       role !== 'viewer' ||
       !viewerFirstFramePainted ||
@@ -3006,6 +3091,9 @@ function runTunnelSession(
     },
     sendFrame,
     sendInput,
+    /* staff-viewer:begin */
+    sendConsole,
+    /* staff-viewer:end */
     present,
   });
 }

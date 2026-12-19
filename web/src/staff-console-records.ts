@@ -18,9 +18,10 @@ export type ConsoleMessage = ScreenStamp & (
   | { readonly op: 'screen'; readonly kind: ScreenKind; readonly coverage: StopCoverage; readonly width: number; readonly height: number }
   | { readonly op: 'frame'; readonly frame: Uint8Array; readonly jpeg: Uint8Array }
   | { readonly op: 'ack'; readonly frame: Uint8Array }
+  | { readonly op: 'cleared'; readonly frame: Uint8Array } // Dropped after a switch, with a cleared canvas. Never proof that it was seen.
   | { readonly op: 'input'; readonly frame: Uint8Array; readonly sequence: number; readonly elapsedMs: number; readonly input: RemoteInput });
 
-const OPS = ['switch', 'screen', 'frame', 'ack', 'input'] as const;
+const OPS = ['switch', 'screen', 'frame', 'ack', 'input', 'cleared'] as const;
 const KINDS = ['locked', 'sign_in', 'ordinary', 'uac', 'unknown'] as const;
 const COVERAGES = ['none', 'local', 'milepost'] as const;
 const HEADER_BYTES = 13;
@@ -69,7 +70,8 @@ function bodyOf(message: ConsoleMessage): Uint8Array | null {
       body.set(message.jpeg, FRAME_ID_BYTES);
       return body;
     }
-    case 'ack': return validFrame(message.frame) ? message.frame : null;
+    case 'ack':
+    case 'cleared': return validFrame(message.frame) ? message.frame : null;
     case 'input': {
       const text = encodeValidatedInput(message.input);
       if (!text || !canonicalInput(text) || !validFrame(message.frame) || !uint32(message.sequence, 1) || !uint32(message.elapsedMs)) return null;
@@ -123,7 +125,7 @@ export function decodeConsole(bytes: Uint8Array, direction: ConsoleDirection): C
   const frame = body.slice(0, FRAME_ID_BYTES);
   if (!validFrame(frame)) return null;
   const rest = body.slice(FRAME_ID_BYTES);
-  if (op === 'ack') return rest.length ? null : { op, ...stamp, frame };
+  if (op === 'ack' || op === 'cleared') return rest.length ? null : { op, ...stamp, frame };
   if (op === 'frame') return rest.length ? { op, ...stamp, frame, jpeg: rest } : null;
   if (rest.length < 8) return null;
   const sequence = view.getUint32(HEADER_BYTES + FRAME_ID_BYTES);

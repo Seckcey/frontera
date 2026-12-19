@@ -64,10 +64,11 @@ struct Port final : TransportPort {
     bool closed[2] = {}, connects = true, sends = true;
     int jump_in = 0;     // The clock jumps while something is being worked out: before this many more looks at it.
     double jump_ms = 0;
+    bool jump_wall_only = false;
     std::function<void(const char*)> audit = [](const char*) {}; // Told of everything that takes effect, at that moment.
 
     Clock now() override {
-        if (jump_in && !--jump_in) pass(jump_ms);
+        if (jump_in && !--jump_in) { if (jump_wall_only) time.wall += static_cast<std::int64_t>(jump_ms); else pass(jump_ms); }
         return time;
     }
     bool connect(Lane lane, const SocketAddress& address, std::string_view path, std::string_view origin) override {
@@ -99,7 +100,7 @@ struct Observer final : TransportObserver {
     std::function<void(const char*)> audit = [](const char*) {};
 
     void live() const { check(ends.empty(), "nothing is reported after the end"); }
-    bool evidence(Evidence kind, std::string_view envelope) override { live(); shown.emplace_back(kind, envelope); return refuse != kind; }
+    bool evidence(Evidence kind, std::string_view envelope) override { live(); if (kind == Evidence::ended) audit("an end was kept"); shown.emplace_back(kind, envelope); return refuse != kind; }
     bool granted(const TransportGrant& grant) override { live(); audit("a grant was given"); grants.push_back(grant); return takes; }
     bool painted(std::int64_t picture) override { live(); audit("a picture counted as painted"); painted_.push_back(picture); return takes; }
     bool input(View payload) override { live(); audit("input was delivered"); inputs.push_back(text_of(payload)); return takes; }
@@ -133,6 +134,7 @@ struct World {
         host = std::make_unique<PeerTransport>(std::move(*keys), port, seen);
         // Holds in every test: once the last grant has run out, nothing more is sent, granted or delivered.
         port.audit = seen.audit = [this](const char* what) {
+            if (std::string_view(what) == "an end was kept") return; // Evidence may come after the last grant.
             if (port.time.monotonic >= no_later_than) throw std::runtime_error(std::string(what) + " after its limit");
             if (seen.grants.empty()) return;
             const auto& last = seen.grants.back();
@@ -732,6 +734,41 @@ void crossings() {
             check(world.host->phase() != TransportPhase::active && world.host->phase() != TransportPhase::joining, std::string("no time is won while ") + operation.what);
         }
         check(crossed >= 2 && crossed < 40, std::string("every look at the clock was tried while ") + operation.what);
+    }
+
+    // The signed end is judged at the moment it counts, however long its signature took to check.
+    struct Ending { const char* what; double at; std::int64_t life; bool wall_only, kept, confirmed; };
+    for (const auto& ending : std::vector<Ending>{{"the three seconds to confirm", 3'000, 600'000, false, true, false}, {"the eight seconds to listen", 8'000, 600'000, false, false, false},
+                                                  {"the hard limit", 2'000, 2'000, false, false, false}, {"the hard limit on the wall clock alone", 2'000, 2'000, true, false, false}}) {
+        int crossed = 0;
+        for (int look = 1; look <= 20; ++look) {
+            World world;
+            world.scope.hard_expiry = world.port.time.wall + ending.life;
+            world.seen.on_cleanup = [&] { world.host->cleaned_up(true); };
+            world.show();
+            world.host->text(Lane::control, world.stop_notice(2'000));
+            check(world.stopped_signed(), "the host signed in time");
+            const auto monotonic = world.port.time.monotonic + ending.at;
+            const auto wall = world.port.time.wall + static_cast<std::int64_t>(ending.at);
+            const auto notice = world.ended_notice("stop_confirmed", true);
+            world.port.pass(ending.at - 1);
+            bool late = false;
+            world.seen.audit = [&](const char* what) { if (std::string_view(what) == "an end was kept") late = world.port.time.monotonic >= monotonic || world.port.time.wall >= wall; };
+            world.port.jump_in = look;
+            world.port.jump_ms = 1;
+            world.port.jump_wall_only = ending.wall_only;
+            world.host->text(Lane::control, notice);
+            if (world.port.jump_in) break;
+            ++crossed;
+            world.port.pass(stop_observe_ms);
+            world.host->tick();
+            check(world.seen.ends.size() == 1, "it ends");
+            const bool kept = world.seen.shown.back().first == Evidence::ended;
+            check(!kept || !late || ending.kept, std::string("no end is kept after ") + ending.what);
+            check(!world.seen.ends[0].confirmed || !late || ending.confirmed, std::string("no Stop is confirmed after ") + ending.what);
+            check(!world.seen.ends[0].signed_end || kept, "and only kept evidence counts as signed");
+        }
+        check(crossed >= 2 && crossed < 20, std::string("every look at the clock was tried for ") + ending.what);
     }
 
     // Each lease may be live while the last grant has run out. Then it is over.

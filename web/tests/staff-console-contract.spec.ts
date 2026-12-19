@@ -6,7 +6,7 @@ import { ConsoleState, ViewerScreen, type ConsoleObservation, type ConsoleScope,
 import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, type ConsoleDirection, type ConsoleMessage, type StopCoverage } from '../src/staff-console-records';
 
 // The Agent keeps a copy of this file and checks the same hash, so the three versions cannot drift apart.
-const SHARED_SHA256 = 'a3edc404970321f66b79a486666ad9aeb5a081287c153805147d351806378684';
+const SHARED_SHA256 = 'fa36a43177a58f8791508d1f72b5f99876c128d25d53e626601800da6aa3c30f';
 const text = readFileSync(fileURLToPath(new URL('../../native/staff_console_vectors.txt', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 const lines = text.split('\n').filter(line => line && !line.startsWith('#'));
 
@@ -68,6 +68,7 @@ function apply(state: ConsoleState, own: ConsoleScope, line: string): boolean {
     case 'returned': return state.returnCapture(now, scope, n[0]!);
     case 'frame': return state.frame(now, scope, n[0]!, frame(1));
     case 'ack': return state.ack(now, frame());
+    case 'cleared': return state.cleared(now, frame());
     case 'input': return state.beginInput(now, frame(), n[4]!, n[5]!, words[6] as InputEffect, n[7]!) !== 0;
     case 'done': return state.completeInput(now, scope, n[0]!, words[1] as Delivery);
     case 'grant': return state.grant(now, scope, n[0]!);
@@ -170,7 +171,9 @@ test('the viewer acknowledges only the exact picture it painted on the current s
   expect(screen.receive(frame(first)).decode, 'a picture that was already shown').toBeNull();
 
   expect(screen.receive(frame(picture(1, 1, 2, 1))).decode).not.toBeNull();
-  expect(screen.receive({ op: 'switch', generation: 2, mapping: 0 }).clear).toBe(true);
+  expect(screen.receive({ op: 'switch', generation: 2, mapping: 0 }), 'the page says which picture it dropped')
+    .toEqual({ clear: true, decode: null, cleared: { op: 'cleared', generation: 1, mapping: 1, frame: picture(1, 1, 2, 1).id } });
+  expect(screen.receive({ op: 'switch', generation: 2, mapping: 0 }).cleared, 'once').toBeUndefined();
   expect(screen.mayPaint(picture(1, 1, 2, 1)), 'a slow decode from the old screen').toBe(false);
   expect(screen.painted(picture(1, 1, 2, 1), true)).toBeNull();
   expect(screen.receive({ op: 'switch', generation: 1, mapping: 0 }).clear, 'an old switch').toBe(false);

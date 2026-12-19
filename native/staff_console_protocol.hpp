@@ -21,7 +21,7 @@ using Bytes = std::span<const std::uint8_t>;
 using FrameId = std::array<std::uint8_t, 24>;
 
 enum class Direction { host_to_viewer, viewer_to_host };
-enum class Op : std::uint8_t { screen_switch = 1, screen = 2, frame = 3, ack = 4, input = 5 };
+enum class Op : std::uint8_t { screen_switch = 1, screen = 2, frame = 3, ack = 4, input = 5, cleared = 6 };
 enum class ScreenKind : std::uint8_t { locked, sign_in, ordinary, uac, unknown };
 enum class Coverage : std::uint8_t { none, local_verified, milepost_only };
 
@@ -169,6 +169,7 @@ inline bool valid(const Message& message, Direction direction) {
         return from_host && valid_frame(message.frame) && !message.body.empty() &&
                header_bytes + message.frame.size() + message.body.size() <= max_message_bytes;
     case Op::ack:
+    case Op::cleared: // The viewer dropped this picture and cleared its canvas after a switch. Never proof that it was seen.
         return !from_host && valid_frame(message.frame);
     case Op::input:
         return !from_host && valid_frame(message.frame) && message.input_sequence && !message.body.empty() &&
@@ -211,6 +212,7 @@ inline std::optional<Message> decode(Bytes bytes, Direction direction) {
         message.body.assign(rest.begin(), rest.end());
         break;
     case Op::ack:
+    case Op::cleared:
         if (!take_frame() || !rest.empty()) return std::nullopt;
         break;
     case Op::input:
@@ -237,7 +239,7 @@ inline std::optional<std::vector<std::uint8_t>> encode(const Message& message, D
         detail::write32(out, message.width);
         detail::write32(out, message.height);
     }
-    if (message.op == Op::frame || message.op == Op::ack || message.op == Op::input)
+    if (message.op == Op::frame || message.op == Op::ack || message.op == Op::cleared || message.op == Op::input)
         out.insert(out.end(), message.frame.begin(), message.frame.end());
     if (message.op == Op::input) {
         detail::write32(out, message.input_sequence);

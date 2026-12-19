@@ -74,6 +74,7 @@ bool apply(ConsoleState& state, const Scope& own, Time now, std::istringstream& 
         return state.frame(now, scope, capture, picture(words));
     }
     if (event == "ack") return state.ack(now, picture(words));
+    if (event == "cleared") return state.cleared(now, picture(words));
     if (event == "input") {
         const auto frame = picture(words);
         std::uint32_t sequence = 0, elapsed = 0, slot = 0;

@@ -257,6 +257,16 @@ public:
         return true;
     }
 
+    // The viewer dropped the one picture that was on its way when this screen ended, and cleared its canvas. That pays the
+    // viewer's part of the debt and nothing else. A picture that was acknowledged before is not owed, so then this says nothing.
+    bool cleared(Time now, const FrameRef& frame) {
+        advance(now);
+        if (phase_ == Phase::ended || !(owed_ & bit(Owed::viewer)) || !owed_frame_ || frame != *owed_frame_) return false;
+        owed_ &= ~bit(Owed::viewer);
+        conclude();
+        return true;
+    }
+
     // The exit of this exact helper is verified, and it can never come back. That returns its own buffers only.
     bool helper_exited(Time now, const Scope& scope, std::uint32_t helper) {
         const bool live = advance(now);
@@ -387,6 +397,7 @@ private:
             owed_ = owed;
             owed_generation_ = stamp_.generation;
             owed_helper_ = seen_ ? seen_->helper : 0;
+            owed_frame_ = outstanding_;
             owed_by_ = at + settle_ms;
         }
         capture_.reset();
@@ -439,6 +450,7 @@ private:
     std::set<std::uint32_t> held_;
     unsigned owed_ = 0;
     std::uint32_t owed_generation_ = 0, owed_helper_ = 0;
+    std::optional<FrameRef> owed_frame_;
     Time owed_by_ = 0;
 };
 

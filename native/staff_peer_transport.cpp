@@ -81,8 +81,8 @@ void FrameBudget::painted(double now, double elapsed, std::size_t bytes) {
     last_ = now;
 }
 
-PeerTransport::PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer)
-    : port_(port), observer_(observer), keys_(std::move(keys)), exchange_key_(to_base64url(keys_.exchange.open)), signing_key_(to_base64url(keys_.signing.open)) {}
+PeerTransport::PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer, Payload payload)
+    : port_(port), observer_(observer), keys_(std::move(keys)), exchange_key_(to_base64url(keys_.exchange.open)), signing_key_(to_base64url(keys_.signing.open)), payload_(payload) {}
 
 PeerTransport::~PeerTransport() {
     drop_secrets();
@@ -116,7 +116,13 @@ bool PeerTransport::start(const TransportScope& expected, TransportBootstrap boo
 // ---- deadlines
 
 std::optional<double> PeerTransport::progress_deadline() const {
-    if (phase_ != TransportPhase::active || !painted_at_) return std::nullopt;
+    if (phase_ != TransportPhase::active) return std::nullopt;
+    if (payload_ == Payload::console) { // Each screen counts for itself. Between screens there is nothing to see, and the state machine has its own limit.
+        if (!screen_at_) return std::nullopt;
+        const double by = painted_at_ ? *painted_at_ + visible_frame_ms : *screen_at_ + first_frame_ms;
+        return pictures_.empty() ? by : std::min(by, pictures_.begin()->second.at + outstanding_frame_ms);
+    }
+    if (!painted_at_) return std::nullopt;
     double first = *painted_at_ + visible_frame_ms;
     if (!pictures_.empty()) first = std::min(first, std::max(pictures_.begin()->second.at, *first_painted_) + outstanding_frame_ms);
     return first;
@@ -143,8 +149,8 @@ const char* PeerTransport::overdue(const Clock& now) const {
     if (phase_ == TransportPhase::joining && now.monotonic >= join_by_) return "join_timeout";
     if ((local_ && !within(*local_, now)) || (peer_ && !within(*peer_, now)) || (granted_ && !within(*granted_, now))) return "lease_expired";
     if (phase_ != TransportPhase::active) return nullptr;
-    if (!first_painted_ && now.monotonic >= first_frame_by_) return "first_frame_timeout";
-    if (const auto progress = progress_deadline(); progress && now.monotonic >= *progress) return "progress_timeout";
+    if (payload_ == Payload::pictures && !first_painted_ && now.monotonic >= first_frame_by_) return "first_frame_timeout";
+    if (const auto progress = progress_deadline(); progress && now.monotonic >= *progress) return painted_at_ ? "progress_timeout" : "first_frame_timeout";
     return nullptr;
 }
 
@@ -169,7 +175,7 @@ std::optional<double> PeerTransport::next_wake() {
     if (peer_) consider_limit(*peer_);
     if (granted_) consider_limit(*granted_);
     if (scheduled_ && !inflight_) consider(last_challenge_ + challenge_pace_ms);
-    if (phase_ == TransportPhase::active && !first_painted_) consider(first_frame_by_);
+    if (phase_ == TransportPhase::active && payload_ == Payload::pictures && !first_painted_) consider(first_frame_by_);
     if (const auto progress = progress_deadline()) consider(*progress);
     return first;
 }
@@ -352,22 +358,13 @@ void PeerTransport::received(View packet) {
         return grant();
     }
     if (!forwarding() || record->lease != peer_sequence_) return leave("unauthenticated_peer_epoch", true);
+    if (payload_ == Payload::console) return console_record(*record);
     if (record->kind == RecordKind::frame_ack) {
         const auto sequence = picture_sequence(record->payload);
         if (!sequence || *sequence <= last_painted_ || *sequence > last_sent_) return leave("invalid_frame_ack", true);
         const auto found = pictures_.find(*sequence);
         if (found == pictures_.end() || !crypto::same(found->second.id, record->payload)) return leave("forged_frame_ack", true);
-        const auto read = port_.now();
-        if (const auto* reason = overdue(read)) return leave(reason, true); // Before the answer can settle anything.
-        const auto now = read.monotonic;
-        const auto shown = found->second;
-        pictures_.erase(pictures_.begin(), std::next(found));
-        last_painted_ = *sequence;
-        painted_at_ = now;
-        if (!first_painted_) first_painted_ = now;
-        budget_.painted(now, now - shown.at, shown.bytes);
-        if (!observer_.painted(*sequence)) refused();
-        return;
+        return answered(found->second.id, {}, nullptr);
     }
     if (record->kind != RecordKind::input) return leave("forbidden_viewer_record", true);
     if (!first_painted_) return leave("input_before_first_frame_ack", true);
@@ -376,7 +373,99 @@ void PeerTransport::received(View packet) {
     if (!observer_.input(record->payload)) leave("callback_error", true);
 }
 
+void PeerTransport::answered(const PictureId& id, staff_console::Stamp stamp, const staff_console::Message* message) {
+    const auto read = port_.now();
+    if (const auto* reason = overdue(read)) return leave(reason, true); // Before the answer can settle anything.
+    const auto sequence = *picture_sequence(id);
+    const auto found = pictures_.find(sequence);
+    if (found == pictures_.end() || found->second.stamp != stamp) return leave("forged_frame_ack", true);
+    const auto now = read.monotonic;
+    const auto shown = found->second;
+    pictures_.erase(pictures_.begin(), std::next(found));
+    last_painted_ = sequence;
+    painted_at_ = now;
+    if (!first_painted_) first_painted_ = now;
+    budget_.painted(now, now - shown.at, shown.bytes);
+    if (!(message ? observer_.console(*message) : observer_.painted(sequence))) refused();
+}
+
+void PeerTransport::console_record(const MediaRecord& record) {
+    using staff_console::Op;
+    const auto message = staff_console::decode(record.payload, staff_console::Direction::viewer_to_host);
+    const bool answer = message && (message->op == Op::ack || message->op == Op::cleared);
+    if (record.kind == RecordKind::frame_ack && answer) {
+        const staff_console::FrameRef frame{{message->generation, message->mapping}, message->frame};
+        const auto before = std::find(retired_.begin(), retired_.end(), frame);
+        if (message->op == Op::cleared) {
+            if (before == retired_.end()) return leave("invalid_cleared_receipt", true);
+            retired_.erase(before);
+            if (const auto* reason = overdue(port_.now())) return leave(reason, true);
+            if (!observer_.console(*message)) refused();
+            return;
+        }
+        if (before != retired_.end()) return; // It crossed the switch on its way. It settles and proves nothing.
+        const auto found = pictures_.find(picture_sequence(message->frame).value_or(0));
+        if (found == pictures_.end() || !crypto::same(found->second.id, message->frame)) return leave("forged_frame_ack", true);
+        return answered(found->second.id, frame.stamp, &*message);
+    }
+    if (record.kind != RecordKind::input) return leave(record.kind == RecordKind::frame_ack ? "invalid_frame_ack" : "forbidden_viewer_record", true);
+    if (!message || message->op != Op::input) return leave("invalid_remote_input", true);
+    if (!first_painted_) return leave("input_before_first_frame_ack", true);
+    if (const auto* reason = overdue(port_.now())) return leave(reason, true);
+    if (!observer_.console(*message)) leave("callback_error", true);
+}
+
+bool PeerTransport::send_message(const staff_console::Message& message) {
+    const auto bytes = staff_console::encode(message, staff_console::Direction::host_to_viewer);
+    if (!bytes || payload_ != Payload::console || !forwarding()) return false;
+    if (send_record(RecordKind::frame, *bytes)) return true;
+    leave("media_send_failed", true);
+    return false;
+}
+
+bool PeerTransport::send_switch(std::uint32_t generation) {
+    if (generation <= stamp_.generation) return false;
+    staff_console::Message message;
+    message.op = staff_console::Op::screen_switch;
+    message.generation = generation;
+    if (!send_message(message)) return false;
+    // The viewer answers with the last picture it received of the screen before. That one is gone for good here.
+    if (last_picture_) retired_.push_back(*last_picture_);
+    if (retired_.size() > 8) retired_.pop_front();
+    last_picture_.reset();
+    pictures_.clear();
+    painted_at_.reset();
+    screen_at_.reset();
+    stamp_ = {generation, 0};
+    return true;
+}
+
+bool PeerTransport::send_screen(const staff_console::Message& screen) {
+    if (screen.op != staff_console::Op::screen || screen.generation != stamp_.generation || stamp_.mapping || screen.mapping <= last_mapping_ || !send_message(screen)) return false;
+    stamp_.mapping = last_mapping_ = screen.mapping;
+    screen_at_ = port_.now().monotonic;
+    return true;
+}
+
+std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff_console::Stamp stamp, View jpeg) {
+    if (payload_ != Payload::console || !stamp_.mapping || stamp != stamp_ || jpeg.empty() || jpeg.size() > picture_room()) return std::nullopt;
+    staff_console::Message message;
+    message.op = staff_console::Op::frame;
+    message.generation = stamp.generation;
+    message.mapping = stamp.mapping;
+    message.frame = make_picture_id(last_sent_ + 1);
+    message.body.assign(jpeg.begin(), jpeg.end());
+    const bool sent = send_message(message);
+    crypto::wipe(message.body.data(), message.body.size());
+    if (!sent) return std::nullopt;
+    const auto bytes = RecordSender::packet_bytes(staff_console::header_bytes + frame_id_bytes + jpeg.size());
+    pictures_.emplace(++last_sent_, Sent{message.frame, port_.now().monotonic, bytes, stamp});
+    last_picture_ = staff_console::FrameRef{stamp, message.frame};
+    return last_picture_;
+}
+
 bool PeerTransport::upload_busy() {
+    if (payload_ == Payload::console && !pictures_.empty()) return true; // One at a time. A switch must never wait behind a second one.
     if (pictures_.size() >= 2 || port_.buffered(Lane::media) > max_host_media_bytes) return true;
     return !pictures_.empty() && pictures_.begin()->second.bytes > 8 * 1024;
 }
@@ -385,12 +474,12 @@ std::size_t PeerTransport::picture_room() {
     if (!forwarding() || !sender_ || upload_busy()) return 0;
     auto room = budget_.limit(port_.now().monotonic);
     for (const auto& [sequence, picture] : pictures_) room -= std::min(room, picture.bytes);
-    const auto extra = RecordSender::packet_bytes(frame_id_bytes);
+    const auto extra = RecordSender::packet_bytes(frame_id_bytes + (payload_ == Payload::console ? staff_console::header_bytes : 0));
     return room > extra ? room - extra : 0;
 }
 
 std::optional<std::int64_t> PeerTransport::send_picture(View picture) {
-    if (picture.empty() || picture.size() > picture_room()) return std::nullopt;
+    if (payload_ != Payload::pictures || picture.empty() || picture.size() > picture_room()) return std::nullopt;
     const auto sequence = last_sent_ + 1;
     const auto id = make_picture_id(sequence);
     Bytes plain(id.begin(), id.end());
@@ -531,6 +620,7 @@ void PeerTransport::on_stop(const Envelope& envelope, std::string_view raw) {
     if (stop_seen_) return finish("duplicate_stop_notice");
     const auto notice = read_stop(envelope.fields, manifest_->digest_text, hard_.wall);
     if (!notice || raw.size() > max_evidence_bytes) return fail("invalid_stop_notice");
+    if (!within(hard_, port_.now())) return fail("hard_expiry");
     stop_seen_ = true;
     leave("remote_stop", false);
     if (phase_ == TransportPhase::ended) return;
@@ -546,7 +636,10 @@ void PeerTransport::on_ended(const Envelope& envelope, std::string_view raw) {
     const auto notice = read_ended(envelope.fields, manifest_->digest_text);
     // Only our own signed Stop, after a complete cleanup, can have been confirmed.
     if (!notice || raw.size() > max_evidence_bytes || (notice->confirmed && (!stopped_sent_ || !cleanup_done_ || cleanup_broken_))) return finish("invalid_ended_notice");
-    const bool in_time = port_.now().monotonic < stop_by_; // Later it is still evidence, but not a confirmed Stop.
+    const auto now = port_.now(); // Checking the signature took time.
+    if (!within(hard_, now)) return finish("hard_expiry");
+    if (phase_ == TransportPhase::stopping && now.monotonic >= observe_by_) return finish(reason_);
+    const bool in_time = now.monotonic < stop_by_; // Later it is still evidence, but not a confirmed Stop.
     conclude({notice->reason, is_expiry(notice->reason), true, notice->confirmed && in_time, manifest_->digest_text, notice->at}, raw);
 }
 

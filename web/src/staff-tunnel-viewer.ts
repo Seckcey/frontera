@@ -8,6 +8,7 @@ import {
   type TunnelSession,
 } from './tunnel-client';
 import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-records';
+import { type ConsoleView, createConsoleView } from './staff-console-view';
 import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunnel-input';
 
 const ENDPOINT_PATH = '/frontera-v2.php';
@@ -568,9 +569,14 @@ function bootStaffTunnelViewer(): void {
   };
 
   let inputBinding: StaffCanvasInputBinding | null = null;
+  let consoleView: ConsoleView | null = null;
 
   const updateLiveStatus = (): void => {
     if (cleanedUp || !hasPaintedLiveFrame) {
+      return;
+    }
+    if (consoleView) {
+      consoleView.refreshStatus();
       return;
     }
     if (document.hidden) {
@@ -584,7 +590,31 @@ function bootStaffTunnelViewer(): void {
     setStatusText('Live session — select screen to control.');
   };
 
-  inputBinding = bindStaffCanvasInput({
+  const markLive = (): void => {
+    hasPaintedLiveFrame = true;
+    root.setAttribute('data-live', '');
+    scaleBtn.disabled = false;
+    syncFullscreenButton();
+  };
+
+  // Milepost sets this on the page only for a computer whose Agent agreed to it.
+  if (root.getAttribute('data-payload') === 'console') {
+    consoleView = createConsoleView({
+      canvas,
+      live: () => !cleanedUp && tunnelSession?.getSnapshot().state === 'active',
+      send: (message) => !cleanedUp && tunnelSession?.sendConsole?.(message) === true,
+      fillsStage: () => fillMode,
+      clearCanvas: clearCanvasPixels,
+      dimensions: parseBoundedJpegDimensions,
+      onStatus: (text) => {
+        if (!cleanedUp) setStatusText(text);
+      },
+      onFirstPaint: markLive,
+      signal: inputAbort.signal,
+    });
+  }
+
+  inputBinding = consoleView?.input ?? bindStaffCanvasInput({
     canvas,
     canSendInput: (): boolean => {
       if (cleanedUp || !hasPaintedLiveFrame || tunnelSession === null) {
@@ -641,7 +671,8 @@ function bootStaffTunnelViewer(): void {
       return;
     }
 
-    inputBinding?.dispose();
+    if (consoleView) consoleView.close();
+    else inputBinding?.dispose();
     cleanedUp = true;
     terminalReason = reason;
     hasPaintedLiveFrame = false;
@@ -837,14 +868,11 @@ function bootStaffTunnelViewer(): void {
       }
 
       const firstPaint = !hasPaintedLiveFrame;
-      hasPaintedLiveFrame = true;
       if (canvas.hidden) {
         canvas.hidden = false;
       }
       if (firstPaint) {
-        root.setAttribute('data-live', '');
-        scaleBtn.disabled = false;
-        syncFullscreenButton();
+        markLive();
         updateLiveStatus();
       }
     } catch {
@@ -986,7 +1014,7 @@ function bootStaffTunnelViewer(): void {
         {
           staffViewer: true,
           onActive: handleTunnelActive,
-          onFrame: handleTunnelFrame,
+          ...(consoleView ? { staffConsole: { onMessage: consoleView.receive } } : { onFrame: handleTunnelFrame }),
           onCleanup: handleTunnelCleanup,
           onEnd: handleTunnelEnd,
         },

@@ -109,6 +109,7 @@ export class ConsoleState {
   readonly #owed = new Set<Owed>();
   #owedGeneration = 0;
   #owedHelper = 0;
+  #owedFrame: FrameRef | null = null;
   #owedBy = 0;
 
   readonly #scope: ConsoleScope;
@@ -292,6 +293,16 @@ export class ConsoleState {
     return true;
   }
 
+  // The viewer dropped the one picture that was on its way when this screen ended, and cleared its canvas. That pays the
+  // viewer's part of the debt and nothing else. A picture that was acknowledged before is not owed, so then this says nothing.
+  cleared(now: number, frame: FrameRef): boolean {
+    this.#advance(now);
+    if (this.#phase === 'ended' || !this.#owed.has('viewer') || !this.#owedFrame || !sameFrame(frame, this.#owedFrame)) return false;
+    this.#owed.delete('viewer');
+    this.#conclude();
+    return true;
+  }
+
   // The exit of this exact helper is verified, and it can never come back. That returns its own buffers only.
   helperExited(now: number, scope: ConsoleScope, helper: number): boolean {
     const live = this.#advance(now);
@@ -420,6 +431,7 @@ export class ConsoleState {
       if (this.#owed.size) {
         this.#owedGeneration = this.#generation;
         this.#owedHelper = this.#seen?.helper ?? 0;
+        this.#owedFrame = this.#outstanding;
         this.#owedBy = at + SETTLE_MS;
       }
     }
@@ -461,10 +473,12 @@ export class ViewerScreen {
   #mapping = 0;
   #lastFrame = 0;
   #pending: FrameRef | null = null;
+  #received: FrameRef | null = null; // The last picture of this screen, painted or not.
   #closed = false;
 
-  // Returns what the page must do: clear the canvas, or decode this picture.
-  receive(message: ConsoleMessage): { readonly clear: boolean; readonly decode: FrameRef | null } {
+  // Returns what the page must do: clear the canvas, or decode this picture. After a switch, send `cleared` once the old picture
+  // is really gone. The host knows whether it was still owed. An acknowledgment may have crossed the switch on the way.
+  receive(message: ConsoleMessage): { readonly clear: boolean; readonly decode: FrameRef | null; readonly cleared?: ConsoleMessage } {
     const nothing = { clear: false, decode: null };
     if (this.#closed) return nothing;
     if (message.op === 'switch') {
@@ -472,7 +486,9 @@ export class ViewerScreen {
       this.#generation = message.generation;
       this.#mapping = 0;
       this.#pending = null;
-      return { clear: true, decode: null };
+      const last = this.#received;
+      this.#received = null;
+      return { clear: true, decode: null, ...(last ? { cleared: { op: 'cleared', generation: last.generation, mapping: last.mapping, frame: last.id } as const } : {}) };
     }
     if (message.op === 'screen') {
       if (message.generation !== this.#generation || this.#mapping) return nothing;
@@ -486,6 +502,7 @@ export class ViewerScreen {
     if (sequence <= this.#lastFrame) return nothing;
     this.#lastFrame = sequence;
     this.#pending = copyFrame(message.generation, message.mapping, message.frame);
+    this.#received = copyFrame(message.generation, message.mapping, message.frame);
     return { clear: false, decode: copyFrame(message.generation, message.mapping, message.frame) };
   }
 

@@ -8,7 +8,7 @@
 //
 // Typed text is never written to the log, only its length.
 #define NOMINMAX
-#include "../../native/secure_console_capture.hpp"
+#include "../../native/staff_console_encoder.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -418,18 +418,19 @@ void pages() {
     const char* const names[] = {"UNCLEAR", "initial", "same", "CHANGED"};
     std::uint32_t number = 0, revision = 0;
     unsigned counts[4] = {}, streak = 0, missed = 0;
-    ULONGLONG slowest = 0, from = GetTickCount64();
+    ULONGLONG slowest = 0, oldest = 0, from = GetTickCount64();
     while (paging) {
         const auto began = GetTickCount64();
         const auto seen = observer.read();
         if (seen && seen->layout && seen->desktop == Desktop::winlogon) {
-            const CaptureRef ref{{"a", "c", "b", 1, 1}, seen->session, 1, {1, 1}, 1, *seen->layout, ++number, began};
+            const CaptureRef ref{{"a", "c", "b", 1, 1}, seen->session, 1, seen->desktop, {1, 1}, 1, *seen->layout, ++number, began};
             std::optional<CaptureResult> result;
             if (capture.begin(ref, true)) while (!(result = capture.finished()) && GetTickCount64() - began < 2'000) Sleep(1);
             if (result && result->page) {
                 const auto answer = static_cast<int>(result->page->comparison);
                 ++counts[answer];
                 slowest = std::max(slowest, GetTickCount64() - began);
+                oldest = std::max(oldest, GetTickCount64() - result->page->time_ms);
                 if (answer == 2) ++streak;
                 if (answer != 2 || result->page->revision != revision) { say("page: %s revision %u, after %u the same", names[answer], result->page->revision, streak); streak = 0; }
                 revision = result->page->revision;
@@ -441,7 +442,7 @@ void pages() {
         Sleep(spent < 100 ? static_cast<DWORD>(100 - spent) : 1);
     }
     capture.stop();
-    say("pages: initial %u, same %u, changed %u, unclear %u, missed %u, slowest %llu ms, over %llu ms, given back %d", counts[1], counts[2], counts[3], counts[0], missed, slowest, GetTickCount64() - from, capture.given_back(1'000));
+    say("pages: initial %u, same %u, changed %u, unclear %u, missed %u, slowest %llu ms, oldest answer %llu ms, over %llu ms, given back %d", counts[1], counts[2], counts[3], counts[0], missed, slowest, oldest, GetTickCount64() - from, capture.given_back(1'000));
 }
 
 int worker(const std::wstring& steps) {
@@ -487,6 +488,24 @@ int worker(const std::wstring& steps) {
         }
         if (step == "focus") { std::string label; words >> label; if (desktop.attach()) focus_shape(label.c_str()); continue; }
         if (step == "pages") { std::string state; words >> state; if (state == "on") { paging = true; pager = std::thread(pages); } else { paging = false; if (pager.joinable()) pager.join(); } continue; }
+        if (step == "fit") { // How large the screen is as a picture for the technician. Sizes only. Nothing is kept.
+            using namespace frontera;
+            secure_console::SurfaceObserver observer(1);
+            const auto seen = observer.read();
+            if (!seen || !seen->layout) { say("fit: no display"); continue; }
+            const secure_console::CaptureRef ref{{"a", "c", "b", 1, 1}, seen->session, 1, seen->desktop, {1, 1}, 1, *seen->layout, 1, GetTickCount64()};
+            secure_console::ProtectedCapture capture(secure_console::windows_screen_source(), [](const secure_console::CaptureRef&) { return true; });
+            std::optional<secure_console::CaptureResult> result;
+            if (capture.begin(ref, false)) for (const auto until = GetTickCount64() + 5'000; !(result = capture.finished()) && GetTickCount64() < until;) Sleep(1);
+            const auto picture = result && result->taken ? capture.hand_over(ref) : std::nullopt;
+            if (!picture) { say("fit: no picture"); continue; }
+            for (const std::size_t room : {32, 40, 48}) {
+                const auto began = GetTickCount64();
+                const auto made = staff_peer::encode_picture(*picture, room * 1024 - 73, [] { return true; });
+                say("fit: %s in %zu KiB: step %d, %ux%u, %zu bytes, %llu ms", seen->desktop == secure_console::Desktop::winlogon ? "Winlogon" : "Default", room, made.steps, made.width, made.height, made.jpeg.size(), GetTickCount64() - began);
+            }
+            continue;
+        }
         if (step == "note") { std::string label; words >> label; say("-- %s", label.c_str()); continue; }
         if (step == "unwatch") { watching = false; continue; }
         if (step == "until") {

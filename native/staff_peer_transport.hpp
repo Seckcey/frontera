@@ -4,8 +4,10 @@
 // browser viewer and the relay cannot tell the two apart. One owner calls it from one thread and tells it what the sockets did.
 // It keeps every deadline on both clocks. Nothing reconnects, and nothing here shows or controls a screen.
 
+#include "staff_console_state.hpp"
 #include "staff_peer_records.hpp"
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <set>
@@ -15,6 +17,11 @@ namespace frontera::staff_peer {
 enum class TransportPhase { prepared, joining, active, stopping, ended };
 enum class Lane { control, media };
 enum class Evidence { manifest, stop, ended };
+
+// What the encrypted picture, answer and input records carry. Both sides choose it before they connect. Nothing is guessed.
+//   pictures  plain pictures of one desktop, as the browser viewer has always used
+//   console   frontera_console_v1 messages: screens that change, with one picture at a time
+enum class Payload { pictures, console };
 
 struct Clock { double monotonic = 0; std::int64_t wall = 0; }; // Milliseconds. The first never goes back.
 
@@ -74,8 +81,11 @@ public:
     virtual ~TransportObserver() = default;
     virtual bool evidence(Evidence kind, std::string_view envelope) = 0; // The exact signed bytes.
     virtual bool granted(const TransportGrant& grant) = 0;
-    virtual bool painted(std::int64_t picture) = 0;
-    virtual bool input(View payload) = 0;
+    virtual bool painted(std::int64_t picture) = 0; // Pictures only.
+    virtual bool input(View payload) = 0;           // Pictures only.
+    // Console only: an acknowledgment, a cleared receipt or an input event, already checked against what was sent. Whether it
+    // still counts is for the state machine to say.
+    virtual bool console(const staff_console::Message&) { return false; }
     virtual void clean_up() = 0; // Once, when media has stopped for good. Answer with cleaned_up, also much later.
     virtual void ended(const TransportEnd& end) = 0;
 };
@@ -93,7 +103,7 @@ private:
 
 class PeerTransport {
 public:
-    PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer);
+    PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer, Payload payload = Payload::pictures);
     ~PeerTransport();
     PeerTransport(const PeerTransport&) = delete;
     PeerTransport& operator=(const PeerTransport&) = delete;
@@ -117,13 +127,18 @@ public:
     std::size_t picture_room(); // The largest picture that may be sent now, or zero.
     std::optional<std::int64_t> send_picture(View picture);
 
+    // Console: a switch ends the screen before and its pictures. A screen announces the next one. Then one picture at a time.
+    bool send_switch(std::uint32_t generation);
+    bool send_screen(const staff_console::Message& screen);
+    std::optional<staff_console::FrameRef> send_console_picture(staff_console::Stamp stamp, View jpeg);
+
     TransportPhase phase() const { return phase_; }
     const std::optional<TransportEnd>& end() const { return end_; }
 
 private:
     struct Limit { double monotonic = 0; std::int64_t wall = 0; };
     struct Challenge { std::int64_t sequence = 0; std::string nonce; double sent = 0; };
-    struct Sent { PictureId id{}; double at = 0; std::size_t bytes = 0; };
+    struct Sent { PictureId id{}; double at = 0; std::size_t bytes = 0; staff_console::Stamp stamp{}; };
     struct StopChallenge { std::string challenge; Limit until; };
 
     bool running() const { return phase_ == TransportPhase::joining || phase_ == TransportPhase::active; }
@@ -164,6 +179,9 @@ private:
     void drop_media();
     void drop_secrets();
     bool upload_busy();
+    bool send_message(const staff_console::Message& message);
+    void answered(const PictureId& id, staff_console::Stamp stamp, const staff_console::Message* message);
+    void console_record(const MediaRecord& record);
 
     TransportPort& port_;
     TransportObserver& observer_;
@@ -200,6 +218,13 @@ private:
     std::int64_t last_sent_ = 0, last_painted_ = 0;
     std::optional<double> first_painted_, painted_at_;
     FrameBudget budget_;
+
+    Payload payload_;
+    staff_console::Stamp stamp_; // The screen that was announced last. No mapping while switching.
+    std::uint32_t last_mapping_ = 0;
+    std::optional<double> screen_at_;
+    std::optional<staff_console::FrameRef> last_picture_; // Of this screen, answered or not.
+    std::deque<staff_console::FrameRef> retired_;         // The last picture of each screen before, until the viewer cleared it.
 
     bool cleanup_asked_ = false, cleanup_done_ = false, cleanup_broken_ = false, stopped_sent_ = false;
     std::optional<StopChallenge> stop_challenge_;
