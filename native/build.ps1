@@ -266,6 +266,12 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
         if ($LASTEXITCODE -ne 0) { throw 'Frontera managed session protocol test compilation failed.' }
         & '.\session_protocol_tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Frontera managed session protocol tests failed.' }
+        foreach ($consoleTests in 'staff_console_protocol_tests', 'staff_console_state_tests') {
+            & cl.exe @fronteraFlags (Join-Path $PSScriptRoot "$consoleTests.cpp") "/Fe$consoleTests.exe"
+            if ($LASTEXITCODE -ne 0) { throw "$consoleTests compilation failed." }
+            & ".\$consoleTests.exe" (Join-Path $PSScriptRoot 'staff_console_vectors.txt')
+            if ($LASTEXITCODE -ne 0) { throw "$consoleTests failed." }
+        }
         & cl.exe @fronteraFlags (Join-Path $PSScriptRoot 'ui_bundle_tests.cpp') (Join-Path $PSScriptRoot 'ui_bundle.cpp') `
             '/Feui_bundle_tests.exe' /link @fronteraEmbeddedAssets
         if ($LASTEXITCODE -ne 0) { throw 'Frontera UI bundle test compilation failed.' }
