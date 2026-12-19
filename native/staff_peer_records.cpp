@@ -378,7 +378,7 @@ std::optional<MediaRecord> RecordReceiver::open(View packet) {
         packet[2] < 1 || packet[2] > 5) return std::nullopt;
     const auto index = read_number(packet.data() + 3), lease = read_number(packet.data() + 11);
     if (!index || *index != expected_ || !lease || *lease < 1) return std::nullopt;
-    MediaRecord record{static_cast<RecordKind>(packet[2]), *index, *lease, {}};
+    MediaRecord record(static_cast<RecordKind>(packet[2]), *index, *lease);
     if (!stream_.open(record.payload, packet.subspan(record_prefix_bytes), context_of(manifest_, direction_, record.kind, *index, *lease))) return std::nullopt;
     ++expected_;
     return record;
@@ -388,6 +388,14 @@ PictureId make_picture_id(std::int64_t sequence) {
     PictureId id{};
     write_number(id.data(), sequence);
     do crypto::random(std::span(id).subspan(8)); while (all_zero(View(id).subspan(8)));
+    return id;
+}
+
+std::optional<PictureId> picture_id_of(std::int64_t sequence, const std::array<std::uint8_t, 16>& nonce) {
+    if (all_zero(nonce)) return std::nullopt;
+    PictureId id{};
+    write_number(id.data(), sequence);
+    std::copy(nonce.begin(), nonce.end(), id.begin() + 8);
     return id;
 }
 

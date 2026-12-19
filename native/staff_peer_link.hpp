@@ -58,10 +58,16 @@ struct PeerOptions {
     HANDLE stop = nullptr;                     // Signaled when Windows asks the service to stop.
     DWORD ready_limit_ms = INFINITE;           // How long Ready may wait for Close.
     std::function<bool(HANDLE)> verify_owner;  // Checked before anything is read, before Ready and before Drained.
+    std::function<bool()> confine;             // Once, after the owner is verified for the first time and before anything is answered. Services use the one below.
     std::function<bool(HANDLE)> during;        // Optional. Everything between Ready and Close. It reads and writes whole records only, see staff_peer_control.hpp.
     std::function<bool()> release;             // Gives back everything the peer holds. Drained is sent only after it succeeds.
     std::function<bool(PeerOp, std::vector<std::uint8_t>&)> outgoing; // Tests only: change or withhold a record.
 };
+
+// Gives up every privilege of this process and goes down to low integrity, for good. From then on it cannot write to what belongs to
+// anybody else, and it can still use what it has open. Windows gives no TLS to a restricted service identity, so this takes its place.
+// False when anything of that is not so afterwards.
+bool confine_process();
 
 // Connects once, answers once and closes once. Never reconnects.
 PeerResult run_peer(const PeerOptions& options);

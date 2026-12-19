@@ -83,7 +83,7 @@ int run(const LinkId& link, const std::wstring& name) {
         made.input_cancelled = [owned] { return WaitForSingleObject(owned->input_cancel, 0) != WAIT_TIMEOUT; };
         made.owner = owned;
         return made;
-    }, windows_screen_source(), shared_now, windows_display());
+    }, windows_screen_source(), shared_now, windows_display(), console_input(windows_input_desk, shared_now, signed_by));
 
     std::uint64_t told = 0;
     std::thread looking;

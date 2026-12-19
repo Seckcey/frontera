@@ -258,13 +258,58 @@ void windows() {
 
 } // namespace
 
+// In a process of its own, because it cannot be undone.
+int confined() {
+    const auto write = [] {
+        wchar_t folder[MAX_PATH]{}, file[MAX_PATH]{};
+        return GetTempPathW(MAX_PATH, folder) && GetTempFileNameW(folder, L"fpl", 0, file) && DeleteFileW(file);
+    };
+    if (!write()) return 2; // Otherwise the next one would say nothing.
+    HANDLE read = nullptr, open = nullptr;
+    if (!CreatePipe(&read, &open, nullptr, 0)) return 3;
+    if (!confine_process()) return 4;
+    if (write()) return 5;
+    DWORD done = 0;
+    if (!WriteFile(open, "x", 1, &done, nullptr) || done != 1) return 6; // What was open stays usable.
+    LUID right{};
+    HANDLE token = nullptr;
+    if (!LookupPrivilegeValueW(nullptr, SE_CHANGE_NOTIFY_NAME, &right) || LookupPrivilegeValueW(nullptr, L"no such right", &right)) return 7;
+    if (!LookupPrivilegeValueW(nullptr, SE_CHANGE_NOTIFY_NAME, &right)) return 7;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_ADJUST_DEFAULT, &token)) return 0; // It may not even try.
+    TOKEN_PRIVILEGES again{1, {{right, SE_PRIVILEGE_ENABLED}}};
+    if (AdjustTokenPrivileges(token, FALSE, &again, 0, nullptr, nullptr) && GetLastError() == ERROR_SUCCESS) return 8;
+    std::array<std::uint8_t, SECURITY_MAX_SID_SIZE> medium{};
+    DWORD bytes = static_cast<DWORD>(medium.size());
+    if (!CreateWellKnownSid(WinMediumLabelSid, nullptr, medium.data(), &bytes)) return 9;
+    TOKEN_MANDATORY_LABEL label{{medium.data(), SE_GROUP_INTEGRITY}};
+    if (SetTokenInformation(token, TokenIntegrityLevel, &label, sizeof(label) + bytes)) return 10;
+    return 0;
+}
+
+void confinement() {
+    wchar_t image[MAX_PATH]{};
+    check(GetModuleFileNameW(nullptr, image, MAX_PATH) != 0, "its own name");
+    std::wstring line = L"\"" + std::wstring(image) + L"\" --confined";
+    STARTUPINFOW start{sizeof(start)};
+    PROCESS_INFORMATION made{};
+    check(CreateProcessW(image, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &start, &made), "a process of its own");
+    DWORD code = 99;
+    if (WaitForSingleObject(made.hProcess, 20'000) != WAIT_OBJECT_0) TerminateProcess(made.hProcess, 98);
+    GetExitCodeProcess(made.hProcess, &code);
+    CloseHandle(made.hThread);
+    CloseHandle(made.hProcess);
+    check(code == 0, "it keeps no privilege, writes nowhere, uses what it had open, and cannot go back: " + std::to_string(code));
+}
+
 int main(int count, char** values) {
     try {
+        if (count == 2 && std::string_view(values[1]) == "--confined") return confined();
         if (count != 2) throw std::runtime_error("Give the shared records file");
         vectors(values[1]);
         launches();
         windows();
         link();
+        confinement();
         DWORD before = 0, after = 0;
         GetProcessHandleCount(GetCurrentProcess(), &before);
         for (int round = 0; round < 100; ++round) {

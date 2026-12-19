@@ -19,13 +19,24 @@ const EXPLAIN_MS = 3_000;
 const INPUT_BURST = 24;
 const INPUT_PER_SECOND = { all: 120, key: 60, button: 30, wheel: 30 } as const;
 
+// The browser needs a moment to hand over a key or a click. What was done just before a new picture appeared still belongs to the
+// picture before it, so the host hears about the new one only after this. Otherwise such a key would be lost.
+const EVENTS_ARRIVE_MS = 8;
+
 // Names that stand for no key and no character. The host would have to guess what was typed.
 const NO_KEY = ['Dead', 'Process', 'Unidentified'];
+
+// The lock screen only has to be opened. Nobody knows where a character would end up that is typed on it.
+const OPENS_LOCK = ['Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+
+const IMPOSSIBLE_KEY = 'This key cannot be sent. Use another key or type at the computer.';
+const OPEN_FIRST = 'Press Enter or click to open the sign-in page first.';
+const PAUSED = 'Input paused. Check the screen before you continue.';
 
 export interface ConsoleViewOptions {
   readonly canvas: HTMLCanvasElement;
   readonly live: () => boolean; // The connection may carry pictures and input right now.
-  readonly send: (message: ConsoleMessage) => boolean;
+  readonly send: (message: ConsoleMessage, at?: number) => boolean; // `at` is when the technician did it, or when the picture was painted.
   readonly fillsStage: () => boolean;
   readonly clearCanvas: (canvas: HTMLCanvasElement) => void;
   readonly onStatus: (text: string) => void;
@@ -63,6 +74,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let before: ScreenKind | null = null;
   let switched = false;
   let pageChanged = false;
+  let pressed = false; // A key or a button went to this screen.
+  let paused = false;  // Something was typed, and then the host closed the screen. Not all of it may have arrived.
+  let note: string | null = null; // For the technician, until the next key or click arrives.
   let sequence = 0;
   let began = 0;
   let shownSince = 0; // When this screen's first picture appeared.
@@ -88,7 +102,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (current.kind === 'uac') return options.onStatus(APPROVAL);
     if (!shown) return options.onStatus('Waiting for remote screen…');
     const active = input.isInputActive();
-    if (active) pageChanged = false;
+    if (active) pageChanged = paused = false;
+    if (note) return options.onStatus(note);
+    if (paused) return options.onStatus(PAUSED);
     if (pageChanged) return options.onStatus('Windows changed the sign-in page. Check the selected account before continuing.');
     const state = document.hidden ? 'input paused while page is hidden.' : active ? 'input active.' : 'select screen to control.';
     const stop = current.coverage === 'milepost' ? ' Stop works only from here on this screen.' : '';
@@ -108,6 +124,16 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const mayControl = (at = performance.now()): boolean =>
     !closed && shown !== null && current !== null && current.kind !== 'uac' && at >= shownSince && live();
 
+  const say = (text: string | null): void => {
+    note = text;
+    refreshStatus();
+  };
+  const stopTyping = (): void => {
+    note = PAUSED;
+    input.releaseFocus();
+    refreshStatus();
+  };
+
   const withinRate = (event: RemoteInput): boolean => {
     if (event.type === 'release' || ('down' in event && !event.down)) return true;
     const now = performance.now();
@@ -125,15 +151,39 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     canvas,
     canSendInput: mayControl,
     sendInput: (event: RemoteInput, at = performance.now()): boolean => {
-      if (!mayControl(at) || !shown || (event.type === 'key' && event.down && NO_KEY.includes(event.key)) || !withinRate(event)) return false;
+      if (!mayControl(at) || !shown || !current) return false;
+      const secure = current.kind !== 'ordinary';
+      const press = (event.type === 'key' || event.type === 'button') && event.down;
+      if (event.type === 'key' && secure && event.key === 'Shift') return false; // Characters arrive complete there.
+      if (event.type === 'key' && event.down && (NO_KEY.includes(event.key) || (current.kind === 'locked' && !OPENS_LOCK.includes(event.key)))) {
+        say(NO_KEY.includes(event.key) ? IMPOSSIBLE_KEY : OPEN_FIRST);
+        return false;
+      }
+      if (!withinRate(event)) {
+        if (press && secure) stopTyping(); // Nobody may go on with a password that has a hole in it.
+        return false;
+      }
+      // Letting go is never too late and never belongs to an earlier picture, so it counts from now. Otherwise a key could stay down.
+      const now = performance.now();
+      const done = event.type === 'release' || ('down' in event && !event.down) ? now : Math.min(at, now);
       // When it happened, counted from the start of this screen. It never goes back.
-      const elapsedMs = Math.min(0xffff_ffff, Math.max(elapsed, Math.floor(Math.min(at, performance.now()) - began)));
-      if (!send({ op: 'input', generation: shown.generation, mapping: shown.mapping, frame: shown.id, sequence: sequence + 1, elapsedMs, input: event })) return false;
+      const elapsedMs = Math.min(0xffff_ffff, Math.max(elapsed, Math.floor(done - began)));
+      if (!send({ op: 'input', generation: shown.generation, mapping: shown.mapping, frame: shown.id, sequence: sequence + 1, elapsedMs, input: event }, done)) {
+        if (press && secure) stopTyping();
+        return false;
+      }
       sequence++;
       elapsed = elapsedMs;
+      if (press) {
+        pressed = true;
+        if (note) say(null);
+      }
       return true;
     },
     fillsStage: options.fillsStage,
+    // Pointing at something changes how a sign-in page looks, and then it counts as another page. A click brings its own place.
+    followsPointer: () => current?.kind === 'ordinary',
+    onImpossibleKey: () => say(IMPOSSIBLE_KEY),
     onInteractionStateChange: refreshStatus,
     signal: options.signal,
   });
@@ -146,6 +196,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     const wanted = (): boolean => !closed && own === work && screen.mayPaint(ref) && live();
     let bitmap: ImageBitmap | null = null;
     let done = false;
+    let drawn = 0;
     try {
       const header = readJpegSize(jpeg, MAX_SCREEN_DIMENSION);
       if (header && fits(header.width, header.height)) {
@@ -155,6 +206,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
           if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
           if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
           context.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height);
+          drawn = performance.now();
+          if (input.isInputActive()) await new Promise((resolve) => setTimeout(resolve, EVENTS_ARRIVE_MS));
           done = true;
         }
       }
@@ -165,7 +218,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     }
     if (closed || own !== work || !screen.mayPaint(ref)) return; // A newer screen has already cleared everything.
     const answer = screen.painted(ref, done);
-    if (!answer || !send(answer)) {
+    if (!answer || !send(answer, drawn)) {
       // Nothing that failed, or that the host does not know about, may look like a live picture. The screen is still the same one,
       // so what was held there is let go first.
       input.releaseFocus();
@@ -173,7 +226,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       refreshStatus();
       return;
     }
-    if (!shown) shownSince = performance.now();
+    if (!shown) shownSince = drawn;
     shown = ref;
     canvas.hidden = false;
     if (!painted) {
@@ -196,6 +249,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     }
     if (message.op === 'screen' && clear) {
       pageChanged = message.kind === 'sign_in' && before === 'sign_in';
+      paused = pressed && message.kind !== 'ordinary' && message.kind === before;
+      pressed = false;
+      note = null;
       current = { kind: message.kind, coverage: message.coverage, width: message.width, height: message.height };
       clearTimeout(explainTimer);
       sequence = 0;

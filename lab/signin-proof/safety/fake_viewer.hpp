@@ -73,6 +73,9 @@ struct Relay {
     RecordSender to_host;
     RecordReceiver from_host;
     std::size_t read = 1; // The stream's header was first.
+    crypto::Digest manifest{};
+    std::uint32_t painted_ms = 0; // What the viewer says about the age of its picture, with the next event.
+    std::uint8_t nonces_of_pictures = 0;
     std::int64_t host_lease = 0, viewer_lease = 0, nonces = 0;
 
     bool console;
@@ -90,7 +93,7 @@ struct Relay {
             scope.host_origin + "\",\"viewerKx\":\"" + to_base64url(viewer.open) + "\",\"hostKx\":\"" + host->exchange_key() + "\",\"viewerSign\":\"" + to_base64url(viewer_signing.open) + "\",\"hostSign\":\"" +
             host->signing_key() + "\",\"hardExpiryMs\":" + std::to_string(scope.hard_expiry) + (console ? ",\"payload\":\"frontera_console_v1\"}" : "}");
         host->text(Lane::control, *sign_envelope(body, authority.secret));
-        const auto manifest = crypto::sha256(view_of(body));
+        manifest = crypto::sha256(view_of(body));
         digest = to_base64url(manifest);
         renew_host();
         host->text(Lane::control, "{\"type\":\"ready\"}");
@@ -117,8 +120,20 @@ struct Relay {
     void record(RecordKind kind, View plain) { host->binary(Lane::media, *to_host.seal(kind, viewer_lease, plain)); }
     void renew_viewer(RecordKind kind = RecordKind::lease) { ++viewer_lease; record(kind, view_of(lease("viewer", viewer_lease, nonce()))); }
     void pass(double ms) { for (double left = ms; left > 0; left -= 1'000) { port.pass(std::min(left, 1'000.0)); host->tick(); if (host->phase() == TransportPhase::active) { renew_host(); renew_viewer(); } } }
-    std::optional<staff_console::FrameRef> show(staff_console::Stamp stamp, View jpeg) { return host->send_console_picture(stamp, jpeg, port.time.monotonic + 2'000, [](const staff_console::FrameRef&) { return true; }); }
-    void answer(const staff_console::Message& message) { record(message.op == staff_console::Op::input ? RecordKind::input : RecordKind::frame_ack, *staff_console::encode(message, staff_console::Direction::viewer_to_host)); }
+    std::optional<staff_console::FrameRef> show(staff_console::Stamp stamp, View jpeg) { return host->send_console_picture(stamp, jpeg, nonce_of_picture(), port.time.monotonic + 2'000, [](const staff_console::FrameRef&) { return true; }); }
+    std::array<std::uint8_t, 16> nonce_of_picture() { std::array<std::uint8_t, 16> made{}; made.fill(static_cast<std::uint8_t>(++nonces_of_pictures ? nonces_of_pictures : ++nonces_of_pictures)); return made; }
+    Bytes sign(const staff_console::Message& message, const crypto::SigningPair* by = nullptr) {
+        const auto inner = *staff_console::encode(message, staff_console::Direction::viewer_to_host);
+        Bytes proof{'F', 'V', 'I', '1'};
+        staff_console::detail::write32(proof, message.op == staff_console::Op::input ? painted_ms : 0);
+        proof.insert(proof.end(), inner.begin(), inner.end());
+        proof.resize(proof.size() + staff_console::signature_bytes);
+        crypto::Signature signature{};
+        need(crypto::sign(signature, staff_console::SignedText(manifest, proof).view(), (by ? *by : viewer_signing).secret), "the viewer signs");
+        std::copy(signature.begin(), signature.end(), proof.end() - staff_console::signature_bytes);
+        return proof;
+    }
+    void answer(const staff_console::Message& message) { record(message.op == staff_console::Op::input ? RecordKind::input : RecordKind::frame_ack, sign(message)); }
     std::vector<staff_console::Message> messages() {
         std::vector<staff_console::Message> list;
         for (; read < port.media.size(); ++read) {

@@ -24,6 +24,10 @@ bool SharedHelper::begin(const CaptureAsk& ask) {
 
 void SharedHelper::poll() {
     while (const auto message = link_->next()) {
+        if (message->op == SlotOp::result || message->op == SlotOp::input_closed || message->op == SlotOp::released) {
+            hear_input(*message);
+            continue;
+        }
         if (message->op == SlotOp::wiped) {
             busy_ = false;
             ready_ = true;
@@ -61,8 +65,82 @@ void SharedHelper::poll() {
     }
 }
 
+// ---- input
+
+bool SharedHelper::painted(staff_console::Stamp stamp, View proof) {
+    poll();
+    if (stopped_ || closed_ || link_->failed() || (screen_ && (*screen_ != stamp || left_ || shut_))) return false;
+    PeerMessage message;
+    message.op = SlotOp::paint;
+    message.stamp = stamp;
+    message.proof.assign(proof.begin(), proof.end());
+    if (!link_->send(message)) return false;
+    if (!screen_) left_ = shut_ = false;
+    screen_ = stamp;
+    return true;
+}
+
+bool SharedHelper::dispatch(staff_console::Stamp stamp, std::uint32_t number, std::uint64_t until_us, View proof) {
+    poll();
+    if (stopped_ || closed_ || link_->failed() || screen_ != stamp || left_ || shut_) return false;
+    PeerMessage message;
+    message.op = SlotOp::dispatch;
+    message.stamp = stamp;
+    message.dispatch = number;
+    message.until = until_us;
+    message.proof.assign(proof.begin(), proof.end());
+    // Once it was accepted for sending, nobody can say any more that it never arrived. Its result says what became of it.
+    if (!link_->send(message)) return false;
+    sent_ = number;
+    if (!heard_) heard_ = number - 1;
+    return true;
+}
+
+void SharedHelper::hear_input(const PeerMessage& message) {
+    if (message.op == SlotOp::result) {
+        using staff_console::Delivery;
+        using secure_console::InputOutcome;
+        heard_ = message.dispatch;
+        answers_.push_back({message.stamp, message.dispatch, message.outcome == InputOutcome::delivered ? Delivery::delivered : message.outcome == InputOutcome::refused ? Delivery::refused : Delivery::unknown});
+        return;
+    }
+    if (message.op == SlotOp::input_closed) {
+        if (!screen_) { // It had allowed this screen before the viewer has painted anything of it.
+            screen_ = message.stamp;
+            left_ = false;
+        }
+        shut_ = true;
+        return leave_input();
+    }
+    if (!(message.work_settled && message.inputs_released) || message.delivery_doubted) lost_ = true; // Nothing later makes that good.
+    screen_.reset();
+    left_ = shut_ = false;
+}
+
+void SharedHelper::leave_input() {
+    if (!screen_ || std::exchange(left_, true)) return;
+    PeerMessage message;
+    message.op = SlotOp::fence;
+    message.stamp = *screen_;
+    message.dispatch = sent_;
+    link_->send(message);
+}
+
+std::optional<InputAnswer> SharedHelper::answered() {
+    poll();
+    if (answers_.empty()) return std::nullopt;
+    const auto answer = answers_.front();
+    answers_.pop_front();
+    return answer;
+}
+
+bool SharedHelper::input_closed() { poll(); return screen_ && shut_; }
+bool SharedHelper::input_settled() { poll(); return !screen_; }
+bool SharedHelper::input_lost() { poll(); return lost_; }
+
 // Our own copy goes at once, whatever the helper still has to say about the memory.
 void SharedHelper::stop() {
+    leave_input();
     stopped_ = true;
     if (answer_) answer_->picture.clear();
 }
