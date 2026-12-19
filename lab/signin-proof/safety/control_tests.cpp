@@ -52,7 +52,7 @@ std::string describe(const control::Message& m) {
         put("helper", s.helper); put("layout", s.layout); put("width", s.width); put("height", s.height); put("coverage", static_cast<int>(s.coverage)); break;
     }
     case Op::revoke: put("version", m.version); break;
-    case Op::helper: put("helper", m.helper); put("process", m.process); put("section", m.section); put("size", m.size); put("channel", m.channel); break;
+    case Op::helper: put("helper", m.helper); put("process", m.process); put("section", m.section); put("size", m.size); put("channel", m.channel); put("link", hex(m.link)); break;
     case Op::helper_gone: put("helper", m.helper); break;
     case Op::stop: put("reason", static_cast<int>(m.reason)); break;
     case Op::keys: put("exchange", hex(m.exchange_key)); put("signing", hex(m.signing_key)); break;

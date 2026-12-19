@@ -97,6 +97,8 @@ public:
     // The pixels, if this is still the picture's own screen. Otherwise they are wiped. Either way it is given back.
     std::optional<Picture> hand_over(const CaptureRef& ref);
     void discard(const CaptureRef& ref);
+    // Also wipes the first picture of the page, right away on the capture's own thread. page_forgotten says when that is done.
+    bool page_forgotten();
     bool page_may_start_again(); // After the work on the page before has settled. False while a picture is in progress.
 
     void stop();

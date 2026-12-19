@@ -256,7 +256,7 @@ struct ProtectedCapture::Shared {
     enum class Phase { idle, wanted, working, done } phase = Phase::idle; // Done holds until the picture is given back.
     CaptureRef ref;
     std::uint64_t began = 0; // The revision that this picture began with.
-    bool page_wanted = false, reported = false, start_again = false, stopping = false, thread_over = false;
+    bool page_wanted = false, reported = false, start_again = false, stopping = false, thread_over = false, remembers = false; // The last one: a page has been compared.
     CaptureResult result;
     Picture picture;
     std::function<bool()> unbroken; // Whether the picture's desktop has stayed in front until now.
@@ -305,8 +305,15 @@ void ProtectedCapture::run(std::shared_ptr<Shared> shared) {
         std::uint64_t began = 0;
         {
             std::unique_lock held(it.lock);
-            it.changed.wait(held, [&] { return it.stopping || it.phase == Shared::Phase::wanted; });
+            it.changed.wait(held, [&] { return it.stopping || it.phase == Shared::Phase::wanted || (it.start_again && it.phase == Shared::Phase::idle); });
             if (it.stopping) break;
+            if (it.phase == Shared::Phase::idle) {
+                it.pages.start_again();
+                it.start_again = it.remembers = false;
+                it.changed.notify_all();
+                continue;
+            }
+            if (it.page_wanted) it.remembers = true;
             it.phase = Shared::Phase::working;
             ref = it.ref;
             began = it.began;
@@ -404,7 +411,13 @@ bool ProtectedCapture::page_may_start_again() {
     const std::scoped_lock held(shared_->lock);
     if (shared_->stopping || shared_->phase != Shared::Phase::idle) return false;
     shared_->start_again = true;
+    shared_->changed.notify_all();
     return true;
+}
+
+bool ProtectedCapture::page_forgotten() {
+    const std::scoped_lock held(shared_->lock);
+    return shared_->thread_over || (!shared_->remembers && !shared_->start_again);
 }
 
 void ProtectedCapture::invalidate() { ++shared_->revision; }

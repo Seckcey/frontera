@@ -5,6 +5,7 @@
 // has its permission from the Agent as well, so this process alone can neither look nor type. Everything here runs on one
 // thread and never waits.
 
+#include "secure_console_link.hpp"
 #include "staff_console_encoder.hpp"
 #include "staff_peer_control.hpp"
 #include "staff_peer_transport.hpp"
@@ -17,14 +18,7 @@
 
 namespace frontera::staff_peer {
 
-// One picture that is wanted. The helper compares all of it with what the Agent allows it right now.
-struct CaptureAsk {
-    staff_console::Stamp stamp;
-    std::uint32_t number = 0, context = 0, layout = 0, width = 0, height = 0;
-    staff_console::Desktop desktop{};
-    bool page = false; // The sign-in page. The helper also compares it and tells the Agent, not us.
-    bool operator==(const CaptureAsk&) const = default;
-};
+using secure_console::CaptureAsk; // The helper compares all of it with what the Agent allows it right now.
 
 struct CaptureAnswer {
     CaptureAsk ask;

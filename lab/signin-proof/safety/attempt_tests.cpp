@@ -178,6 +178,7 @@ struct World {
         made.section = 1;
         made.size = 1;
         made.channel = 2;
+        made.link.fill(3);
         agent.say(made);
     }
     World& start() {

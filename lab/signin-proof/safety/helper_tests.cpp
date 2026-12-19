@@ -1,0 +1,715 @@
+// Tests for the helper: the shared cases of its two links, what it does with every permission and withdrawal, and the shared
+// memory together with the media peer's real end of it. Windows is played, and all pictures are made up.
+// Usage: helper_tests <helper_vectors.txt>
+
+#include "../../../native/staff_shared_helper.hpp"
+
+#include <atomic>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+
+using namespace frontera;
+using namespace frontera::secure_console;
+using AgentMessage = agent_link::Message;
+using AgentOp = agent_link::Op;
+using SlotMessage = peer_link::Message;
+using SlotOp = peer_link::Op;
+
+namespace {
+
+int checks = 0;
+void check(bool passed, const std::string& what) {
+    if (!passed) throw std::runtime_error(what);
+    ++checks;
+}
+
+// ---- the shared cases
+
+std::string hex(std::span<const std::uint8_t> bytes) {
+    std::string text;
+    for (const auto byte : bytes) { text += "0123456789abcdef"[byte >> 4]; text += "0123456789abcdef"[byte & 15]; }
+    return text;
+}
+std::vector<std::uint8_t> unhex(const std::string& text) {
+    std::vector<std::uint8_t> bytes;
+    if (text != "-") for (std::size_t at = 0; at < text.size(); at += 2) bytes.push_back(static_cast<std::uint8_t>(std::stoi(text.substr(at, 2), nullptr, 16)));
+    return bytes;
+}
+struct Fields {
+    std::ostringstream out;
+    bool first = true;
+    template <class T> Fields& operator()(const char* name, const T& value) { out << (std::exchange(first, false) ? "" : ",") << name << '=' << value; return *this; }
+};
+std::string describe(const AgentMessage& m) {
+    Fields f;
+    switch (m.op) {
+    case AgentOp::open: f("helper", m.helper)("peer", hex(m.peer_link))("section", m.section)("bytes", m.section_bytes)("channel", m.channel); break;
+    case AgentOp::permit: f("revision", m.revision)("look", m.look)("at", m.at)("generation", m.stamp.generation)("mapping", m.stamp.mapping)("context", m.context)("layout", m.layout); break;
+    case AgentOp::revoke: f("revision", m.revision); break;
+    case AgentOp::look: {
+        f("look", m.look)("at", m.at)("session", m.session)("desktop", static_cast<int>(m.desktop))("uiaccess", m.ui_access);
+        if (!m.display) { f("display", "none"); break; }
+        std::vector<std::uint8_t> name;
+        for (const wchar_t unit : m.display->monitor) { name.push_back(static_cast<std::uint8_t>(unit >> 8)); name.push_back(static_cast<std::uint8_t>(unit)); }
+        f("adapter", m.display->adapter)("source", m.display->source)("target", m.display->target)("monitor", hex(name))("left", m.display->left)("top", m.display->top)("width", m.display->width)("height", m.display->height)
+            ("rotation", m.display->rotation)("dpi", m.display->dpi);
+        break;
+    }
+    case AgentOp::page: f("sequence", m.sequence)("look", m.look)("at", m.at)("page", m.page_revision)("comparison", static_cast<int>(m.comparison)); break;
+    case AgentOp::account:
+        f("revision", m.revision)("generation", m.stamp.generation)("mapping", m.stamp.mapping)("capture", m.capture)("publication", m.publication)("work", m.work_settled)("inputs", m.inputs_released)("private", m.private_wiped)
+            ("shared", m.shared_returned); break;
+    default: return "-";
+    }
+    return f.out.str();
+}
+std::string describe(const SlotMessage& m) {
+    Fields f;
+    if (m.op == SlotOp::ask || m.op == SlotOp::answer)
+        f("number", m.ask.number)("generation", m.ask.stamp.generation)("mapping", m.ask.stamp.mapping)("context", m.ask.context)("layout", m.ask.layout)("width", m.ask.width)("height", m.ask.height)
+            ("desktop", static_cast<int>(m.ask.desktop))("page", m.ask.page);
+    if (m.op != SlotOp::ask) f("publication", m.publication);
+    return f.out.str();
+}
+
+void shared(const char* path) {
+    std::ifstream file(path);
+    LinkId link{};
+    int good = 0, bad = 0, orders = 0;
+    for (std::string line; std::getline(file, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream words(line);
+        std::string kind, which, name, op, sequence, result, data, fields;
+        words >> kind >> which;
+        if (kind == "link") { const auto bytes = unhex(which); std::copy(bytes.begin(), bytes.end(), link.begin()); continue; }
+        if (kind == "order") {
+            words >> result >> data;
+            std::vector<int> ops;
+            std::istringstream list(data);
+            for (std::string part; std::getline(list, part, ',');) ops.push_back(std::stoi(part));
+            agent_link::Order order;
+            for (std::size_t at = 0; at < ops.size(); ++at) check(order.next(static_cast<AgentOp>(ops[at])) == (result == "ok" || at + 1 < ops.size()), which + " at " + std::to_string(at));
+            ++orders;
+            continue;
+        }
+        words >> name >> op >> sequence >> result >> data >> fields;
+        const auto bytes = unhex(data);
+        const auto number = static_cast<std::uint32_t>(std::stoul(sequence));
+        const auto compare = [&](const auto& read, auto encode) {
+            check(read.has_value() == (result == "ok"), name + " should be " + result);
+            if (!read) { ++bad; return; }
+            check(describe(*read) == fields && static_cast<int>(read->op) == std::stoi(op), name + " has the agreed fields, not " + describe(*read));
+            const auto again = encode(*read, link, number);
+            check(again && *again == bytes, name + " is written the same way");
+            ++good;
+        };
+        if (which == "C") compare(agent_link::decode(bytes, link, number), agent_link::encode);
+        else compare(peer_link::decode(bytes, link, number), peer_link::encode);
+    }
+    check(good >= 25 && bad >= 60 && orders >= 12, "the shared cases were read");
+}
+
+void slot_order() {
+    const CaptureAsk first{{1, 1}, 5, 1, 1, 64, 48, Desktop::winlogon, true};
+    auto second = first;
+    second.number = 6;
+    const auto say = [](SlotOp op, const CaptureAsk& ask, std::uint32_t publication) { SlotMessage m; m.op = op; m.ask = ask; m.publication = publication; return m; };
+    const auto ends_at = [&](const char* what, std::initializer_list<SlotMessage> list, std::size_t at) {
+        peer_link::Order order;
+        std::size_t place = 0;
+        for (const auto& message : list) { check(order.next(message) == (place < at), std::string(what) + " at " + std::to_string(place)); if (++place > at) break; }
+    };
+    ends_at("a whole turn", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 1), say(SlotOp::give_back, {}, 1), say(SlotOp::wiped, {}, 1), say(SlotOp::ask, second, 0), say(SlotOp::answer, second, 0)}, 6);
+    ends_at("a second ask", {say(SlotOp::ask, first, 0), say(SlotOp::ask, second, 0)}, 1);
+    ends_at("an old number", {say(SlotOp::ask, second, 0), say(SlotOp::answer, second, 0), say(SlotOp::ask, first, 0)}, 2);
+    ends_at("another picture", {say(SlotOp::ask, first, 0), say(SlotOp::answer, second, 1)}, 1);
+    ends_at("a skipped publication", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 2)}, 1);
+    ends_at("an ask before it was given back", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 1), say(SlotOp::ask, second, 0)}, 2);
+    ends_at("an ask before it was wiped", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 1), say(SlotOp::give_back, {}, 1), say(SlotOp::ask, second, 0)}, 3);
+    ends_at("another one given back", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 1), say(SlotOp::give_back, {}, 2)}, 2);
+    ends_at("wiped before it was given back", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 1), say(SlotOp::wiped, {}, 1)}, 2);
+    ends_at("nothing to give back", {say(SlotOp::give_back, {}, 1)}, 0);
+}
+
+// ---- the helper in a played Windows
+
+struct Stage {
+    std::atomic<int> front{1};          // What is on the screen. Its color, and the page's look.
+    std::atomic<int> switches{0};       // How often Windows moved to another desktop.
+    std::atomic<bool> winlogon{true}, hangs{false}, fails{false};
+    std::function<void()> in_copy = [] {}; // On the capture thread, in the middle of a picture.
+    HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::atomic<int> copies{0};
+    ~Stage() { CloseHandle(release); }
+};
+
+class Screen final : public ScreenSource {
+public:
+    explicit Screen(std::shared_ptr<Stage> stage) : stage_(std::move(stage)) {}
+    bool enter(const CaptureRef& ref) override { settled_ = stage_->switches; return (ref.desktop == Desktop::winlogon) == stage_->winlogon; }
+    bool steady() override { return settled_ == stage_->switches; }
+    std::function<bool()> unbroken() override { return [stage = stage_, settled = settled_] { return settled == stage->switches; }; }
+    bool copy(const LayoutIdentity& layout, Picture& into) override {
+        ++stage_->copies;
+        if (stage_->hangs) WaitForSingleObject(stage_->release, INFINITE);
+        if (stage_->fails || !into.reserve(layout.width, layout.height)) return false;
+        const auto color = static_cast<std::uint8_t>(stage_->front * 20);
+        std::fill(into.pixels().begin(), into.pixels().end(), color);
+        stage_->in_copy();
+        return true;
+    }
+    std::optional<FocusShape> focus(const LayoutIdentity&) override { return FocusShape{7, {42}, 50004, true, true, {10, 10, 30, 20}}; }
+
+private:
+    std::shared_ptr<Stage> stage_;
+    int settled_ = -1;
+};
+
+const LinkId agent_id{1}, peer_id{2};
+
+// Both ends in one process, through the real records and the real order.
+template <class M, class Codec> struct Wire {
+    std::deque<std::vector<std::uint8_t>> to_helper, from_helper;
+    bool cut = false;
+};
+struct AgentCodec {
+    static auto encode(const AgentMessage& m, std::uint32_t n) { return agent_link::encode(m, agent_id, n); }
+    static auto decode(std::span<const std::uint8_t> b, std::uint32_t n) { return agent_link::decode(b, agent_id, n); }
+};
+struct PeerCodec {
+    static auto encode(const SlotMessage& m, std::uint32_t n) { return peer_link::encode(m, peer_id, n); }
+    static auto decode(std::span<const std::uint8_t> b, std::uint32_t n) { return peer_link::decode(b, peer_id, n); }
+};
+template <class M, class Codec, bool Helper> struct End final : LinkPort<M> {
+    std::shared_ptr<Wire<M, Codec>> wire;
+    std::uint32_t sent = 0, received = 0;
+    std::function<bool(const M&)> allowed = [](const M&) { return true; };
+    explicit End(std::shared_ptr<Wire<M, Codec>> on) : wire(std::move(on)) {}
+    std::optional<M> next() override {
+        auto& from = Helper ? wire->to_helper : wire->from_helper;
+        if (from.empty()) return std::nullopt;
+        const auto bytes = from.front();
+        from.pop_front();
+        auto message = Codec::decode(bytes, ++received);
+        check(message && allowed(*message), "only what follows ever arrives");
+        return message;
+    }
+    bool send(const M& message) override {
+        if (wire->cut) return false;
+        const auto bytes = Codec::encode(message, sent + 1);
+        check(bytes && allowed(message), "only what follows is ever said: " + std::to_string(static_cast<int>(message.op)));
+        ++sent;
+        (Helper ? wire->from_helper : wire->to_helper).push_back(*bytes);
+        return true;
+    }
+    bool failed() const override { return wire->cut; }
+};
+using AgentWire = Wire<AgentMessage, AgentCodec>;
+using SlotWire = Wire<SlotMessage, PeerCodec>;
+
+struct World {
+    std::shared_ptr<Stage> stage = std::make_shared<Stage>();
+    std::shared_ptr<std::atomic<std::uint64_t>> now = std::make_shared<std::atomic<std::uint64_t>>(10'000'000);
+    std::shared_ptr<AgentWire> agent_wire = std::make_shared<AgentWire>();
+    std::shared_ptr<SlotWire> slot_wire = std::make_shared<SlotWire>();
+    End<AgentMessage, AgentCodec, true> helper_end{agent_wire};
+    End<AgentMessage, AgentCodec, false> agent{agent_wire};
+    agent_link::Order order_helper, order_agent;
+    std::vector<std::uint8_t> memory = std::vector<std::uint8_t>(slot_header_bytes + 64 * 48 * 4);
+    std::unique_ptr<ConsoleHelper> helper;
+    std::unique_ptr<staff_peer::SharedHelper> peer;
+    bool attaches = true, looking = true, permitting = true;
+    std::uint64_t revision = 0, look = 0, last_permit = 0, last_look = 0;
+    std::uint32_t width = 64, layout_number = 1, context = 1, number = 0;
+    staff_console::Stamp stamp{1, 1};
+    std::vector<AgentMessage> heard;
+
+    World() {
+        helper_end.allowed = [this](const AgentMessage& m) { return order_helper.next(m.op); };
+        agent.allowed = [this](const AgentMessage& m) { return order_agent.next(m.op); };
+        helper = std::make_unique<ConsoleHelper>(helper_end, [this](const AgentMessage& open) {
+            ConsoleHelper::Attachment made;
+            check(open.peer_link == peer_id && open.section_bytes == memory.size(), "Open arrives as it was said");
+            if (!attaches) return made;
+            auto end = std::make_unique<End<SlotMessage, PeerCodec, true>>(slot_wire);
+            end->allowed = [order = std::make_shared<peer_link::Order>()](const SlotMessage& m) { return order->next(m); };
+            made.peer = std::move(end);
+            made.memory = memory;
+            return made;
+        }, std::make_unique<Screen>(stage), [now = now] { return now->load(); });
+        auto end = std::make_unique<End<SlotMessage, PeerCodec, false>>(slot_wire);
+        end->allowed = [order = std::make_shared<peer_link::Order>()](const SlotMessage& m) { return order->next(m); };
+        peer = std::make_unique<staff_peer::SharedHelper>(std::move(end), memory);
+    }
+    ~World() { SetEvent(stage->release); }
+    static AgentMessage message(AgentOp op) { AgentMessage made; made.op = op; return made; }
+    LayoutIdentity layout() const { return {1, 0, 1, L"monitor", 0, 0, width, 48, 1, 96}; }
+    Desktop desktop() const { return stage->winlogon ? Desktop::winlogon : Desktop::standard; }
+    World& open() {
+        auto made = message(AgentOp::open);
+        made.helper = 5;
+        made.peer_link = peer_id;
+        made.section = 1;
+        made.section_bytes = static_cast<std::uint32_t>(memory.size());
+        made.channel = 2;
+        agent.send(made);
+        helper->step();
+        listen();
+        return *this;
+    }
+    void see() {
+        helper->looked(SurfaceFacts{++look, 0, 2, 5, desktop(), layout(), false}, *now);
+        last_look = *now;
+    }
+    AgentMessage permission(bool shown = true, std::uint64_t lasts = 250'000) {
+        auto made = message(AgentOp::permit);
+        made.revision = ++revision;
+        const auto* seen = last(AgentOp::look); // The Agent knows only what it was told.
+        made.look = seen->look;
+        made.at = seen->at + lasts;
+        made.stamp = shown ? stamp : staff_console::Stamp{};
+        made.context = context;
+        made.layout = layout_number;
+        return made;
+    }
+    bool viewing = true;
+    void permit() { agent.send(permission(viewing)); last_permit = *now; }
+    void revoke() { auto made = message(AgentOp::revoke); made.revision = ++revision; agent.send(made); }
+    void listen() { while (const auto got = agent.next()) heard.push_back(*got); }
+    std::string pages() const { std::string all; for (const auto& m : heard) if (m.op == AgentOp::page) all += "?ISC"[static_cast<int>(m.comparison)]; return all; }
+    const AgentMessage* last(AgentOp op) const { for (auto it = heard.rbegin(); it != heard.rend(); ++it) if (it->op == op) return &*it; return nullptr; }
+    int count(AgentOp op) const { return static_cast<int>(std::count_if(heard.begin(), heard.end(), [&](const auto& it) { return it.op == op; })); }
+    void step() { helper->step(); listen(); }
+    // Time passes for everybody. The capture thread works in real time, so it gets a moment each time. Not Sleep, which can take
+    // sixteen milliseconds: the comparison of the page has a real limit of its own.
+    static void moment() {
+        LARGE_INTEGER began{}, now{}, frequency{};
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&began);
+        do { SwitchToThread(); QueryPerformanceCounter(&now); } while ((now.QuadPart - began.QuadPart) * 2'000 < frequency.QuadPart);
+    }
+    void turn(std::uint64_t us = 10'000) {
+        *now += us;
+        if (looking && *now - last_look >= 100'000) see();
+        if (permitting && *now - last_permit >= 50'000 && last(AgentOp::look)) permit();
+        step();
+        moment();
+        step();
+    }
+    void run(std::uint64_t us) { for (std::uint64_t at = 0; at < us; at += 10'000) turn(); }
+    CaptureAsk wanted() { return {stamp, ++number, context, layout_number, width, 48, desktop(), stage->winlogon.load()}; }
+    // The peer asks and waits. Nothing when the helper had no picture.
+    std::optional<staff_peer::CaptureAnswer> picture(std::optional<CaptureAsk> ask = std::nullopt, int turns = 120) {
+        check(peer->begin(ask ? *ask : wanted()), "the peer may ask");
+        for (int at = 0; at < turns; ++at) { if (auto answer = peer->finished()) return answer; turn(); }
+        return std::nullopt;
+    }
+    bool empty() const { return std::all_of(memory.begin(), memory.end(), [](std::uint8_t byte) { return !byte; }); }
+    template <class F> bool until(F done, int turns = 400) { for (int at = 0; at < turns; ++at) { if (done()) return true; turn(); } return done(); }
+};
+bool shows(const std::optional<staff_peer::CaptureAnswer>& answer, int front) {
+    if (!answer || !answer->picture) return false;
+    const auto pixels = answer->picture.pixels();
+    return std::all_of(pixels.begin(), pixels.end(), [&](std::uint8_t byte) { return byte == front * 20; });
+}
+
+void pictures() {
+    World it;
+    it.open();
+    check(it.last(AgentOp::ready) && it.helper->started(), "the helper is ready");
+    it.run(300'000);
+    check(it.last(AgentOp::look)->display == it.layout() && it.last(AgentOp::look)->desktop == Desktop::winlogon && it.count(AgentOp::look) >= 3, "it says what it sees");
+    for (int round = 0; round < 12; ++round) {
+        const auto answer = it.picture();
+        check(answer.has_value(), "an answer arrives");
+        check(shows(answer, 1), "a picture arrives, in round " + std::to_string(round) + ", page " + (it.last(AgentOp::page) ? std::to_string(static_cast<int>(it.last(AgentOp::page)->comparison)) : "none"));
+        check(answer->ask.number == it.number && it.peer->given_back() && it.empty(), "once, and the memory is empty again");
+    }
+    check(it.last(AgentOp::page)->comparison == PageComparison::same, "the page is compared all the while");
+    const auto pages = it.count(AgentOp::page);
+    it.run(1'000'000);
+    check(it.count(AgentOp::page) >= pages + 8, "also when nobody asks for a picture");
+
+    // The page changes. The picture of it is not given out, and the Agent hears about it.
+    it.permitting = false;
+    it.stage->front = 2;
+    const auto changed = it.picture();
+    check(changed && !changed->picture && std::count_if(it.heard.begin(), it.heard.end(), [](const auto& m) { return m.op == AgentOp::page && m.comparison == PageComparison::changed; }) == 1 &&
+              it.last(AgentOp::page)->comparison != PageComparison::same, "a changed page gives no picture, is told once, and never counts as the same again: " + it.pages() + (changed ? changed->picture ? " with a picture" : " without one" : " no answer"));
+
+    it.permitting = true;
+    const auto hidden = it.picture();
+    check(hidden && !hidden->picture, "leave for the old page never shows the new one");
+    it.run(300'000);
+    check(it.last(AgentOp::page)->comparison == PageComparison::same, "which is compared meanwhile");
+    ++it.context;
+    ++it.stamp.generation;
+    ++it.stamp.mapping;
+    check(shows(it.picture(), 2), "with its own name it is shown");
+    it.permitting = false;
+
+    // The lock screen is not compared, and it is looked at only when somebody asks.
+    it.revoke();
+    it.stage->winlogon = false;
+    it.context = 0;
+    it.stamp = {3, 3};
+    it.see();
+    it.permitting = true;
+    it.run(300'000);
+    const auto copies = it.stage->copies.load();
+    it.run(800'000);
+    check(it.stage->copies == copies, "nobody asked, so nothing is looked at");
+    check(shows(it.picture(), 2), "until somebody does");
+}
+
+// Everything that a wanted picture names has to be what is allowed now.
+void permissions() {
+    const std::vector<std::pair<const char*, std::function<void(CaptureAsk&)>>> wrongs{
+        {"another generation", [](auto& ask) { ++ask.stamp.generation; }}, {"another mapping", [](auto& ask) { ++ask.stamp.mapping; }}, {"another page", [](auto& ask) { ++ask.context; }}, {"another layout", [](auto& ask) { ++ask.layout; }},
+        {"another width", [](auto& ask) { ++ask.width; }}, {"another desktop", [](auto& ask) { ask.desktop = Desktop::standard; ask.page = false; }}, {"a page that is none", [](auto& ask) { ask.page = false; }}};
+    World it;
+    it.open().run(300'000);
+    for (const auto& [what, change] : wrongs) {
+        auto ask = it.wanted();
+        change(ask);
+        const auto before = it.now->load();
+        const auto answer = it.picture(ask);
+        check(answer && !answer->picture && *it.now - before >= 490'000 && *it.now - before < 560'000, std::string(what) + " gives nothing, after half a second");
+    }
+    check(shows(it.picture(), 1), "the right one does");
+
+    { // The peer can be faster than the Agent.
+        World early;
+        early.permitting = false;
+        early.open().run(200'000);
+        check(early.peer->begin(early.wanted()), "asked before it is allowed");
+        early.run(300'000);
+        check(!early.peer->finished() && !early.stage->copies, "nothing is looked at without leave");
+        early.permitting = true;
+        std::optional<staff_peer::CaptureAnswer> answer;
+        check(early.until([&] { answer = early.peer->finished(); return answer.has_value(); }, 30) && shows(answer, 1), "then the picture follows");
+    }
+    { // Comparing without showing.
+        World quiet;
+        quiet.viewing = false;
+        quiet.open().run(600'000);
+        check(quiet.count(AgentOp::page) >= 4 && quiet.last(AgentOp::page)->comparison == PageComparison::same, "the page may be compared without being shown");
+        const auto answer = quiet.picture();
+        check(answer && !answer->picture && quiet.empty(), "and nobody gets to see it");
+        quiet.viewing = true;
+        const auto first = quiet.last(AgentOp::page)->page_revision;
+        check(shows(quiet.picture(), 1) && quiet.last(AgentOp::page)->page_revision == first, "once it may be shown it is still the same page");
+    }
+    { // To the microsecond: the permission, and the last look.
+        for (const bool by_look : {false, true}) {
+            World edge;
+            edge.open().run(300'000);
+            edge.permitting = edge.looking = false;
+            edge.see();
+            edge.step();
+            auto last = edge.permission(true, by_look ? 900'000 : 200'000);
+            edge.agent.send(last);
+            edge.step();
+            const auto end = edge.last_look + (by_look ? 250'000 : 200'000);
+            *edge.now = end - 1;
+            const auto copies = edge.stage->copies.load();
+            edge.step();
+            Sleep(5);
+            edge.step();
+            check(edge.stage->copies > copies, by_look ? "a look counts for a quarter of a second" : "leave lasts until its end");
+            *edge.now = end;
+            const auto after = edge.stage->copies.load();
+            for (int at = 0; at < 20; ++at) { edge.step(); Sleep(1); *edge.now += 20'000; }
+            check(edge.stage->copies == after, "and not longer");
+        }
+    }
+    { // Leave that rests on something else than what Windows shows now.
+        World old;
+        old.open().run(300'000);
+        old.permitting = false;
+        const auto stale = old.permission();
+        old.width = 65; // Another display.
+        old.see();
+        old.step();
+        old.agent.send(stale);
+        const auto copies = old.stage->copies.load();
+        old.run(200'000);
+        check(old.stage->copies == copies, "leave for the display before is worth nothing");
+        auto unknown = old.permission();
+        unknown.look += 5;
+        old.agent.send(unknown);
+        old.run(200'000);
+        check(old.stage->copies == copies, "nor for a look that nobody took");
+        auto again = old.permission();
+        again.revision = 1;
+        old.agent.send(again);
+        old.run(200'000);
+        check(old.stage->copies == copies, "nor an older one");
+    }
+}
+
+// A withdrawal at every kind of moment. The account is complete and true, and nothing of before is given out afterwards.
+void withdrawals() {
+    for (const auto* moment : {"idle", "asked", "copying", "published", "copied"})
+        for (const bool away : {false, true}) {
+            World it;
+            const std::string_view when(moment);
+            it.open().run(300'000);
+            it.permitting = false;
+            std::atomic<bool> inside{false};
+            if (when == "copying") { it.stage->in_copy = [&] { inside = true; Sleep(20); }; }
+            if (when != "idle") check(it.peer->begin(it.wanted()), "asked");
+            if (when == "copying") check(it.until([&] { return inside.load(); }, 60), "in the middle of a picture");
+            if (when == "published" || when == "copied") check(it.until([&] { return !it.empty(); }, 60), "a picture lies in the memory");
+            if (when == "copied") it.peer->given_back(); // It has its own copy now, and the memory is on its way back.
+            if (away) it.see(), it.helper->looked(std::nullopt, *it.now); // Windows would not say, in the same moment.
+            it.revoke();
+            it.step();
+            it.stage->in_copy = [] {};
+            const auto before = it.heard.size();
+            check(it.until([&] { it.peer->given_back(); return it.last(AgentOp::account) && it.last(AgentOp::account)->revision == it.revision; }, 60), std::string("an account follows: ") + moment);
+            const auto& account = *it.last(AgentOp::account);
+            check(account.work_settled && account.inputs_released && account.private_wiped && account.shared_returned && account.stamp == it.stamp, std::string("everything came back: ") + moment);
+            check(it.empty() && it.count(AgentOp::account) == 1, "and the memory is empty");
+            std::optional<staff_peer::CaptureAnswer> answer;
+            if (when != "idle") check(it.until([&] { answer = it.peer->finished(); return answer.has_value(); }, 60), "the peer gets an answer"); // For one that came just after, half a second later.
+            if (when == "asked" || when == "copying") check(answer && !answer->picture, "what was not finished by then is no picture");
+            const auto copies = it.stage->copies.load();
+            it.run(400'000);
+            check(it.stage->copies == copies && it.count(AgentOp::account) == 1, "nothing is looked at without new leave");
+            for (auto at = before; at < it.heard.size(); ++at) check(it.heard[at].op != AgentOp::page || it.heard[at].comparison != PageComparison::initial, "and nothing compared");
+            it.permitting = true;
+            const auto again = it.picture();
+            check(again && !again->picture, "leave with the name of before shows nothing");
+            ++it.context;
+            ++it.stamp.generation;
+            ++it.stamp.mapping;
+            check(shows(it.picture(), 1) && it.last(AgentOp::page)->comparison != PageComparison::indeterminate, "then it goes on, with a new first picture of the page");
+        }
+
+    { // The peer keeps the memory. The account says so, at its own limit and not before.
+        World it;
+        it.open().run(300'000);
+        check(it.peer->begin(it.wanted()) && it.until([&] { return !it.empty(); }, 60), "a picture lies in the memory");
+        it.permitting = false;
+        it.revoke();
+        it.step();
+        const auto began = it.now->load();
+        check(it.until([&] { return it.last(AgentOp::account) != nullptr; }), "an account follows anyway");
+        check(*it.now - began >= 2'390'000 && *it.now - began <= 2'430'000 && it.last(AgentOp::account)->private_wiped && !it.last(AgentOp::account)->shared_returned, "and names what is missing");
+        check(!it.empty(), "the memory is not used again behind the peer's back");
+        it.permitting = true;
+        it.run(200'000);
+        it.peer->given_back();
+        it.run(50'000);
+        check(it.empty(), "it is wiped once the peer gives it back");
+    }
+    { // Windows hangs in the middle of a picture.
+        World it;
+        it.open().run(300'000);
+        it.stage->hangs = true;
+        const auto copies = it.stage->copies.load();
+        it.until([&] { return it.stage->copies > copies; });
+        it.permitting = false;
+        it.revoke();
+        const auto real = GetTickCount64();
+        it.step();
+        check(GetTickCount64() - real < 100, "a withdrawal waits for nobody");
+        check(it.until([&] { return it.last(AgentOp::account) != nullptr; }) && !it.last(AgentOp::account)->work_settled && !it.last(AgentOp::account)->private_wiped, "work that hangs is never called settled");
+    }
+    { // Two withdrawals close together. The last one is answered.
+        World it;
+        it.open().run(300'000);
+        it.permitting = false;
+        it.revoke();
+        it.revoke();
+        it.run(100'000);
+        check(it.count(AgentOp::account) == 1 && it.last(AgentOp::account)->revision == it.revision, "one account answers the last withdrawal");
+    }
+}
+
+void endings() {
+    for (const bool asked : {false, true}) {
+        World it;
+        it.open().run(300'000);
+        if (asked) check(it.peer->begin(it.wanted()) && it.until([&] { return !it.empty(); }, 60), "a picture lies in the memory");
+        it.permitting = it.looking = false;
+        it.agent.send(World::message(AgentOp::finish));
+        it.step();
+        if (asked) { it.run(50'000); check(!it.helper->over(), "the helper waits for the memory"); }
+        it.peer->stop();
+        check(it.until([&] { it.peer->given_back(); return it.helper->over(); }, 100) && it.heard.back().op == AgentOp::finished && it.empty(), "then it is finished and has left nothing");
+        const auto said = it.heard.size();
+        it.step();
+        check(it.heard.size() == said, "and says nothing more");
+    }
+    { // The peer is gone with a picture still out.
+        World it;
+        it.open().run(300'000);
+        check(it.peer->begin(it.wanted()) && it.until([&] { return !it.empty(); }, 60), "a picture lies in the memory");
+        it.slot_wire->cut = true;
+        it.permitting = it.looking = false;
+        it.agent.send(World::message(AgentOp::finish));
+        check(it.until([&] { return it.helper->over(); }, 100) && it.empty() && !it.last(AgentOp::finished), "it wipes the memory, and does not call that finished");
+    }
+    { // The Agent is gone.
+        World it;
+        it.open().run(300'000);
+        it.agent_wire->cut = true;
+        const auto real = GetTickCount64();
+        it.permitting = it.looking = false;
+        while (!it.helper->over() && GetTickCount64() - real < 3'000) { *it.now += 10'000; it.helper->step(); Sleep(1); }
+        const auto copies = it.stage->copies.load();
+        check(it.helper->over() && it.empty(), "without the Agent the helper ends by itself");
+        Sleep(20);
+        check(it.stage->copies == copies, "and looks at nothing");
+    }
+    { // Something about the memory or the pipe is wrong.
+        World it;
+        it.attaches = false;
+        it.open();
+        it.run(50'000);
+        check(it.helper->over() && !it.last(AgentOp::ready), "a helper without its memory is never ready");
+    }
+    { // A peer that meets something else than it asked for.
+        World it;
+        it.open().run(300'000);
+        check(it.peer->begin(it.wanted()) && it.until([&] { return !it.empty(); }, 60), "a picture lies in the memory");
+        it.memory[offsetof(SlotHeader, number)] ^= 1;
+        std::optional<staff_peer::CaptureAnswer> answer;
+        check(it.until([&] { answer = it.peer->finished(); return answer.has_value(); }, 60) && !answer->picture && !it.peer->begin(it.wanted()), "takes nothing and asks for nothing more");
+    }
+}
+
+// Everything at random. Whatever arrives was allowed, is of its own screen, and the memory never keeps anything.
+void chaos() {
+    int got = 0, none = 0, accounts = 0;
+    for (unsigned seed = 1; seed <= 24; ++seed) {
+        std::mt19937 random(seed);
+        const auto roll = [&](unsigned sides) { return random() % sides; };
+        World it;
+        it.open().run(200'000);
+        std::uint64_t pending = 0;
+        int front_of_ask = 0;
+        bool busy = false;
+        for (int turn = 0; turn < 400; ++turn) {
+            if (!roll(25)) { // Windows goes somewhere else, and the Agent follows properly.
+                it.stage->front = static_cast<int>(1 + roll(10));
+                ++it.stage->switches;
+                if (roll(2)) it.stage->winlogon = !it.stage->winlogon;
+                it.see();
+                it.permitting = false;
+                it.revoke();
+                pending = it.revision;
+                ++it.context;
+                ++it.stamp.generation;
+                ++it.stamp.mapping;
+            }
+            if (pending && it.last(AgentOp::account) && it.last(AgentOp::account)->revision >= pending) { ++accounts; pending = 0; it.permitting = true; }
+            if (!roll(60)) { ++it.stage->switches; } // There and back, and nobody but Windows knows.
+            if (!busy && it.peer->begin(it.wanted())) { busy = true; front_of_ask = it.stage->front; }
+            it.turn(5'000 + roll(20'000));
+            if (auto answer = it.peer->finished()) {
+                busy = false;
+                if (answer->picture) { check(shows(answer, front_of_ask), "a picture is of the screen that it was asked for"); ++got; } else ++none;
+            }
+        }
+        it.peer->stop();
+        it.permitting = it.looking = false;
+        it.agent.send(World::message(AgentOp::finish));
+        check(it.until([&] { it.peer->given_back(); return it.helper->over(); }, 100) && it.empty(), "it always ends clean");
+    }
+    check(got > 300 && none > 50 && accounts > 150, "everything happened often: " + std::to_string(got) + ", " + std::to_string(none) + ", " + std::to_string(accounts));
+}
+
+// The real pipe and the real memory, as two processes would have them.
+void real_ends() {
+    const auto name = L"\\\\.\\pipe\\8West.Frontera.HelperTests." + std::to_wstring(GetCurrentProcessId());
+    const HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_REJECT_REMOTE_CLIENTS, 1, 4'096, 4'096, 0, nullptr);
+    const HANDLE client = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    const std::size_t size = slot_header_bytes + 1920 * 1080 * 4;
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, static_cast<DWORD>(size), nullptr);
+    HANDLE look_only = nullptr;
+    DuplicateHandle(GetCurrentProcess(), section, GetCurrentProcess(), &look_only, SECTION_MAP_READ, FALSE, 0);
+    auto* memory = static_cast<std::uint8_t*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size));
+    check(server != INVALID_HANDLE_VALUE && client != INVALID_HANDLE_VALUE && memory && look_only && !MapViewOfFile(look_only, FILE_MAP_WRITE, 0, 0, size), "the peer's handle cannot write");
+    {
+        PeerEnd helper(server, peer_id, true);
+        staff_peer::control::Message given;
+        given.op = staff_peer::control::Op::helper;
+        given.section = reinterpret_cast<std::uintptr_t>(look_only);
+        given.channel = reinterpret_cast<std::uintptr_t>(client);
+        given.size = static_cast<std::uint32_t>(size);
+        given.link = peer_id;
+        auto peer = staff_peer::open_shared_helper(given);
+        check(peer != nullptr, "the peer takes over its two handles");
+        std::uint64_t slowest = 0;
+        for (std::uint32_t number = 1; number <= 60; ++number) {
+            const CaptureAsk ask{{1, 1}, number, 1, 1, 1920, 1080, Desktop::winlogon, true};
+            LARGE_INTEGER began{}, ended{}, frequency{};
+            QueryPerformanceFrequency(&frequency);
+            check(peer->begin(ask), "asked");
+            check(WaitForSingleObject(helper.ready(), 2'000) == WAIT_OBJECT_0, "the question arrives");
+            const auto got = helper.next();
+            check(got && got->ask == ask, "as it was said");
+            std::memset(memory + slot_header_bytes, static_cast<int>(number), size - slot_header_bytes);
+            QueryPerformanceCounter(&began);
+            const SlotHeader header{slot_magic, number, number, 1920, 1080};
+            std::memcpy(memory, &header, sizeof(header));
+            SlotMessage reply;
+            reply.op = SlotOp::answer;
+            reply.ask = ask;
+            reply.publication = number;
+            check(helper.send(reply), "answered");
+            std::optional<staff_peer::CaptureAnswer> answer;
+            for (const auto until = GetTickCount64() + 5'000; !answer && GetTickCount64() < until;) {
+                answer = peer->finished();
+                if (const auto back = helper.next()) {
+                    check(back->op == SlotOp::give_back && back->publication == number, "given back");
+                    reply.op = SlotOp::wiped;
+                    helper.send(reply);
+                }
+            }
+            QueryPerformanceCounter(&ended);
+            slowest = std::max<std::uint64_t>(slowest, (ended.QuadPart - began.QuadPart) * 1'000'000 / frequency.QuadPart);
+            check(answer && answer->picture && answer->picture.pixels()[0] == number && answer->picture.pixels().back() == number, "the whole picture arrives");
+        }
+        std::cout << "shared memory: 60 whole pictures of 1920x1080, slowest " << slowest << " us from one process end to the other\n";
+        SlotMessage wrong;
+        wrong.op = SlotOp::ask;
+        wrong.ask = {{1, 1}, 99, 1, 1, 64, 48, Desktop::winlogon, true};
+        check(!helper.send(wrong), "the helper cannot speak for the peer");
+        peer.reset();
+        for (const auto until = GetTickCount64() + 2'000; !helper.failed() && GetTickCount64() < until;) Sleep(1);
+        check(helper.failed(), "and hears when the peer is gone");
+    }
+    UnmapViewOfFile(memory);
+    CloseHandle(section);
+    CloseHandle(server);
+}
+
+} // namespace
+
+int main(int count, char** values) {
+    try {
+        if (count != 2) throw std::runtime_error("Give the shared cases");
+        shared(values[1]);
+        slot_order();
+        pictures();
+        permissions();
+        withdrawals();
+        endings();
+        chaos();
+        real_ends();
+        std::cout << "Frontera helper (native) passed " << checks << " checks\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "Frontera helper (native) failed: " << error.what() << '\n';
+        return 1;
+    }
+}
