@@ -34,8 +34,12 @@ function viewerTiming(sample: RenewalObservation['viewer']): string {
   const stage = sample.waiting === 'challenge' ? 'waiting for challenge' :
     sample.waiting === 'timer' ? 'timer pending' : sample.waiting === 'reply' ? 'waiting for reply' : '';
   if (!stage) return '';
+  const details = typeof sample.signedMs === 'number' && sample.signedMs <= 3000 &&
+    [sample.signedMs, sample.replyMs, sample.copiesUsed].every(
+      (n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= 9999)
+    ? `, signed ${sample.signedMs} ms, last reply ${sample.replyMs} ms, copies used ${sample.copiesUsed}` : '';
   return ` [${stage}, sent ${sample.sentMs} ms ago, peer ${sample.peerMs} ms ago, display gap ${sample.displayGapMs} ms, ` +
-    `${sample.queuedKiB} KiB queued, ${sample.hidden ? 'hidden' : 'visible'}]`;
+    `${sample.queuedKiB} KiB queued, ${sample.hidden ? 'hidden' : 'visible'}${details}]`;
 }
 
 function stopDescription(trigger?: string, renewal?: RenewalObservation): string {

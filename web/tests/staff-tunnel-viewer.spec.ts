@@ -1470,11 +1470,12 @@ for (const waiting of ['reply', 'untrusted stage'] as const) {
       }).__ftFakeTransport;
       fake.emitCleanup('lease_expired', {
         source: 'viewer', elapsedMs: 2803, windowMs: 2801,
-        viewer: { waiting: stage, sentMs: 2490, peerMs: 31, displayGapMs: 20, queuedKiB: 0, hidden: false },
+        viewer: { waiting: stage, sentMs: 2490, peerMs: 31, displayGapMs: 20, queuedKiB: 0, hidden: false,
+          signedMs: 2999, replyMs: 1304, copiesUsed: 3 },
       });
     }, waiting);
     const detail = waiting === 'reply' ?
-      ' [waiting for reply, sent 2490 ms ago, peer 31 ms ago, display gap 20 ms, 0 KiB queued, visible]' : '';
+      ' [waiting for reply, sent 2490 ms ago, peer 31 ms ago, display gap 20 ms, 0 KiB queued, visible, signed 2999 ms, last reply 1304 ms, copies used 3]' : '';
     await expect(page.locator('#ft-status')).toHaveText(
       `Viewer renewal timed out (2803 ms elapsed, 2801 ms available)${detail} — stop unconfirmed.`);
     await expect(page.locator('#ft-screen')).toBeHidden();

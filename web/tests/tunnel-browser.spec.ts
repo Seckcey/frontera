@@ -1774,6 +1774,7 @@ test.describe('Tunnel transport unit contracts', () => {
   async function withFastViewer(
     fn: (h: PairedLoopbackHarness, at: (ms: number) => void, release: () => void,
          onHost: <T>(read: () => T) => T, nativeUntil: () => number) => void,
+    pairedDelivery?: PairedLoopbackOptions['pairedDelivery'],
   ) {
     await sodium.ready;
     const epoch = Date.now();
@@ -1794,6 +1795,7 @@ test.describe('Tunnel transport unit contracts', () => {
         initialHostTtlMs: 3_000, initialViewerTtlMs: 3_000, allowClientStop: true,
         authorityNow: () => epoch + now,
         deliverOnHostClock: onHost,
+        pairedDelivery,
         forwardViewerLease: (seq, deliver) => {
           if (seq === 3) delayed = deliver;
           else deliver();
@@ -2009,6 +2011,72 @@ test.describe('Tunnel transport unit contracts', () => {
       }
     }
   });
+
+  test('two delayed originals cannot repeat a copied renewal or reset its cutoff', async () => {
+    const responses: Array<(lane: 'control' | 'media') => void> = [];
+    await withFastViewer((h, at) => {
+      at(300);
+      h.sendChallenge('viewer');
+      h.drainInboundQueue();
+      expect(responses).toHaveLength(1);
+      for (const [i, now] of [750, 1200, 1650, 2100].entries()) {
+        at(now);
+        responses[i]!('media');
+        h.drainInboundQueue();
+        expect(h.viewerSession.getSnapshot().localLeaseSeq).toBe(i + 2);
+        expect(responses).toHaveLength(i + 2);
+      }
+      at(2200);
+      const before = h.viewerSession.getSnapshot();
+      for (const deliver of responses.slice(0, 4)) deliver('control');
+      h.drainInboundQueue();
+      const after = h.viewerSession.getSnapshot();
+      expect(after.localLeaseSeq).toBe(5);
+      expect(after.localLeaseRemainingMs).toBe(before.localLeaseRemainingMs);
+      expect(responses).toHaveLength(5);
+      expect(h.stopRequests).toEqual([]);
+      h.viewerSession.stop();
+      // Stop closes media immediately. The last in-flight control reply
+      // may still arrive and must drain without responding to its nonce.
+      responses[4]!('control');
+      h.drainInboundQueue();
+      expect(h.viewerSession.state).toBe('stopping');
+      expect(h.stopRequests).toEqual(['viewer']);
+      expect(responses).toHaveLength(5);
+    }, (_, wire, send) => responses.push(lane => send(lane, wire)));
+  });
+
+  for (const fault of ['same socket', 'third copy', 'different challenge', 'bad signature', 'ready', 'expired'] as const) {
+    test(`paired viewer rejects ${fault}`, async () => {
+      let deliver!: (lane: 'control' | 'media', change?: (wire: string) => string) => void;
+      await withFastViewer((h, at) => {
+        at(310);
+        h.sendChallenge('viewer');
+        h.drainInboundQueue();
+        if (fault === 'bad signature') deliver('media', s => s.replace(/"signature":"[^"]+"/, '"signature":"bad"'));
+        else if (fault === 'ready') deliver('media', s => s.replace(/\n[^\n]+\n/, '\n{"type":"ready"}\n'));
+        else if (fault === 'expired') {
+          at(3100);
+          deliver('media');
+        } else {
+          deliver('control');
+          h.drainInboundQueue();
+          expect(h.viewerSession.getSnapshot().localLeaseSeq).toBe(2);
+          expect(h.stopRequests).toEqual([]);
+          if (fault === 'different challenge') {
+            deliver('media', s => s.slice(0, s.lastIndexOf('\n') + 1) +
+              JSON.stringify({ type: 'challenge', nonce: toBase64Url(sodium.randombytes_buf(32)) }));
+          } else {
+            if (fault === 'third copy') deliver('media');
+            deliver('control');
+          }
+        }
+        h.drainInboundQueue();
+        expect(h.viewerSession.state).toBe('stopping');
+        expect(h.stopRequests).toContain('viewer');
+      }, (_, wire, send) => { deliver = (lane, change) => send(lane, change ? change(wire) : wire); });
+    });
+  }
 
   test('an authenticated peer renewal services a deferred viewer timer once at the normal pace', async () => {
     await withFastViewer((h, at) => {
@@ -2515,6 +2583,7 @@ interface PairedLoopbackHarness {
 }
 
 interface PairedLoopbackOptions {
+  readonly pairedDelivery?: (seq: number, wire: string, send: (lane: 'control' | 'media', wire: string) => void) => void;
   readonly authorityBehindMs?: number;
   readonly authorityNow?: () => number;
   readonly deliverOnHostClock?: (deliver: () => void) => void;
@@ -2816,7 +2885,11 @@ async function withPairedLoopbackHarness(
           },
           authorityKeys.privateKey,
         );
-        if (expectedRole === 'viewer' && opts.forwardViewerLease) {
+        if (expectedRole === 'viewer' && seq > 1 && opts.pairedDelivery) {
+          const next = JSON.stringify({ type: 'challenge', nonce: toBase64Url(sodium.randombytes_buf(32)) });
+          opts.pairedDelivery(seq, 'FR1\n' + signedLease + '\n' + next,
+            (lane, wire) => (lane === 'control' ? vControl : vMedia).enqueueFromServer(wire));
+        } else if (expectedRole === 'viewer' && opts.forwardViewerLease) {
           opts.forwardViewerLease(seq, () => sock.enqueueFromServer(signedLease));
         } else {
           sock.enqueueFromServer(signedLease);

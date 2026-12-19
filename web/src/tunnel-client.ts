@@ -3,6 +3,7 @@ import { type RemoteInput } from './input';
 import { type Role } from './protocol';
 /* staff-viewer:begin */
 import { StaffLeaseClock } from './staff-lease-clock';
+import { StaffRenewalReplies } from './staff-renewal-replies';
 /* staff-viewer:end */
 import {
   ACK_PACE_MS,
@@ -121,6 +122,9 @@ export interface RenewalObservation {
     readonly displayGapMs: number;
     readonly queuedKiB: number;
     readonly hidden: boolean;
+    readonly signedMs?: number;
+    readonly replyMs?: number;
+    readonly copiesUsed?: number;
   };
 }
 
@@ -584,6 +588,10 @@ function runTunnelSession(
   // The relay accepts four responses per second. Leave a scheduling margin
   // above 250 ms and keep one real authority challenge outstanding at most.
   const viewerPaceMs = 260;
+  const paired = role === 'viewer' && callbacks.staffViewer ? new StaffRenewalReplies() : null;
+  let signedMs = 0;
+  let replyMs = 0;
+  let copiesUsed = 0;
   let viewerTick: number | null = null;
   let lastDisplayAt = 0;
   let worstDisplayGap = 0;
@@ -602,6 +610,7 @@ function runTunnelSession(
       windowMs: Math.max(0, Math.round(until - start)),
       ...(viewerTick === null ? {} : { viewer: {
         waiting: inflightChallenge ? 'reply' : scheduledNonce !== null ? 'timer' : 'challenge',
+        signedMs, replyMs, copiesUsed,
         sentMs: bounded(now - lastChallengeSentMonoMs),
         peerMs: hasPeerLease ? bounded(now - lastPeerCommit) : 9999,
         displayGapMs: bounded(Math.max(worstDisplayGap, now - lastDisplayAt)),
@@ -2212,7 +2221,7 @@ function runTunnelSession(
     }
   };
 
-  const handleControlMessage = (rawData: unknown): void => {
+  const handleControlMessage = (rawData: unknown/* staff-viewer:begin */, leaseOnly = false/* staff-viewer:end */): void => {
     if (isTerminal()) return;
     checkDeadlinesNow();
     if (isTerminal()) return;
@@ -2282,6 +2291,13 @@ function runTunnelSession(
     }
 
     const msgType = verified.parsed.type;
+    /* staff-viewer:begin */
+    if (leaseOnly && msgType !== TYPE_LEASE) {
+      if (getState() === 'stopping') finalizeUnconfirmedNow('invalid_lease');
+      else enterStopping('invalid_lease', true);
+      return;
+    }
+    /* staff-viewer:end */
     if (msgType === TYPE_MANIFEST) {
       if (manifest !== null || getState() !== 'joining' || !kxSecret) {
         if (getState() === 'stopping') {
@@ -2513,6 +2529,8 @@ function runTunnelSession(
       /* production-host:end */
       /* staff-viewer:begin */
       lastLocalCommit = commitMono;
+      signedMs = lease.ttlMs;
+      replyMs = Math.max(0, Math.min(9999, Math.round(commitMono - sentMonoMs)));
       worstDisplayGap = 0;
       lastDisplayAt = commitMono;
       /* staff-viewer:end */
@@ -2623,6 +2641,30 @@ function runTunnelSession(
       enterStopping('unknown_control_type', true);
     }
   };
+
+  /* staff-viewer:begin */
+  const handlePair = (wire: string, lane: 'control' | 'media'): void => {
+    if (!paired || isTerminal()) return;
+    checkDeadlinesNow();
+    if (isTerminal() || (lane === 'media' && isStoppingOrTerminal())) return;
+    const pair = paired.read(wire, lane);
+    if (pair === 'duplicate') return;
+    if (pair === 'invalid' || !hadLocalLeaseOrDrained || seenChallengeNonces.has(pair.nonce)) {
+      if (getState() === 'stopping') finalizeUnconfirmedNow('invalid_control_message');
+      else enterStopping('invalid_control_message', true);
+      return;
+    }
+    // Only a verified, fresh lease may advance the ordinary state machine.
+    // Neither copy can carry a command, Stop proof, readiness or a manifest.
+    const previous = lastAcceptedOrDrainedLeaseSeq;
+    handleControlMessage(pair.lease, true);
+    if (isTerminal() || lastAcceptedOrDrainedLeaseSeq !== previous + 1) return;
+    paired.remember(pair);
+    if (isStoppingOrTerminal()) return;
+    if (lane === 'media') copiesUsed = Math.min(9999, copiesUsed + 1);
+    handleServerChallenge(pair.nonce);
+  };
+  /* staff-viewer:end */
 
   const handleMediaMessage = (rawData: unknown): void => {
     if (isStoppingOrTerminal()) return;
@@ -2861,13 +2903,19 @@ function runTunnelSession(
     }
     const ticket = controlTicket;
     controlTicket = null;
-    const admission = JSON.stringify({ sid: cfg.sid, ticket });
+    const admission = JSON.stringify({ sid: cfg.sid, ticket/* staff-viewer:begin */, ...(paired ? { reply: 'paired-v1' } : {})/* staff-viewer:end */ });
     if (!sendControlText(admission)) {
       enterStopping('control_admission_failed', false);
       finalizeUnconfirmedNow('control_admission_failed');
     }
   };
   controlWs.onmessage = (event: MessageEvent): void => {
+    /* staff-viewer:begin */
+    if (paired && typeof event.data === 'string' && event.data.startsWith('FR1\n')) {
+      handlePair(event.data, 'control');
+      return;
+    }
+    /* staff-viewer:end */
     handleControlMessage(event.data);
   };
   controlWs.onerror = (): void => {
@@ -2912,6 +2960,12 @@ function runTunnelSession(
     maybeInitiateEncryptedHandshake();
   };
   mediaWs.onmessage = (event: MessageEvent): void => {
+    /* staff-viewer:begin */
+    if (paired && typeof event.data === 'string') {
+      handlePair(event.data, 'media');
+      return;
+    }
+    /* staff-viewer:end */
     handleMediaMessage(event.data);
   };
   mediaWs.onerror = (): void => {
