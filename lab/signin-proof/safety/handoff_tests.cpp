@@ -119,7 +119,7 @@ struct World {
     std::vector<std::uint8_t> memory = std::vector<std::uint8_t>(slot_header_bytes + width * height * 4);
     std::unique_ptr<ConsoleHelper> helper;
     std::unique_ptr<staff_peer::SharedHelper> peer;
-    bool ordinary = true, gives_panel = true, proving = true, looking = true, permitting = true;
+    bool ordinary = true, gives_panel = true, beating = true, proving = true, looking = true, permitting = true;
     std::uint64_t revision = 0, look = 0;
     staff_console::Stamp stamp{1, 1};
     std::vector<AgentMessage> heard;
@@ -178,7 +178,7 @@ struct World {
     // Ten milliseconds for everybody. The capture has a thread of its own, so it gets a real moment as well.
     void turn() {
         *now += 10'000;
-        panel->beat(*now);
+        if (beating) panel->beat(*now);
         if (*now % 100'000 == 0) {
             if (proving) panel->prove(*now);
             if (looking) see();
@@ -418,6 +418,28 @@ void ends() {
         check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == static_cast<agent_link::PanelEnd>(why) && it.count(AgentOp::finished) == 1 && place(AgentOp::panel_end) < place(AgentOp::finished),
               "the panel's last word comes before the helper's");
     }
+    // The PC is being locked, and the Agent has asked the helper to end. It acts on no reason but Stop by then. The first reason that it
+    // hears is another one, and only after that the panel gets to a Stop that was already pressed.
+    for (const auto first : {PanelLoss::silent, PanelLoss::covered, PanelLoss::structure})
+        for (const auto then : {PanelLoss::stop, PanelLoss::closed, PanelLoss::none}) {
+            World it;
+            check(it.picture(), "shown");
+            it.permitting = it.proving = false;
+            it.panel->hangs = true;
+            it.panel->doubt();
+            it.revoke();
+            it.agent.send(World::message(AgentOp::finish));
+            if (first == PanelLoss::silent) it.beating = false; else it.panel->lose(first);
+            const auto turn = [&] { it.peer->given_back(); return it.count(AgentOp::panel_end) == 1; };
+            check(it.until(turn, 220) && it.last(AgentOp::panel_end)->panel_end == static_cast<agent_link::PanelEnd>(first) && !it.helper->over(), "the Agent hears the first reason");
+            it.beating = true; // It goes on, in time for the end.
+            it.panel->hangs = false;
+            if (then != PanelLoss::none) it.panel->lose(then);
+            check(it.until([&] { it.peer->given_back(); return it.helper->over(); }, 10), "the helper ends in time");
+            const bool settled = first != PanelLoss::silent && then == PanelLoss::none;
+            check(it.count(AgentOp::finished) == (settled ? 1 : 0) && it.count(AgentOp::panel_end) == 1,
+                  settled ? "a panel that only went with its desktop leaves nothing open" : "a Stop that was not told, or a panel that hung, is never a complete end");
+        }
     { // A panel that cannot be taken down. Nobody can say whether somebody has pressed Stop there.
         World it;
         check(it.picture(), "shown");
