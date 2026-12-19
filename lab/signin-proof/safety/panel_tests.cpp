@@ -81,7 +81,7 @@ struct World {
         return false;
     }
     std::uint64_t quiet = 0; // The interruptions at the last proof.
-    World& shown() { check(until([&] { return proven(now(), clock_us()); }), "the panel is proven: state " + std::to_string(static_cast<int>(now().state)) + ", loss " + std::to_string(static_cast<int>(now().loss))); quiet = panel->interruptions(); return *this; }
+    World& shown() { check(until([&] { return proven(now(), clock_us()); }), "the panel is proven: state " + std::to_string(static_cast<int>(now().state)) + ", loss " + std::to_string(static_cast<int>(now().loss))); quiet = now().quiet; check(quiet == panel->interruptions(), "the proof holds for the interruptions until now"); return *this; }
     static HWND window() {
         for (HWND at = nullptr; (at = FindWindowExW(nullptr, at, console_panel_class, nullptr)) != nullptr;) {
             DWORD process = 0;
@@ -101,7 +101,7 @@ struct World {
         check(until([&] { return !IsWindowVisible(window()); }), what + ": and it does not stay there");
         Sleep(150);
         check(now().state == PanelState::lost && !proven(now(), clock_us()), what + ": for good");
-        check(panel->interruptions() > quiet, what + ": who only asks for interruptions hears of it too");
+        check(panel->interruptions() > quiet && now().quiet < panel->interruptions(), what + ": who only asks for interruptions hears of it too");
     }
 };
 

@@ -377,16 +377,16 @@ private:
             }
             // What can wait comes first: Windows can take a while to say that its desktop has not changed, and the panel has a lock.
             const bool panel = permit.kind == ScreenKind::ordinary;
-            if (panel && !(permit.stop_visible && permit.interruptions)) return false;
+            if (panel && !(permit.panel_proof && permit.interruptions)) return false;
             if (!event.picture.unbroken || !event.picture.unbroken()) return false;
-            const auto quiet = panel ? permit.interruptions() : 0;
-            if (panel && !permit.stop_visible()) return false;
+            const auto quiet = panel ? permit.panel_proof() : std::optional<std::uint64_t>(0); // A Stop can have been counted before its panel says so.
+            if (!quiet) return false;
             // From here on nothing waits, also not for our own lock, because somebody who is withdrawing can have it. The order matters.
             // Whoever withdraws or lets a permission lapse counts that first, and only then gives a new one. So whoever sees the new
             // one here sees that count as well. Everything that somebody can do meanwhile is asked after the time.
             const auto until = std::min(event.until, leave.load());
             const auto now = clock();
-            return now < until && !(permit.cancelled && permit.cancelled()) && (!panel || permit.interruptions() == quiet) && grounds == ground && epoch == began;
+            return now < until && !(permit.cancelled && permit.cancelled()) && (!panel || permit.interruptions() == *quiet) && grounds == ground && epoch == began;
         }
 
         bool holds(std::uint32_t slot) {

@@ -184,6 +184,7 @@ private:
             auto& now = shared_->evidence;
             now.state = PanelState::visible;
             now.at = at;
+            now.quiet = shared_->interruptions; // They all happen on this thread as well.
             ++now.sequence;
         }
         if (!shown_at_) shown_at_ = at;

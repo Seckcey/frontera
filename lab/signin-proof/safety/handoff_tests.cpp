@@ -64,7 +64,7 @@ public:
     bool hangs = false;
     std::function<void()> at_close; // Somebody is faster than the end.
     void beat(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.beat = at; }
-    void prove(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.state = PanelState::visible; evidence_.at = evidence_.beat = at; ++evidence_.sequence; }
+    void prove(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.state = PanelState::visible; evidence_.at = evidence_.beat = at; evidence_.quiet = interruptions_; ++evidence_.sequence; }
     void doubt() { ++interruptions_; const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::starting; }
     void lose(PanelLoss why) { ++interruptions_; const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::lost; evidence_.loss = why; }
 

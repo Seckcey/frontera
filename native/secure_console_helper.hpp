@@ -83,8 +83,9 @@ public:
     void set(const Now& now) { const std::scoped_lock held(lock_); now_ = now; }
     void close() { const std::scoped_lock held(lock_); now_.open = false; }
     bool fits(const CaptureRef& ref, std::uint64_t at) const;
-    // The Stop panel is proven, and has been ever since these breaks were counted. True for a helper without one.
-    bool panel_fits(std::uint32_t breaks, std::uint64_t at) const { const std::scoped_lock held(lock_); return panel_fits_held(breaks, at); }
+    // The Stop panel is proven, and has been ever since these breaks were counted: the number of interruptions that this proof holds
+    // for. Nothing for a helper without a panel.
+    std::optional<std::uint64_t> panel_proof(std::uint32_t breaks, std::uint64_t at) const;
 
 private:
     bool panel_fits_held(std::uint32_t breaks, std::uint64_t at) const;

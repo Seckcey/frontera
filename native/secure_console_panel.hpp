@@ -38,6 +38,7 @@ struct PanelEvidence {
     std::uint64_t beat = 0;     // When the panel's thread was last at work, whatever it found.
     std::uint32_t breaks = 0;   // How often it has stopped being proven. Leave from before a break never counts after it.
     bool closed = false;        // It was taken down on request, and nothing of this changes any more.
+    std::uint64_t quiet = 0;    // The interruptions that there had been at the last proof. It holds for no other number, see PanelPort.
     bool operator==(const PanelEvidence&) const = default;
 };
 

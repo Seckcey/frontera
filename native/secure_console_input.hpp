@@ -31,9 +31,10 @@ struct InputPermit {
     staff_console::Key32 manifest{}, viewer{}; // Who the technician is.
     std::function<bool()> cancelled;           // The Agent wants nothing typed right now, whatever is still on its way from it. From any thread.
     // The panel with the local Stop is proven to be visible at this moment. From any thread. Without it nothing is ever typed on an
-    // ordinary desktop. The lock and sign-in screens have no panel, and nobody asks this there.
-    std::function<bool()> stop_visible;
-    std::function<std::uint64_t()> interruptions; // Of that panel, see PanelPort. Needed as well, and it never waits.
+    // ordinary desktop. The lock and sign-in screens have no panel, and nobody asks this there. It gives the number of interruptions
+    // that this proof holds for, and the second one gives the number of right now. That never waits, see PanelPort.
+    std::function<std::optional<std::uint64_t>()> panel_proof;
+    std::function<std::uint64_t()> interruptions;
 };
 
 // A picture that this helper has really given out, and all that it was of.

@@ -197,7 +197,7 @@ struct World {
         permission.viewer = viewer.open;
         permission.cancelled = [on = stage] { return on->cancelled.load(); };
         if (kind == ScreenKind::ordinary) {
-            permission.stop_visible = [on = stage] { return on->panel.load(); };
+            permission.panel_proof = [on = stage] { return on->panel ? std::optional<std::uint64_t>(0) : std::nullopt; };
             permission.interruptions = [on = stage] { return on->interruptions.load(); };
         }
         if (ready) { permit(); check(show(), "the technician sees the first picture"); }
@@ -390,11 +390,11 @@ void last_moment() {
             const auto meanwhile = [=, stop = stop, on = it.stage.get()] {
                 if (std::this_thread::get_id() == own || ++*asked != at) return;
                 *happened = true;
-                if (stop) { ++on->interruptions; on->panel = false; } else on->cancelled = true;
+                if (stop) ++on->interruptions; else on->cancelled = true; // The panel itself has not got any further than that, and still says that all is well.
             };
             if (late) it.stage->timed = meanwhile;
             else if (stop) it.stage->comparing = meanwhile;
-            else it.permission.stop_visible = [=, on = it.stage] { meanwhile(); return on->panel.load(); };
+            else it.permission.panel_proof = [=, on = it.stage] { meanwhile(); return on->panel ? std::optional<std::uint64_t>(0) : std::nullopt; };
             it.permit();
             it.say(World::key("a", 65));
             const auto outcome = it.outcome();
@@ -583,7 +583,7 @@ void refusals() {
     refused("only looking is allowed", [](World& it) { it.permission.control = false; it.permit(); });
     refused("after the end", [](World& it) { it.input->stop(); it.permit(); });
     refused("a Stop panel that nobody can see", [](World& it) { it.stage->panel = false; }, ScreenKind::ordinary);
-    refused("a desktop without any panel", [](World& it) { it.permission.stop_visible = nullptr; it.permit(); }, ScreenKind::ordinary);
+    refused("a desktop without any panel", [](World& it) { it.permission.panel_proof = nullptr; it.permit(); }, ScreenKind::ordinary);
     // What Windows shows.
     for (const auto kind : {ScreenKind::sign_in, ScreenKind::locked, ScreenKind::ordinary}) {
         refused("another session, lock, desktop or display", [](World& it) { it.stage->facts = false; }, kind);

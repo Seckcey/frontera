@@ -195,7 +195,7 @@ struct Session {
         permission.layout = *facts->layout;
         permission.manifest.fill(1);
         permission.viewer.fill(2);
-        permission.stop_visible = [] { return true; };
+        permission.panel_proof = [] { return std::optional<std::uint64_t>(0); };
         permission.interruptions = [] { return std::uint64_t{0}; };
         sequence = 0;
         renew();
