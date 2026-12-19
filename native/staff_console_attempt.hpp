@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 
 namespace frontera::staff_peer {
 
@@ -60,6 +61,7 @@ public:
     static constexpr double fresh_ms = 250;  // Older facts about Windows allow nothing.
     static constexpr double pace_ms = 100;   // Between two pictures.
     static constexpr double poll_ms = 5;     // While a helper or the encoder is busy.
+    static constexpr double transport_ms = 250; // For a picture on its way to the viewer, and for what is typed on it on its way back.
     static constexpr std::size_t max_typed = 32, max_under_way = 16; // Events that wait here, and those that the helper has.
 
     using OpenHelper = std::function<std::unique_ptr<HelperPort>(const control::Message&)>;
@@ -92,7 +94,7 @@ private:
     void type();
     void hear_input();
     void leave_screen();
-    void pause_input();
+    void pause_input(bool leaves_down = false);
     void answer(bool helpers_clean);
     void stop(staff_console::End why, const char* reason);
     void tell(const control::Message& message);
@@ -131,15 +133,26 @@ private:
     double picture_until_ = 0; // Of the picture that is being made, from the permit that it began with. A later permit never extends it.
     secure_console::LinkId picture_nonce_{};
 
-    struct Typed { // One event that still waits for its turn. It is wiped when it goes.
+    struct Typed { // One event that still waits for its turn, or the word that a picture was painted. It is wiped when it goes.
         staff_console::FrameRef frame;
+        bool painted = false;
+        double until = 0; // On the monotonic clock, from when it came. No later permit or picture ever extends it.
         std::uint32_t sequence = 0, elapsed = 0, slot = 0;
         staff_console::Effect effect{};
         staff_console::InputAction action;
         records::Buffer proof;
     };
     std::deque<Typed> typed_;
-    std::deque<std::pair<std::uint32_t, bool>> under_way_; // The helper has them: their number, and whether it matters when one is refused.
+    struct Sent { // One that the helper has.
+        std::uint32_t number = 0;
+        bool matters = true; // When it is refused.
+        staff_console::Effect effect{};
+        std::uint32_t slot = 0;
+    };
+    bool leaves_down(const Sent& word) const;
+    std::deque<Sent> under_way_;
+    std::set<std::uint32_t> held_; // Keys and buttons that are down on this screen.
+    double published_at_ = 0, acknowledged_at_ = 0; // When the last picture and the last one that was painted were taken, by this clock.
     staff_console::InputRate rate_{24};
     bool input_lost_ = false;
     std::uint64_t last_picture_ = 0, sent_picture_ = 0; // Fingerprints. They never leave this process.

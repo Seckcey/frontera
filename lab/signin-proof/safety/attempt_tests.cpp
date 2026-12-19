@@ -70,7 +70,7 @@ struct FakeAgent final : control::Port {
 
 // What Windows shows. The helper sees it at once, the Agent a little later.
 struct Stage {
-    int front = 1;
+    int front = 1, shade = 0; // The shade makes another picture of the same screen.
     bool hangs = false, refuses = false, wrong = false;
     double takes_ms = 20, lasts_ms = 1e9; // How long a picture is good, from when it was asked for.
     int asked = 0, given = 0, live = 0;
@@ -111,7 +111,7 @@ struct FakeHelper final : HelperPort {
         if (static_cast<int>(answer.ask.context) == stage.front && !stopped) {
             answer.picture.reserve(answer.ask.width, answer.ask.height);
             const auto pixels = answer.picture.pixels();
-            std::fill(pixels.begin(), pixels.end(), static_cast<std::uint8_t>(stage.front % 12 * 20 + 10));
+            std::fill(pixels.begin(), pixels.end(), static_cast<std::uint8_t>(stage.front % 12 * 20 + 10 + stage.shade));
             ++stage.given;
         }
         if (stage.wrong) answer.ask.number += 1;
@@ -122,6 +122,7 @@ struct FakeHelper final : HelperPort {
 
     std::optional<staff_console::Stamp> screen;
     std::deque<std::pair<std::uint32_t, double>> under_way;
+    std::uint32_t late = 0; // This one came after its own end.
     bool left = false;
     double left_at = 0;
     bool painted(staff_console::Stamp stamp, View proof) override {
@@ -140,11 +141,12 @@ struct FakeHelper final : HelperPort {
         check(static_cast<double>(until_us) <= (clock.time.monotonic + 250) * 1'000 && (stage.keys.empty() || number == stage.keys.back().number + 1), "each with its own number and an end");
         stage.keys.push_back({stamp, number, until_us, std::string(read->message.body.begin(), read->message.body.end())});
         under_way.emplace_back(number, clock.time.monotonic + stage.types_ms);
+        if (static_cast<double>(until_us) <= clock.time.monotonic * 1'000) late = number;
         return true;
     }
     std::optional<InputAnswer> answered() override {
         if (under_way.empty() || !stage.types || clock.time.monotonic < under_way.front().second) return std::nullopt;
-        InputAnswer answer{*screen, under_way.front().first, staff_console::Delivery::delivered};
+        InputAnswer answer{*screen, under_way.front().first, under_way.front().first == late ? staff_console::Delivery::refused : staff_console::Delivery::delivered};
         under_way.pop_front();
         if (!stage.outcomes.empty()) { answer.delivery = stage.outcomes.front(); stage.outcomes.pop_front(); }
         return answer;
@@ -169,6 +171,8 @@ struct World {
     std::uint32_t helper = 5;
     bool talking = true, renewing = true, reading = true, painting = true, clearing = true, controls = true;
     std::uint32_t typed = 0; // The viewer's own count on this screen.
+    std::optional<std::uint32_t> elapsed; // Instead of the usual time of an event.
+    double painted_at = 0;
     double last_permit = -1e9, renewed = 0;
     std::int64_t valid = 20'000;
     std::map<std::uint64_t, int> permits;        // What each version said is in front.
@@ -286,7 +290,7 @@ struct World {
                 colors.emplace_back(got.generation, picture.bgr[0]);
                 ++pictures;
                 received = staff_console::FrameRef{stamp, got.frame};
-                if (painting) { answer(staff_console::Op::ack, *received); acknowledged = received; ++shown; }
+                if (painting) { answer(staff_console::Op::ack, *received); acknowledged = received; painted_at = port.time.monotonic; ++shown; }
             }
         }
     }
@@ -308,8 +312,9 @@ struct World {
         made.mapping = acknowledged->stamp.mapping;
         made.frame = acknowledged->id;
         made.input_sequence = typed += 1 + skip;
-        made.elapsed_ms = made.input_sequence;
+        made.elapsed_ms = elapsed.value_or(made.input_sequence);
         made.body.assign(text.begin(), text.end());
+        relay.painted_ms = static_cast<std::uint32_t>(port.time.monotonic - painted_at);
         relay.answer(made);
     }
     static std::string key(const std::string& name, int code, bool down = true) { return "{\"type\":\"key\",\"key\":\"" + name + "\",\"vk\":" + std::to_string(code) + ",\"down\":" + (down ? "true}" : "false}"); }
@@ -882,6 +887,73 @@ void typing() {
         it.run(50);
         check(it.stage.keys.size() == typed + 1 && it.stage.keys.back().stamp.generation == before + 1, "and typing works there again");
         check(it.attempt->transport()->phase() == TransportPhase::active, "without a new connection");
+    }
+    for (const int way : {0, 1, 2, 3}) { // The end of a key, or the word for everything, is refused or never leaves this process.
+        World it;
+        it.desktop();
+        it.start().run(300);
+        const auto before = it.viewer_generation;
+        it.say(World::key("Shift", 16));
+        it.run(50);
+        check(it.stage.keys.size() == 1 && !it.stage.left, "a key is down");
+        if (way < 2) it.stage.outcomes = {Delivery::refused}; else it.elapsed = 0;
+        it.say(way % 2 ? "{\"type\":\"release\"}" : World::key("Shift", 16, false));
+        it.turn();
+        it.elapsed.reset();
+        check(it.stage.left == 1 || it.stage.keys.size() == 2, "the helper hears of it at once, or of the end of the screen");
+        it.run(20);
+        check(it.stage.left == 1, "then the screen is left at once, also on a desktop, and the helper lets go");
+        it.run(400);
+        check(it.viewer_generation == before + 1 && it.may_type() && it.attempt->transport()->phase() == TransportPhase::active, "and another one begins over the same connection");
+    }
+    { // But when the beginning was refused as well, nothing is down.
+        World it;
+        it.desktop();
+        it.start().run(300);
+        const auto before = it.viewer_generation;
+        it.stage.outcomes = {Delivery::refused, Delivery::refused, Delivery::delivered, Delivery::refused};
+        for (const bool down : {true, false}) { it.say(World::key("Enter", 13, down)); it.run(30); }
+        it.say(World::key("Shift", 16));
+        it.run(30);
+        it.say(World::key("Enter", 13, false));
+        it.run(300);
+        check(it.stage.keys.size() == 4 && it.viewer_generation == before && !it.stage.left, "and the desktop goes on");
+    }
+    { // A new picture is painted while the end of a click still waits for its beginning.
+        World it;
+        it.desktop();
+        it.start().run(300);
+        const auto before = it.viewer_generation;
+        it.stage.types = false;
+        it.say(World::key("Shift", 16));
+        it.say(World::key("Shift", 16, false));
+        it.turn();
+        const auto said = it.port.time.monotonic;
+        const auto paints = it.stage.paints.size();
+        const auto shown = it.shown;
+        it.stage.shade = 40;
+        it.run(120);
+        check(it.shown == shown + 1 && it.stage.keys.size() == 1 && it.stage.paints.size() == paints, "the word about it waits for its turn");
+        it.say(World::key("a", 65));
+        it.stage.types = true;
+        it.run(40);
+        check(it.stage.keys.size() == 3 && it.stage.paints.size() == paints + 1, "then everything goes on, in order");
+        check(it.stage.keys[1].until <= static_cast<std::uint64_t>((said + 250) * 1'000), "the wait has not given the first one any more time");
+        check(it.stage.keys[2].until > static_cast<std::uint64_t>(it.port.time.monotonic * 1'000), "and the one for the new picture has its own");
+        it.run(300);
+        check(it.viewer_generation == before && !it.stage.left, "so the screen goes on");
+    }
+    { // It waited too long.
+        World it;
+        it.desktop();
+        it.start().run(300);
+        it.stage.types = false;
+        it.say(World::key("Shift", 16));
+        it.say(World::key("Shift", 16, false));
+        it.run(260);
+        it.stage.types = true;
+        it.run(40);
+        check(it.stage.keys.size() == 2 && it.stage.left == 1, "the helper refuses it, whatever is allowed by now, and the screen is left");
     }
     for (const bool lost : {false, true}) { // Nobody knows what became of a key, or a key stayed down.
         World it;
