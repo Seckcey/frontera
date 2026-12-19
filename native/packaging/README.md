@@ -124,6 +124,17 @@ This check can catch a repeated version or mismatched build. It cannot authentic
 
 The returned receipt identifies the staged directory, `unsigned_inputs_manifest_sha256` and status `frontera-unsigned-signing-inputs-staged-offline`. It marks the inputs unsigned, not for distribution and not authorized for signing. Independently verify the returned manifest pin and the executable pins. This is local staging only. Before any separately authorized packaging, verify each signed executable against the approved unsigned input and signing-only changes. Building and signing the core and helper MSIs are later, separate steps.
 
+## Programs for the Windows screen
+
+A connection that follows the Windows screen needs two more programs, `Frontera.Console.exe` and `Frontera.Peer.exe`. The native build makes them when it gets the folder `libsodium` of the reviewed package `libsodium-1.0.22-msvc.zip`. It links only the static library with the reviewed SHA-256 and puts both programs with the license of libsodium into `console` in the build directory. Each program has one list of sources, resources and libraries in `native/console_build.ps1`.
+
+```powershell
+.\native\build.ps1 -Test -BuildDirectory '<absolute build directory>' -SodiumDirectory '<absolute path>\libsodium'
+.\native\packaging\FronteraConsoleSet.Tests.ps1 -ConsoleDirectory '<absolute build directory>\console'
+```
+
+They are installed by the Agent's private pilot package, not by the helper MSI. `Build-FronteraCoreCandidate.ps1` takes `-UnsignedConsoleDirectory`, `-SignedConsoleDirectory` and `-ConsoleSha256` together. The signed folder holds exactly the two signed programs, `frontera-console.json`, its signed catalog `frontera-console.cat` and the license. The digests are `UnsignedPeer`, `UnsignedConsole`, `SignedPeer`, `SignedConsole` and `Manifest`. The builder checks that signing changed nothing else, that the manifest names the signed Agent and both signed programs, that the catalog vouches for the manifest, and that all signatures use the certificate of the Agent. Check the signed installer with `Test-FronteraCoreSignedMsi.ps1 -Console`. Milepost's `docs/frontera/SIGNING.md` has the whole order.
+
 ## Offline Windows pilot host check
 
 In a fresh x64 Windows PowerShell 5.1 session, `Test-FronteraPilotHost.ps1` inspects the standard local installation without changing it. Keep the script beside its review support files. Inventory reports component presence and readable versions, helper UI completeness and the local agent service state.
