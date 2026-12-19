@@ -17,10 +17,14 @@ try {
     }
     & cl.exe @flags (Join-Path $PSScriptRoot 'observation_tests.cpp') (Join-Path $PSScriptRoot '..\..\..\native\secure_console_observation.cpp') /Feobservation_tests.exe /link advapi32.lib user32.lib shcore.lib
     if ($LASTEXITCODE -ne 0) { throw 'observation_tests did not build.' }
+    & cl.exe @flags (@('safety_tests', 'safety_race', 'safety_marker', 'safety_results') | ForEach-Object { Join-Path $PSScriptRoot "$_.cpp" }) /Fesafety_tests.exe /link user32.lib
+    if ($LASTEXITCODE -ne 0) { throw 'safety_tests did not build.' }
     if ($Test) {
         & .\peer_tests.exe (Join-Path $PSScriptRoot 'peer_vectors.txt')
         if ($LASTEXITCODE -ne 0) { throw 'The peer tests failed.' }
         & .\observation_tests.exe (Join-Path $PSScriptRoot 'observation_vectors.txt')
         if ($LASTEXITCODE -ne 0) { throw 'The observation tests failed.' }
+        & .\safety_tests.exe
+        if ($LASTEXITCODE -ne 0) { throw 'The safety tests failed.' }
     }
 } finally { Pop-Location }
