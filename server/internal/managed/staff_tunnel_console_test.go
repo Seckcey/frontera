@@ -139,3 +139,99 @@ func TestConsoleLockDuringConnect(t *testing.T) {
 		t.Fatal("leaked pending launch")
 	}
 }
+
+// Freeze each transition at the point when the lock notification takes the
+// mutex. The lock is never a substitute for a signed Stop confirmation.
+func TestConsoleLockStopOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		phase staffTunnelAttemptPhase
+		want  string
+	}{
+		{"launch", attemptPhaseLaunch, "stopped"},
+		{"proving", attemptPhaseProving, staffTunnelUnavailableState},
+		{"creating", attemptPhaseCreatingSession, "stop_unconfirmed"},
+		{"register", attemptPhaseRegisterHost, "stop_unconfirmed"},
+		{"registering", attemptPhaseRegisteringHost, "stop_unconfirmed"},
+		{"registered", attemptPhaseHostRegistered, "stop_unconfirmed"},
+		{"claiming", attemptPhaseClaimingViewer, "stop_unconfirmed"},
+		{"connected", attemptPhaseConnected, "stop_unconfirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, _ := defaultTestConfig(t)
+			h, err := NewStaffTunnelHandler(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = h.Shutdown(context.Background()) })
+			dev := newTestDeviceIdentity(t)
+			poll := testStaffTunnelPoll(t, h, cfg.Scope, 1, dev)
+			if got, _ := postStaffTunnel(t, h, poll); got.State != "registered" {
+				t.Fatal(got.State)
+			}
+			connect := baseOpPayload(cfg.Scope, 1, "connect", RoleTech)
+			connect["binding"] = dev.bindingHex
+			pending, _ := postStaffTunnel(t, h, connect)
+			launch, _ := postStaffTunnel(t, h, poll)
+			if pending.State != "pending" || launch.State != "launch" {
+				t.Fatal("launch setup")
+			}
+			if tc.phase >= attemptPhaseRegisterHost {
+				prove := baseOpPayload(cfg.Scope, 1, "prove", RoleTech)
+				prove["attempt"], prove["public_key"] = pending.Attempt, dev.pubHex
+				prove["signature"] = dev.signHexChallenge(t, launch.Challenge)
+				reg, _ := postStaffTunnel(t, h, prove)
+				if reg.State != "register_required" || reg.Registration == nil {
+					t.Fatal("registration setup")
+				}
+				if tc.phase >= attemptPhaseHostRegistered {
+					host := newTestEndpointKeys(t)
+					register := baseOpPayload(cfg.Scope, 1, "register_host", RoleTech)
+					register["attempt"], register["public_key"], register["session"] = pending.Attempt, dev.pubHex, reg.Session
+					register["kx"], register["sign"] = host.kxB64, host.signB64
+					register["signature"] = dev.signHostRegistration(t, reg.Registration, host.kx, host.sign)
+					if got, _ := postStaffTunnel(t, h, register); got.State != "connected" {
+						t.Fatal("host setup")
+					}
+				}
+				if tc.phase == attemptPhaseConnected {
+					keys := newTestEndpointKeys(t)
+					viewer := baseOpPayload(cfg.Scope, 1, "viewer", RoleTech)
+					viewer["attempt"], viewer["binding"] = pending.Attempt, dev.bindingHex
+					viewer["kx"], viewer["sign"] = keys.kxB64, keys.signB64
+					if got, _ := postStaffTunnel(t, h, viewer); got.State != "connected" {
+						t.Fatal("viewer setup")
+					}
+				}
+			}
+			h.mu.Lock()
+			cur := h.attempt
+			switch tc.phase {
+			case attemptPhaseProving, attemptPhaseCreatingSession, attemptPhaseRegisteringHost, attemptPhaseClaimingViewer:
+				// Simulate a suspended external call, keeping the real attempt and outcome.
+				cur.phase = tc.phase
+			}
+			staged := cur.phase == tc.phase && (tc.phase < attemptPhaseRegisterHost || cur.outcome != nil)
+			h.mu.Unlock()
+			if !staged {
+				t.Fatal("wrong phase or missing outcome")
+			}
+			if got, _ := postStaffTunnel(t, h, baseOpPayload(cfg.Scope, 1, "console_locked", "")); got.State != "locked" {
+				t.Fatal(got.State)
+			}
+			h.mu.Lock()
+			kept := h.attempt == cur
+			h.mu.Unlock()
+			if kept != (tc.phase == attemptPhaseConnected) {
+				t.Fatal("incorrect attempt retention")
+			}
+			stop := baseOpPayload(cfg.Scope, 1, "stop", RoleTech)
+			stop["attempt"], stop["binding"] = pending.Attempt, dev.bindingHex
+			got, _ := postStaffTunnel(t, h, stop)
+			if got.State != tc.want {
+				t.Fatalf("stop = %q, want %q", got.State, tc.want)
+			}
+		})
+	}
+}

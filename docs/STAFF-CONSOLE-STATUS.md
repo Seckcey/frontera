@@ -8,4 +8,4 @@ A matching report suppresses a new connection for 15 seconds and cancels a pendi
 
 Run `go test -count=10 ./internal/managed -run TestConsoleLock` and `go test ./...` from the server directory. Check cold lock, stale status, lock during connection, cancellation of a queued launch, old leases, a different enrollment, a new poll, and the normal Stop tests. Use the matching Milepost device, bridge, staff and computer page tests. Verify a real lock and subsequent reconnect on the private pilot before rollout. The browser cannot authenticate to Windows through this status protocol.
 
-Deploy the gateway reader before Milepost, then the Windows Agent. Restore the prior Agent first during rollback, then restore Milepost and the gateway. No database changes, exposed listeners, or Windows policy changes are required.
+Milepost and the gateway readers can be deployed in either order. Update both before installing a reporting Windows Agent. Restore the prior Agent first during rollback. No database changes, exposed listeners, or Windows policy changes are required.

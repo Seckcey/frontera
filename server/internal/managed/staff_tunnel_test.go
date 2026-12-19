@@ -646,6 +646,14 @@ func TestStaffTunnelHTTPWireAndResponseGating(t *testing.T) {
 }
 
 func TestStaffTunnelFullLifecycleRenewAndConfirmedStop(t *testing.T) {
+	testStaffTunnelRenewAndStop(t, false)
+}
+
+func TestConsoleLockKeepsSignedStopReceipt(t *testing.T) {
+	testStaffTunnelRenewAndStop(t, true)
+}
+
+func testStaffTunnelRenewAndStop(t *testing.T, reportLock bool) {
 	cfg, relay := defaultTestConfig(t)
 	h, err := NewStaffTunnelHandler(cfg)
 	if err != nil {
@@ -903,6 +911,11 @@ func TestStaffTunnelFullLifecycleRenewAndConfirmedStop(t *testing.T) {
 	}
 
 	// 11. stop with real host signed StopConfirmation -> stop_confirmed, plus cached receipt retry.
+	if reportLock {
+		if got, _ := postStaffTunnel(t, h, baseOpPayload(cfg.Scope, gen, "console_locked", "")); got.State != "locked" {
+			t.Fatalf("lock report = %q", got.State)
+		}
+	}
 	stopPayload := baseOpPayload(cfg.Scope, gen, "stop", RoleTech)
 	stopPayload["binding"] = dev.bindingHex
 	stopPayload["attempt"] = attemptHex
