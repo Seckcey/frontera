@@ -183,8 +183,8 @@ private:
         std::uint32_t capture = 0;
         FrameRef pending = next_frame();
         if (stage) capture = state_.begin_capture(++now_, state_.stamp());
-        if (stage >= 2) state_.end_capture(++now_, scope_, capture, true);
-        if (stage == 3) state_.frame(++now_, scope_, capture, pending);
+        if (!need((!stage || capture) && (stage < 2 || state_.end_capture(++now_, scope_, capture, true)) && (stage < 3 || state_.frame(++now_, scope_, capture, pending)),
+                  "the picture was not in progress")) return false;
 
         late_ = iteration_ & 1;
         const MarkerEvent events[] = {{Effect::down, 9}, {Effect::none, 0}, {Effect::release, 0}, {Effect::up, 1}};

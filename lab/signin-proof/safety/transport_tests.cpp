@@ -101,7 +101,7 @@ struct Observer final : TransportObserver {
     void live() const { check(ends.empty(), "nothing is reported after the end"); }
     bool evidence(Evidence kind, std::string_view envelope) override { live(); shown.emplace_back(kind, envelope); return refuse != kind; }
     bool granted(const TransportGrant& grant) override { live(); audit("a grant was given"); grants.push_back(grant); return takes; }
-    bool painted(std::int64_t picture) override { live(); painted_.push_back(picture); return takes; }
+    bool painted(std::int64_t picture) override { live(); audit("a picture counted as painted"); painted_.push_back(picture); return takes; }
     bool input(View payload) override { live(); audit("input was delivered"); inputs.push_back(text_of(payload)); return takes; }
     void clean_up() override { live(); ++cleanups; if (on_cleanup) on_cleanup(); }
     void ended(const TransportEnd& end) override { live(); ends.push_back(end); }
@@ -260,6 +260,11 @@ struct World {
     void stopping(const std::string& reason) {
         check(host->phase() == TransportPhase::stopping && port.closed[1] && seen.cleanups == 1 && !host->picture_room(), "media stops at once: " + reason);
         port.pass(stop_confirm_ms);
+        host->tick();
+        check(host->phase() == TransportPhase::stopping && !port.closed[0], "the host still listens for a signed end");
+        const auto wake = host->next_wake();
+        check(wake && *wake > port.time.monotonic && *wake <= port.time.monotonic + stop_observe_ms - stop_confirm_ms, "until its own limit");
+        port.pass(stop_observe_ms - stop_confirm_ms);
         host->tick();
         ended(reason);
     }
@@ -603,9 +608,38 @@ void stops() {
         world.ended("stop_unconfirmed", true);
     }
     { World world; stopped(world); world.host->text(Lane::control, world.stop_notice(500)); world.port.pass(500); world.host->cleaned_up(true); check(!world.stopped_signed(), "a cleanup after the deadline is not signed"); world.stopping("local_stop"); }
-    { World world; stopped(world); world.host->text(Lane::control, world.stop_notice()); world.port.pass(stop_confirm_ms); world.host->cleaned_up(true); world.ended("local_stop"); }
+    { World world; stopped(world); world.host->text(Lane::control, world.stop_notice()); world.port.pass(stop_confirm_ms); world.host->cleaned_up(true); check(!world.stopped_signed(), "nothing is signed after three seconds"); world.port.pass(stop_observe_ms - stop_confirm_ms); world.host->tick(); world.ended("local_stop"); }
     { World world; stopped(world); world.host->text(Lane::control, world.ended_notice("stop_confirmed", true)); world.ended("invalid_ended_notice"); }
     { World world; stopped(world); world.host->text(Lane::control, world.ended_notice("stop_unconfirmed", false)); world.ended("stop_unconfirmed", true); }
+    for (const double late : {3'000.0, 3'250.0, 7'999.0}) { // The relay's own three seconds and the way back.
+        World world;
+        stopped(world);
+        world.host->text(Lane::control, world.stop_notice());
+        world.host->cleaned_up(false);
+        world.port.pass(late);
+        world.host->tick();
+        world.host->text(Lane::control, world.ended_notice("stop_unconfirmed", false));
+        check(world.seen.shown.back().first == Evidence::ended, "a late signed end is kept");
+        world.ended("stop_unconfirmed", true);
+    }
+    { // A confirmation that comes too late is evidence, and no confirmed Stop.
+        World world;
+        stopped(world);
+        world.host->cleaned_up(true);
+        world.host->text(Lane::control, world.stop_notice());
+        check(world.stopped_signed(), "signed in time");
+        world.port.pass(stop_confirm_ms);
+        world.host->text(Lane::control, world.ended_notice("stop_confirmed", true));
+        world.ended("stop_confirmed", true, false);
+    }
+    { // The hard limit cuts the listening short.
+        World world;
+        world.scope.hard_expiry = world.port.time.wall + 5'000;
+        stopped(world);
+        world.port.pass(5'000);
+        world.host->tick();
+        world.ended("hard_expiry");
+    }
     { World world; stopped(world); world.host->text(Lane::control, world.ended_notice("stop_unconfirmed", true)); world.ended("invalid_ended_notice"); }
     { World world; stopped(world); world.host->text(Lane::control, world.stop_notice()); world.host->text(Lane::control, world.stop_notice()); world.ended("duplicate_stop_notice"); }
     { World world; stopped(world); world.host->closed(Lane::control); world.ended("local_stop"); }
@@ -637,7 +671,7 @@ void stops() {
         world.seen.refuse = kind;
         if (kind == Evidence::manifest) { world.begin(); world.open_lanes(); world.send_manifest(); check(world.host->phase() == TransportPhase::ended || world.host->phase() == TransportPhase::stopping, "refused evidence stops it"); }
         else { world.show(); world.host->text(Lane::control, world.stop_notice()); world.host->cleaned_up(true); if (kind == Evidence::ended) world.host->text(Lane::control, world.ended_notice("stop_confirmed", true)); }
-        world.port.pass(stop_confirm_ms);
+        world.port.pass(stop_observe_ms);
         world.host->tick();
         check(world.seen.ends.size() == 1 && !world.seen.ends[0].confirmed, "an attempt whose evidence was refused is never confirmed");
     }
@@ -657,6 +691,9 @@ void stops() {
 void crossings() {
     const auto asked = [](World& world) { world.show(); world.port.pass(300); world.challenge(); world.texts(); };
     const auto hello = [](World& world) { world.begin(); world.open_lanes(); world.send_manifest(); world.challenge(); world.answer(); };
+    const auto renewed = [](World& world) { // Two seconds later, with leases that last well past the pictures' own limits.
+        for (int round = 0; round < 2; ++round) { world.port.pass(1'000); world.challenge(); world.answer(); world.viewer_renews(); }
+    };
     struct Operation { const char* what; Act until; double limit; Act act; };
     const std::vector<Operation> operations{
         {"answering a challenge", [](World& world) { world.show(); }, 3'000, [](World& world) { world.challenge(); }},
@@ -668,6 +705,8 @@ void crossings() {
         {"delivering input", [](World& world) { world.show(); }, 3'000, [](World& world) { world.viewer_record(RecordKind::input, view_of("{\"type\":\"release\"}")); }},
         {"taking an answer", [](World& world) { world.show(); world.picture(); }, 3'000, [](World& world) { world.paint(); }},
         {"sending a picture", [](World& world) { world.show(); }, 3'000, [](World& world) { world.host->send_picture(Bytes(100, 1)); }},
+        {"taking an answer at the picture's own limit", [&](World& world) { world.show(); world.picture(); renewed(world); }, outstanding_frame_ms - 2'000, [](World& world) { world.paint(); }},
+        {"taking an answer when the last one is old", [&](World& world) { world.show(); renewed(world); world.picture(); }, visible_frame_ms - 2'000, [](World& world) { world.paint(); }},
         {"joining", [](World& world) { world.begin(); world.open_lanes(); world.send_manifest(); }, join_ms, [](World& world) { world.challenge(); }},
         {"signing a Stop", [](World& world) { world.show(); world.host->stop(); world.host->text(Lane::control, world.stop_notice(2'500)); }, 2'500, [](World& world) { world.host->cleaned_up(true); }},
     };

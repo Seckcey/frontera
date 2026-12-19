@@ -127,11 +127,12 @@ void PeerTransport::check() {
     const auto now = port_.now();
     if (!within(hard_, now)) return fail("hard_expiry");
     if (phase_ == TransportPhase::stopping) {
-        if (stop_challenge_ && !within(stop_challenge_->until, now)) {
+        if (now.monotonic >= stop_by_ || (stop_challenge_ && !within(stop_challenge_->until, now))) {
             stop_challenge_.reset();
             keys_.signing.secret.clear();
         }
-        if (now.monotonic >= stop_by_) finish(reason_);
+        // The relay decides "unconfirmed" only after three seconds of its own, so its signed word comes later than that.
+        if (now.monotonic >= observe_by_) finish(reason_);
         return;
     }
     if (const auto* reason = overdue(now)) leave(reason, true);
@@ -158,7 +159,8 @@ std::optional<double> PeerTransport::next_wake() {
     };
     consider_limit(hard_);
     if (phase_ == TransportPhase::stopping) {
-        consider(stop_by_);
+        if (now.monotonic < stop_by_) consider(stop_by_);
+        consider(observe_by_);
         if (stop_challenge_) consider_limit(stop_challenge_->until);
         return first;
     }
@@ -355,10 +357,12 @@ void PeerTransport::received(View packet) {
         if (!sequence || *sequence <= last_painted_ || *sequence > last_sent_) return leave("invalid_frame_ack", true);
         const auto found = pictures_.find(*sequence);
         if (found == pictures_.end() || !crypto::same(found->second.id, record->payload)) return leave("forged_frame_ack", true);
+        const auto read = port_.now();
+        if (const auto* reason = overdue(read)) return leave(reason, true); // Before the answer can settle anything.
+        const auto now = read.monotonic;
         const auto shown = found->second;
         pictures_.erase(pictures_.begin(), std::next(found));
         last_painted_ = *sequence;
-        const auto now = port_.now().monotonic;
         painted_at_ = now;
         if (!first_painted_) first_painted_ = now;
         budget_.painted(now, now - shown.at, shown.bytes);
@@ -542,7 +546,8 @@ void PeerTransport::on_ended(const Envelope& envelope, std::string_view raw) {
     const auto notice = read_ended(envelope.fields, manifest_->digest_text);
     // Only our own signed Stop, after a complete cleanup, can have been confirmed.
     if (!notice || raw.size() > max_evidence_bytes || (notice->confirmed && (!stopped_sent_ || !cleanup_done_ || cleanup_broken_))) return finish("invalid_ended_notice");
-    conclude({notice->reason, is_expiry(notice->reason), true, notice->confirmed, manifest_->digest_text, notice->at}, raw);
+    const bool in_time = port_.now().monotonic < stop_by_; // Later it is still evidence, but not a confirmed Stop.
+    conclude({notice->reason, is_expiry(notice->reason), true, notice->confirmed && in_time, manifest_->digest_text, notice->at}, raw);
 }
 
 // ---- ending
@@ -632,7 +637,9 @@ void PeerTransport::leave(std::string reason, bool tell_relay) {
     phase_ = TransportPhase::stopping;
     reason_ = std::move(reason);
     draining_ = std::exchange(inflight_, std::nullopt);
-    stop_by_ = std::min(port_.now().monotonic + stop_confirm_ms, hard_.monotonic);
+    const auto began = port_.now().monotonic;
+    stop_by_ = std::min(began + stop_confirm_ms, hard_.monotonic);
+    observe_by_ = std::min(began + stop_observe_ms, hard_.monotonic);
     drop_media();
     drop_secrets();
     cleanup_asked_ = true;

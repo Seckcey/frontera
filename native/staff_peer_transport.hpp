@@ -18,7 +18,7 @@ enum class Evidence { manifest, stop, ended };
 
 struct Clock { double monotonic = 0; std::int64_t wall = 0; }; // Milliseconds. The first never goes back.
 
-inline constexpr double join_ms = 12'000, first_frame_ms = 8'000, outstanding_frame_ms = 3'500, visible_frame_ms = 4'000, stop_confirm_ms = 3'000, challenge_pace_ms = 260;
+inline constexpr double join_ms = 12'000, first_frame_ms = 8'000, outstanding_frame_ms = 3'500, visible_frame_ms = 4'000, stop_confirm_ms = 3'000, stop_observe_ms = 8'000, challenge_pace_ms = 260;
 inline constexpr std::int64_t pilot_lifetime_ms = 30 * 60 * 1'000;
 inline constexpr std::size_t max_control_buffered = 65'536, max_media_buffered = 1'048'576;
 inline constexpr std::size_t early_packets = 4, early_packet_bytes = 2'048, early_total_bytes = 4'096;
@@ -175,7 +175,7 @@ private:
     std::optional<TransportEnd> end_;
     std::string reason_;
     Limit hard_;
-    double join_by_ = 0, first_frame_by_ = 0, stop_by_ = 0;
+    double join_by_ = 0, first_frame_by_ = 0, stop_by_ = 0, observe_by_ = 0; // Confirm until the first, and keep listening for the signed end until the second.
     bool open_[2] = {}, media_admitted_ = false, server_ready_ = false, stop_seen_ = false;
 
     std::optional<Manifest> manifest_;
