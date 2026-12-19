@@ -85,6 +85,9 @@ public:
     using Current = std::function<bool(const CaptureRef&)>;
 
     ProtectedCapture(std::unique_ptr<ScreenSource> source, Current current);
+    // Whatever was allowed is not any more. Every picture that began before this is worthless, also while it is being handed over.
+    // Never waits, so the owner calls it first and from any thread.
+    void invalidate();
     ~ProtectedCapture(); // Gives up on a hung call after a moment. Then only the end of this process returns its memory.
     ProtectedCapture(const ProtectedCapture&) = delete;
     ProtectedCapture& operator=(const ProtectedCapture&) = delete;

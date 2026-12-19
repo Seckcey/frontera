@@ -9,6 +9,7 @@
 
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -157,7 +158,7 @@ private:
     bool forwarding();
     bool send_text(std::string_view text);
     bool send_packet(Bytes packet);
-    bool send_record(RecordKind kind, View plain);
+    bool send_record(RecordKind kind, View plain, double cutoff = std::numeric_limits<double>::infinity());
     void answer_challenge(const std::string& nonce);
     void serve_challenge();
     void challenged(const std::string& nonce);

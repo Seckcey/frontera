@@ -246,6 +246,7 @@ public:
     // Proof that one kind of work on an earlier screen was given back, or that it was not.
     bool settle(Time now, const Scope& scope, std::uint32_t generation, Owed kind, bool complete) {
         const bool live = advance(now);
+        if (kind != Owed::input && kind != Owed::helper && kind != Owed::peer && kind != Owed::viewer) return false; // One at a time, never a mixture.
         if (scope != scope_ || phase_ == Phase::ended || !(owed_ & bit(kind)) || generation != owed_generation_) return false;
         // A picture that was on its way when the screen changed is paid for by the viewer's own receipt, see cleared. Only the end
         // of the attempt itself, when the lane is gone, can be settled here.

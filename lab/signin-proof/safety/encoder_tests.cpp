@@ -173,10 +173,13 @@ struct Port final : TransportPort {
     Clock time{5'000, 1'700'000'000'000};
     std::vector<Bytes> media;
     std::size_t waiting = 0;
-    Clock now() override { return time; }
+    int jump_at = 0; // At this question the clock has reached `jump_to`. Every question counts, also the one for the buffer.
+    double jump_to = 0;
+    void asked() { if (jump_at && !--jump_at) pass(jump_to - time.monotonic); }
+    Clock now() override { asked(); return time; }
     bool connect(Lane, const SocketAddress&, std::string_view, std::string_view) override { return true; }
     bool send(Lane lane, bool text, Bytes data) override { if (lane == Lane::media && !text) media.push_back(std::move(data)); else if (lane == Lane::control) last_text.assign(data.begin(), data.end()); return true; }
-    std::size_t buffered(Lane lane) override { return lane == Lane::media ? waiting : 0; }
+    std::size_t buffered(Lane lane) override { asked(); return lane == Lane::media ? waiting : 0; }
     void close(Lane) override {}
     void pass(double ms) { time.monotonic += ms; time.wall += static_cast<std::int64_t>(ms); }
     std::string last_text;
@@ -368,6 +371,23 @@ void records() {
         late.messages();
         check(!late.host->send_console_picture({1, 1}, jpeg, late.port.time.monotonic + 5, [&](const staff_console::FrameRef&) { late.port.pass(5); return true; }) && late.messages().empty() &&
               late.host->phase() == TransportPhase::stopping, "a picture that was accepted and could not be sent any more ends the attempt");
+        int questions = 0;
+        for (int at = 1; at < 200; ++at) { // Two seconds pass at each single point between the acceptance and the send.
+            Session slow;
+            slow.host->send_switch(1);
+            slow.host->send_screen(message(Op::screen, {1, 1}));
+            slow.pass(1'000);
+            const auto before = slow.port.media.size();
+            const auto by = slow.port.time.monotonic + 900;
+            const bool gone = slow.host->send_console_picture({1, 1}, jpeg, by, [&](const staff_console::FrameRef&) { slow.port.jump_at = at; slow.port.jump_to = by; return true; }).has_value();
+            if (slow.port.time.monotonic < by) { check(gone && slow.port.media.size() == before + 1, "nothing was late, so it is sent"); break; }
+            // The last question is for the time it was sent at. Before that, nothing may leave any more.
+            const bool sent_before = slow.port.media.size() == before + 1;
+            check(gone == sent_before && (gone ? slow.host->phase() == TransportPhase::active : slow.host->phase() == TransportPhase::stopping), "a picture is either sent in time or ends the attempt");
+            if (gone) check(slow.port.jump_at == 0 && questions >= 6, "only after the last decision");
+            else ++questions;
+        }
+        check(questions >= 6, "every point was tried: " + std::to_string(questions));
         Session stopped;
         stopped.host->send_switch(1);
         stopped.host->send_screen(message(Op::screen, {1, 1}));

@@ -39,7 +39,7 @@ public:
     explicit Screen(std::shared_ptr<Stage> stage) : stage_(std::move(stage)) { ++stage_->live; }
     bool enter(const CaptureRef& ref) override { settled_ = stage_->switches; return ref.desktop == Desktop::winlogon; }
     bool steady() override { return settled_ == stage_->switches; }
-    std::function<bool()> unbroken() override { return [stage = stage_, settled = settled_] { return settled == stage->switches; }; }
+    std::function<bool()> unbroken() override { return [stage = stage_, settled = settled_] { stage->at("last look"); return settled == stage->switches; }; }
     ~Screen() override { --stage_->live; }
     bool copy(const LayoutIdentity& wanted, Picture& into) override {
         stage_->at("before copy");
@@ -188,6 +188,34 @@ void there_and_back() {
         check(rig.wait().taken, "a picture is taken");
         rig.stage->switches += 2;
         check(!rig.capture->hand_over(ref) && rig.capture->given_back(0), "a change after the last look still throws it away");
+    }
+    for (const auto* change : {"away and back while the owner is asked", "withdrawn while the owner is asked", "withdrawn while Windows is asked", "withdrawn after it began", "nothing"}) {
+        auto stage = std::make_shared<Stage>();
+        const std::string_view what(change);
+        bool handing = false;
+        ProtectedCapture* own = nullptr;
+        ProtectedCapture capture(std::make_unique<Screen>(stage), [&](const CaptureRef&) {
+            if (handing && what == "away and back while the owner is asked") stage->switches += 2;
+            if (handing && what == "withdrawn while the owner is asked") own->invalidate(); // And still says yes, because it looked before.
+            return true;
+        });
+        own = &capture;
+        const CaptureRef ref{scope, 2, 5, Desktop::winlogon, {1, 1}, 1, layout, 1, GetTickCount64()};
+        if (what == "withdrawn after it began") stage->at = [&](const char* here) { if (std::string_view(here) == "during copy") capture.invalidate(); };
+        capture.begin(ref, true);
+        std::optional<CaptureResult> result;
+        for (const auto until = GetTickCount64() + 5'000; !(result = capture.finished()) && GetTickCount64() < until;) Sleep(0);
+        check(result && result->taken == (what != "withdrawn after it began") && result->page.has_value() == result->taken, std::string("taken: ") + change);
+        if (what == "withdrawn while Windows is asked") stage->at = [&](const char* here) { if (std::string_view(here) == "last look") capture.invalidate(); };
+        handing = true;
+        check(capture.hand_over(ref).has_value() == (what == "nothing") && capture.given_back(0), std::string("handed over: ") + change);
+        handing = false;
+        stage->at = [](const char*) {};
+        auto next = ref;
+        next.number = 2;
+        check(capture.begin(next, false), "the next one begins");
+        for (result.reset(); !(result = capture.finished());) Sleep(0);
+        check(result->taken && capture.hand_over(next), "and is not affected");
     }
     Rig rig;
     auto wrong = rig.next();

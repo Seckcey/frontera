@@ -248,12 +248,14 @@ void Picture::clear() noexcept {
 
 struct ProtectedCapture::Shared {
     std::unique_ptr<ScreenSource> source;
+    std::atomic<std::uint64_t> revision{0}; // Goes up with every change of what is allowed.
     std::mutex owner; // Held while the owner is asked, and to let go of it. So it is never asked after it has gone.
     Current current;
     std::mutex lock;
     std::condition_variable changed;
     enum class Phase { idle, wanted, working, done } phase = Phase::idle; // Done holds until the picture is given back.
     CaptureRef ref;
+    std::uint64_t began = 0; // The revision that this picture began with.
     bool page_wanted = false, reported = false, start_again = false, stopping = false, thread_over = false;
     CaptureResult result;
     Picture picture;
@@ -300,12 +302,14 @@ void ProtectedCapture::run(std::shared_ptr<Shared> shared) {
     for (;;) {
         CaptureRef ref;
         bool page_wanted = false;
+        std::uint64_t began = 0;
         {
             std::unique_lock held(it.lock);
             it.changed.wait(held, [&] { return it.stopping || it.phase == Shared::Phase::wanted; });
             if (it.stopping) break;
             it.phase = Shared::Phase::working;
             ref = it.ref;
+            began = it.began;
             page_wanted = it.page_wanted;
             if (std::exchange(it.start_again, false)) it.pages.start_again();
         }
@@ -313,7 +317,7 @@ void ProtectedCapture::run(std::shared_ptr<Shared> shared) {
         // the page's history moves only when all of it still holds.
         CaptureResult result{ref, false, std::nullopt};
         Picture picture;
-        const auto holds = [&] { return !it.cancelled() && it.ask(ref) && !it.cancelled() && it.source->steady(); };
+        const auto holds = [&] { return !it.cancelled() && it.ask(ref) && !it.cancelled() && it.source->steady() && it.revision == began; };
         if (!it.cancelled() && it.ask(ref) && !it.cancelled() && it.source->enter(ref) && holds()) {
             PageSample sample;
             sample.time_ms = GetTickCount64();
@@ -359,6 +363,7 @@ bool ProtectedCapture::begin(const CaptureRef& ref, bool sign_in_page) {
     const std::scoped_lock held(shared_->lock);
     if (shared_->stopping || shared_->phase != Shared::Phase::idle || !ref.number) return false;
     shared_->ref = ref;
+    shared_->began = shared_->revision;
     shared_->page_wanted = sign_in_page;
     shared_->phase = Shared::Phase::wanted;
     shared_->changed.notify_all();
@@ -379,11 +384,13 @@ std::optional<Picture> ProtectedCapture::hand_over(const CaptureRef& ref) {
         const std::scoped_lock held(shared_->lock);
         if (shared_->phase == Shared::Phase::done && shared_->ref == ref) unbroken = shared_->unbroken;
     }
-    const bool current = unbroken && unbroken() && shared_->ask(ref); // Without the lock, like every question to Windows.
+    // Without the lock, like every question to Windows. The owner may take its time, so Windows is asked after it, and whatever
+    // changed for the owner meanwhile shows in the revision.
+    const bool current = unbroken && shared_->ask(ref) && unbroken();
     const std::scoped_lock held(shared_->lock);
     if (shared_->phase != Shared::Phase::done || !shared_->reported || shared_->ref != ref) return std::nullopt;
     std::optional<Picture> picture;
-    if (current && !shared_->stopping) picture = std::move(shared_->picture);
+    if (current && !shared_->stopping && shared_->revision == shared_->began) picture = std::move(shared_->picture);
     shared_->give_back();
     return picture;
 }
@@ -399,6 +406,8 @@ bool ProtectedCapture::page_may_start_again() {
     shared_->start_again = true;
     return true;
 }
+
+void ProtectedCapture::invalidate() { ++shared_->revision; }
 
 void ProtectedCapture::stop() {
     const std::scoped_lock held(shared_->lock);

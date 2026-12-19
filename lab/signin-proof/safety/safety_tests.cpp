@@ -362,6 +362,18 @@ void limits() {
     });
 }
 
+// Claims that mix several debts, or name none, settle nothing. Each one is still owed afterwards.
+void mixtures() {
+    for (unsigned mask = 0; mask < 32; ++mask) {
+        if (mask == 1 || mask == 2 || mask == 4 || mask == 8) continue;
+        Attempt it(page);
+        it.busy();
+        it.state.observe(++it.now, scope, with(page, [](auto& seen) { seen.context = 2; }));
+        for (const bool complete : {true, false}) Attempt::require(!it.state.settle(it.now, scope, it.generation, static_cast<Owed>(mask), complete), "a mixture settles something");
+        Attempt::require(it.state.reason() == End::none && !it.state.screen(it.now) && it.give_back(it.generation) && it.state.screen(it.now), "a mixture changes something");
+    }
+}
+
 void losses() {
     int number = 0;
     for (const auto where : everywhere) {
@@ -477,6 +489,7 @@ int wmain(int count, wchar_t** values) {
         displays();
         stops();
         limits();
+        mixtures();
         losses();
         if (const DWORD after = handles(); repeated > before + 2 || after > before + 2)
             throw std::runtime_error("The rig left something open: " + std::to_string(before) + ", " + std::to_string(repeated) + ", " + std::to_string(after));

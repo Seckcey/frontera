@@ -204,12 +204,12 @@ bool PeerTransport::send_packet(Bytes packet) {
     return port_.send(Lane::media, false, std::move(packet));
 }
 
-bool PeerTransport::send_record(RecordKind kind, View plain) {
+bool PeerTransport::send_record(RecordKind kind, View plain, double cutoff) {
     const auto allowed = [&] {
         check();
         const auto now = port_.now();
         if (running()) if (const auto* reason = overdue(now)) leave(reason, true);
-        if (!running() || !sender_ || !both_open() || !media_admitted_ || !local_live(now)) return false;
+        if (!running() || !sender_ || !both_open() || !media_admitted_ || !local_live(now) || now.monotonic >= cutoff) return false;
         if (kind == RecordKind::ready) return phase_ == TransportPhase::joining && !local_ready_ && server_ready_;
         if (kind == RecordKind::lease) return local_ready_;
         return kind == RecordKind::frame && phase_ == TransportPhase::active && local_ready_ && peer_ready_ && peer_live(now);
@@ -221,7 +221,9 @@ bool PeerTransport::send_record(RecordKind kind, View plain) {
         crypto_failed("crypto_error");
         return false;
     }
-    return allowed() && send_packet(std::move(*packet));
+    // Everything that takes time comes first. The last look at the clock decides, right before the packet leaves.
+    if (packet->size() > max_host_media_bytes || port_.buffered(Lane::media) + packet->size() > max_media_buffered || !allowed()) return false;
+    return port_.send(Lane::media, false, std::move(*packet));
 }
 
 // ---- the authority's questions
@@ -463,7 +465,7 @@ std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff
     crypto::wipe(message.body.data(), message.body.size());
     if (!plain) return std::nullopt;
     const bool accepted = forwarding() && accept(frame);
-    const bool sent = accepted && timely() && forwarding() && stamp == stamp_ && send_record(RecordKind::frame, *plain);
+    const bool sent = accepted && timely() && forwarding() && stamp == stamp_ && send_record(RecordKind::frame, *plain, fresh_until);
     crypto::wipe(plain->data(), plain->size());
     if (accepted && !sent && running()) leave("media_send_failed", true);
     if (!sent) return std::nullopt;
