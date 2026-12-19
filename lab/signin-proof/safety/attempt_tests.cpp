@@ -210,9 +210,9 @@ struct World {
             if (news.op == Op::screen && news.mapping) screens[news.generation] = permits.at(news.version);
         }
     }
-    void work() {
+    void work(DWORD pause = 0) { // Every look at the attempt reads the clock. With a pause, waiting for the encoder hardly does.
         attempt->step();
-        for (const auto until = GetTickCount64() + 5'000; attempt->encoding() && GetTickCount64() < until;) { Sleep(0); attempt->step(); }
+        for (const auto until = GetTickCount64() + 5'000; attempt->encoding() && GetTickCount64() < until;) { Sleep(pause); attempt->step(); }
     }
     void run(double ms) { for (double at = 0; at < ms; at += 10) turn(); }
     // The viewer follows the rules of web/src/staff-console-view.ts, and checks what it is shown.
@@ -544,7 +544,7 @@ void permissions() {
             const auto before = it.port.media.size();
             it.port.jump_at = at;
             it.port.jump_to = end;
-            it.work();
+            it.work(2);
             const bool unused = it.port.jump_at > 0;
             it.port.jump_at = 0;
             std::size_t pictures = 0;

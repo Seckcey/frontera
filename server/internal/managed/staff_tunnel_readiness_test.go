@@ -497,3 +497,47 @@ func TestConsoleNeedsANewReportAfterEachSession(t *testing.T) {
 		t.Fatalf("a late word about the first one got %+v", late)
 	}
 }
+
+// Once the PC has named a session, it has taken it. When it then says that it is free again, that session is over and is not offered again.
+func TestConsoleLaunchIsOfferedOnce(t *testing.T) {
+	w := newConsoleWorld(t).open()
+	w.report("locked", 5)
+	w.working = w.connect(5).Attempt
+	for _, state := range []string{"locked", "locked", "starting", "starting"} { // The answer can get lost on its way.
+		if launch, _ := w.report(state, 5); launch.State != "launch" || launch.Attempt != w.working {
+			t.Fatalf("%s got %+v", state, launch)
+		}
+	}
+	if again, _ := w.report("locked", 5); again.State != "registered" || again.Attempt != "" || w.h.attempt != nil {
+		t.Fatalf("given up, and still offered: %+v", again)
+	}
+	w.status("waiting", "checking")
+	w.report("locked", 5)
+	w.status("ready", "locked")
+}
+
+// A request that fails on its way has used up the report that let it in.
+func TestConsoleConnectThatFailsNeedsANewReport(t *testing.T) {
+	w := newConsoleWorld(t).open()
+	w.report("locked", 5)
+	ask := w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	connect := w.h.connectBroker
+	w.h.connectBroker = func(inner context.Context, actor StaffID, dest Destination) (LaunchTicket, Audit) {
+		cancel()
+		return connect(inner, actor, dest)
+	}
+	if _, got, _ := postStaffTunnelContext(t, ctx, w.h, testStaffTunnelSecret, ask); got.State != staffTunnelUnavailableState || w.h.attempt != nil {
+		t.Fatalf("a request that was given up = %+v", got)
+	}
+	w.h.connectBroker = connect
+	w.status("waiting", "checking")
+	if got := w.connect(5); got.State != staffTunnelUnavailableState {
+		t.Fatalf("connect on the used report = %+v", got)
+	}
+	w.report("locked", 5)
+	if got := w.connect(5); got.State != "pending" {
+		t.Fatalf("connect on a new one = %+v", got)
+	}
+}

@@ -8,6 +8,7 @@ import {
   type TunnelSession,
 } from './tunnel-client';
 import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-records';
+import { PAYLOAD_CONSOLE } from './staff-console-records';
 import { type ConsoleView, createConsoleView } from './staff-console-view';
 import { MAX_FRAME_PIXELS, readJpegSize } from './staff-jpeg';
 import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunnel-input';
@@ -73,6 +74,19 @@ function stopDescription(trigger?: string, renewal?: RenewalObservation): string
     default: return 'Viewer ended the connection';
   }
 }
+
+// A session that follows the Windows screen can also end because the parts do not fit together, or because Windows went on to
+// another person. The signed notice does not say which side ended it.
+function consoleStopDescription(trigger?: string, renewal?: RenewalObservation): string {
+  switch (trigger) {
+    case 'invalid_manifest': return MISMATCH;
+    case 'invalid_console_message': return 'The computer sent something this viewer cannot show';
+    case 'remote_stop': return 'The computer or Milepost ended the session';
+    default: return stopDescription(trigger, renewal);
+  }
+}
+const MISMATCH = 'Milepost and this viewer do not agree about this session. Refresh the computer page';
+
 type ServerStopOutcome =
   | 'none'
   | 'pending'
@@ -86,6 +100,7 @@ interface FormCredentials {
   readonly endpointUrl: string;
   readonly csrf: string;
   readonly handle: string;
+  readonly console: boolean; // The page is for a session that follows the Windows screen.
 }
 
 interface ActionReply {
@@ -190,6 +205,10 @@ async function sendActionRequest(
     params.set('kx', viewerKeys.kx);
     params.set('sign', viewerKeys.sign);
   }
+  // Says that this viewer can show such a session. Stop works without it.
+  if (credentials.console && action !== 'stop') {
+    params.set('payload', PAYLOAD_CONSOLE);
+  }
 
   const keepalive = action === 'stop';
   const requestAbort = new AbortController();
@@ -243,6 +262,7 @@ async function sendActionRequest(
 function extractFormCredentials(
   form: HTMLFormElement,
   stopControl: HTMLButtonElement | HTMLInputElement,
+  consoleSession: boolean,
 ): FormCredentials | null {
   if (!isAllowedViewerOrigin()) {
     return null;
@@ -303,6 +323,7 @@ function extractFormCredentials(
     endpointUrl: endpoint.href,
     csrf,
     handle,
+    console: consoleSession,
   });
 }
 
@@ -405,7 +426,10 @@ function bootStaffTunnelViewer(): void {
   root.removeAttribute('data-live');
   root.removeAttribute('data-ended');
 
-  const credentials = extractFormCredentials(form, stopBtn);
+  // Milepost sets this on the page only for a computer whose Agent agreed to it. Without it this is the older kind of session.
+  const payloadMark = root.getAttribute('data-payload');
+  const consoleSession = payloadMark === 'console';
+  const credentials = extractFormCredentials(form, stopBtn, consoleSession);
 
   let cleanedUp = false;
   let stopRequestSent = false;
@@ -418,6 +442,7 @@ function bootStaffTunnelViewer(): void {
   let preClaimTimer: ReturnType<typeof setTimeout> | undefined;
   let terminalReason: TerminalReason | null = null;
   let stopDetail = '';
+  let unavailable = 'Session unavailable';
   let transportStopConfirmed = false;
   let serverStopOutcome: ServerStopOutcome = credentials ? 'pending' : 'none';
 
@@ -450,13 +475,13 @@ function bootStaffTunnelViewer(): void {
 
     if (reason === 'unavailable') {
       if (serverStopOutcome === 'pending' || serverStopOutcome === 'none') {
-        setStatusText('Session unavailable.');
+        setStatusText(`${unavailable}.`);
       } else if (confirmed) {
-        setStatusText('Session unavailable — stop confirmed.');
+        setStatusText(`${unavailable} — stop confirmed.`);
       } else if (serverStopOutcome === 'stopped' && !tunnelWasStarted) {
-        setStatusText('Session unavailable — stopped.');
+        setStatusText(`${unavailable} — stopped.`);
       } else {
-        setStatusText('Session unavailable — stop unconfirmed.');
+        setStatusText(`${unavailable} — stop unconfirmed.`);
       }
       return;
     }
@@ -518,8 +543,7 @@ function bootStaffTunnelViewer(): void {
     syncFullscreenButton();
   };
 
-  // Milepost sets this on the page only for a computer whose Agent agreed to it.
-  if (root.getAttribute('data-payload') === 'console') {
+  if (consoleSession) {
     consoleView = createConsoleView({
       canvas,
       live: () => !cleanedUp && tunnelSession?.getSnapshot().state === 'active',
@@ -690,6 +714,11 @@ function bootStaffTunnelViewer(): void {
     cleanup('unavailable');
     return;
   }
+  if (payloadMark !== null && !consoleSession) {
+    unavailable = MISMATCH;
+    cleanup('unavailable');
+    return;
+  }
 
   const waitPollInterval = (): Promise<boolean> => {
     if (workAbort.signal.aborted) {
@@ -727,6 +756,10 @@ function bootStaffTunnelViewer(): void {
 
   const handleTunnelActive = (): void => {
     if (cleanedUp || hasPaintedLiveFrame) {
+      return;
+    }
+    if (consoleView) {
+      consoleView.start();
       return;
     }
     setStatusText('Waiting for remote screen…');
@@ -811,7 +844,7 @@ function bootStaffTunnelViewer(): void {
 
   const handleTunnelCleanup = (trigger?: string, renewal?: RenewalObservation): void => {
     if (!cleanedUp) {
-      stopDetail = stopDescription(trigger, renewal);
+      stopDetail = (consoleView ? consoleStopDescription : stopDescription)(trigger, renewal);
       cleanup('remote_stop');
     }
   };
@@ -820,7 +853,7 @@ function bootStaffTunnelViewer(): void {
     transportStopConfirmed ||=
       status.confirmed === true && status.signedEnded === true && status.reason === 'stop_confirmed';
     if (!cleanedUp) {
-      stopDetail = stopDescription(status.reason);
+      stopDetail = (consoleView ? consoleStopDescription : stopDescription)(status.reason);
       cleanup(status.state === 'expired' ? 'expired' : 'remote_stop');
       return;
     }
@@ -920,6 +953,13 @@ function bootStaffTunnelViewer(): void {
       viewerReply.body.state !== 'connected' ||
       !isPlainRecord(viewerReply.body.bootstrap)
     ) {
+      cleanup('unavailable');
+      return;
+    }
+
+    // The page, the bootstrap and later the signed manifest must all name the same kind of session.
+    if (viewerReply.body.bootstrap.payload !== (consoleSession ? PAYLOAD_CONSOLE : undefined)) {
+      unavailable = MISMATCH;
       cleanup('unavailable');
       return;
     }

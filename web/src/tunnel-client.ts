@@ -4,7 +4,7 @@ import { type Role } from './protocol';
 /* staff-viewer:begin */
 import { StaffLeaseClock } from './staff-lease-clock';
 import { StaffRenewalReplies } from './staff-renewal-replies';
-import { type ConsoleMessage, decodeConsole, encodeConsole } from './staff-console-records';
+import { type ConsoleMessage, decodeConsole, encodeConsole, PAYLOAD_CONSOLE, verifyConsoleManifestPayload } from './staff-console-records';
 /* staff-viewer:end */
 import {
   ACK_PACE_MS,
@@ -80,6 +80,9 @@ export interface TunnelBootstrap {
   readonly authorityPublicKey: string;
   readonly hardExpiryMs: number;
   readonly tickets: TunnelTickets;
+  /* staff-viewer:begin */
+  readonly payload?: string; // Only of a session that follows the Windows screen.
+  /* staff-viewer:end */
 }
 
 export interface TunnelFrame {
@@ -132,8 +135,9 @@ export interface RenewalObservation {
 export interface TunnelCallbacks {
   readonly staffViewer?: true;
   /* staff-viewer:begin */
-  // Chosen before connecting, never guessed. Every picture, answer and input record then carries frontera_console_v1: screens
-  // that change, one picture at a time. Without it this client works as it always has.
+  // Chosen before connecting, never guessed. The bootstrap and the signed manifest must then both name frontera_console_v1, and
+  // every picture, answer and input record carries it: screens that change, one picture at a time. Without it this client works as
+  // it always has, and refuses a bootstrap or manifest that names a payload.
   readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void };
   /* staff-viewer:end */
   readonly onActive?: () => void;
@@ -304,6 +308,13 @@ function validateBootstrapUpFront(
   bootstrap: TunnelBootstrap,
   callbacks: TunnelCallbacks | undefined,
 ): ValidatedBootstrap {
+  /* staff-viewer:begin */
+  if (expectedRole === 'viewer' && callbacks?.staffConsole) {
+    const { payload, ...plain } = bootstrap;
+    if (payload !== PAYLOAD_CONSOLE) throw new Error('Not a session that follows the Windows screen');
+    bootstrap = plain;
+  }
+  /* staff-viewer:end */
   if (globalThis.isSecureContext === false) {
     throw new Error('Tunnel requires a secure context');
   }
@@ -2404,7 +2415,7 @@ function runTunnelSession(
         }
         return;
       }
-      const verifiedManifest = verifyManifestPayload(
+      const verifiedManifest = (/* staff-viewer:begin */staffConsole ? verifyConsoleManifestPayload : /* staff-viewer:end */verifyManifestPayload)(
         verified.bodyBytes,
         verified.parsed,
         {
