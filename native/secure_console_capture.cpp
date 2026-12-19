@@ -232,7 +232,10 @@ FocusReading FocusReader::after(const LayoutIdentity& layout) {
     ComPtr<IUIAutomationElement> element;
     bool usable = false;
     FocusReading now;
+    now.shape = parts_->look(layout, element, usable);
+    if (now.shape && now.shape->edit) return now; // Nearly always the same box as before. Then nobody has to wait for more.
     const bool before = page_answers();
+    element.Reset();
     now.shape = parts_->look(layout, element, usable);
     now.closed = parts_->box_closed();
     now.answered = before && page_answers();

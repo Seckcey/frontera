@@ -72,6 +72,7 @@ public:
 // What can be seen after something went into a text box.
 struct FocusReading {
     std::optional<FocusShape> shape; // What has the keyboard, also when nobody can use it. Nothing when Windows would not say.
+    // Only asked for when no text box has the keyboard.
     bool answered = false;           // The page itself was there to say so, and not only Windows in its place.
     bool closed = false;             // The text box that was read last says that it is gone, shut or hidden.
 };
