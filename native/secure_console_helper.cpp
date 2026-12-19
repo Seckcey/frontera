@@ -63,9 +63,20 @@ bool PeerEnd::send(const peer_link::Message& message) {
 
 // ---- what is allowed
 
+// The panel and the link count alike.
+static_assert(static_cast<int>(PanelState::lost) == static_cast<int>(agent_link::Panel::lost) && static_cast<int>(PanelLoss::stop) == static_cast<int>(agent_link::PanelEnd::stop) &&
+              static_cast<int>(PanelLoss::silent) == static_cast<int>(agent_link::PanelEnd::hung) && static_cast<int>(PanelLoss::destroyed) == static_cast<int>(agent_link::PanelEnd::destroyed));
+
+bool Allowance::panel_fits_held(std::uint32_t breaks, std::uint64_t at) const {
+    if (!now_.panel) return true;
+    const auto panel = now_.panel->now();
+    return proven(panel, at) && panel.breaks == breaks;
+}
+
 bool Allowance::fits(const CaptureRef& ref, std::uint64_t at) const {
     const std::scoped_lock held(lock_);
     if (!now_.open || at >= now_.until) return false;
+    if (!panel_fits_held(now_.breaks, at)) return false;
     auto wanted = now_.ref;
     wanted.number = ref.number;
     wanted.began_ms = ref.began_ms;
@@ -85,7 +96,24 @@ ConsoleHelper::~ConsoleHelper() {
 
 bool ConsoleHelper::allowed() const {
     const auto now = clock_();
-    return permit_ && latest_ && !stopped_ && now < permit_->at && now < latest_->at + fresh_us;
+    return permit_ && latest_ && !stopped_ && now < permit_->at && now < latest_->at + fresh_us && panel_holds();
+}
+
+bool ConsoleHelper::panel_holds() const {
+    if (!ordinary_) return true;
+    const auto panel = attachment_.panel->now();
+    return proven(panel, clock_()) && panel.breaks == breaks_;
+}
+
+std::uint64_t ConsoleHelper::limit() const {
+    const auto end = std::min(permit_->at, latest_->at + fresh_us);
+    return ordinary_ ? std::min(end, attachment_.panel->now().at + panel_fresh_us) : end;
+}
+
+bool ConsoleHelper::serves(const agent_link::Message& leave) const {
+    const auto& facts = latest_->facts;
+    if (ordinary_) return leave.kind == staff_console::ScreenKind::ordinary && !leave.prelogon && facts.desktop == Desktop::standard && !facts.ui_access;
+    return leave.kind != staff_console::ScreenKind::ordinary;
 }
 
 bool ConsoleHelper::wanted() const {
@@ -100,23 +128,29 @@ void ConsoleHelper::refresh() {
     if (!allowed()) return allowance_->close();
     Allowance::Now now;
     now.open = true;
-    now.until = std::min(permit_->at, latest_->at + fresh_us);
+    now.until = limit();
+    now.panel = attachment_.panel;
+    now.breaks = breaks_;
     now.ref = {{}, latest_->facts.session, helper_, latest_->facts.desktop, permit_->stamp, permit_->context, *latest_->facts.layout, 0, 0};
     allowance_->set(now);
     if (!permit_->stamp.mapping) return; // Only to be compared. Nobody sees it, so nobody types on it.
     input_.permit({permit_->stamp, permit_->kind, permit_->prelogon, permit_->control, now.ref.session, helper_, permit_->context, permit_->page_revision, now.ref.desktop, now.ref.layout, now.until,
-                   permit_->manifest, permit_->viewer, attachment_.input_cancelled});
+                   permit_->manifest, permit_->viewer, [cancelled = attachment_.input_cancelled, allowance = allowance_, clock = clock_, breaks = breaks_] {
+                       return !allowance->panel_fits(breaks, clock()) || !cancelled || cancelled(); // Stop on the panel counts here at once as well.
+                   }});
 }
 
 void ConsoleHelper::looked(const std::optional<SurfaceFacts>& facts, std::uint64_t at) {
+    const auto panel = attachment_.panel ? attachment_.panel->now() : PanelEvidence{}; // Set once, before the first look.
     const std::scoped_lock held(looks_lock_);
-    if (arrived_.size() < 64) arrived_.push_back(facts ? std::optional(Look{*facts, at}) : std::nullopt);
+    if (arrived_.size() < 64) arrived_.push_back(facts ? std::optional(Look{*facts, at, panel}) : std::nullopt);
 }
 
 // ---- what happens
 
 void ConsoleHelper::step() {
     if (over_) return;
+    take_panel(); // Whoever pressed Stop comes before everything else.
     while (const auto message = agent_.next()) take(*message);
     if (agent_.failed() && !finishing_) { // Without the Agent there is no permission for anything.
         finishing_ = true;
@@ -139,12 +173,14 @@ void ConsoleHelper::take(const agent_link::Message& message) {
     switch (message.op) {
     case Op::open: {
         attachment_ = attach_(message);
-        if (!attachment_.peer || attachment_.memory.size() < slot_header_bytes) {
+        const bool ordinary = message.role == agent_link::Role::ordinary;
+        if (!attachment_.peer || attachment_.memory.size() < slot_header_bytes || ordinary != (attachment_.panel != nullptr)) {
             finishing_ = true;
             finishing_at_ = clock_();
             return;
         }
         helper_ = message.helper;
+        ordinary_ = ordinary; // Only now, when it has its panel as well.
         agent_link::Message reply;
         reply.op = Op::ready;
         agent_.send(reply);
@@ -154,8 +190,8 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         const auto look = looks_.find(message.look);
         // It has to rest on something that this helper has seen itself, and still be what Windows shows.
         const bool known = look != looks_.end() && look->second.facts.layout && latest_ && latest_->facts.layout && look->second.facts.desktop == latest_->facts.desktop &&
-                           look->second.facts.layout == latest_->facts.layout && look->second.facts.session == latest_->facts.session;
-        if (finishing_ || message.revision <= revision_ || !known) return withdraw();
+                           look->second.facts.layout == latest_->facts.layout && look->second.facts.session == latest_->facts.session && (!ordinary_ || (look->second.panel.state == PanelState::visible && look->second.panel.breaks == breaks_ && panel_holds()));
+        if (finishing_ || message.revision <= revision_ || !known || !serves(message)) return withdraw();
         if (permit_ && clock_() >= permit_->at) withdraw(); // The one before had already ended. This one never bridges that.
         auto leave = message;
         // It was on its way when the page went. It may still be compared, but nobody gets to see another page under its name.
@@ -185,7 +221,7 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         const auto still = [open = may_wake_, clock = clock_, until = std::min(message.at, latest_ ? latest_->at + fresh_us : 0), cancelled = attachment_.cancelled] {
             return *open && clock() < until && (!cancelled || !cancelled());
         };
-        if (finishing_ || !first || !known || !display_ || latest_->facts.desktop == Desktop::other || latest_->facts.session != message.session || !still() ||
+        if (finishing_ || !first || !known || !display_ || ordinary_ || latest_->facts.desktop == Desktop::other || latest_->facts.session != message.session || !still() ||
             !display_->begin_wake({latest_->facts.desktop, message.session, message.prelogon}, still)) {
             agent_link::Message news;
             news.op = Op::display;
@@ -202,8 +238,8 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         news.op = Op::display;
         news.revision = message.revision;
         keep_revision_ = message.revision;
-        keep_until_ = message.on && display_ ? message.at : 0;
-        news.on = display_ && display_->keep(message.on && clock_() < message.at);
+        keep_until_ = message.on && display_ && !ordinary_ ? message.at : 0; // Nobody's open desktop is kept awake.
+        news.on = display_ && !ordinary_ && display_->keep(message.on && clock_() < message.at);
         agent_.send(news);
         return;
     }
@@ -241,6 +277,25 @@ void ConsoleHelper::withdraw() {
     answer_nothing();
 }
 
+// The panel speaks for itself on its own thread, and nothing is given out from the moment that it says no. This takes back what was
+// allowed, and tells the Agent when the panel is gone for good. A panel that says nothing at all is gone as well.
+void ConsoleHelper::take_panel() {
+    if (!ordinary_) return;
+    auto panel = attachment_.panel->now();
+    const auto now = clock_();
+    if (panel.state != PanelState::lost && now > panel.beat && now - panel.beat >= panel_silent_us) panel.loss = PanelLoss::silent;
+    if (permit_ && (!proven(panel, now) || panel.breaks != breaks_)) withdraw();
+    breaks_ = panel.breaks;
+    if (panel.loss == PanelLoss::none || std::exchange(panel_told_, true)) return;
+    agent_link::Message news;
+    news.op = agent_link::Op::panel_end;
+    news.helper = helper_;
+    news.look = latest_ ? latest_->facts.sequence : 0;
+    news.at = now;
+    news.panel_end = static_cast<agent_link::PanelEnd>(panel.loss);
+    agent_.send(news);
+}
+
 void ConsoleHelper::take_looks() {
     std::vector<std::optional<Look>> arrived;
     {
@@ -266,6 +321,12 @@ void ConsoleHelper::take_looks() {
         news.desktop = look->facts.desktop;
         news.ui_access = look->facts.ui_access;
         news.display = look->facts.layout;
+        if (ordinary_) {
+            // One that was lost without ever being proven has no proof to name. The Agent hears that it is gone in any case.
+            news.panel = look->panel.state == PanelState::lost && !look->panel.sequence ? agent_link::Panel::starting : static_cast<agent_link::Panel>(look->panel.state);
+            news.panel_sequence = look->panel.sequence;
+            news.panel_at = look->panel.at;
+        }
         agent_.send(news);
         if (!same) withdraw(); // The Agent decides about the new one.
     }
@@ -309,7 +370,7 @@ void ConsoleHelper::take_capture() {
     const auto result = capture_.finished();
     if (!result) return;
     const auto ref = *std::exchange(working_, std::nullopt);
-    if (permit_ && clock_() >= permit_->at) withdraw(); // Now, because collecting can take a while. It only counts while there is leave.
+    if (permit_ && (clock_() >= permit_->at || !panel_holds())) withdraw(); // Now, because collecting can take a while. It only counts while there is leave.
     if (void_) { // It is of a time before the last break. Not even its comparison counts, because the page begins again.
         if (result->taken) capture_.discard(ref);
         return;
@@ -345,7 +406,7 @@ void ConsoleHelper::publish(const CaptureRef& ref) {
     if (slot_header_bytes + pixels.size() > attachment_.memory.size()) return answer_nothing();
     used_ = slot_header_bytes + pixels.size();
     std::memcpy(attachment_.memory.data() + slot_header_bytes, pixels.data(), pixels.size());
-    if (clock_() >= ref.until) { // Copying took too long. Nobody has heard of it yet.
+    if (clock_() >= ref.until || !panel_holds()) { // Copying took too long, or somebody has pressed Stop meanwhile. Nobody has heard of it yet.
         SecureZeroMemory(attachment_.memory.data(), used_);
         used_ = 0;
         return;
@@ -369,7 +430,7 @@ void ConsoleHelper::begin_capture() {
     const bool page = latest_->facts.desktop == Desktop::winlogon;
     // The sign-in page is compared at a steady pace, because silence is doubt. Any other screen is looked at only when asked.
     if (page ? now - began_at_ < pace_us || (permit_->revision == began_revision_ && now - began_at_ < pace_us + renewal_us) : !wanted()) return;
-    const CaptureRef ref{{}, latest_->facts.session, helper_, latest_->facts.desktop, permit_->stamp, permit_->context, *latest_->facts.layout, number_ + 1, GetTickCount64(), std::min(permit_->at, latest_->at + fresh_us)};
+    const CaptureRef ref{{}, latest_->facts.session, helper_, latest_->facts.desktop, permit_->stamp, permit_->context, *latest_->facts.layout, number_ + 1, GetTickCount64(), limit()};
     if (!capture_.begin(ref, page)) return;
     ++number_;
     working_ = ref;
@@ -471,7 +532,7 @@ std::uint64_t ConsoleHelper::next_wake() {
     if (ask_) wake = std::min(wake, asked_at_ + patience_us);
     // Only the sign-in page is looked at without being asked. Everything else waits for an event.
     if (allowed() && latest_->facts.desktop == Desktop::winlogon) wake = std::min(wake, began_at_ + pace_us + (permit_->revision == began_revision_ ? renewal_us : 0));
-    if (permit_) wake = std::min(wake, permit_->at);
+    if (permit_) wake = std::min(wake, limit());
     if (keep_until_) wake = std::min(wake, keep_until_);
     if (display_ && !display_->idle()) wake = std::min(wake, now + 2'000);
     return std::max(wake, now + 1'000); // Whatever was due now has just been done.
