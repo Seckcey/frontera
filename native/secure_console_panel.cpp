@@ -1,6 +1,6 @@
 #include "secure_console_panel.hpp"
 
-#include "managed_panel_win32.hpp"
+#include "secure_console_panel_layout.hpp"
 
 #include <wtsapi32.h>
 
@@ -23,9 +23,6 @@ using managed_panel::Rect;
 
 constexpr UINT_PTR look_timer = 1, doubt_timer = 2;
 constexpr UINT close_message = WM_APP + 41;
-constexpr int title_id = 101, status_id = 102, pause_id = 103, stop_id = 104, viewport_id = 105;
-constexpr auto stage = managed_panel::Stage::staff_sharing;
-constexpr auto pause_caption = managed_panel::tunnel_pause_caption;
 
 // What the panel's thread leaves for the others. It outlives both sides, because that thread can hang.
 struct Shared {
@@ -87,19 +84,9 @@ private:
         if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
         window_ = request_window::create_host(instance, console_panel_class, L"Frontera", true, this);
         if (!window_) return false;
-        const auto child = [&](const wchar_t* kind, const wchar_t* text, DWORD style, int id) {
-            return CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
-        };
-        title_ = managed_panel::staff_title(0).data();
-        controls_ = {
-            child(L"STATIC", title_.c_str(), SS_LEFT, title_id), child(L"STATIC", managed_panel::captions(stage).status, SS_LEFT, status_id),
-            child(L"BUTTON", pause_caption, BS_PUSHBUTTON, pause_id), child(L"BUTTON", managed_panel::stop_caption, BS_PUSHBUTTON, stop_id),
-            // The shared inspection knows the panel only with this empty part, which lies outside of what anybody can see.
-            CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, managed_panel::viewport_left, 0, managed_panel::viewport_width,
-                            managed_panel::viewport_height, window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(viewport_id)), instance, nullptr),
-            title_id, status_id, pause_id, stop_id, viewport_id,
-        };
-        if (!controls_.title || !controls_.status || !controls_.toggle || !controls_.stop || !controls_.viewport) return false;
+        title_ = panel::title_text(0);
+        controls_ = panel::make_controls(window_, instance, title_);
+        if (!controls_.title || !controls_.status || !controls_.stop) return false;
         notified_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
         power_ = RegisterPowerSettingNotification(window_, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE); // Says right away how it is now.
         return notified_ && power_ && SetTimer(window_, look_timer, 100, nullptr);
@@ -124,9 +111,7 @@ private:
     bool ground() const { return display_on_ && !locked_ && world_.ordinary(); }
 
     Check inspect() const {
-        auto text = managed_panel::captions(stage);
-        text.title = title_.c_str();
-        return managed_panel::inspect(window_, console_panel_class, this, place_->monitor, place_->dpi, font_, *layout_, controls_, text, pause_caption);
+        return panel::inspect(window_, console_panel_class, this, place_->monitor, place_->dpi, font_, *layout_, controls_, title_);
     }
 
     // Puts the panel into the corner of the display that is there now. False when there is no room or Windows refused.
@@ -144,19 +129,16 @@ private:
         }
         const HFONT font = managed_panel::create_font(place.dpi);
         if (!font) return false;
-        for (const auto child : {controls_.title, controls_.status, controls_.toggle, controls_.stop}) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        if (const auto old = std::exchange(font_, font)) DeleteObject(old);
+        const auto old = std::exchange(font_, font);
         const auto dc = GetDC(window_);
-        layout_ = dc ? managed_panel::verified_layout(place.work, place.dpi, false, stage, dc, font_, pause_caption, title_.c_str()) : std::nullopt;
+        layout_ = dc ? panel::verified_layout(place.work, place.dpi, dc, font_, title_) : std::nullopt;
         if (dc) ReleaseDC(window_, dc);
-        if (!layout_) return false;
-        const auto move = [](HWND window, const Rect& to, const Rect& origin) {
-            return SetWindowPos(window, nullptr, static_cast<int>(to.left - origin.left), static_cast<int>(to.top - origin.top), static_cast<int>(to.width()), static_cast<int>(to.height()),
-                                request_window::managed_move_flags) != FALSE;
-        };
-        if (!move(controls_.title, layout_->title, layout_->client) || !move(controls_.status, layout_->status, layout_->client) || !move(controls_.toggle, layout_->toggle, layout_->client) ||
-            !move(controls_.stop, layout_->stop, layout_->client) || !move(window_, layout_->window, {}) ||
-            !SetWindowPos(window_, nullptr, 0, 0, 0, 0, request_window::managed_show_flags) || !RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)) return false;
+        const bool done = layout_ && panel::arrange(window_, controls_, *layout_, font_);
+        if (old) {
+            if (!done) for (const auto child : {controls_.title, controls_.status, controls_.stop}) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE); // None keeps the one that goes.
+            DeleteObject(old);
+        }
+        if (!done) return false;
         place_ = place;
         return true;
     }
@@ -269,7 +251,7 @@ private:
 
     // How long it has been shown. It only informs, and it makes a quiet desktop change once a second.
     void tell_time(std::uint64_t at) {
-        const std::wstring title = managed_panel::staff_title(shown_at_ ? (at - shown_at_) / 1'000'000 : 0).data();
+        const auto title = panel::title_text(shown_at_ ? (at - shown_at_) / 1'000'000 : 0);
         if (title == title_) return;
         title_ = title;
         SetWindowTextW(controls_.title, title_.c_str());
@@ -280,8 +262,7 @@ private:
         switch (message) {
         case WM_MOUSEACTIVATE: return request_window::managed_mouse_activate;
         case WM_COMMAND:
-            if (HIWORD(wparam) == BN_CLICKED && ((LOWORD(wparam) == stop_id && reinterpret_cast<HWND>(lparam) == controls_.stop) ||
-                                                 (LOWORD(wparam) == pause_id && reinterpret_cast<HWND>(lparam) == controls_.toggle))) lose(PanelLoss::stop);
+            if (HIWORD(wparam) == BN_CLICKED && LOWORD(wparam) == panel::stop_id && reinterpret_cast<HWND>(lparam) == controls_.stop) lose(PanelLoss::stop);
             return 0;
         case WM_CLOSE: lose(PanelLoss::closed); return 0;
         case close_message: {
@@ -331,11 +312,11 @@ private:
     const std::shared_ptr<Shared> shared_;
     const PanelWorld world_;
     HWND window_ = nullptr;
-    managed_panel::Controls controls_{};
+    panel::Controls controls_;
     HFONT font_ = nullptr;
     std::wstring title_;
     std::optional<Place> place_;
-    std::optional<managed_panel::Layout> layout_;
+    std::optional<panel::Layout> layout_;
     HPOWERNOTIFY power_ = nullptr;
     bool notified_ = false, display_on_ = false, locked_ = false, placing_ = false, closing_ = false;
     Check failed_ = Check::clear; // What the first look found, while the second one is due.
