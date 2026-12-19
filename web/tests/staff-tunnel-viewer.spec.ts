@@ -1973,6 +1973,7 @@ test('a confirmed end and one that is not differ at a glance, and the red button
   }
   const [yes, no] = looks as [EndLook, EndLook];
   expect([yes.mark, no.mark]).toEqual(['"✓"', '"!"']);
+  expect([yes.background, no.background], 'dark green and bright yellow').toEqual(['rgb(23, 63, 58)', 'rgb(244, 201, 93)']);
   for (const key of ['color', 'background', 'border'] as const) expect(yes[key], key).not.toBe(no[key]);
   expect(Math.min(yes.size, no.size)).toBeGreaterThanOrEqual(20);
 });

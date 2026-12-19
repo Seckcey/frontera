@@ -60,7 +60,7 @@ body:has(#ft-root) {
 #ft-root > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   gap: 0.5rem 0.875rem;
   min-width: 0;
   padding: 0.625rem 1rem;
@@ -80,7 +80,6 @@ body:has(#ft-root) {
 #ft-root > header > div:has(#ft-status),
 #ft-root > :first-child:not(#ft-screen):not(:has(#ft-screen)) > div:has(#ft-status) {
   flex: 1 1 16rem;
-  min-height: 2.375rem;
 }
 
 #ft-device {
