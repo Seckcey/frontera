@@ -56,6 +56,12 @@ private:
 class PlayedPanel final : public PanelPort {
 public:
     PanelEvidence now() const override { const std::scoped_lock held(lock_); return evidence_; }
+    void close() override {
+        if (at_close) at_close();
+        if (!hangs) { const std::scoped_lock held(lock_); evidence_.closed = true; }
+    }
+    bool hangs = false;
+    std::function<void()> at_close; // Somebody is faster than the end.
     void beat(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.beat = at; }
     void prove(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.state = PanelState::visible; evidence_.at = evidence_.beat = at; ++evidence_.sequence; }
     void doubt() { const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::starting; }
@@ -399,6 +405,45 @@ void ends() {
             check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == agent_link::PanelEnd::stop, "Stop is heard all the same");
             if (finish) check(it.until([&] { it.peer->given_back(); return it.helper->over(); }, 150) && it.last(AgentOp::finished), "and the helper still ends in order");
         }
+    }
+    for (const auto why : {PanelLoss::stop, PanelLoss::closed}) { // Pressed at the very last moment, when everything else has already ended.
+        World it;
+        check(it.picture(), "shown");
+        it.permitting = it.proving = false;
+        it.revoke();
+        it.agent.send(World::message(AgentOp::finish));
+        it.panel->at_close = [&] { if (it.panel->now().state != PanelState::lost) it.panel->lose(why); };
+        check(it.until([&] { it.peer->given_back(); return it.helper->over(); }, 150), "the helper ends");
+        const auto place = [&](AgentOp op) { return std::find_if(it.heard.begin(), it.heard.end(), [&](const auto& m) { return m.op == op; }) - it.heard.begin(); };
+        check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == static_cast<agent_link::PanelEnd>(why) && it.count(AgentOp::finished) == 1 && place(AgentOp::panel_end) < place(AgentOp::finished),
+              "the panel's last word comes before the helper's");
+    }
+    { // A panel that cannot be taken down. Nobody can say whether somebody has pressed Stop there.
+        World it;
+        check(it.picture(), "shown");
+        it.permitting = it.proving = false;
+        it.panel->hangs = true;
+        it.revoke();
+        it.agent.send(World::message(AgentOp::finish));
+        check(it.until([&] { it.peer->given_back(); return it.helper->over(); }, 300) && !it.count(AgentOp::finished), "so the helper never calls its end complete");
+    }
+    { // The task bar moves between two looks. The panel is away and back before anybody looks again.
+        World it;
+        it.run(300'000);
+        for (int round = 0; round < 3; ++round) {
+            check(it.last(AgentOp::look)->panel == agent_link::Panel::visible, "proven");
+            it.panel->doubt();
+            it.panel->prove(*it.now);
+            it.see();
+            it.step();
+            check(it.last(AgentOp::look)->panel == agent_link::Panel::starting && it.last(AgentOp::look)->panel_sequence, "the Agent hears of it, although the panel is proven again");
+            *it.now += 1'000;
+            it.panel->prove(*it.now);
+            it.see();
+            it.step();
+            check(it.last(AgentOp::look)->panel == agent_link::Panel::visible, "and of the next proof as a new one");
+        }
+        check(!it.count(AgentOp::panel_end), "nothing has ended");
     }
     { // The desktop goes away because the PC is locked or Windows asks for an approval.
         World it;

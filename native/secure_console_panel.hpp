@@ -24,7 +24,7 @@ enum class PanelLoss : std::uint8_t {
     none,
     stop,      // Somebody pressed one of its buttons.
     closed,    // Its window was asked to close.
-    covered,   // Something is above it.
+    covered,   // Something was above it, for however short a time.
     structure, // It was hidden, disabled, moved or changed, or it could not be made.
     silent,    // Its thread has said nothing for too long. Only the helper can find that out.
     destroyed,
@@ -37,6 +37,7 @@ struct PanelEvidence {
     std::uint64_t at = 0;       // When that one was begun, on the shared clock.
     std::uint64_t beat = 0;     // When the panel's thread was last at work, whatever it found.
     std::uint32_t breaks = 0;   // How often it has stopped being proven. Leave from before a break never counts after it.
+    bool closed = false;        // It was taken down on request, and nothing of this changes any more.
     bool operator==(const PanelEvidence&) const = default;
 };
 
@@ -52,6 +53,8 @@ class PanelPort {
 public:
     virtual ~PanelPort() = default;
     virtual PanelEvidence now() const = 0; // From any thread. Never waits for the panel's own.
+    // Takes it down, after everything that somebody has already pressed there. Returns at once, and `closed` says when it is done.
+    virtual void close() = 0;
 };
 
 struct PanelWorld { // Tests replace these, because nobody locks a PC for a test.

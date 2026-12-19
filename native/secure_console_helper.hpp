@@ -122,7 +122,7 @@ public:
         std::span<std::uint8_t> memory;   // Writable, and zero.
         std::function<bool()> cancelled;  // The Agent wants no wake any more. Asked on any thread.
         std::function<bool()> input_cancelled; // The Agent wants nothing typed or clicked now. Asked on any thread.
-        std::shared_ptr<const PanelPort> panel; // The Stop panel of an ordinary helper. Any other one has none.
+        std::shared_ptr<PanelPort> panel; // The Stop panel of an ordinary helper. Any other one has none.
     };
     using Attach = std::function<Attachment(const agent_link::Message& open)>;
     using Clock = std::function<std::uint64_t()>;
@@ -174,6 +174,7 @@ private:
     std::uint32_t helper_ = 0;
     bool ordinary_ = false;
     std::uint32_t breaks_ = 0; // Of the panel, as far as they have been dealt with.
+    std::uint32_t breaks_told_ = 0; // The Agent knows about these.
     bool panel_told_ = false;
 
     std::mutex looks_lock_;

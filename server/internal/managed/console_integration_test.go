@@ -222,6 +222,9 @@ func (w *integration) device(out http.ResponseWriter, r *http.Request, secret st
 			w.say("pc " + told)
 		}
 	}
+	if op, _ := fields["op"].(string); !staffTunnelLeaseDeviceOp(op) { // Milepost knows for whom the session is. The PC does not say it.
+		fields["user_id"], fields["role"] = int64(w.scope.StaffID), string(RoleTech)
+	}
 	reply := w.ask(secret, fields)
 	if reply["state"] == "launch" && r.Header.Get("X-Frontera-Support") == "v1" {
 		binding := sha256.Sum256([]byte(fmt.Sprintf("frontera-staff-launch-v1\n%s\n%s\n%s", w.policy, reply["attempt"], reply["challenge"])))

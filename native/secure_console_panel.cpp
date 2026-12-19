@@ -48,10 +48,13 @@ public:
 
     void run() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); // Places and sizes are in real pixels.
-        if (!make()) return lose(PanelLoss::structure);
+        if (!make()) lose(PanelLoss::structure);
         {
             const std::scoped_lock held(shared_->lock);
-            if (shared_->closing) return;
+            if (shared_->closing || shared_->evidence.state == PanelState::lost) { // Nobody could ever press anything there.
+                shared_->evidence.closed = true;
+                return;
+            }
             shared_->window = window_;
         }
         MSG message{};
@@ -61,6 +64,7 @@ public:
         }
         const std::scoped_lock held(shared_->lock);
         shared_->window = nullptr;
+        shared_->evidence.closed = true;
     }
 
 private:
@@ -199,8 +203,13 @@ private:
 
     static PanelLoss named(Check check) { return check == Check::structural ? PanelLoss::structure : PanelLoss::covered; }
 
-    // Looks once, and decides. `again` is the one second look that a failed one gets, a moment later. Nothing is allowed in between.
-    // Windows can be about to lock itself, and then the panel is covered before anybody is told why. That is nobody's Stop.
+    // Certain, and not only a look that did not succeed.
+    static bool certain(Check check) { return check == Check::covered || check == Check::structural; }
+
+    // Looks once, and decides. A doubt gets one second look a moment later, which is `again`. A window that is certainly above the
+    // panel ends it, also when it is gone by then. That waits for the second look as well, for one reason only: Windows can be about to
+    // lock itself or to ask for an approval, and then the panel is covered before anybody is told why. That is nobody's Stop. Nothing is
+    // allowed in between in any case.
     void look(bool again = false) {
         if (placing_ || state() == PanelState::lost) return;
         const auto at = world_.clock();
@@ -212,16 +221,17 @@ private:
         const auto place = find_place();
         if (!place || !place_ || *place != *place_) { // Another display, scale or task bar. The panel goes to its new corner and starts over.
             doubt();
-            forgive();
+            if (!certain(failed_)) forgive(); // What was certain before it moved still is.
             if (!place || !settle(*place)) return wait(at, Check::structural);
         }
         tell_time(at);
         const auto seen = inspect();
         if (!ground()) return leave(); // It went away while we looked.
         if (failed_ != Check::clear) {
+            if (certain(seen) && !certain(failed_)) failed_ = seen;
             if (!again) return;
             const auto first = forgive();
-            if (first == Check::structural || seen != Check::clear) return lose(named(seen != Check::clear ? seen : first));
+            if (certain(first) || seen != Check::clear) return lose(named(certain(first) ? first : seen));
         } else if (seen != Check::clear && state() == PanelState::visible) {
             doubt();
             failed_ = seen;
@@ -233,8 +243,9 @@ private:
         prove(at);
     }
 
-    // The desktop is not there. That says nothing about the panel.
+    // The desktop is not there. That says nothing about the panel. A display that is merely off excuses nothing that was certain.
     void leave() {
+        if (certain(failed_) && !locked_ && world_.ordinary()) return lose(named(failed_));
         doubt();
         forgive();
         waiting_since_ = 0;
@@ -266,7 +277,17 @@ private:
                                                  (LOWORD(wparam) == pause_id && reinterpret_cast<HWND>(lparam) == controls_.toggle))) lose(PanelLoss::stop);
             return 0;
         case WM_CLOSE: lose(PanelLoss::closed); return 0;
-        case close_message: closing_ = true; PostQuitMessage(0); return 0;
+        case close_message: {
+            // Windows hands out posted messages before a click that came earlier. Whoever has already pressed Stop is heard first.
+            MSG waiting{};
+            for (int count = 0; count < 64 && PeekMessageW(&waiting, nullptr, 0, 0, PM_REMOVE | PM_QS_INPUT); ++count) {
+                TranslateMessage(&waiting);
+                DispatchMessageW(&waiting);
+            }
+            closing_ = true;
+            PostQuitMessage(0);
+            return 0;
+        }
         case WM_DESTROY:
             if (!closing_) { lose(PanelLoss::destroyed); window_ = nullptr; PostQuitMessage(0); }
             return 0;
@@ -321,12 +342,13 @@ public:
         shared_->evidence.beat = world.clock();
         thread_ = std::thread([shared = shared_, world = std::move(world)] { Panel(shared, world).run(); });
     }
+    void close() override {
+        const std::scoped_lock held(shared_->lock);
+        if (std::exchange(shared_->closing, true)) return;
+        if (shared_->window) PostMessageW(shared_->window, close_message, 0, 0);
+    }
     ~WindowsPanel() override {
-        {
-            const std::scoped_lock held(shared_->lock);
-            shared_->closing = true;
-            if (shared_->window) PostMessageW(shared_->window, close_message, 0, 0);
-        }
+        close();
         // One that hangs ends with the process. It holds nothing of this object.
         if (WaitForSingleObject(thread_.native_handle(), 500) == WAIT_OBJECT_0) thread_.join(); else thread_.detach();
     }
