@@ -1,0 +1,89 @@
+# What the sign-in page comparison says, step by step. Made-up pages, shared by Frontera's native test and the Agent's test.
+# case <name>
+# step <ms since the last> <page> <focus> <typed> <caret> <answer> <revision>
+# pages: a, b (another account), method, prompt, error, small (another size), bad (no picture)
+# focus: field, field2, button, tile, none, moving (it changed during the copy)
+# answer: initial, same, changed, unclear. again = the owner starts again after settling.
+case typing
+step 0 a field 0 1 initial 1
+step 100 a field 0 0 same 1
+step 100 a field 1 1 same 1
+step 100 a field 8 0 same 1
+step 100 a field 30 1 same 1
+step 100 a field 1 1 same 1
+step 100 a field 0 1 same 1
+case another_account
+step 0 a field 0 1 initial 1
+step 100 a field 3 1 same 1
+step 100 b field 0 1 changed 2
+step 100 b field 0 0 same 2
+step 100 b field 1 1 same 2
+case there_and_back
+step 0 a field 0 1 initial 1
+step 100 b field 0 1 changed 2
+step 100 b field 0 1 same 2
+step 100 a field 0 1 changed 3
+step 100 a field 0 1 same 3
+case account_while_typing
+step 0 a field 2 1 initial 1
+step 100 b field 3 1 changed 2
+step 100 b field 3 0 same 2
+case method
+step 0 a field 0 1 initial 1
+step 100 method field 0 1 changed 2
+step 100 method field 0 1 same 2
+case prompt_while_typing
+step 0 a field 4 1 initial 1
+step 100 prompt field 5 1 changed 2
+step 100 prompt field 5 1 same 2
+case error_while_typing
+step 0 a field 4 1 initial 1
+step 100 error field 0 1 changed 2
+step 100 error field 0 1 same 2
+case focus_to_the_next_field
+step 0 a field 4 1 initial 1
+step 100 a field2 4 1 changed 2
+step 100 a field2 5 1 same 2
+case focus_to_a_button
+step 0 a field 4 1 initial 1
+step 100 a button 4 0 changed 2
+step 100 a button 4 0 same 2
+step 100 a button 5 0 changed 3
+case typing_without_a_field
+step 0 a tile 0 0 initial 1
+step 100 a tile 0 0 same 1
+step 100 a tile 1 0 changed 2
+case focus_unknown
+step 0 a field 0 1 initial 1
+step 100 a none 0 1 unclear 1
+step 100 a field 0 1 unclear 1
+again
+step 100 a field 0 1 initial 2
+step 100 a field 1 1 same 2
+case focus_in_motion
+step 0 a field 0 1 initial 1
+step 100 a moving 0 1 unclear 1
+step 100 a field 0 1 unclear 1
+again
+step 100 a field 0 1 initial 2
+case no_picture
+step 0 a field 0 1 initial 1
+step 100 bad field 0 1 unclear 1
+again
+step 100 b field 0 1 initial 2
+case another_size
+step 0 a field 0 1 initial 1
+step 100 small field 0 1 changed 2
+step 100 small field 0 1 same 2
+case a_gap
+step 0 a field 0 1 initial 1
+step 250 a field 0 1 same 1
+step 251 a field 0 1 unclear 1
+step 100 a field 0 1 unclear 1
+again
+step 100 a field 0 1 initial 2
+case never_clear
+step 0 a none 0 1 unclear 0
+step 100 a field 0 1 unclear 0
+again
+step 100 a field 0 1 initial 1

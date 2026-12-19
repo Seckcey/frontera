@@ -23,7 +23,16 @@ try {
     $transport = (Join-Path $PSScriptRoot 'transport_tests.cpp'), "$native\staff_peer_transport.cpp", "$native\staff_peer_records.cpp"
     & cl.exe @flags $transport (Join-Path $PSScriptRoot 'fake_crypto.cpp') /Fetransport_tests.exe /link bcrypt.lib
     if ($LASTEXITCODE -ne 0) { throw 'transport_tests did not build.' }
+    $page = "$native\secure_console_page.cpp"
+    & cl.exe @flags (Join-Path $PSScriptRoot 'page_tests.cpp') $page /Fepage_tests.exe
+    if ($LASTEXITCODE -ne 0) { throw 'page_tests did not build.' }
+    & cl.exe @flags (Join-Path $PSScriptRoot 'capture_tests.cpp') "$native\secure_console_capture.cpp" "$native\secure_console_observation.cpp" $page /Fecapture_tests.exe /link user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib
+    if ($LASTEXITCODE -ne 0) { throw 'capture_tests did not build.' }
     if ($Test) {
+        & .\page_tests.exe (Join-Path $PSScriptRoot 'page_vectors.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'The page tests failed.' }
+        & .\capture_tests.exe
+        if ($LASTEXITCODE -ne 0) { throw 'The capture tests failed.' }
         & .\transport_tests.exe (Join-Path $PSScriptRoot 'transport_vectors.txt')
         if ($LASTEXITCODE -ne 0) { throw 'The transport tests failed.' }
         & .\peer_tests.exe (Join-Path $PSScriptRoot 'peer_vectors.txt')

@@ -1,0 +1,294 @@
+#include "secure_console_capture.hpp"
+
+#define NOMINMAX
+#include <windows.h>
+#include <uiautomation.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <type_traits>
+#include <utility>
+
+namespace frontera::secure_console {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+struct CloseDesktopLater { void operator()(HDESK desktop) const { if (desktop) CloseDesktop(desktop); } };
+using DesktopHandle = std::unique_ptr<std::remove_pointer_t<HDESK>, CloseDesktopLater>;
+
+// A copy through GDI is new and whole every time, and it works on every desktop. Desktop duplication would instead report that
+// nothing changed, which looks the same as a source that has frozen.
+class WindowsScreen final : public ScreenSource {
+public:
+    ~WindowsScreen() override {
+        automation_.Reset();
+        if (com_) CoUninitialize();
+        if (before_) SetThreadDesktop(before_);
+    }
+
+    bool copy(const LayoutIdentity& layout, Picture& into) override {
+        if (!follow() || !into.reserve(layout.width, layout.height) || anything_protected()) return false;
+        const HDC screen = GetDC(nullptr);
+        if (!screen) return false;
+        const HDC memory = CreateCompatibleDC(screen);
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), static_cast<LONG>(layout.width), -static_cast<LONG>(layout.height), 1, 32, BI_RGB, 0, 0, 0, 0, 0};
+        void* bits = nullptr;
+        const HBITMAP bitmap = memory ? CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        bool copied = false;
+        if (bitmap) {
+            const HGDIOBJ old = SelectObject(memory, bitmap);
+            copied = old && BitBlt(memory, 0, 0, static_cast<int>(layout.width), static_cast<int>(layout.height), screen, layout.left, layout.top, SRCCOPY | CAPTUREBLT);
+            GdiFlush();
+            const auto pixels = into.pixels();
+            if (copied) std::copy_n(static_cast<const std::uint8_t*>(bits), pixels.size(), pixels.data());
+            SecureZeroMemory(bits, pixels.size());
+            if (old) SelectObject(memory, old);
+            DeleteObject(bitmap);
+        }
+        if (memory) DeleteDC(memory);
+        ReleaseDC(nullptr, screen);
+        return copied && still_here() && !anything_protected();
+    }
+
+    // The control that has the keyboard: its number, kind and place. Never its name, value or text.
+    std::optional<FocusShape> focus(const LayoutIdentity& layout) override {
+        if (!follow()) return std::nullopt;
+        if (!automation_) {
+            if (!com_) com_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+            if (!com_ || FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation_)))) return std::nullopt;
+            ComPtr<IUIAutomation2> patience;
+            if (SUCCEEDED(automation_.As(&patience))) { patience->put_ConnectionTimeout(200); patience->put_TransactionTimeout(200); }
+        }
+        ComPtr<IUIAutomationElement> element;
+        if (FAILED(automation_->GetFocusedElement(&element)) || !element) return std::nullopt;
+        CONTROLTYPEID kind = 0;
+        BOOL masked = FALSE, enabled = FALSE, hidden = TRUE;
+        RECT box{};
+        int process = 0;
+        SAFEARRAY* numbers = nullptr;
+        if (FAILED(element->get_CurrentControlType(&kind)) || FAILED(element->get_CurrentIsPassword(&masked)) || FAILED(element->get_CurrentIsEnabled(&enabled)) ||
+            FAILED(element->get_CurrentIsOffscreen(&hidden)) || FAILED(element->get_CurrentBoundingRectangle(&box)) || FAILED(element->get_CurrentProcessId(&process)) ||
+            FAILED(element->GetRuntimeId(&numbers)) || !numbers) return std::nullopt;
+        FocusShape shape{static_cast<std::uint32_t>(process), {}, kind, kind == UIA_EditControlTypeId, masked != FALSE,
+                         {box.left - layout.left, box.top - layout.top, box.right - layout.left, box.bottom - layout.top}};
+        LONG low = 0, high = -1;
+        bool complete = SUCCEEDED(SafeArrayGetLBound(numbers, 1, &low)) && SUCCEEDED(SafeArrayGetUBound(numbers, 1, &high)) && high - low < 32;
+        for (LONG at = low; complete && at <= high; ++at) {
+            int part = 0;
+            complete = SUCCEEDED(SafeArrayGetElement(numbers, &at, &part));
+            shape.identity.push_back(part);
+        }
+        SafeArrayDestroy(numbers);
+        if (!complete || shape.identity.empty() || !enabled || hidden || !still_here()) return std::nullopt;
+        return shape;
+    }
+
+private:
+    static bool name_of(HDESK desktop, wchar_t (&name)[64]) {
+        DWORD bytes = 0;
+        return desktop && GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name) - sizeof(wchar_t), &bytes);
+    }
+
+    // Pictures and focus come from the desktop this thread is on, so it moves along with the one that has the input.
+    bool follow() {
+        if (still_here()) return true;
+        automation_.Reset();
+        DesktopHandle next(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS | DESKTOP_HOOKCONTROL));
+        if (!next) return false;
+        if (!before_) before_ = GetThreadDesktop(GetCurrentThreadId());
+        if (!SetThreadDesktop(next.get())) return false;
+        own_ = std::move(next);
+        return true;
+    }
+    bool still_here() const {
+        const DesktopHandle input(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS));
+        wchar_t wanted[64]{}, own[64]{};
+        return own_ && name_of(input.get(), wanted) && name_of(own_.get(), own) && CompareStringOrdinal(wanted, -1, own, -1, TRUE) == CSTR_EQUAL;
+    }
+
+    // Windows leaves a protected window out of the copy, or blackens it. Then the copy is not what is on the screen.
+    bool anything_protected() const {
+        bool found = false;
+        const BOOL all = EnumDesktopWindows(own_.get(), [](HWND window, LPARAM data) -> BOOL {
+            DWORD affinity = WDA_NONE;
+            if (IsWindowVisible(window) && (!GetWindowDisplayAffinity(window, &affinity) || affinity != WDA_NONE)) *reinterpret_cast<bool*>(data) = true;
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&found));
+        return !all || found;
+    }
+
+    ComPtr<IUIAutomation> automation_;
+    DesktopHandle own_;
+    HDESK before_ = nullptr;
+    bool com_ = false;
+};
+
+} // namespace
+
+std::unique_ptr<ScreenSource> windows_screen_source() { return std::make_unique<WindowsScreen>(); }
+
+Picture& Picture::operator=(Picture&& other) noexcept {
+    if (this == &other) return *this;
+    clear();
+    width_ = std::exchange(other.width_, 0);
+    height_ = std::exchange(other.height_, 0);
+    pixels_ = std::exchange(other.pixels_, {});
+    return *this;
+}
+
+bool Picture::reserve(std::uint32_t width, std::uint32_t height) {
+    if (!staff_console::valid_screen(width, height)) return false;
+    const auto size = std::size_t{width} * height * 4;
+    if (pixels_.size() != size) {
+        clear();
+        pixels_.resize(size);
+    }
+    width_ = width;
+    height_ = height;
+    return true;
+}
+
+void Picture::clear() noexcept {
+    if (!pixels_.empty()) SecureZeroMemory(pixels_.data(), pixels_.size());
+    pixels_.clear();
+    pixels_.shrink_to_fit();
+    width_ = height_ = 0;
+}
+
+struct ProtectedCapture::Shared {
+    std::unique_ptr<ScreenSource> source;
+    Current current;
+    std::mutex lock;
+    std::condition_variable changed;
+    enum class Phase { idle, wanted, working, done } phase = Phase::idle; // Done holds until the picture is given back.
+    CaptureRef ref;
+    bool page_wanted = false, reported = false, start_again = false, stopping = false, thread_over = false;
+    CaptureResult result;
+    Picture picture;
+    PageComparer pages; // Used on the capture thread only.
+
+    void give_back() {
+        picture.clear();
+        result = {};
+        ref = {};
+        reported = false;
+        phase = Phase::idle;
+        changed.notify_all();
+    }
+};
+
+ProtectedCapture::ProtectedCapture(std::unique_ptr<ScreenSource> source, Current current) : shared_(std::make_shared<Shared>()) {
+    shared_->source = std::move(source);
+    shared_->current = std::move(current);
+    thread_ = std::thread(run, shared_);
+}
+
+ProtectedCapture::~ProtectedCapture() {
+    stop();
+    if (given_back(500)) thread_.join();
+    else thread_.detach();
+}
+
+void ProtectedCapture::run(std::shared_ptr<Shared> shared) {
+    auto& it = *shared;
+    for (;;) {
+        CaptureRef ref;
+        bool page_wanted = false;
+        {
+            std::unique_lock held(it.lock);
+            it.changed.wait(held, [&] { return it.stopping || it.phase == Shared::Phase::wanted; });
+            if (it.stopping) break;
+            it.phase = Shared::Phase::working;
+            ref = it.ref;
+            page_wanted = it.page_wanted;
+            if (std::exchange(it.start_again, false)) it.pages.start_again();
+        }
+        // Windows is asked without the lock, so that a Stop never waits for it.
+        CaptureResult result{ref, false, std::nullopt};
+        Picture picture;
+        if (it.current(ref)) {
+            PageSample sample;
+            if (page_wanted) sample.before = it.source->focus(ref.layout);
+            const bool copied = it.source->copy(ref.layout, picture);
+            if (page_wanted) {
+                sample.after = it.source->focus(ref.layout);
+                if (copied) { sample.width = picture.width(); sample.height = picture.height(); sample.pixels = picture.pixels(); }
+                sample.dpi = ref.layout.dpi;
+                sample.time_ms = ref.began_ms;
+                result.page = it.pages.compare(sample);
+            }
+            const bool same_page = !result.page || result.page->comparison == PageComparison::initial || result.page->comparison == PageComparison::same;
+            result.taken = copied && same_page && it.current(ref);
+        }
+        if (!result.taken) picture.clear();
+
+        const std::scoped_lock held(it.lock);
+        if (it.stopping) break;
+        it.picture = std::move(picture);
+        it.result = std::move(result);
+        it.phase = Shared::Phase::done;
+        it.changed.notify_all();
+    }
+    it.source.reset(); // On its own thread, where its desktop and its connection belong.
+    it.pages.start_again(); // Wipes the page's first picture.
+    const std::scoped_lock held(it.lock);
+    it.give_back();
+    it.thread_over = true;
+    it.changed.notify_all();
+}
+
+bool ProtectedCapture::begin(const CaptureRef& ref, bool sign_in_page) {
+    const std::scoped_lock held(shared_->lock);
+    if (shared_->stopping || shared_->phase != Shared::Phase::idle || !ref.number) return false;
+    shared_->ref = ref;
+    shared_->page_wanted = sign_in_page;
+    shared_->phase = Shared::Phase::wanted;
+    shared_->changed.notify_all();
+    return true;
+}
+
+std::optional<CaptureResult> ProtectedCapture::finished() {
+    const std::scoped_lock held(shared_->lock);
+    if (shared_->phase != Shared::Phase::done || std::exchange(shared_->reported, true)) return std::nullopt;
+    auto result = shared_->result;
+    if (!result.taken) shared_->give_back();
+    return result;
+}
+
+std::optional<Picture> ProtectedCapture::hand_over(const CaptureRef& ref) {
+    const bool current = shared_->current(ref);
+    const std::scoped_lock held(shared_->lock);
+    if (shared_->phase != Shared::Phase::done || !shared_->reported || shared_->ref != ref) return std::nullopt;
+    std::optional<Picture> picture;
+    if (current && !shared_->stopping) picture = std::move(shared_->picture);
+    shared_->give_back();
+    return picture;
+}
+
+void ProtectedCapture::discard(const CaptureRef& ref) {
+    const std::scoped_lock held(shared_->lock);
+    if (shared_->phase == Shared::Phase::done && shared_->ref == ref) shared_->give_back();
+}
+
+bool ProtectedCapture::page_may_start_again() {
+    const std::scoped_lock held(shared_->lock);
+    if (shared_->stopping || shared_->phase != Shared::Phase::idle) return false;
+    shared_->start_again = true;
+    return true;
+}
+
+void ProtectedCapture::stop() {
+    const std::scoped_lock held(shared_->lock);
+    shared_->stopping = true;
+    if (shared_->phase == Shared::Phase::done) shared_->give_back(); // The rest is given back by the thread.
+    shared_->changed.notify_all();
+}
+
+bool ProtectedCapture::given_back(std::uint32_t wait_ms) {
+    std::unique_lock held(shared_->lock);
+    return shared_->changed.wait_for(held, std::chrono::milliseconds(wait_ms), [&] { return shared_->thread_over || (!shared_->stopping && shared_->phase == Shared::Phase::idle); });
+}
+
+} // namespace frontera::secure_console

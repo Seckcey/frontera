@@ -8,7 +8,7 @@
 //
 // Typed text is never written to the log, only its length.
 #define NOMINMAX
-#include "../../native/secure_console_observation.hpp"
+#include "../../native/secure_console_capture.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -16,6 +16,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <wtsapi32.h>
+#include <uiautomation.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -377,6 +378,72 @@ bool other_user_showing() {
     return true;
 }
 
+// Where the keyboard goes, in shapes and numbers only. Never asks for a name, a value or any text.
+void focus_shape(const char* label) {
+    static ComPtr<IUIAutomation> automation;
+    const auto begin = GetTickCount64();
+    HRESULT hr = automation ? S_OK : CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation));
+    ComPtr<IUIAutomationElement> element;
+    if (SUCCEEDED(hr)) hr = automation->GetFocusedElement(&element);
+    if (FAILED(hr) || !element) { say("focus %s: none, 0x%08lx after %llu ms", label, hr, GetTickCount64() - begin); return; }
+    CONTROLTYPEID type = 0;
+    BOOL password = FALSE, enabled = FALSE, offscreen = FALSE;
+    RECT box{};
+    int process = 0;
+    element->get_CurrentControlType(&type);
+    element->get_CurrentIsPassword(&password);
+    element->get_CurrentIsEnabled(&enabled);
+    element->get_CurrentIsOffscreen(&offscreen);
+    element->get_CurrentBoundingRectangle(&box);
+    element->get_CurrentProcessId(&process);
+    std::string id;
+    SAFEARRAY* runtime = nullptr;
+    if (SUCCEEDED(element->GetRuntimeId(&runtime)) && runtime) {
+        LONG low = 0, high = -1;
+        SafeArrayGetLBound(runtime, 1, &low);
+        SafeArrayGetUBound(runtime, 1, &high);
+        for (LONG at = low; at <= high; ++at) { int part = 0; SafeArrayGetElement(runtime, &at, &part); id += (id.empty() ? "" : ".") + std::to_string(part); }
+        SafeArrayDestroy(runtime);
+    }
+    say("focus %s: type %ld password %d enabled %d offscreen %d box %ld,%ld,%ld,%ld process %d id %s, %llu ms", label, type, password, enabled, offscreen, box.left, box.top, box.right, box.bottom,
+        process, id.c_str(), GetTickCount64() - begin);
+}
+
+// Runs the production capture and page comparison ten times a second, as an attempt would. Logs answers and times, no pictures.
+volatile bool paging = false;
+void pages() {
+    using namespace frontera::secure_console;
+    SurfaceObserver observer(1);
+    ProtectedCapture capture(windows_screen_source(), [](const CaptureRef&) { return true; });
+    const char* const names[] = {"UNCLEAR", "initial", "same", "CHANGED"};
+    std::uint32_t number = 0, revision = 0;
+    unsigned counts[4] = {}, streak = 0, missed = 0;
+    ULONGLONG slowest = 0, from = GetTickCount64();
+    while (paging) {
+        const auto began = GetTickCount64();
+        const auto seen = observer.read();
+        if (seen && seen->layout && seen->desktop == Desktop::winlogon) {
+            const CaptureRef ref{{"a", "c", "b", 1, 1}, seen->session, 1, {1, 1}, 1, *seen->layout, ++number, began};
+            std::optional<CaptureResult> result;
+            if (capture.begin(ref, true)) while (!(result = capture.finished()) && GetTickCount64() - began < 2'000) Sleep(1);
+            if (result && result->page) {
+                const auto answer = static_cast<int>(result->page->comparison);
+                ++counts[answer];
+                slowest = std::max(slowest, GetTickCount64() - began);
+                if (answer == 2) ++streak;
+                if (answer != 2 || result->page->revision != revision) { say("page: %s revision %u, after %u the same", names[answer], result->page->revision, streak); streak = 0; }
+                revision = result->page->revision;
+                if (result->taken) capture.discard(ref);
+                if (answer == 0) capture.page_may_start_again();
+            } else ++missed;
+        }
+        const auto spent = GetTickCount64() - began;
+        Sleep(spent < 100 ? static_cast<DWORD>(100 - spent) : 1);
+    }
+    capture.stop();
+    say("pages: initial %u, same %u, changed %u, unclear %u, missed %u, slowest %llu ms, over %llu ms, given back %d", counts[1], counts[2], counts[3], counts[0], missed, slowest, GetTickCount64() - from, capture.given_back(1'000));
+}
+
 int worker(const std::wstring& steps) {
     _wfopen_s(&log_file, (folder + L"\\worker.log").c_str(), L"a");
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -392,7 +459,7 @@ int worker(const std::wstring& steps) {
 
     InputDesktop desktop;
     Panel panel;
-    std::thread watcher;
+    std::thread watcher, pager;
     std::ifstream file(steps);
     for (std::string line; std::getline(file, line);) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -418,6 +485,9 @@ int worker(const std::wstring& steps) {
                 seen->layout ? seen->layout->rotation : 0, seen->layout ? seen->layout->dpi : 0, seen->ui_access);
             continue;
         }
+        if (step == "focus") { std::string label; words >> label; if (desktop.attach()) focus_shape(label.c_str()); continue; }
+        if (step == "pages") { std::string state; words >> state; if (state == "on") { paging = true; pager = std::thread(pages); } else { paging = false; if (pager.joinable()) pager.join(); } continue; }
+        if (step == "note") { std::string label; words >> label; say("-- %s", label.c_str()); continue; }
         if (step == "unwatch") { watching = false; continue; }
         if (step == "until") {
             std::string wanted;
@@ -475,8 +545,9 @@ int worker(const std::wstring& steps) {
             say("panelclick: %s", panel_clicks > before ? "RECEIVED" : "not received");
         } else say("unknown step %s", step.c_str());
     }
-    watching = false;
+    watching = paging = false;
     if (watcher.joinable()) watcher.join();
+    if (pager.joinable()) pager.join();
     say("worker: done on %s", input_desktop_name().c_str());
     return 0;
 }
