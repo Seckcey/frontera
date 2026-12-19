@@ -2,11 +2,14 @@
 
 #include <windows.h>
 #include <shellscalingapi.h>
+#include <wtsapi32.h>
 
 #include <array>
 #include <memory>
 #include <type_traits>
 #include <vector>
+
+#pragma comment(lib, "wtsapi32.lib")
 
 namespace frontera::secure_console {
 namespace {
@@ -96,7 +99,56 @@ std::optional<LayoutIdentity> read_layout() {
     return active.size() == paths.size() ? only_display(active) : std::nullopt;
 }
 
+bool is_default(HANDLE desktop) {
+    std::array<wchar_t, 64> name{};
+    DWORD bytes = 0;
+    return desktop && GetUserObjectInformationW(desktop, UOI_NAME, name.data(), static_cast<DWORD>(sizeof(name) - sizeof(wchar_t)), &bytes) &&
+           classify_desktop(name.data(), true) == Desktop::standard;
+}
+
+// Local, in use by somebody, and not locked.
+bool unlocked(std::uint32_t session) {
+    const auto value = [](WTS_INFO_CLASS what, DWORD least, auto&& use) {
+        wchar_t* data = nullptr;
+        DWORD bytes = 0;
+        if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, what, &data, &bytes) || !data) return false;
+        const bool result = bytes >= least && use(data);
+        WTSFreeMemory(data);
+        return result;
+    };
+    return value(WTSClientProtocolType, sizeof(USHORT), [](const wchar_t* data) { return *reinterpret_cast<const USHORT*>(data) == 0; }) &&
+           value(WTSSessionInfoEx, sizeof(WTSINFOEXW), [&](const wchar_t* data) {
+               const auto& info = *reinterpret_cast<const WTSINFOEXW*>(data);
+               const auto& level = info.Data.WTSInfoExLevel1;
+               return info.Level == 1 && level.SessionId == session && level.SessionState == WTSActive && level.UserName[0] != 0 && level.SessionFlags == WTS_SESSIONSTATE_UNLOCK;
+           });
+}
+
 } // namespace
+
+OwnToken read_own_token() {
+    HANDLE opened = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &opened)) return OwnToken::other;
+    const Handle own(opened);
+    DWORD bytes = 0, session = 0, elevated = 1, ui_access = 1, container = 1;
+    alignas(void*) std::array<std::uint8_t, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> user{};
+    alignas(void*) std::array<std::uint8_t, sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE> label{};
+    const auto number = [&](TOKEN_INFORMATION_CLASS what, DWORD& into) { return GetTokenInformation(own.get(), what, &into, sizeof(into), &bytes) && bytes == sizeof(into); };
+    if (!number(TokenSessionId, session) || !session || !number(TokenUIAccess, ui_access) || ui_access || !GetTokenInformation(own.get(), TokenUser, user.data(), static_cast<DWORD>(user.size()), &bytes)) return OwnToken::other;
+    const PSID account = reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid;
+    if (IsWellKnownSid(account, WinLocalSystemSid)) return OwnToken::system;
+    if (IsWellKnownSid(account, WinLocalServiceSid) || IsWellKnownSid(account, WinNetworkServiceSid) || IsWellKnownSid(account, WinAnonymousSid)) return OwnToken::other;
+    if (!number(TokenElevation, elevated) || elevated || !number(TokenIsAppContainer, container) || container ||
+        !GetTokenInformation(own.get(), TokenIntegrityLevel, label.data(), static_cast<DWORD>(label.size()), &bytes)) return OwnToken::other;
+    return IsWellKnownSid(reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(label.data())->Label.Sid, WinMediumLabelSid) ? OwnToken::ordinary : OwnToken::other;
+}
+
+bool ordinary_desktop(std::uint32_t session) {
+    DWORD own = 0;
+    if (!session || !ProcessIdToSessionId(GetCurrentProcessId(), &own) || own != session || WTSGetActiveConsoleSessionId() != session || !unlocked(session) ||
+        !is_default(GetThreadDesktop(GetCurrentThreadId()))) return false;
+    return read_desktop() == Desktop::standard && WTSGetActiveConsoleSessionId() == session;
+}
 
 Desktop classify_desktop(std::wstring_view name, bool receives_input) {
     const auto is = [&](std::wstring_view known) {
