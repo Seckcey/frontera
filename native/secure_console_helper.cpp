@@ -12,7 +12,7 @@ std::optional<agent_link::Message> AgentEnd::next() {
     const auto record = pipe_.next();
     if (!record) return std::nullopt;
     auto message = agent_link::decode(*record, link_, received_ + 1);
-    if (!message || message->op > agent_link::Op::finish || !order_.next(message->op)) {
+    if (!message || message->op >= agent_link::Op::ready || !order_.next(message->op)) { // Not what only a helper may say.
         broken_ = true;
         return std::nullopt;
     }

@@ -785,6 +785,37 @@ void chaos() {
     check(got > 300 && none > 50 && accounts > 150, "everything happened often: " + std::to_string(got) + ", " + std::to_string(none) + ", " + std::to_string(accounts));
 }
 
+// The helper's real end of its link with the Agent hears everything that an Agent may say, and nothing else.
+void real_agent_end() {
+    for (const bool wrong : {false, true}) {
+        const auto name = L"\\\\.\\pipe\\8West.Frontera.HelperTests.Agent." + std::to_wstring(GetCurrentProcessId()) + (wrong ? L".a" : L".b");
+        const HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_REJECT_REMOTE_CLIENTS, 1, 4'096, 4'096, 0, nullptr);
+        const HANDLE client = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        check(server != INVALID_HANDLE_VALUE && client != INVALID_HANDLE_VALUE, "a pipe");
+        {
+            AgentEnd helper(client, agent_id);
+            records::RecordPipe agent(server, {'F', 'H', 'C', '1'}, link_header_bytes, link_max_bytes);
+            std::uint32_t said = 0;
+            const auto say = [&](AgentOp op) {
+                auto made = World::message(op);
+                made.helper = made.section_bytes = 1;
+                made.peer_link = peer_id;
+                made.section = made.revision = made.look = made.at = made.sequence = 1;
+                made.channel = 2;
+                agent.send(*agent_link::encode(made, agent_id, ++said));
+            };
+            const auto heard = [&](AgentOp op) { return WaitForSingleObject(helper.ready(), 2'000) == WAIT_OBJECT_0 && helper.next().value_or(World::message({})).op == op; };
+            say(AgentOp::open);
+            check(heard(AgentOp::open) && helper.send(World::message(AgentOp::ready)), "the link opens");
+            for (const auto op : {AgentOp::permit, AgentOp::wake, AgentOp::keep, AgentOp::revoke}) { say(op); check(heard(op) && !helper.failed(), "the helper hears " + std::to_string(static_cast<int>(op))); }
+            say(wrong ? AgentOp::page : AgentOp::finish);
+            check(heard(AgentOp::finish) != wrong && helper.failed() == wrong, wrong ? "only a helper speaks of pages" : "and the last word");
+        }
+        CloseHandle(client);
+        CloseHandle(server);
+    }
+}
+
 // The real pipe and the real memory, as two processes would have them.
 void real_ends() {
     const auto name = L"\\\\.\\pipe\\8West.Frontera.HelperTests." + std::to_wstring(GetCurrentProcessId());
@@ -864,6 +895,7 @@ int main(int count, char** values) {
         displays();
         endings();
         chaos();
+        real_agent_end();
         real_ends();
         std::cout << "Frontera helper (native) passed " << checks << " checks\n";
         return 0;
