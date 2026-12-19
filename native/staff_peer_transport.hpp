@@ -132,6 +132,7 @@ private:
     bool local_live(const Clock& now) const { return local_ && within(hard_, now) && within(*local_, now); }
     bool peer_live(const Clock& now) const { return peer_ && within(hard_, now) && within(*peer_, now); }
     std::optional<double> progress_deadline() const;
+    const char* overdue(const Clock& now) const; // The limit that has passed, or null.
 
     void check();
     bool forwarding();
@@ -185,7 +186,7 @@ private:
     bool challenge_sent_ = false;
     double last_challenge_ = 0;
     std::int64_t challenge_sequence_ = 0, local_sequence_ = 0, drained_sequence_ = 0, peer_sequence_ = 0;
-    std::optional<Limit> local_, peer_;
+    std::optional<Limit> local_, peer_, granted_; // The last grant ends by itself, even while newer leases are live.
     std::string lease_wire_;
     std::int64_t grant_sequence_ = 0, granted_local_ = 0, granted_peer_ = 0;
 

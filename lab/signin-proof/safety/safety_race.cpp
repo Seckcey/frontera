@@ -98,12 +98,8 @@ private:
         noticed_ = told_ = true; // The change goes to the viewer in order, behind the pictures sent before it.
         state_.observe(++now_, scope_, screen(front_));
     }
-    // A fresh look at Windows. True while it still shows what this work belongs to.
-    bool still_home() {
-        if (front_ == home) return true;
-        notice();
-        return false;
-    }
+    // A fresh look at Windows.
+    void look_again() { if (front_ != home) notice(); }
 
     // The viewer's own record. It knows only what it was told, and sees what is really in front when a picture appears.
     bool paint(const FrameRef& frame, std::uint32_t content) {
@@ -142,25 +138,26 @@ private:
         finish(work, taken == true ? Delivery::delivered : Delivery::unknown);
     }
 
-    // Finishes the picture that was in progress. Whatever the host counts here must still belong to the screen in front.
+    // Finishes the picture that was in progress. Whatever the host counts here must still belong to the screen in front, also when
+    // it has just learned of the change.
     void resume_picture(std::uint32_t capture, const FrameRef& frame) {
         const auto counted = [&](bool taken) { if (taken && front_ != home) ++result_.stale_answers; return taken; };
         const bool looks = adapter_.looks_before_pictures;
         switch (iteration_ / 5 % 4) {
         case 1: { // Being taken. It shows whatever is in front when it is done.
             const auto content = front_;
-            if (looks && !still_home()) { state_.end_capture(++now_, scope_, capture, true); return; }
+            if (looks) look_again();
             if (!counted(state_.end_capture(++now_, scope_, capture, true))) return;
             if (counted(state_.frame(++now_, scope_, capture, frame)) && content != home) ++result_.mixed_pictures;
             return;
         }
         case 2: // Taken before, and not sent yet.
-            if (looks && !still_home()) { state_.frame(++now_, scope_, capture, frame); return; }
+            if (looks) look_again();
             counted(state_.frame(++now_, scope_, capture, frame));
             return;
         case 3: // On its way. The host cannot call it back, only refuse its answer.
             if (!paint(frame, home)) return;
-            if (looks && !still_home()) { state_.ack(++now_, frame); return; }
+            if (looks) look_again();
             counted(state_.ack(++now_, frame));
             return;
         default: return;

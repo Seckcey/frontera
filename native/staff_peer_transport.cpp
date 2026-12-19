@@ -134,11 +134,17 @@ void PeerTransport::check() {
         if (now.monotonic >= stop_by_) finish(reason_);
         return;
     }
-    if (phase_ == TransportPhase::joining && now.monotonic >= join_by_) return leave("join_timeout", true);
-    if ((local_ && !local_live(now)) || (peer_ && !peer_live(now))) return leave("lease_expired", true);
-    if (phase_ != TransportPhase::active) return;
-    if (!first_painted_ && now.monotonic >= first_frame_by_) return leave("first_frame_timeout", true);
-    if (const auto progress = progress_deadline(); progress && now.monotonic >= *progress) leave("progress_timeout", true);
+    if (const auto* reason = overdue(now)) leave(reason, true);
+}
+
+const char* PeerTransport::overdue(const Clock& now) const {
+    if (!within(hard_, now)) return "hard_expiry";
+    if (phase_ == TransportPhase::joining && now.monotonic >= join_by_) return "join_timeout";
+    if ((local_ && !within(*local_, now)) || (peer_ && !within(*peer_, now)) || (granted_ && !within(*granted_, now))) return "lease_expired";
+    if (phase_ != TransportPhase::active) return nullptr;
+    if (!first_painted_ && now.monotonic >= first_frame_by_) return "first_frame_timeout";
+    if (const auto progress = progress_deadline(); progress && now.monotonic >= *progress) return "progress_timeout";
+    return nullptr;
 }
 
 std::optional<double> PeerTransport::next_wake() {
@@ -159,6 +165,7 @@ std::optional<double> PeerTransport::next_wake() {
     if (phase_ == TransportPhase::joining) consider(join_by_);
     if (local_) consider_limit(*local_);
     if (peer_) consider_limit(*peer_);
+    if (granted_) consider_limit(*granted_);
     if (scheduled_ && !inflight_) consider(last_challenge_ + challenge_pace_ms);
     if (phase_ == TransportPhase::active && !first_painted_) consider(first_frame_by_);
     if (const auto progress = progress_deadline()) consider(*progress);
@@ -172,7 +179,8 @@ void PeerTransport::tick() {
 
 bool PeerTransport::forwarding() {
     check();
-    const auto now = port_.now();
+    const auto now = port_.now(); // One reading decides everything below.
+    if (running()) if (const auto* reason = overdue(now)) leave(reason, true);
     return phase_ == TransportPhase::active && local_ready_ && peer_ready_ && both_open() && local_live(now) && peer_live(now);
 }
 
@@ -192,6 +200,7 @@ bool PeerTransport::send_record(RecordKind kind, View plain) {
     const auto allowed = [&] {
         check();
         const auto now = port_.now();
+        if (running()) if (const auto* reason = overdue(now)) leave(reason, true);
         if (!running() || !sender_ || !both_open() || !media_admitted_ || !local_live(now)) return false;
         if (kind == RecordKind::ready) return phase_ == TransportPhase::joining && !local_ready_ && server_ready_;
         if (kind == RecordKind::lease) return local_ready_;
@@ -217,7 +226,9 @@ void PeerTransport::answer_challenge(const std::string& nonce) {
     const auto envelope = sign_envelope("{\"type\":\"frontera-challenge-v2\",\"digest\":\"" + manifest_->digest_text + "\",\"role\":\"host\",\"seq\":" + std::to_string(sequence) +
                                             ",\"nonce\":\"" + nonce + "\"}", keys_.signing.secret);
     if (!envelope) return crypto_failed("crypto_error");
-    const auto sent = port_.now().monotonic;
+    const auto now = port_.now(); // Signing took time.
+    if (const auto* reason = overdue(now)) return leave(reason, true);
+    const auto sent = now.monotonic;
     if (!send_text(*envelope)) {
         leave("control_send_failed", false);
         return finish("control_send_failed");
@@ -256,6 +267,7 @@ void PeerTransport::shake_hands() {
     send_key_.clear();
     if (!started) return crypto_failed("crypto_error");
     sender_ = std::move(sender);
+    if (const auto* reason = overdue(port_.now())) return leave(reason, true);
     if (!send_packet(Bytes(header.begin(), header.end())) || !send_record(RecordKind::ready, view_of(lease_wire_))) return leave("media_send_failed", true);
     local_ready_ = true;
     const auto early = std::exchange(early_, {});
@@ -266,6 +278,7 @@ void PeerTransport::shake_hands() {
 void PeerTransport::activate() {
     check();
     const auto now = port_.now();
+    if (running()) if (const auto* reason = overdue(now)) return leave(reason, true);
     if (phase_ != TransportPhase::joining || !local_ready_ || !peer_ready_ || !both_open() || !local_live(now) || !peer_live(now)) return;
     phase_ = TransportPhase::active;
     first_frame_by_ = std::min(now.monotonic + first_frame_ms, hard_.monotonic);
@@ -278,8 +291,10 @@ void PeerTransport::grant() {
     granted_local_ = local_sequence_;
     granted_peer_ = peer_sequence_;
     if (grant_sequence_ >= max_safe_integer) return leave("sequence_overflow", true);
-    const TransportGrant grant{++grant_sequence_, granted_local_, granted_peer_, std::min({local_->monotonic, peer_->monotonic, hard_.monotonic}),
-                               std::min({local_->wall, peer_->wall, hard_.wall})};
+    const Limit until{std::min({local_->monotonic, peer_->monotonic, hard_.monotonic}), std::min({local_->wall, peer_->wall, hard_.wall})};
+    if (const auto* reason = overdue(port_.now())) return leave(reason, true);
+    granted_ = until;
+    const TransportGrant grant{++grant_sequence_, granted_local_, granted_peer_, until.monotonic, until.wall};
     if (!observer_.granted(grant)) leave("callback_error", true);
 }
 
@@ -292,8 +307,8 @@ bool PeerTransport::accept_peer_lease(const Bytes& payload, std::int64_t sequenc
     if (!envelope) return false;
     const auto lease = read_lease(envelope->fields, manifest_->digest_text, "viewer", hard_.wall, first ? 0 : peer_sequence_);
     if (!lease || lease->sequence != sequence || peer_nonces_.contains(lease->nonce)) return false;
-    check();
     const auto now = port_.now();
+    if (const auto* reason = overdue(now)) { leave(reason, true); return false; } // Nothing that has run out is ever replaced.
     if (phase_ != (first ? TransportPhase::joining : TransportPhase::active) || !local_live(now) || (first ? peer_.has_value() : !peer_live(now))) return false;
     const auto wall = std::min(lease->expires, hard_.wall);
     const auto left = std::min(lease->ttl_ms, wall - arrived.wall);
@@ -353,6 +368,7 @@ void PeerTransport::received(View packet) {
     if (record->kind != RecordKind::input) return leave("forbidden_viewer_record", true);
     if (!first_painted_) return leave("input_before_first_frame_ack", true);
     if (record->payload.size() > staff_console::max_input_bytes || !staff_console::detail::InputText(record->payload).valid()) return leave("invalid_remote_input", true);
+    if (const auto* reason = overdue(port_.now())) return leave(reason, true);
     if (!observer_.input(record->payload)) leave("callback_error", true);
 }
 
@@ -490,9 +506,8 @@ void PeerTransport::on_lease(const Envelope& envelope, std::string_view raw, con
     if (!inflight_) return leave("unsolicited_lease", true);
     const auto lease = read_lease(envelope.fields, manifest_->digest_text, "host", hard_.wall, local_sequence_);
     if (!lease || lease->sequence != inflight_->sequence || lease->nonce != inflight_->nonce) return leave("invalid_lease", true);
-    check();
-    if (!running()) return drain_lease(envelope, false);
     const auto now = port_.now();
+    if (const auto* reason = overdue(now)) { leave(reason, true); return drain_lease(envelope, false); } // Nothing that has run out is ever replaced.
     const auto wall = std::min(lease->expires, hard_.wall);
     if (arrived.wall >= wall) return leave("invalid_lease", true);
     // Counts from when we asked, never from when the answer came.
@@ -623,8 +638,7 @@ void PeerTransport::leave(std::string reason, bool tell_relay) {
     cleanup_asked_ = true;
     observer_.clean_up(); // May answer right here.
     if (phase_ == TransportPhase::ended) return;
-    const bool told = !tell_relay || send_text(stop_request);
-    if (cleanup_broken_) return finish("cleanup_failed");
+    const bool told = !tell_relay || send_text(stop_request); // Also after a failed cleanup, so that the signed end still arrives.
     if (!manifest_ || !open_[0] || !told) return finish(reason_);
     if (!within(hard_, port_.now())) return finish("hard_expiry");
     confirm_stop();

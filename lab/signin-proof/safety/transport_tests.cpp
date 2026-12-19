@@ -62,8 +62,14 @@ struct Port final : TransportPort {
     std::vector<std::string> connected;
     std::size_t waiting[2] = {};
     bool closed[2] = {}, connects = true, sends = true;
+    int jump_in = 0;     // The clock jumps while something is being worked out: before this many more looks at it.
+    double jump_ms = 0;
+    std::function<void(const char*)> audit = [](const char*) {}; // Told of everything that takes effect, at that moment.
 
-    Clock now() override { return time; }
+    Clock now() override {
+        if (jump_in && !--jump_in) pass(jump_ms);
+        return time;
+    }
     bool connect(Lane lane, const SocketAddress& address, std::string_view path, std::string_view origin) override {
         connected.push_back((lane == Lane::control ? "control " : "media ") + address.host + ":" + std::to_string(address.port) + " " + std::string(path) + " " + std::string(origin));
         return connects;
@@ -71,6 +77,7 @@ struct Port final : TransportPort {
     bool send(Lane lane, bool text, Bytes data) override {
         check(!closed[static_cast<int>(lane)], "nothing is sent on a closed lane");
         if (!sends) return false;
+        if (lane == Lane::media || text_of(data).find("stop") == std::string::npos) audit("a message was sent");
         sent.push_back({lane, text, std::move(data)});
         return true;
     }
@@ -89,12 +96,13 @@ struct Observer final : TransportObserver {
     std::function<void()> on_cleanup;
     std::optional<Evidence> refuse;
     bool takes = true;
+    std::function<void(const char*)> audit = [](const char*) {};
 
     void live() const { check(ends.empty(), "nothing is reported after the end"); }
     bool evidence(Evidence kind, std::string_view envelope) override { live(); shown.emplace_back(kind, envelope); return refuse != kind; }
-    bool granted(const TransportGrant& grant) override { live(); grants.push_back(grant); return takes; }
+    bool granted(const TransportGrant& grant) override { live(); audit("a grant was given"); grants.push_back(grant); return takes; }
     bool painted(std::int64_t picture) override { live(); painted_.push_back(picture); return takes; }
-    bool input(View payload) override { live(); inputs.push_back(text_of(payload)); return takes; }
+    bool input(View payload) override { live(); audit("input was delivered"); inputs.push_back(text_of(payload)); return takes; }
     void clean_up() override { live(); ++cleanups; if (on_cleanup) on_cleanup(); }
     void ended(const TransportEnd& end) override { live(); ends.push_back(end); }
 };
@@ -123,7 +131,15 @@ struct World {
         auto keys = HostKeys::make();
         check(keys.has_value(), "the host has keys");
         host = std::make_unique<PeerTransport>(std::move(*keys), port, seen);
+        // Holds in every test: once the last grant has run out, nothing more is sent, granted or delivered.
+        port.audit = seen.audit = [this](const char* what) {
+            if (port.time.monotonic >= no_later_than) throw std::runtime_error(std::string(what) + " after its limit");
+            if (seen.grants.empty()) return;
+            const auto& last = seen.grants.back();
+            if (port.time.monotonic >= last.monotonic_cutoff || port.time.wall >= last.wall_cutoff) throw std::runtime_error(std::string(what) + " after the last grant ran out");
+        };
     }
+    double no_later_than = 1e18;
     TransportBootstrap bootstrap() const { return {scope, token(3), token(4)}; }
 
     std::string sign(const std::string& body) const { return *sign_envelope(body, authority.secret); }
@@ -574,6 +590,18 @@ void stops() {
     const auto stopped = [](World& world) { world.show(); world.host->stop(); };
     // A cleanup that is late, incomplete or missing is never confirmed.
     { World world; stopped(world); world.host->text(Lane::control, world.stop_notice()); world.host->cleaned_up(false); world.host->cleaned_up(true); check(!world.stopped_signed(), "an incomplete cleanup is not signed"); world.stopping("local_stop"); }
+    for (const bool at_once : {true, false}) { // A failed cleanup is final, and the signed Stop is kept whenever the answer comes.
+        World world;
+        if (at_once) world.seen.on_cleanup = [&] { world.host->cleaned_up(false); };
+        world.show();
+        world.host->text(Lane::control, world.stop_notice());
+        if (!at_once) world.host->cleaned_up(false);
+        world.host->cleaned_up(true);
+        check(world.seen.shown.back().first == Evidence::stop && !world.stopped_signed() && world.host->phase() == TransportPhase::stopping, "the signed Stop is evidence after a failed cleanup");
+        world.host->text(Lane::control, world.ended_notice("stop_unconfirmed", false));
+        check(world.seen.shown.back().first == Evidence::ended, "and so is the signed end");
+        world.ended("stop_unconfirmed", true);
+    }
     { World world; stopped(world); world.host->text(Lane::control, world.stop_notice(500)); world.port.pass(500); world.host->cleaned_up(true); check(!world.stopped_signed(), "a cleanup after the deadline is not signed"); world.stopping("local_stop"); }
     { World world; stopped(world); world.host->text(Lane::control, world.stop_notice()); world.port.pass(stop_confirm_ms); world.host->cleaned_up(true); world.ended("local_stop"); }
     { World world; stopped(world); world.host->text(Lane::control, world.ended_notice("stop_confirmed", true)); world.ended("invalid_ended_notice"); }
@@ -623,6 +651,80 @@ void stops() {
         if (which == 2) world.viewer_record(RecordKind::input, view_of("{\"type\":\"release\"}"));
         check(world.host->phase() == TransportPhase::ended || world.host->phase() == TransportPhase::stopping, "an owner that refuses a report ends it");
     }
+}
+
+// Time runs out inside an operation: before the first look at the clock, before the second, and so on until none is left.
+void crossings() {
+    const auto asked = [](World& world) { world.show(); world.port.pass(300); world.challenge(); world.texts(); };
+    const auto hello = [](World& world) { world.begin(); world.open_lanes(); world.send_manifest(); world.challenge(); world.answer(); };
+    struct Operation { const char* what; Act until; double limit; Act act; };
+    const std::vector<Operation> operations{
+        {"answering a challenge", [](World& world) { world.show(); }, 3'000, [](World& world) { world.challenge(); }},
+        {"renewing the host's lease", asked, 2'700, [](World& world) { world.answer(); }},
+        {"renewing the viewer's lease", asked, 2'700, [](World& world) { world.viewer_renews(); }},
+        {"completing a pair of renewals", [&](World& world) { asked(world); world.answer(); }, 2'700, [](World& world) { world.viewer_renews(); }},
+        {"shaking hands", hello, 3'000, [](World& world) { world.server_ready(); }},
+        {"reading the viewer's hello", [&](World& world) { hello(world); world.server_ready(); }, 3'000, [](World& world) { world.viewer_hello(); }},
+        {"delivering input", [](World& world) { world.show(); }, 3'000, [](World& world) { world.viewer_record(RecordKind::input, view_of("{\"type\":\"release\"}")); }},
+        {"taking an answer", [](World& world) { world.show(); world.picture(); }, 3'000, [](World& world) { world.paint(); }},
+        {"sending a picture", [](World& world) { world.show(); }, 3'000, [](World& world) { world.host->send_picture(Bytes(100, 1)); }},
+        {"joining", [](World& world) { world.begin(); world.open_lanes(); world.send_manifest(); }, join_ms, [](World& world) { world.challenge(); }},
+        {"signing a Stop", [](World& world) { world.show(); world.host->stop(); world.host->text(Lane::control, world.stop_notice(2'500)); }, 2'500, [](World& world) { world.host->cleaned_up(true); }},
+    };
+    for (const auto& operation : operations) {
+        int crossed = 0;
+        for (int look = 1; look <= 40; ++look) {
+            World world;
+            operation.until(world);
+            const bool stopping = world.host->phase() == TransportPhase::stopping;
+            const auto sent = world.port.sent.size();
+            world.no_later_than = world.port.time.monotonic + operation.limit;
+            world.port.pass(operation.limit - 1);
+            world.port.jump_in = look;
+            world.port.jump_ms = 1;
+            try { operation.act(world); }
+            catch (const std::exception& error) { throw std::runtime_error(std::string(error.what()) + " while " + operation.what + ", at look " + std::to_string(look)); }
+            const bool jumped = !world.port.jump_in;
+            world.port.jump_in = 0;
+            if (!jumped) break; // The operation was over first, and every look has had its turn.
+            ++crossed;
+            if (stopping) check(world.port.sent.size() == sent || world.port.time.monotonic >= world.no_later_than, "nothing is signed too late");
+            world.host->tick();
+            check(world.host->phase() != TransportPhase::active && world.host->phase() != TransportPhase::joining, std::string("no time is won while ") + operation.what);
+        }
+        check(crossed >= 2 && crossed < 40, std::string("every look at the clock was tried while ") + operation.what);
+    }
+
+    // Each lease may be live while the last grant has run out. Then it is over.
+    World world;
+    world.join();
+    world.port.pass(500);
+    world.viewer_renews(); // Lasts 500 ms longer than the host's own.
+    check(world.seen.grants.size() == 1, "half a renewal is no grant");
+    world.port.pass(300);
+    world.challenge();
+    world.answer();
+    check(world.seen.grants.size() == 2, "the pair is");
+    world.picture();
+    world.paint();
+    world.port.pass(300);
+    world.challenge();
+    world.answer(); // The host's own lease now outlasts the grant, which ends with the viewer's.
+    const auto cutoff = world.seen.grants.back().monotonic_cutoff;
+    const auto wake = world.host->next_wake();
+    check(wake && *wake <= cutoff, "the wake knows the grant");
+    world.port.pass(cutoff - world.port.time.monotonic - 1);
+    check(world.host->picture_room() > 0, "a grant holds to its last millisecond");
+    world.port.pass(1);
+    check(!world.host->picture_room() && world.host->phase() == TransportPhase::stopping, "and not one longer");
+    World both;
+    both.show();
+    both.port.pass(1'000);
+    both.challenge();
+    both.answer(); // To 4,000 ms, with a grant to 3,000 ms and a viewer whose lease was made longer.
+    both.port.pass(2'000);
+    both.host->tick();
+    check(both.host->phase() == TransportPhase::stopping && both.seen.grants.size() == 1, "one renewed lease does not carry the other");
 }
 
 void pictures() {
@@ -683,6 +785,7 @@ int main(int count, char** values) {
         wrong_messages();
         limits();
         stops();
+        crossings();
         pictures();
         sockets();
         std::cout << "Frontera peer transport (native) passed " << checks << " checks\n";
