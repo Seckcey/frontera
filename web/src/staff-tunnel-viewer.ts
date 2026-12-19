@@ -9,7 +9,7 @@ import {
 } from './tunnel-client';
 import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-records';
 import { PAYLOAD_CONSOLE } from './staff-console-records';
-import { type ConsoleView, createConsoleView } from './staff-console-view';
+import { type ConsoleView, controlStatus, createConsoleView } from './staff-console-view';
 import { MAX_FRAME_PIXELS, readJpegSize } from './staff-jpeg';
 import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunnel-input';
 
@@ -43,7 +43,8 @@ function viewerTiming(sample: RenewalObservation['viewer']): string {
     `${sample.queuedKiB} KiB queued, ${sample.hidden ? 'hidden' : 'visible'}${details}]`;
 }
 
-function stopDescription(trigger?: string, renewal?: RenewalObservation): string {
+// For whoever looks into a lost connection. Only bounded numbers and fixed words, and only in the browser's console.
+function renewalNumbers(trigger?: string, renewal?: RenewalObservation): string {
   if (trigger === 'lease_expired' && renewal &&
       Number.isSafeInteger(renewal.elapsedMs) && renewal.elapsedMs >= 0 && renewal.elapsedMs <= 60_000 &&
       Number.isSafeInteger(renewal.windowMs) && renewal.windowMs >= 0 && renewal.windowMs <= 3_000) {
@@ -55,8 +56,12 @@ function stopDescription(trigger?: string, renewal?: RenewalObservation): string
       case 'late_reply': return `Viewer renewal arrived late ${timing}`;
     }
   }
+  return '';
+}
+
+function stopDescription(trigger?: string): string {
   switch (trigger) {
-    case 'lease_expired': return 'Connection renewal timed out';
+    case 'lease_expired': return 'The connection to the computer timed out';
     case 'progress_timeout': return 'Screen updates timed out';
     case 'first_frame_timeout': return 'The first screen update timed out';
     case 'join_timeout': return 'Connection setup timed out';
@@ -77,15 +82,17 @@ function stopDescription(trigger?: string, renewal?: RenewalObservation): string
 
 // A session that follows the Windows screen can also end because the parts do not fit together, or because Windows went on to
 // another person. The signed notice does not say which side ended it.
-function consoleStopDescription(trigger?: string, renewal?: RenewalObservation): string {
+function consoleStopDescription(trigger?: string): string {
   switch (trigger) {
     case 'invalid_manifest': return MISMATCH;
     case 'invalid_console_message': return 'The computer sent something this viewer cannot show';
     case 'remote_stop': return 'The computer or Milepost ended the session';
-    default: return stopDescription(trigger, renewal);
+    default: return stopDescription(trigger);
   }
 }
-const MISMATCH = 'Milepost and this viewer do not agree about this session. Refresh the computer page';
+const MISMATCH = 'This viewer does not fit this Frontera session';
+const COULD_NOT_CONNECT = 'Could not connect to this computer';
+const REFRESH = 'Go back to the computer and choose Refresh status.';
 
 type ServerStopOutcome =
   | 'none'
@@ -388,7 +395,7 @@ function bootStaffTunnelViewer(): void {
     if (fullscreenEl instanceof HTMLButtonElement) {
       fullscreenEl.disabled = true;
     }
-    setStatusText('Session unavailable.');
+    setStatusText(`${COULD_NOT_CONNECT}. ${REFRESH}`);
     return;
   }
 
@@ -397,6 +404,16 @@ function bootStaffTunnelViewer(): void {
   const fullscreenBtn = fullscreenEl;
   const form = formEl;
   const stopBtn = stopEl;
+  const backLink = backEl;
+  const backLabel = backLink.textContent;
+  const pageTitle = document.title;
+
+  // The end, large in the empty stage. The status line says the same to a screen reader, so this one is silent.
+  const endNote = document.createElement('p');
+  endNote.id = 'ft-end';
+  endNote.hidden = true;
+  endNote.setAttribute('aria-hidden', 'true');
+  canvas.before(endNote);
 
   if (statusNode.getAttribute('role') !== 'status') {
     statusNode.setAttribute('role', 'status');
@@ -442,7 +459,10 @@ function bootStaffTunnelViewer(): void {
   let preClaimTimer: ReturnType<typeof setTimeout> | undefined;
   let terminalReason: TerminalReason | null = null;
   let stopDetail = '';
-  let unavailable = 'Session unavailable';
+  let unavailable = COULD_NOT_CONNECT;
+  let stopRefused = false; // Milepost does not accept a Stop from this page any more.
+  let retryingStop = false;
+  let stopHadFocus = false;
   let transportStopConfirmed = false;
   let serverStopOutcome: ServerStopOutcome = credentials ? 'pending' : 'none';
 
@@ -472,46 +492,49 @@ function bootStaffTunnelViewer(): void {
     const serverConfirmed = serverStopOutcome === 'stop_confirmed';
     const serverExplicitUnconfirmed = serverStopOutcome === 'stop_unconfirmed';
     const confirmed = serverConfirmed || (transportStopConfirmed && !serverExplicitUnconfirmed);
+    const neverOpened = serverStopOutcome === 'stopped' && !tunnelWasStarted;
+    const neverConnected = reason === 'unavailable' && !tunnelWasStarted;
 
-    if (reason === 'unavailable') {
-      if (serverStopOutcome === 'pending' || serverStopOutcome === 'none') {
-        setStatusText(`${unavailable}.`);
-      } else if (confirmed) {
-        setStatusText(`${unavailable} — stop confirmed.`);
-      } else if (serverStopOutcome === 'stopped' && !tunnelWasStarted) {
-        setStatusText(`${unavailable} — stopped.`);
-      } else {
-        setStatusText(`${unavailable} — stop unconfirmed.`);
-      }
-      return;
+    const why = neverConnected ? unavailable : reason === 'unavailable' ? 'Milepost could not renew this session' :
+      reason === 'lifecycle' ? 'Viewer page suspended' : stopDetail || (reason === 'expired' ? 'Session expired' : '');
+    const next = why === MISMATCH ? ' Go back to the computer and connect again.' : neverConnected ? ` ${REFRESH}` : '';
+    const lead = why && `${why}. `;
+
+    let look: 'pending' | 'confirmed' | 'unconfirmed' | 'closed' = 'closed';
+    let text: string;
+    if (retryingStop) {
+      look = 'pending';
+      text = 'Trying Stop again…';
+    } else if (serverStopOutcome === 'pending') {
+      look = 'pending';
+      text = `${lead}Stopping session…`;
+    } else if (serverStopOutcome === 'none') {
+      text = `${lead}${next.trim()}`;
+    } else if (confirmed) {
+      look = 'confirmed';
+      text = why ? `${lead}Session ended, confirmed by the computer.${next}` : 'Session ended. The computer confirmed that it stopped.';
+    } else if (neverOpened) {
+      text = `${lead || 'Request canceled. '}No connection was opened.${next}`;
+    } else {
+      look = 'unconfirmed';
+      text = `${lead}Not confirmed: this computer may still be connected. ${REFRESH}`;
     }
 
-    const detail = reason === 'lifecycle' ? 'Viewer page suspended' : stopDetail;
-    if (detail || reason === 'expired') {
-      const prefix = detail || 'Session expired';
-      if (serverStopOutcome === 'pending') {
-        setStatusText(`${prefix} — stopping…`);
-      } else if (confirmed) {
-        setStatusText(`${prefix} — stop confirmed.`);
-      } else {
-        setStatusText(`${prefix} — stop unconfirmed.`);
-      }
-      return;
-    }
+    setStatusText(text);
+    endNote.textContent = text;
+    endNote.hidden = false;
+    root.setAttribute('data-ended', look);
+    if (look !== 'pending') document.title = `${look === 'unconfirmed' ? 'Not confirmed' : 'Ended'} · ${pageTitle}`;
 
-    if (serverStopOutcome === 'pending') {
-      setStatusText('Stopping session…');
-      return;
+    // Stop is offered again only while a second request can still bring an answer.
+    const offerStop = look === 'unconfirmed' && !stopRefused && serverStopOutcome !== 'stopped';
+    stopBtn.hidden = look !== 'pending' && !offerStop;
+    stopBtn.disabled = look === 'pending';
+    if (offerStop && stopBtn instanceof HTMLButtonElement) stopBtn.textContent = 'Try Stop again';
+    if (look !== 'pending' && stopHadFocus) {
+      stopHadFocus = false;
+      if (document.activeElement === stopBtn || document.activeElement === document.body) (offerStop ? stopBtn : backLink).focus();
     }
-    if (confirmed) {
-      setStatusText('Session stop confirmed.');
-      return;
-    }
-    if (serverStopOutcome === 'stopped' && !tunnelWasStarted) {
-      setStatusText('Session stopped.');
-      return;
-    }
-    setStatusText('Session stop unconfirmed.');
   };
 
   let inputBinding: StaffCanvasInputBinding | null = null;
@@ -525,20 +548,13 @@ function bootStaffTunnelViewer(): void {
       consoleView.refreshStatus();
       return;
     }
-    if (document.hidden) {
-      setStatusText('Live session — input paused while page is hidden.');
-      return;
-    }
-    if (inputBinding?.isInputActive() === true) {
-      setStatusText('Live session — input active.');
-      return;
-    }
-    setStatusText('Live session — select screen to control.');
+    setStatusText(controlStatus('ordinary', inputBinding?.isInputActive() === true));
   };
 
   const markLive = (): void => {
     hasPaintedLiveFrame = true;
     root.setAttribute('data-live', '');
+    backLink.textContent = 'Stop and go back'; // Leaving the page ends the session.
     scaleBtn.disabled = false;
     syncFullscreenButton();
   };
@@ -594,20 +610,38 @@ function bootStaffTunnelViewer(): void {
     serverStopOutcome = 'pending';
     renderTerminalStatus();
 
-    void (async (): Promise<void> => {
-      const reply = await sendActionRequest(credentials, 'stop');
+    void sendActionRequest(credentials, 'stop').then((reply) => {
       serverStopOutcome = 'no_evidence';
-      if (reply && hasExactKeys(reply.body, ['state'])) {
-        if (reply.status === 200 && reply.body.state === 'stop_confirmed') {
-          serverStopOutcome = 'stop_confirmed';
-        } else if (reply.status === 200 && reply.body.state === 'stopped') {
-          serverStopOutcome = 'stopped';
-        } else if (reply.status === 503 && reply.body.state === 'stop_unconfirmed') {
-          serverStopOutcome = 'stop_unconfirmed';
-        }
-      }
+      readStopReply(reply);
       renderTerminalStatus();
-    })();
+    });
+  };
+
+  const readStopReply = (reply: ActionReply | null): void => {
+    stopRefused = reply !== null && reply.status >= 400 && reply.status < 500;
+    if (!reply || !hasExactKeys(reply.body, ['state'])) {
+      return;
+    }
+    if (reply.status === 200 && (reply.body.state === 'stop_confirmed' || reply.body.state === 'stopped')) {
+      serverStopOutcome = reply.body.state;
+    } else if (reply.status === 503 && reply.body.state === 'stop_unconfirmed') {
+      serverStopOutcome = 'stop_unconfirmed';
+    }
+  };
+
+  // Milepost asks the computer again, or tells what it has learned since. Without an answer, what it said before still holds.
+  const retryStop = (): void => {
+    if (!credentials || retryingStop || stopBtn.hidden || stopBtn.disabled) {
+      return;
+    }
+    retryingStop = true;
+    stopHadFocus = document.activeElement === stopBtn;
+    renderTerminalStatus();
+    void sendActionRequest(credentials, 'stop').then((reply) => {
+      retryingStop = false;
+      readStopReply(reply);
+      renderTerminalStatus();
+    });
   };
 
   const cleanup = (reason: TerminalReason): void => {
@@ -627,10 +661,9 @@ function bootStaffTunnelViewer(): void {
 
     clearCanvasPixels(canvas);
     root.removeAttribute('data-live');
-    root.setAttribute('data-ended', '');
+    backLink.textContent = backLabel;
+    stopHadFocus = document.activeElement === stopBtn;
     scaleBtn.disabled = true;
-    stopBtn.hidden = false;
-    stopBtn.disabled = false;
     syncFullscreenButton();
 
     if (preparedTunnel !== null) {
@@ -657,6 +690,10 @@ function bootStaffTunnelViewer(): void {
 
   const onStopAction = (event: Event): void => {
     event.preventDefault();
+    if (cleanedUp) {
+      retryStop();
+      return;
+    }
     cleanup('user_stop');
   };
 
@@ -844,7 +881,9 @@ function bootStaffTunnelViewer(): void {
 
   const handleTunnelCleanup = (trigger?: string, renewal?: RenewalObservation): void => {
     if (!cleanedUp) {
-      stopDetail = (consoleView ? consoleStopDescription : stopDescription)(trigger, renewal);
+      stopDetail = (consoleView ? consoleStopDescription : stopDescription)(trigger);
+      const numbers = renewalNumbers(trigger, renewal);
+      if (numbers) console.info(`Frontera: ${numbers}`);
       cleanup('remote_stop');
     }
   };
@@ -917,7 +956,7 @@ function bootStaffTunnelViewer(): void {
       return;
     }
 
-    setStatusText('Waiting for authorization…');
+    setStatusText('Waiting for the computer to accept…');
 
     while (!cleanedUp) {
       const state = await pollProgress();

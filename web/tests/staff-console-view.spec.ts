@@ -79,6 +79,9 @@ async function open(page: Page): Promise<void> {
 
 const id = (sequence: number): number[] => [0, 0, 0, 0, 0, 0, 0, sequence, ...Array<number>(16).fill(sequence)];
 const red = [4, 0, 0], blue = [0, 0, 4];
+const TYPING_STOPPED = 'Typing stopped. Some keys may not have arrived. Click the screen, clear the password box and type it again.';
+const CONTROL_STOPPED = 'Control stopped. Your last key or click may not have arrived. Check the screen, then click it to continue.';
+const PAGE_CHANGED = 'Windows changed the sign-in screen. Click it, then check which account is selected before you type a password.';
 
 async function say(page: Page, message: 'switch' | 'screen', generation: number, mapping = 0, kind = 'locked', coverage = 'milepost', width = 400, height = 250): Promise<void> {
   await page.evaluate(({ message, generation, mapping, kind, coverage, width, height }) => window.h.view.receive((message === 'switch' ? { op: 'switch', generation, mapping: 0 }
@@ -104,13 +107,13 @@ test('a screen is shown, controlled and replaced, and nothing of the old one sur
   await expect.poll(async () => (await look(page)).color).toEqual(red);
   let now = await look(page);
   expect(now.sent).toEqual(['ack 1.1 #1']);
-  expect(now.status).toBe('Windows sign-in — select screen to control. Stop works only from here on this screen.');
+  expect(now.status).toBe('Windows sign-in. Click the screen to control it. The person at the computer has no Stop button on this screen. Only you can stop.');
   expect(now.firstPaints).toBe(1);
 
   await page.locator('canvas').click();
   await page.keyboard.press('a');
   now = await look(page);
-  expect(now.status).toContain('input active.');
+  expect(now.status).toBe('Windows sign-in. Your keyboard and mouse now go to this computer. Esc releases them. The person at the computer has no Stop button on this screen. Only you can stop.');
   expect(now.sent.slice(1)).toEqual(['input 1.1 #1 1 move', 'input 1.1 #1 2 button', 'input 1.1 #1 3 move', 'input 1.1 #1 4 button', 'input 1.1 #1 5 key', 'input 1.1 #1 6 key']);
 
   // Input always names the newest picture that was acknowledged, and keeps counting on the same screen.
@@ -134,10 +137,10 @@ test('a screen is shown, controlled and replaced, and nothing of the old one sur
   await page.keyboard.press('e');
   now = await look(page);
   expect(now.sent.slice(-2)).toEqual(['cleared 1.1 #2', 'ack 2.2 #3']);
-  expect(now.status, 'nobody goes on with half a password').toBe('Input paused. Check the screen before you continue.');
+  expect(now.status, 'nobody goes on with half a password').toBe(TYPING_STOPPED);
   await page.locator('canvas').click();
   expect((await look(page)).sent.slice(-4)).toEqual(['input 2.2 #3 1 move', 'input 2.2 #3 2 button', 'input 2.2 #3 3 move', 'input 2.2 #3 4 button']);
-  expect((await look(page)).status).toContain('Windows sign-in — input active.');
+  expect((await look(page)).status).toContain('Windows sign-in. Your keyboard and mouse now go to this computer.');
 
   // A page that changes by itself is another matter.
   await say(page, 'switch', 3);
@@ -147,12 +150,12 @@ test('a screen is shown, controlled and replaced, and nothing of the old one sur
   await say(page, 'switch', 5);
   await say(page, 'screen', 5, 5, 'sign_in');
   await picture(page, 5, 5, 4, '#f00');
-  await expect.poll(async () => (await look(page)).status).toBe('Windows changed the sign-in page. Check the selected account before continuing.');
+  await expect.poll(async () => (await look(page)).status).toBe(PAGE_CHANGED);
 
   await say(page, 'switch', 6);
   await say(page, 'screen', 6, 6, 'ordinary', 'local');
   await picture(page, 6, 6, 5, '#00f');
-  await expect.poll(async () => (await look(page)).status).toBe('Live session — select screen to control.');
+  await expect.poll(async () => (await look(page)).status).toBe('Desktop. Click the screen to control it.');
   expect((await look(page)).open).toBe(0);
 });
 
@@ -245,7 +248,7 @@ test('a prompt that only somebody at the computer can answer takes no input', as
   const now = await look(page);
   expect(now.color).toEqual(red);
   expect(now.sent).toEqual([]);
-  expect(now.status).toBe('Windows needs local approval. Only somebody at the computer can answer it.');
+  expect(now.status).toBe('Windows is showing an administrator prompt. It cannot be answered from here. Somebody at the computer must answer it.');
 });
 
 test('a long wait says what can keep the next screen away', async ({ page }) => {
@@ -263,7 +266,7 @@ test('a long wait says what can keep the next screen away', async ({ page }) => 
   for (const [kind, coverage, text] of [
     ['locked', 'milepost', asleep],
     ['ordinary', 'local', 'The Windows desktop cannot be shown here yet, or the display is asleep. Waiting for a screen that can be shown.'],
-    ['sign_in', 'milepost', 'Windows may need local approval. Only somebody at the computer can answer it. Waiting for the screen to come back.'],
+    ['sign_in', 'milepost', 'Windows may be showing an administrator prompt, which only somebody at the computer can answer. Waiting for the screen to come back.'],
   ] as const) {
     turn++;
     await say(page, 'switch', turn);
@@ -347,7 +350,7 @@ test('what was done before a new picture belongs to the one before, or to none, 
     }, key);
     const lost = await look(page);
     expect(lost.sent.length, 'nothing of it is sent').toBe(kind === 'ordinary' ? 4 : 5);
-    expect(lost.status.startsWith('Input paused.'), 'a password with a hole in it is not typed on').toBe(kind === 'sign_in');
+    expect(lost.status.startsWith('Typing stopped.'), 'a password with a hole in it is not typed on').toBe(kind === 'sign_in');
     if (kind === 'sign_in') { expect(lost.sent.at(-1), 'and what is down is let go').toBe('input 1.1 #2 8 release'); continue; }
     await page.evaluate((key) => {
       const press = (0, eval)(key) as (type: string, name: string, code: number, when: number) => void;
@@ -412,6 +415,8 @@ test('input is numbered without gaps, its time never goes back, and it stays bel
 });
 
 const IMPOSSIBLE = 'This key cannot be sent. Use another key or type at the computer.';
+const SHORTCUT = 'Ctrl, Alt and Windows-key shortcuts are not sent to the computer.';
+const ESCAPED = 'Keyboard released. Click the screen to control it again. Esc is not sent to the computer.';
 
 test('a key that cannot be sent is explained in one sentence that never names it', async ({ page }) => {
   const press = (init: Record<string, unknown>) => page.evaluate((init) => {
@@ -421,14 +426,15 @@ test('a key that cannot be sent is explained in one sentence that never names it
   for (const kind of ['sign_in', 'ordinary']) {
     await control(page, kind);
     const active = (await look(page)).status;
-    expect(active).toContain('input active.');
+    expect(active).toContain('Your keyboard and mouse now go to this computer.');
     for (const init of [{ key: 'Dead', keyCode: 222 }, { key: 'Process', keyCode: 229 }, { key: '@', keyCode: 81, ctrlKey: true, altKey: true }, { key: 'AltGraph', keyCode: 18 }, { key: 'Control', keyCode: 17, ctrlKey: true },
-      { key: 'v', keyCode: 86, ctrlKey: true }, { key: 'Meta', keyCode: 91, metaKey: true }, { key: 'Tab', keyCode: 9 }, { key: 'F5', keyCode: 116 }, { key: 'e', keyCode: 69, isComposing: true }]) {
+      { key: 'Alt', keyCode: 18, altKey: true }, { key: 'f', keyCode: 70, altKey: true }, { key: 'v', keyCode: 86, ctrlKey: true }, { key: 'Meta', keyCode: 91, metaKey: true }, { key: 'Tab', keyCode: 9 }, { key: 'F5', keyCode: 116 }, { key: 'e', keyCode: 69, isComposing: true }]) {
       await press(init);
       const now = await look(page);
-      expect([now.status, now.sent], JSON.stringify(init)).toEqual([IMPOSSIBLE, []]);
+      const why = ['Control', 'Alt', 'Meta', 'f', 'v'].includes(init.key) ? SHORTCUT : IMPOSSIBLE; // AltGr and @ are characters.
+      expect([now.status, now.sent], JSON.stringify(init)).toEqual([why, []]);
       await page.evaluate(() => { document.querySelector('canvas')!.dispatchEvent(new PointerEvent('pointercancel')); });
-      expect((await look(page)).status, 'it stays until something else arrives').toBe(IMPOSSIBLE);
+      expect((await look(page)).status, 'it stays until something else arrives').toBe(why);
       await page.keyboard.press('a');
       expect((await look(page)).status).toBe(active);
       await page.evaluate(() => { window.h.sent.length = 0; });
@@ -437,7 +443,9 @@ test('a key that cannot be sent is explained in one sentence that never names it
     for (const init of [{ key: 'CapsLock', keyCode: 20 }, { key: 'NumLock', keyCode: 144 }]) await press(init);
     expect((await look(page)).status).toBe(active);
     await page.keyboard.press('Escape');
-    expect((await look(page)).status, 'Escape leaves the screen and is not sent either').toBe(IMPOSSIBLE);
+    expect((await look(page)).status, 'Escape leaves the screen and is not sent either').toBe(ESCAPED);
+    await page.evaluate(() => { document.querySelector('canvas')!.focus(); });
+    expect((await look(page)).status, 'the keyboard is back, also without a click').toBe(active);
   }
 });
 
@@ -475,11 +483,11 @@ test('the lock screen is only opened', async ({ page }) => {
   await page.keyboard.press('Enter');
   now = await look(page);
   expect(now.sent).toEqual(['input 1.1 #1 5 key', 'input 1.1 #1 6 key']);
-  expect(now.status).toContain('Lock screen — input active.');
+  expect(now.status).toBe('Lock screen. Press Enter or click to open the sign-in page. Esc releases your keyboard and mouse. The person at the computer has no Stop button on this screen. Only you can stop.');
   await say(page, 'switch', 2);
   await say(page, 'screen', 2, 2, 'sign_in');
   await picture(page, 2, 2, 2, '#00f');
-  await expect.poll(async () => (await look(page)).status).toBe('Windows sign-in — select screen to control. Stop works only from here on this screen.');
+  await expect.poll(async () => (await look(page)).status).toBe('Windows sign-in. Click the screen to control it. The person at the computer has no Stop button on this screen. Only you can stop.');
 });
 
 test('a password with a hole in it is never typed on', async ({ page }) => {
@@ -488,24 +496,75 @@ test('a password with a hole in it is never typed on', async ({ page }) => {
   await page.evaluate(() => { window.h.sendFails = true; });
   await page.keyboard.press('b');
   let now = await look(page);
-  expect(now.status).toBe('Input paused. Check the screen before you continue.');
+  expect(now.status).toBe(TYPING_STOPPED);
   await page.evaluate(() => { window.h.sendFails = false; });
   await page.keyboard.press('c');
   expect((await look(page)).sent, 'nothing more without selecting the screen again').toEqual(now.sent);
   await page.locator('canvas').click();
   await page.keyboard.press('d');
   now = await look(page);
-  expect(now.status).toContain('Windows sign-in — input active.');
+  expect(now.status).toContain('Windows sign-in. Your keyboard and mouse now go to this computer.');
 
   // The host could not type it, so it has closed this screen and opened it again.
   await say(page, 'switch', 2);
   await say(page, 'screen', 2, 2, 'sign_in');
   await picture(page, 2, 2, 2, '#00f');
-  await expect.poll(async () => (await look(page)).status).toBe('Input paused. Check the screen before you continue.');
+  await expect.poll(async () => (await look(page)).status).toBe(TYPING_STOPPED);
   await page.keyboard.press('e');
   expect((await look(page)).sent.at(-1)).toBe('ack 2.2 #2');
   await page.locator('canvas').click();
-  expect((await look(page)).status).toContain('input active.');
+  expect((await look(page)).status).toContain('Your keyboard and mouse now go to this computer.');
+});
+
+test('typing is mentioned only where somebody typed', async ({ page }) => {
+  const again = async (kind: string): Promise<string> => {
+    await say(page, 'switch', 2);
+    await say(page, 'screen', 2, 2, kind);
+    await picture(page, 2, 2, 2, '#00f');
+    await expect.poll(async () => (await look(page)).color).toEqual(blue);
+    return (await look(page)).status;
+  };
+  await control(page, 'sign_in'); // That was a click.
+  expect(await again('sign_in')).toBe(PAGE_CHANGED);
+  await control(page, 'locked');
+  expect(await again('locked')).toBe(CONTROL_STOPPED);
+  await control(page, 'locked');
+  await page.evaluate(() => { window.h.sendFails = true; });
+  await page.keyboard.press('Enter');
+  expect((await look(page)).status, 'there is no password box on a lock screen').toBe(CONTROL_STOPPED);
+  await control(page, 'sign_in');
+  await page.evaluate(() => { window.h.sendFails = true; });
+  await page.mouse.down();
+  expect((await look(page)).status).not.toBe(TYPING_STOPPED);
+});
+
+test('a hidden tab says that control is paused', async ({ page }) => {
+  await control(page, 'sign_in');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  expect((await look(page)).status).toBe('Control is paused while this tab is hidden.');
+});
+
+test('a device with only a touch screen says that a password needs a keyboard, until there is one', async ({ browser, page }) => {
+  const needed = 'Windows sign-in. Typing a password needs a physical keyboard. Sign in from a computer. The person at the computer has no Stop button on this screen. Only you can stop.';
+  const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 420, height: 800 } });
+  try {
+    const phone = await context.newPage();
+    await control(phone, 'locked');
+    expect((await look(phone)).status).not.toContain('physical keyboard');
+    await control(phone, 'sign_in');
+    expect((await look(phone)).status).toBe(needed);
+    await phone.keyboard.press('a');
+    const now = await look(phone);
+    expect(now.status).toContain('Your keyboard and mouse now go to this computer.');
+    expect(now.sent, 'and the first key is sent like every other').toEqual(['input 1.1 #1 5 key', 'input 1.1 #1 6 key']);
+  } finally {
+    await context.close();
+  }
+  await control(page, 'sign_in');
+  expect((await look(page)).status, 'a computer').not.toContain('physical keyboard');
 });
 
 test('keys without a place in the contract are not sent, and nothing typed stays in the page', async ({ page }) => {

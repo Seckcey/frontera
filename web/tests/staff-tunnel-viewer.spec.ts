@@ -594,10 +594,9 @@ test('packaging outputs self-contained ES2022 bundle, digest manifest, strict CS
   });
 
   await page.goto(ENDPOINT_URL);
-  await expect(page.locator('#ft-status')).toHaveText('Session unavailable — stopped.');
+  await expect(page.locator('#ft-status')).toHaveText('Could not connect to this computer. No connection was opened. Go back to the computer and choose Refresh status.');
   await expect(page.locator('#ft-screen')).toBeHidden();
-  await expect(page.locator('#ft-stop')).toBeVisible();
-  await expect(page.locator('#ft-stop')).toBeEnabled();
+  await expect(page.locator('#ft-stop')).toBeHidden();
   await expect(page.locator('[style]')).toHaveCount(0);
 
   expect(unexpectedUrls).toEqual([]);
@@ -698,12 +697,13 @@ test('cancellation during connect aborts pending request, disposes prepared keys
     releaseConnect();
   }
 
-  await expect(page.locator('#ft-status')).toHaveText('Session stopped.');
+  await expect(page.locator('#ft-status')).toHaveText('Request canceled. No connection was opened.');
   await expect(page.locator('#ft-screen')).toBeHidden();
   await expect(page.locator('#ft-fullscreen')).toBeDisabled();
 
-  // Clicking Stop again is idempotent and does not send a second POST.
-  await page.locator('#ft-stop').click();
+  // There is nothing left to stop, and nothing sends a second POST.
+  await expect(page.locator('#ft-stop')).toBeHidden();
+  await page.evaluate(() => document.getElementById('ft-stop')?.click());
 
   expect(posts.map((p) => p.action)).toEqual(['connect', 'stop']);
   expect(posts[1]?.keys).toEqual(['csrf', 'handle', 'action']);
@@ -764,7 +764,7 @@ test('wrong server states and stop during key preparation dispose late keys and 
   });
 
   await page.goto(ENDPOINT_URL);
-  await expect(page.locator('#ft-status')).toHaveText('Session unavailable — stop unconfirmed.');
+  await expect(page.locator('#ft-status')).toHaveText('Could not connect to this computer. Not confirmed: this computer may still be connected. Go back to the computer and choose Refresh status.');
   await expect(page.locator('#ft-stop')).toBeVisible();
   await expect(page.locator('#ft-stop')).toBeEnabled();
   expect(posts.map((p) => p.action)).toEqual(['connect', 'stop']);
@@ -820,7 +820,7 @@ test('wrong server states and stop during key preparation dispose late keys and 
   await expect(page.locator('#ft-stop')).toBeEnabled();
 
   await page.locator('#ft-stop').click();
-  await expect(page.locator('#ft-status')).toHaveText('Session stopped.');
+  await expect(page.locator('#ft-status')).toHaveText('Request canceled. No connection was opened.');
 
   await page.evaluate(() => {
     (
@@ -1012,7 +1012,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
   await expect(page.locator('#ft-fullscreen')).toBeEnabled();
   await expect(page.locator('#ft-scale')).toBeEnabled();
   await expect(page.locator('#ft-scale')).toHaveAttribute('aria-pressed', 'false');
-  await expect(page.locator('#ft-status')).toHaveText('Live session — select screen to control.');
+  await expect(page.locator('#ft-status')).toHaveText('Desktop. Click the screen to control it.');
 
   // Unfocused canvas gates keyboard input.
   await page.keyboard.press('a');
@@ -1036,7 +1036,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
   const letterboxX = box.x + box.width / 2;
   const letterboxY = box.y + 12;
   await page.mouse.click(letterboxX, letterboxY);
-  await expect(page.locator('#ft-status')).toHaveText('Live session — input active.');
+  await expect(page.locator('#ft-status')).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
   expect((await getHarnessSummary(page)).sentInputs).toEqual([]);
 
   // Clicking the exact center of the letterboxed image maps to ~(32768, 32768).
@@ -1117,7 +1117,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
   await page.evaluate(() => {
     window.dispatchEvent(new Event('blur'));
   });
-  await expect(page.locator('#ft-status')).toHaveText('Live session — select screen to control.');
+  await expect(page.locator('#ft-status')).toHaveText('Desktop. Click the screen to control it.');
   summary = await getHarnessSummary(page);
   expect(summary.sentInputs.at(-1)).toEqual({ type: 'release' });
   await page.keyboard.up('a');
@@ -1131,10 +1131,10 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
   // Visibility alone does not restore input after window blur.
   await setPageHidden(true);
   await expect(page.locator('#ft-status')).toHaveText(
-    'Live session — input paused while page is hidden.',
+    'Control is paused while this tab is hidden.',
   );
   await setPageHidden(false);
-  await expect(page.locator('#ft-status')).toHaveText('Live session — select screen to control.');
+  await expect(page.locator('#ft-status')).toHaveText('Desktop. Click the screen to control it.');
   const inputsWhileBlurred = (await getHarnessSummary(page)).sentInputs;
   await page.keyboard.press('w');
   expect((await getHarnessSummary(page)).sentInputs).toEqual(inputsWhileBlurred);
@@ -1143,7 +1143,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
   await page.evaluate(() => {
     window.dispatchEvent(new Event('focus'));
   });
-  await expect(page.locator('#ft-status')).toHaveText('Live session — input active.');
+  await expect(page.locator('#ft-status')).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
 
   // Hiding a focused page releases its held key and blocks further input.
   const inputsBeforeHidden = (await getHarnessSummary(page)).sentInputs.length;
@@ -1153,7 +1153,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
 
   await setPageHidden(true);
   await expect(page.locator('#ft-status')).toHaveText(
-    'Live session — input paused while page is hidden.',
+    'Control is paused while this tab is hidden.',
   );
   const inputsAfterRelease = [heldKey, { type: 'release' }];
   expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden)).toEqual(
@@ -1167,7 +1167,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
   );
 
   await setPageHidden(false);
-  await expect(page.locator('#ft-status')).toHaveText('Live session — input active.');
+  await expect(page.locator('#ft-status')).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
 
   // Verify narrow width usability and zero inline styles.
   await page.setViewportSize({ width: 360, height: 640 });
@@ -1189,7 +1189,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
   await page.keyboard.press('Shift+Tab');
   await expect(page.locator('#ft-stop')).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(page.locator('#ft-status')).toHaveText('Session stop confirmed.');
+  await expect(page.locator('#ft-status')).toHaveText('Session ended. The computer confirmed that it stopped.');
   await expect(canvas).toBeHidden();
   await expect(page.locator('#ft-scale')).toBeDisabled();
   await expect(page.locator('#ft-fullscreen')).toHaveText('Exit fullscreen');
@@ -1218,7 +1218,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
   }, validJpegBytes);
 
   await expect(canvas).toBeHidden();
-  await expect(page.locator('#ft-status')).toHaveText('Session stop confirmed.');
+  await expect(page.locator('#ft-status')).toHaveText('Session ended. The computer confirmed that it stopped.');
 
   summary = await getHarnessSummary(page);
   expect(summary.stopCalls).toBe(1);
@@ -1325,7 +1325,7 @@ test('transport expiry clears pixels, keeps Stop live, and reports unconfirmed o
   });
 
   await expect(page.locator('#ft-screen')).toBeHidden();
-  await expect(page.locator('#ft-status')).toHaveText('Connection renewal timed out — stop unconfirmed.');
+  await expect(page.locator('#ft-status')).toHaveText('The connection to the computer timed out. Not confirmed: this computer may still be connected. Go back to the computer and choose Refresh status.');
   await expect(page.locator('#ft-stop')).toBeVisible();
   await expect(page.locator('#ft-stop')).toBeEnabled();
   expect(posts.filter((p) => p.action === 'stop').length).toBe(1);
@@ -1412,7 +1412,7 @@ async function emitSignedStopConfirmation(page: Page): Promise<void> {
 }
 
 for (const [trigger, message] of [
-  ['lease_expired', 'Connection renewal timed out'],
+  ['lease_expired', 'The connection to the computer timed out'],
   ['progress_timeout', 'Screen updates timed out'],
   ['lane_dropped', 'Connection lost'],
   ['remote_stop', 'Stop received from the service'],
@@ -1433,25 +1433,36 @@ for (const [trigger, message] of [
       fake.emitCleanup('first_frame_timeout');
     }, trigger);
     const status = page.locator('#ft-status');
-    await expect(status).toHaveText(`${message} — stop unconfirmed.`);
+    await expect(status).toHaveText(`${message}. Not confirmed: this computer may still be connected. Go back to the computer and choose Refresh status.`);
     await emitSignedStopConfirmation(page);
-    await expect(status).toHaveText(`${message} — stop confirmed.`);
+    await expect(status).toHaveText(`${message}. Session ended, confirmed by the computer.`);
     await expect(page.locator('#ft-screen')).toBeHidden();
-    await expect(page.locator('#ft-stop')).toBeVisible();
+    await expect(page.locator('#ft-stop')).toBeHidden();
     expect(posts.filter((post) => post.action === 'stop').length).toBe(1);
     expect((await getHarnessSummary(page)).stopCalls).toBe(1);
   });
 }
 
-for (const [source, elapsedMs, windowMs, message] of [
+// Failed requests of the test itself are logged by the browser, not by the viewer.
+function viewerLogs(page: Page): string[] {
+  const logs: string[] = [];
+  page.on('console', (message) => {
+    if (message.type() !== 'error') logs.push(message.text());
+  });
+  return logs;
+}
+
+for (const [source, elapsedMs, windowMs, numbers] of [
   ['computer', 2008, 2000, 'Computer renewal timed out (2008 ms elapsed, 2000 ms available)'],
   ['viewer', 2401, 2400, 'Viewer renewal timed out (2401 ms elapsed, 2400 ms available)'],
   ['both', 3420, 2950, 'Both renewals timed out (viewer waited 3420 ms)'],
   ['late_reply', 3101, 3000, 'Viewer renewal arrived late (3101 ms elapsed, 3000 ms available)'],
-  ['untrusted text', 2, 2, 'Connection renewal timed out'],
-  ['viewer', -1, 3001, 'Connection renewal timed out'],
+  ['untrusted text', 2, 2, null],
+  ['viewer', -1, 3001, null],
 ] as const) {
-  test(`shows only bounded local renewal timing for ${source} at ${elapsedMs} ms`, async ({ page }) => {
+  test(`only the browser console gets bounded local renewal timing for ${source} at ${elapsedMs} ms`, async ({ page }) => {
+    const message = 'The connection to the computer timed out';
+    const logs = viewerLogs(page);
     const posts = await routeViewerHarness(page, { stop: (route) => route.abort('failed') });
     await page.goto(ENDPOINT_URL);
     await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
@@ -1463,16 +1474,18 @@ for (const [source, elapsedMs, windowMs, message] of [
       fake.emitCleanup('first_frame_timeout');
     }, { source, elapsedMs, windowMs });
     const status = page.locator('#ft-status');
-    await expect(status).toHaveText(`${message} — stop unconfirmed.`);
+    await expect(status).toHaveText(`${message}. Not confirmed: this computer may still be connected. Go back to the computer and choose Refresh status.`);
     await emitSignedStopConfirmation(page);
-    await expect(status).toHaveText(`${message} — stop confirmed.`);
+    await expect(status).toHaveText(`${message}. Session ended, confirmed by the computer.`);
     await expect(page.locator('#ft-screen')).toBeHidden();
     expect(posts.filter((post) => post.action === 'stop').length).toBe(1);
+    expect(logs).toEqual(numbers === null ? [] : [`Frontera: ${numbers}`]);
   });
 }
 
 for (const waiting of ['reply', 'untrusted stage'] as const) {
   test(`renewal details accept only a known viewer stage (${waiting})`, async ({ page }) => {
+    const logs = viewerLogs(page);
     const posts = await routeViewerHarness(page, { stop: route => route.abort('failed') });
     await page.goto(ENDPOINT_URL);
     await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
@@ -1488,8 +1501,8 @@ for (const waiting of ['reply', 'untrusted stage'] as const) {
     }, waiting);
     const detail = waiting === 'reply' ?
       ' [waiting for reply, sent 2490 ms ago, peer 31 ms ago, display gap 20 ms, 0 KiB queued, visible, signed 2999 ms, last reply 1304 ms, copies used 3]' : '';
-    await expect(page.locator('#ft-status')).toHaveText(
-      `Viewer renewal timed out (2803 ms elapsed, 2801 ms available)${detail} — stop unconfirmed.`);
+    await expect(page.locator('#ft-status')).toHaveText('The connection to the computer timed out. Not confirmed: this computer may still be connected. Go back to the computer and choose Refresh status.');
+    expect(logs).toEqual([`Frontera: Viewer renewal timed out (2803 ms elapsed, 2801 ms available)${detail}`]);
     await expect(page.locator('#ft-screen')).toBeHidden();
     expect(posts.filter(post => post.action === 'stop').length).toBe(1);
   });
@@ -1501,7 +1514,7 @@ test('HTTP loopback does not prepare viewer keys or send a POST', async ({ page 
 
   await page.goto(`${loopback}/frontera-v2.php`);
   expect(await page.evaluate(() => window.isSecureContext)).toBe(true);
-  await expect(page.locator('#ft-status')).toHaveText('Session unavailable.');
+  await expect(page.locator('#ft-status')).toHaveText('Could not connect to this computer. Go back to the computer and choose Refresh status.');
   expect((await getHarnessSummary(page)).prepareCalls).toBe(0);
   expect(posts).toEqual([]);
 });
@@ -1555,7 +1568,7 @@ test('progress renews authorization through joining and live video, then rejects
   await expect(canvas).toBeVisible();
 
   authorized = false;
-  await expect(status).toHaveText('Session unavailable — stop confirmed.');
+  await expect(status).toHaveText('Milepost could not renew this session. Session ended, confirmed by the computer.');
   await expect(canvas).toBeHidden();
   expect((await getHarnessSummary(page)).stopCalls).toBe(1);
   expect(posts.filter((post) => post.action === 'viewer')).toHaveLength(1);
@@ -1593,13 +1606,13 @@ test('Stop aborts an in-flight post-claim progress request without waiting or cl
     await expect.poll(() => polls).toBe(2);
     await page.locator('#ft-stop').click();
     await expect.poll(() => abortedProgress).toBe(true);
-    await expect(page.locator('#ft-status')).toHaveText('Session stop confirmed.');
+    await expect(page.locator('#ft-status')).toHaveText('Session ended. The computer confirmed that it stopped.');
   } finally {
     heldProgress.release();
   }
 
   await expect.poll(() => attemptedLateReply).toBe(true);
-  await expect(page.locator('#ft-status')).toHaveText('Session stop confirmed.');
+  await expect(page.locator('#ft-status')).toHaveText('Session ended. The computer confirmed that it stopped.');
   expect(posts.map((post) => post.action)).toEqual(['connect', 'progress', 'viewer', 'progress', 'stop']);
   expect((await getHarnessSummary(page)).stopCalls).toBe(1);
 });
@@ -1631,14 +1644,14 @@ for (const receiptOrder of ['signed-first', 'http-first'] as const) {
       await page.locator('#ft-stop').click();
       await expect.poll(() => posts.filter((post) => post.action === 'stop').length).toBe(1);
       if (receiptOrder === 'http-first') {
-        await expect(status).toHaveText('Session stop unconfirmed.');
+        await expect(status).toHaveText('Not confirmed: this computer may still be connected. Go back to the computer and choose Refresh status.');
       }
       await emitSignedStopConfirmation(page);
     } finally {
       heldStop.release();
     }
 
-    await expect(status).toHaveText('Session stop confirmed.');
+    await expect(status).toHaveText('Session ended. The computer confirmed that it stopped.');
     expect((await getHarnessSummary(page)).stopCalls).toBe(1);
   });
 }
@@ -1662,7 +1675,7 @@ test('an explicit 503 unconfirmed Stop outcome differs from lost HTTP evidence',
     heldStop.release();
   }
 
-  await expect(page.locator('#ft-status')).toHaveText('Session stop unconfirmed.');
+  await expect(page.locator('#ft-status')).toHaveText('Not confirmed: this computer may still be connected. Go back to the computer and choose Refresh status.');
 });
 
 test('keepalive Stop allows the broker receipt window and times out when no evidence arrives', async ({
@@ -1696,7 +1709,7 @@ test('keepalive Stop allows the broker receipt window and times out when no evid
     expect(stopAborted).toBe(false);
     await page.clock.fastForward(2_000);
     await expect.poll(() => stopAborted).toBe(true);
-    await expect(status).toHaveText('Session stop unconfirmed.');
+    await expect(status).toHaveText('Not confirmed: this computer may still be connected. Go back to the computer and choose Refresh status.');
   } finally {
     heldStop.release();
   }
@@ -1733,7 +1746,7 @@ test('a Connect response body that stalls is aborted within the request deadline
   await expect(page.locator('html')).toHaveAttribute('data-connect-body', 'reading');
   await page.clock.fastForward(4_100);
   await expect(page.locator('html')).toHaveAttribute('data-connect-body', 'aborted');
-  await expect(page.locator('#ft-status')).toHaveText('Session unavailable — stop confirmed.');
+  await expect(page.locator('#ft-status')).toHaveText('Could not connect to this computer. Session ended, confirmed by the computer. Go back to the computer and choose Refresh status.');
   expect(posts.map((post) => post.action)).toEqual(['connect', 'stop']);
   expect((await getHarnessSummary(page)).disposeCalls).toBe(1);
 });
@@ -1748,10 +1761,10 @@ test('the overall pre-claim deadline cancels an indefinitely pending authorizati
 
   await page.goto(ENDPOINT_URL);
   await expect.poll(() => posts.some((post) => post.action === 'progress')).toBe(true);
-  await expect(page.locator('#ft-status')).toHaveText('Waiting for authorization…');
+  await expect(page.locator('#ft-status')).toHaveText('Waiting for the computer to accept…');
   await page.clock.fastForward(60_000);
 
-  await expect(page.locator('#ft-status')).toHaveText('Session unavailable — stop confirmed.');
+  await expect(page.locator('#ft-status')).toHaveText('Could not connect to this computer. Session ended, confirmed by the computer. Go back to the computer and choose Refresh status.');
   expect(posts.some((post) => post.action === 'viewer')).toBe(false);
   expect(posts.filter((post) => post.action === 'stop')).toHaveLength(1);
   expect((await getHarnessSummary(page)).disposeCalls).toBe(1);
@@ -1799,7 +1812,7 @@ const harness = <T>(page: Page, act: (h: ConsoleHarness) => T | Promise<T>): Pro
   page.evaluate(`(${act.toString()})(globalThis.__ftFakeTransport)`) as Promise<T>;
 
 test('a session that follows the Windows screen starts only when the page and the bootstrap agree', async ({ page }) => {
-  const mismatch = 'Milepost and this viewer do not agree about this session. Refresh the computer page — stop confirmed.';
+  const mismatch = 'This viewer does not fit this Frontera session. Session ended, confirmed by the computer. Go back to the computer and connect again.';
   for (const mark of ['', 'Console', 'console ', PAYLOAD, 'pictures']) {
     const { posts } = await openWith(page, mark, PAYLOAD);
     await expect(page.locator('#ft-status'), `mark "${mark}"`).toHaveText(mismatch);
@@ -1822,7 +1835,7 @@ test('only a session that follows the Windows screen names its payload, and Stop
     await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
     expect(await harness(page, (h) => h.plainPictures())).toBe(mark === undefined);
     await page.locator('#ft-stop').click();
-    await expect(page.locator('#ft-status')).toHaveText('Session stop confirmed.');
+    await expect(page.locator('#ft-status')).toHaveText('Session ended. The computer confirmed that it stopped.');
     const extra = mark ? ['payload'] : [];
     expect(posts.map((it) => [...it.keys()])).toEqual([[...base, ...extra], [...base, ...extra], [...base, 'kx', 'sign', ...extra], base]);
     expect(posts.map((it) => it.get('payload'))).toEqual(mark ? [PAYLOAD, PAYLOAD, PAYLOAD, null] : [null, null, null, null]);
@@ -1855,14 +1868,14 @@ test('Stop can be reached on every screen, and the end says why', async ({ page 
   await begin();
   await reachable();
   await screen('locked', 'milepost', 1);
-  await expect(status).toHaveText('Lock screen — select screen to control. Stop works only from here on this screen.');
+  await expect(status).toHaveText('Lock screen. Click the screen to control it. The person at the computer has no Stop button on this screen. Only you can stop.');
   await reachable();
   await page.locator('#ft-screen').click();
-  await expect(status).toHaveText('Lock screen — input active. Stop works only from here on this screen.');
+  await expect(status).toHaveText('Lock screen. Press Enter or click to open the sign-in page. Esc releases your keyboard and mouse. The person at the computer has no Stop button on this screen. Only you can stop.');
   await reachable();
   await screen('uac', 'local', 2);
   await expect(page.locator('#ft-screen')).toBeVisible();
-  await expect(status).toHaveText('Windows needs local approval. Only somebody at the computer can answer it.');
+  await expect(status).toHaveText('Windows is showing an administrator prompt. It cannot be answered from here. Somebody at the computer must answer it.');
   await reachable();
   await harness(page, (h) => h.console({ op: 'switch', generation: 3, mapping: 0 }));
   await expect(status).toHaveText('Switching screens…');
@@ -1872,7 +1885,7 @@ test('Stop can be reached on every screen, and the end says why', async ({ page 
   await page.locator('#ft-screen').click();
   await page.keyboard.down('a');
   await stop.click();
-  await expect(status).toHaveText('Session stop confirmed.');
+  await expect(status).toHaveText('Session ended. The computer confirmed that it stopped.');
   await expect(page.locator('#ft-screen')).toBeHidden();
   const sent = await harness(page, (h) => h.consoleSent());
   expect(sent.at(-1), 'held keys are let go').toBe('input release');
@@ -1882,12 +1895,172 @@ test('Stop can be reached on every screen, and the end says why', async ({ page 
 
   for (const [trigger, text] of [
     ['remote_stop', 'The computer or Milepost ended the session'], ['invalid_console_message', 'The computer sent something this viewer cannot show'],
-    ['invalid_manifest', 'Milepost and this viewer do not agree about this session. Refresh the computer page'], ['first_frame_timeout', 'The first screen update timed out'],
+    ['invalid_manifest', 'This viewer does not fit this Frontera session'], ['first_frame_timeout', 'The first screen update timed out'],
     ['lane_dropped', 'Connection lost'], ['hard_expiry', 'Session time limit reached'],
   ] as const) {
     await begin();
     await page.evaluate((trigger) => (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport.emitCleanup(trigger), trigger);
-    await expect(status, trigger).toHaveText(`${text} — stop confirmed.`);
-    await expect(stop).toBeEnabled();
+    await expect(status, trigger).toHaveText(`${text}. Session ended, confirmed by the computer.${trigger === 'invalid_manifest' ? ' Go back to the computer and connect again.' : ''}`);
+    await expect(stop).toBeHidden();
+  }
+});
+
+// ---- how the end looks and what it offers
+
+interface EndLook { readonly color: string; readonly background: string; readonly mark: string; readonly border: string; readonly size: number }
+
+const endLook = (page: Page): Promise<EndLook> => page.evaluate(() => {
+  const end = document.getElementById('ft-end')!;
+  const style = getComputedStyle(end);
+  return { color: style.color, background: style.backgroundColor, mark: getComputedStyle(end, '::before').content, border: style.borderTopStyle, size: parseFloat(style.fontSize) };
+});
+
+// WCAG contrast of the text of an element against its own background.
+const contrast = (page: Page, selector: string): Promise<number> => page.evaluate((selector) => {
+  const style = getComputedStyle(document.querySelector(selector)!);
+  const light = (color: string): number => {
+    const [r, g, b] = color.match(/[\d.]+/g)!.map(Number).map((part) => part / 255).map((part) => part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4) as [number, number, number];
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const [low, high] = [light(style.color), light(style.backgroundColor)].sort((a, b) => a - b) as [number, number];
+  return (high + 0.05) / (low + 0.05);
+}, selector);
+
+async function started(page: Page, stop: (route: Route) => Promise<void>): Promise<CapturedPost[]> {
+  const posts = await routeViewerHarness(page, { stop });
+  await page.goto(ENDPOINT_URL);
+  await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+  return posts;
+}
+
+const CONFIRMED = 'Session ended. The computer confirmed that it stopped.';
+const UNCONFIRMED = 'Not confirmed: this computer may still be connected. Go back to the computer and choose Refresh status.';
+const stops = (posts: CapturedPost[]): number => posts.filter((post) => post.action === 'stop').length;
+
+test('a confirmed end and one that is not differ at a glance, and the red button is Stop', async ({ page }) => {
+  let confirmed = true;
+  const stopButton = page.locator('#ft-stop');
+  const end = page.locator('#ft-end');
+  const looks: EndLook[] = [];
+  for (confirmed of [true, false]) {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await started(page, (route) => fulfillJson(route, confirmed ? 200 : 503, { state: confirmed ? 'stop_confirmed' : 'stop_unconfirmed' }));
+    await expect(end).toBeHidden();
+    const buttons = await page.evaluate(() => ['ft-stop', 'ft-scale', 'ft-fullscreen'].map((id) => getComputedStyle(document.getElementById(id)!).backgroundColor));
+    expect(buttons[0]).toBe('rgb(125, 48, 55)');
+    expect(buttons[1]).toBe(buttons[2]);
+    expect(buttons[1]).not.toBe(buttons[0]);
+    expect(await contrast(page, '#ft-stop')).toBeGreaterThanOrEqual(4.5);
+    await stopButton.hover();
+    expect(await stopButton.evaluate((it) => getComputedStyle(it).backgroundColor)).toBe('rgb(151, 61, 66)');
+    expect(await contrast(page, '#ft-stop')).toBeGreaterThanOrEqual(4.5);
+    await stopButton.click();
+    await expect(end).toHaveText(confirmed ? CONFIRMED : UNCONFIRMED);
+    await expect(end).toBeInViewport({ ratio: 1 });
+    await expect(page.locator('#ft-status'), 'a screen reader hears the same').toHaveText(confirmed ? CONFIRMED : UNCONFIRMED);
+    expect(await contrast(page, '#ft-end')).toBeGreaterThanOrEqual(4.5);
+    looks.push(await endLook(page));
+    if (confirmed) {
+      await expect(stopButton).toBeHidden();
+      expect(await contrast(page, '#ft-back'), 'the main button').toBeGreaterThanOrEqual(4.5);
+      expect(await page.locator('#ft-back').evaluate((it) => getComputedStyle(it).backgroundColor)).toBe('rgb(131, 221, 208)');
+      await page.locator('#ft-back').hover();
+      expect(await contrast(page, '#ft-back')).toBeGreaterThanOrEqual(4.5);
+    }
+    await page.setViewportSize({ width: 390, height: 700 });
+    await expect(end, 'also on a narrow screen').toBeInViewport({ ratio: 1 });
+    await page.setViewportSize({ width: 1320, height: 980 });
+  }
+  const [yes, no] = looks as [EndLook, EndLook];
+  expect([yes.mark, no.mark]).toEqual(['"✓"', '"!"']);
+  expect([yes.background, no.background], 'dark green and bright yellow').toEqual(['rgb(23, 63, 58)', 'rgb(244, 201, 93)']);
+  for (const key of ['color', 'background', 'border'] as const) expect(yes[key], key).not.toBe(no[key]);
+  expect(Math.min(yes.size, no.size)).toBeGreaterThanOrEqual(20);
+});
+
+test('Stop can be tried again after an end that is not confirmed, and each press is one request', async ({ page }) => {
+  let answer: (route: Route) => Promise<void> = (route) => fulfillJson(route, 503, { state: 'stop_unconfirmed' });
+  const posts = await started(page, (route) => answer(route));
+  const stop = page.locator('#ft-stop');
+  const status = page.locator('#ft-status');
+  await stop.focus();
+  await page.keyboard.press('Enter');
+  await expect(status).toHaveText(UNCONFIRMED);
+  await expect(stop).toHaveText('Try Stop again');
+  await expect(stop, 'the keyboard finds it again').toBeFocused();
+  expect(await page.title()).toBe('Not confirmed · Remote Viewer');
+
+  const held = deferRoute();
+  answer = async (route) => { await held.ready; await route.abort('failed'); };
+  await stop.click();
+  await expect(status).toHaveText('Trying Stop again…');
+  await expect(stop).toBeDisabled();
+  await page.evaluate(() => document.getElementById('ft-form')!.dispatchEvent(new SubmitEvent('submit', { cancelable: true })));
+  expect(stops(posts), 'one at a time').toBe(2);
+  await emitSignedStopConfirmation(page);
+  held.release();
+  await expect(status, 'what Milepost said before still holds without a new answer').toHaveText(UNCONFIRMED);
+  await expect(stop).toBeEnabled();
+
+  answer = (route) => fulfillJson(route, 200, { state: 'stop_confirmed' });
+  await stop.click();
+  await expect(status).toHaveText(CONFIRMED);
+  await expect(stop).toBeHidden();
+  expect(await page.title()).toBe('Ended · Remote Viewer');
+  expect(stops(posts)).toBe(3);
+  expect(posts.slice(-2).map((post) => [post.keys, post.handle])).toEqual(Array(2).fill([['csrf', 'handle', 'action'], VALID_HANDLE]));
+  expect((await getHarnessSummary(page)).stopCalls, 'the connection itself is stopped once').toBe(1);
+});
+
+test('Stop is not offered again when Milepost no longer accepts it from this page', async ({ page }) => {
+  for (const code of [403, 409]) {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    const posts = await started(page, (route) => fulfillJson(route, code, { state: 'unavailable' }));
+    await page.locator('#ft-stop').click();
+    await expect(page.locator('#ft-status')).toHaveText(UNCONFIRMED);
+    await expect(page.locator('#ft-stop')).toBeHidden();
+    expect(stops(posts)).toBe(1);
+  }
+});
+
+test('while a session is live the link says that leaving stops it', async ({ page }) => {
+  await started(page, (route) => fulfillJson(route, 200, { state: 'stop_confirmed' }));
+  const back = page.locator('#ft-back');
+  await expect(back).toHaveText('Back to computer');
+  await page.evaluate(async () => {
+    const h = (globalThis as unknown as { __ftFakeTransport: { activate: (allow: boolean) => void; makeQuadrantJpeg: (w: number, h: number) => Promise<number[]>; pushFrameBytes: (b: number[]) => Promise<void> } }).__ftFakeTransport;
+    h.activate(true);
+    await h.pushFrameBytes(await h.makeQuadrantJpeg(160, 90));
+  });
+  await expect(back).toHaveText('Stop and go back');
+  expect(await page.title()).toBe('Remote Viewer');
+  await page.locator('#ft-stop').click();
+  await expect(back).toHaveText('Back to computer');
+  expect(await page.title()).toBe('Ended · Remote Viewer');
+});
+
+test('no status sentence moves a button or the picture while a session is live', async ({ page }) => {
+  const stop = ' The person at the computer has no Stop button on this screen. Only you can stop.';
+  const sentences = [
+    'Desktop. Click the screen to control it.',
+    `Lock screen. Click the screen to control it.${stop}`,
+    `Lock screen. Press Enter or click to open the sign-in page. Esc releases your keyboard and mouse.${stop}`,
+    `Windows sign-in. Your keyboard and mouse now go to this computer. Esc releases them.${stop}`,
+    `Windows sign-in. Typing a password needs a physical keyboard. Sign in from a computer.${stop}`,
+    'Typing stopped. Some keys may not have arrived. Click the screen, clear the password box and type it again.',
+  ];
+  const buttons = '<button id="ft-scale">Fill view</button><button id="ft-fullscreen">Fullscreen</button><form id="ft-form"><button id="ft-stop">Stop</button></form><a id="ft-back" href="#">Stop and go back</a>';
+  const text = '<h1 id="ft-device">FINANCE-WS-04</h1><p id="ft-status"></p>';
+  const boxes = (sentence: string) => page.evaluate((sentence) => {
+    document.getElementById('ft-status')!.textContent = sentence;
+    return ['ft-scale', 'ft-fullscreen', 'ft-stop', 'ft-back', 'ft-screen'].map((id) => JSON.stringify(document.getElementById(id)!.getBoundingClientRect()));
+  }, sentence);
+  for (const [where, header] of [['Milepost', `<div>${text}</div><div>${buttons}</div>`], ['one row', text + buttons]] as const) {
+    await page.setContent(`<!doctype html><style>${fakeBundleCss}</style><main id="ft-root" data-live><header>${header}</header><canvas id="ft-screen" tabindex="0"></canvas></main>`);
+    for (const width of [360, 390, 480, 700, 720, 900, 1020, 1030, 1150, 1270, 1290, 1320, 1920]) {
+      await page.setViewportSize({ width, height: 700 });
+      const first = await boxes(sentences[0]!);
+      for (const sentence of sentences) expect(await boxes(sentence), `${where} at ${width}: ${sentence}`).toEqual(first);
+    }
   }
 });

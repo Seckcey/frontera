@@ -31,7 +31,12 @@ const OPENS_LOCK = ['Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRig
 
 const IMPOSSIBLE_KEY = 'This key cannot be sent. Use another key or type at the computer.';
 const OPEN_FIRST = 'Press Enter or click to open the sign-in page first.';
-const PAUSED = 'Input paused. Check the screen before you continue.';
+const ESCAPED = 'Keyboard released. Click the screen to control it again. Esc is not sent to the computer.';
+const SHORTCUT = 'Ctrl, Alt and Windows-key shortcuts are not sent to the computer.';
+const TYPING_STOPPED = 'Typing stopped. Some keys may not have arrived. Click the screen, clear the password box and type it again.';
+const CONTROL_STOPPED = 'Control stopped. Your last key or click may not have arrived. Check the screen, then click it to continue.';
+const PAGE_CHANGED = 'Windows changed the sign-in screen. Click it, then check which account is selected before you type a password.';
+const NEEDS_KEYBOARD = 'Windows sign-in. Typing a password needs a physical keyboard. Sign in from a computer.';
 
 export interface ConsoleViewOptions {
   readonly canvas: HTMLCanvasElement;
@@ -53,15 +58,25 @@ export interface ConsoleView {
 }
 
 const NAMES: Readonly<Record<ScreenKind, string>> = {
-  locked: 'Lock screen', sign_in: 'Windows sign-in', ordinary: 'Live session', uac: '', unknown: '',
+  locked: 'Lock screen', sign_in: 'Windows sign-in', ordinary: 'Desktop', uac: '', unknown: '',
 };
-const APPROVAL = 'Windows needs local approval. Only somebody at the computer can answer it.';
+const APPROVAL = 'Windows is showing an administrator prompt. It cannot be answered from here. Somebody at the computer must answer it.';
+
+export function controlStatus(kind: ScreenKind, active: boolean): string {
+  if (document.hidden) return 'Control is paused while this tab is hidden.';
+  if (!active) return `${NAMES[kind]}. Click the screen to control it.`;
+  if (kind === 'locked') return 'Lock screen. Press Enter or click to open the sign-in page. Esc releases your keyboard and mouse.';
+  return `${NAMES[kind]}. Your keyboard and mouse now go to this computer. Esc releases them.`;
+}
+
+// A canvas never opens the keyboard on the screen of a phone or tablet.
+const touchOnly = (): boolean => navigator.maxTouchPoints > 0 && !matchMedia('(any-pointer: fine)').matches;
 
 // What can keep the next screen away, by the screen before it.
 function explain(before: ScreenKind | null): string {
   if (before === null) return 'Windows display may be asleep. Waiting for the display to wake.';
   if (before === 'locked' || before === 'sign_in') return 'The Windows desktop cannot be shown here yet, or the display is asleep. Waiting for a screen that can be shown.';
-  return 'Windows may need local approval. Only somebody at the computer can answer it. Waiting for the screen to come back.';
+  return 'Windows may be showing an administrator prompt, which only somebody at the computer can answer. Waiting for the screen to come back.';
 }
 
 export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
@@ -75,7 +90,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let switched = false;
   let pageChanged = false;
   let pressed = false; // A key or a button went to this screen.
-  let paused = false;  // Something was typed, and then the host closed the screen. Not all of it may have arrived.
+  let typed = false;   // A key did.
+  let keyboard = false; // A key arrived from somewhere, so this device has a keyboard.
+  let paused: string | null = null; // Something was done, and then the host closed the screen. Not all of it may have arrived.
   let note: string | null = null; // For the technician, until the next key or click arrives.
   let sequence = 0;
   let began = 0;
@@ -102,13 +119,17 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (current.kind === 'uac') return options.onStatus(APPROVAL);
     if (!shown) return options.onStatus('Waiting for remote screen…');
     const active = input.isInputActive();
-    if (active) pageChanged = paused = false;
+    if (active) {
+      pageChanged = false;
+      paused = null;
+      if (note === ESCAPED) note = null; // The keyboard can also come back without a click.
+    }
     if (note) return options.onStatus(note);
-    if (paused) return options.onStatus(PAUSED);
-    if (pageChanged) return options.onStatus('Windows changed the sign-in page. Check the selected account before continuing.');
-    const state = document.hidden ? 'input paused while page is hidden.' : active ? 'input active.' : 'select screen to control.';
-    const stop = current.coverage === 'milepost' ? ' Stop works only from here on this screen.' : '';
-    options.onStatus(`${NAMES[current.kind]} — ${state}${stop}`);
+    if (paused) return options.onStatus(paused);
+    if (pageChanged) return options.onStatus(PAGE_CHANGED);
+    const state = current.kind === 'sign_in' && !keyboard && touchOnly() ? NEEDS_KEYBOARD : controlStatus(current.kind, active);
+    const stop = current.coverage === 'milepost' && !document.hidden ? ' The person at the computer has no Stop button on this screen. Only you can stop.' : '';
+    options.onStatus(`${state}${stop}`);
   };
 
   // Control ends before focus does, so that letting go of keys here sends nothing for a screen that is gone. The host lets go of
@@ -128,8 +149,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     note = text;
     refreshStatus();
   };
-  const stopTyping = (): void => {
-    note = PAUSED;
+  const stopTyping = (event: RemoteInput): void => {
+    note = event.type === 'key' && current?.kind === 'sign_in' ? TYPING_STOPPED : CONTROL_STOPPED;
     input.releaseFocus();
     refreshStatus();
   };
@@ -154,13 +175,17 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       if (!mayControl(at) || !shown || !current) return false;
       const secure = current.kind !== 'ordinary';
       const press = (event.type === 'key' || event.type === 'button') && event.down;
+      if (event.type === 'key' && !keyboard) {
+        keyboard = true;
+        refreshStatus();
+      }
       if (event.type === 'key' && secure && event.key === 'Shift') return false; // Characters arrive complete there.
       if (event.type === 'key' && event.down && (NO_KEY.includes(event.key) || (current.kind === 'locked' && !OPENS_LOCK.includes(event.key)))) {
         say(NO_KEY.includes(event.key) ? IMPOSSIBLE_KEY : OPEN_FIRST);
         return false;
       }
       if (!withinRate(event)) {
-        if (press && secure) stopTyping(); // Nobody may go on with a password that has a hole in it.
+        if (press && secure) stopTyping(event); // Nobody may go on with a password that has a hole in it.
         return false;
       }
       // Letting go is never too late and never belongs to an earlier picture, so it counts from now. Otherwise a key could stay down.
@@ -169,13 +194,14 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       // When it happened, counted from the start of this screen. It never goes back.
       const elapsedMs = Math.min(0xffff_ffff, Math.max(elapsed, Math.floor(done - began)));
       if (!send({ op: 'input', generation: shown.generation, mapping: shown.mapping, frame: shown.id, sequence: sequence + 1, elapsedMs, input: event }, done)) {
-        if (press && secure) stopTyping();
+        if (press && secure) stopTyping(event);
         return false;
       }
       sequence++;
       elapsed = elapsedMs;
       if (press) {
         pressed = true;
+        if (event.type === 'key') typed = true;
         if (note) say(null);
       }
       return true;
@@ -183,7 +209,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     fillsStage: options.fillsStage,
     // Pointing at something changes how a sign-in page looks, and then it counts as another page. A click brings its own place.
     followsPointer: () => current?.kind === 'ordinary',
-    onImpossibleKey: () => say(IMPOSSIBLE_KEY),
+    onImpossibleKey: (why) => say(why === 'escape' ? ESCAPED : why === 'shortcut' ? SHORTCUT : IMPOSSIBLE_KEY),
     onInteractionStateChange: refreshStatus,
     signal: options.signal,
   });
@@ -249,8 +275,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     }
     if (message.op === 'screen' && clear) {
       pageChanged = message.kind === 'sign_in' && before === 'sign_in';
-      paused = pressed && message.kind !== 'ordinary' && message.kind === before;
-      pressed = false;
+      // After a click alone a new sign-in page is no surprise, and there the account matters more.
+      paused = message.kind !== before ? null : message.kind === 'sign_in' && typed ? TYPING_STOPPED : message.kind === 'locked' && pressed ? CONTROL_STOPPED : null;
+      pressed = typed = false;
       note = null;
       current = { kind: message.kind, coverage: message.coverage, width: message.width, height: message.height };
       clearTimeout(explainTimer);
