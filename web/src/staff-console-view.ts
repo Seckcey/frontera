@@ -11,6 +11,17 @@ import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunn
 // The host's own sizes, from native/staff_console_encoder.hpp.
 const SCALES = [1, 0.8, 0.75, 0.6, 0.5, 0.4, 0.375, 0.25] as const;
 
+// Between screens the host says nothing about the reason. After this long the technician reads what it can be.
+const EXPLAIN_MS = 3_000;
+
+// The relay ends a connection above 240 records in a second, and the host takes 64 events at once. Letting go is never held back,
+// and there is at most one of those for each press, so this stays below both.
+const INPUT_BURST = 64;
+const INPUT_PER_SECOND = 100;
+
+// Names that stand for no key and no character. The host would have to guess what was typed.
+const NO_KEY = ['Dead', 'Process', 'Unidentified'];
+
 export interface ConsoleViewOptions {
   readonly canvas: HTMLCanvasElement;
   readonly live: () => boolean; // The connection may carry pictures and input right now.
@@ -24,14 +35,23 @@ export interface ConsoleViewOptions {
 
 export interface ConsoleView {
   readonly input: StaffCanvasInputBinding;
+  readonly start: () => void; // The connection is up, and the first screen is still to come.
   readonly receive: (message: ConsoleMessage) => void;
   readonly refreshStatus: () => void;
   readonly close: () => void;
 }
 
 const NAMES: Readonly<Record<ScreenKind, string>> = {
-  locked: 'Lock screen', sign_in: 'Windows sign-in', ordinary: 'Live session', uac: 'Windows approval prompt', unknown: '',
+  locked: 'Lock screen', sign_in: 'Windows sign-in', ordinary: 'Live session', uac: '', unknown: '',
 };
+const APPROVAL = 'Windows is asking for approval. Only somebody at the computer can answer that.';
+
+// What can keep the next screen away, by the screen before it.
+function explain(before: ScreenKind | null): string {
+  if (before === null) return 'Windows display may be asleep. Waiting for the display to wake.';
+  if (before === 'locked' || before === 'sign_in') return 'The Windows desktop cannot be shown here yet, or the display is asleep. Waiting for a screen that can be shown.';
+  return 'Windows may be asking for approval. Only somebody at the computer can answer that. Waiting for the screen to come back.';
+}
 
 export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const { canvas, live, send } = options;
@@ -41,14 +61,31 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let shown: FrameRef | null = null; // The picture on the canvas, after its acknowledgment was sent.
   let current: { readonly kind: ScreenKind; readonly coverage: StopCoverage; readonly width: number; readonly height: number } | null = null;
   let before: ScreenKind | null = null;
+  let switched = false;
   let pageChanged = false;
   let sequence = 0;
   let began = 0;
+  let shownSince = 0; // When this screen's first picture appeared.
+  let elapsed = 0;
+  let allowance = INPUT_BURST;
+  let allowedAt = 0;
   let painted = false;
+  let waitedLong = false;
+  let explainTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const waitForScreen = (): void => {
+    waitedLong = false;
+    clearTimeout(explainTimer);
+    explainTimer = setTimeout(() => {
+      waitedLong = true;
+      refreshStatus();
+    }, EXPLAIN_MS);
+  };
 
   const refreshStatus = (): void => {
     if (closed) return;
-    if (!current) return options.onStatus('Switching screens…');
+    if (!current) return options.onStatus(waitedLong ? explain(before) : before === null && !switched ? 'Waiting for remote screen…' : 'Switching screens…');
+    if (current.kind === 'uac') return options.onStatus(APPROVAL);
     if (!shown) return options.onStatus('Waiting for remote screen…');
     const active = input.isInputActive();
     if (active) pageChanged = false;
@@ -67,14 +104,30 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     options.clearCanvas(canvas);
   };
 
+  // Something done before this screen could be seen was meant for another one, also when the browser hands it over only now.
+  const mayControl = (at = performance.now()): boolean =>
+    !closed && shown !== null && current !== null && current.kind !== 'uac' && at >= shownSince && live();
+
+  const withinRate = (event: RemoteInput): boolean => {
+    if (event.type === 'release' || ('down' in event && !event.down)) return true;
+    const now = performance.now();
+    allowance = Math.min(INPUT_BURST, allowance + (now - allowedAt) * INPUT_PER_SECOND / 1_000);
+    allowedAt = now;
+    if (allowance < 1) return false;
+    allowance--;
+    return true;
+  };
+
   const input = bindStaffCanvasInput({
     canvas,
-    canSendInput: () => !closed && shown !== null && live(),
-    sendInput: (event: RemoteInput): boolean => {
-      if (closed || !shown || !live()) return false;
-      const elapsedMs = Math.min(0xffff_ffff, Math.max(0, Math.floor(performance.now() - began)));
+    canSendInput: mayControl,
+    sendInput: (event: RemoteInput, at = performance.now()): boolean => {
+      if (!mayControl(at) || !shown || (event.type === 'key' && event.down && NO_KEY.includes(event.key)) || !withinRate(event)) return false;
+      // When it happened, counted from the start of this screen. It never goes back.
+      const elapsedMs = Math.min(0xffff_ffff, Math.max(elapsed, Math.floor(Math.min(at, performance.now()) - began)));
       if (!send({ op: 'input', generation: shown.generation, mapping: shown.mapping, frame: shown.id, sequence: sequence + 1, elapsedMs, input: event })) return false;
       sequence++;
+      elapsed = elapsedMs;
       return true;
     },
     fillsStage: options.fillsStage,
@@ -110,11 +163,14 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (closed || own !== work || !screen.mayPaint(ref)) return; // A newer screen has already cleared everything.
     const answer = screen.painted(ref, done);
     if (!answer || !send(answer)) {
-      // Nothing that failed, or that the host does not know about, may look like a live picture.
+      // Nothing that failed, or that the host does not know about, may look like a live picture. The screen is still the same one,
+      // so what was held there is let go first.
+      input.releaseFocus();
       drop();
       refreshStatus();
       return;
     }
+    if (!shown) shownSince = performance.now();
     shown = ref;
     canvas.hidden = false;
     if (!painted) {
@@ -131,20 +187,31 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (message.op === 'switch' && clear) {
       before = current?.kind ?? before;
       current = null;
+      switched = true;
+      waitForScreen();
       if (cleared) send(cleared); // Only now: the canvas is empty and nothing from before can be painted.
     }
     if (message.op === 'screen' && clear) {
       pageChanged = message.kind === 'sign_in' && before === 'sign_in';
       current = { kind: message.kind, coverage: message.coverage, width: message.width, height: message.height };
+      clearTimeout(explainTimer);
       sequence = 0;
+      elapsed = 0;
       began = performance.now();
     }
     if (clear) refreshStatus();
     if (decode && message.op === 'frame') void show(decode, message.jpeg);
   };
 
+  const start = (): void => {
+    if (closed || current || switched) return;
+    waitForScreen();
+    refreshStatus();
+  };
+
   const close = (): void => {
     if (closed) return;
+    clearTimeout(explainTimer);
     input.dispose(); // While it may still say that held keys are let go.
     closed = true;
     work++;
@@ -154,5 +221,5 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     options.clearCanvas(canvas);
   };
 
-  return Object.freeze({ input, receive, refreshStatus, close });
+  return Object.freeze({ input, start, receive, refreshStatus, close });
 }
