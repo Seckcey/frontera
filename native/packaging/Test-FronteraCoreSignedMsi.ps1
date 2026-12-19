@@ -4,7 +4,9 @@ param(
     [Parameter(Mandatory)][string]$MsiPath,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedMsiSha256,
     [Parameter(Mandatory)][string]$SignedMsiPath,
-    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedSignedMsiSha256
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedSignedMsiSha256,
+    # The private pilot that also carries the programs for the Windows screen.
+    [switch]$Console
 )
 
 Set-StrictMode -Version Latest
@@ -32,7 +34,7 @@ function Open-PinnedCoreMsi([string]$Path, [string]$Pin) {
     $stream = [Frontera.Packaging.NativeReview]::OpenPublisherEvidenceFile($Path)
     $held.Add($stream)
     [Frontera.Packaging.PackageAudit]::RequireOrdinaryFile($stream, $Path)
-    if ($stream.Length -le 0 -or $stream.Length -ge 30000000) { throw 'The MSI size must be below 30,000,000 bytes.' }
+    if ($stream.Length -le 0 -or $stream.Length -ge $(if ($Console) { 60000000 } else { 30000000 })) { throw 'The MSI size must be below 30,000,000 bytes.' }
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
@@ -112,15 +114,18 @@ function Assert-CoreMsiShape([string]$Path) {
             throw 'Expected the x64 compressed Milepost core database.'
         }
         $media = @(Read-CoreMsiRows 'SELECT `DiskId`,`LastSequence`,`Cabinet` FROM `Media`')
-        if ($media.Count -ne 1 -or ($media[0].Values -join '|') -cne '1|12|#core.cab') {
-            throw 'Expected the single embedded Milepost core cabinet.'
-        }
         $expected = @(
             'EightWestAgentExe|EightWestAgent.exe|cmpAgentExe',
             'SharpSnmpLibDll|SharpSnmpLib.dll|cmpSharpSnmpLib',
             'RustDeskSetup|rustdesk-setup.exe|cmpRustDeskSetup',
             'CuaRuntimeLicense|CUA-LICENSE.txt|cmpCuaLicense',
-            'CuaRuntimeNotice|CUA-NOTICE.txt|cmpCuaNotice',
+            'CuaRuntimeNotice|CUA-NOTICE.txt|cmpCuaNotice'
+        ) + $(if ($Console) {
+            'FronteraConsoleExe|Frontera.Console.exe|cmpFronteraConsole', 'FronteraPeerExe|Frontera.Peer.exe|cmpFronteraPeer',
+            'FronteraConsoleCatalog|frontera-console.cat|cmpFronteraConsoleCatalog',
+            'FronteraConsoleManifest|frontera-console.json|cmpFronteraConsoleManifest',
+            'FronteraSodiumLicense|libsodium-LICENSE.txt|cmpFronteraSodiumLicense'
+        } else { @() }) + @(
             'CodexRuntimeLicense|LICENSE|cmpCodexLicense',
             'CodexRuntimeNotice|NOTICE|cmpCodexNotice',
             'WestyWebViewCore|Microsoft.Web.WebView2.Core.dll|cmpWestyWebViewCore',
@@ -129,6 +134,9 @@ function Assert-CoreMsiShape([string]$Path) {
             'WestyDesktopExe|WestyDesktop.exe|cmpWestyDesktop',
             'WestyDesktopConfig|WestyDesktop.exe.config|cmpWestyConfig'
         )
+        if ($media.Count -ne 1 -or ($media[0].Values -join '|') -cne "1|$($expected.Count)|#core.cab") {
+            throw 'Expected the single embedded Milepost core cabinet.'
+        }
         $files = @(Read-CoreMsiRows 'SELECT `File`,`FileName`,`Component_`,`Sequence` FROM `File` ORDER BY `Sequence`')
         if ($files.Count -ne $expected.Length) { throw 'Unexpected Milepost core File table.' }
         $components = @('cmpRegConfig')
@@ -163,7 +171,7 @@ $held = [Collections.Generic.List[IDisposable]]::new()
 try {
     $original = Open-PinnedCoreMsi $originalPath $ExpectedMsiSha256
     $signed = Open-PinnedCoreMsi $signedPath $ExpectedSignedMsiSha256
-    $count = [Frontera.Packaging.CoreSignedMsi]::Compare($originalPath, $original.Length, $signedPath, $signed.Length)
+    $count = [Frontera.Packaging.CoreSignedMsi]::Compare($originalPath, $original.Length, $signedPath, $signed.Length, $Console.IsPresent)
     Assert-CoreMsiShape $originalPath
     try { $evidence = [Frontera.Packaging.NativeReview]::VerifySignatureEvidenceOffline($signed, $signedPath) }
     catch { throw 'Strict offline publisher and timestamp verification failed for the signed core MSI.' }
