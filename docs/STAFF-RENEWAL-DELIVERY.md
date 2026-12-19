@@ -1,0 +1,11 @@
+# Staff viewer renewal delivery
+
+A viewer can request paired replies by adding the exact field `"reply":"paired-v1"` to its control admission object. The gateway still requires the original session, viewer origin, one-use control ticket and separately admitted media ticket. It rejects the field on other admissions. Existing viewers and Windows hosts keep their original wire format.
+
+Before Ready, the gateway sends separate control messages as before. Once both sides are ready, a negotiated viewer receives one text message per renewal. It contains the ASCII tag `FR1`, a line feed, the original signed lease envelope, another line feed and the ordinary challenge object. There is no trailing line feed. The gateway keeps at most one such pair per session. A subsequent authenticated viewer response replaces it.
+
+If the next response has not arrived after 400 ms, the next watchdog tick wakes the viewer media writer. This writer may send the same text once alongside its usual encrypted binary records, using the existing live media deadline. A busy writer can delay the copy. Shutdown cancels it. The gateway never accepts text from either media sender after admission. It never issues a second lease or a second nonce for a copy.
+
+The viewer verifies the signature, role, manifest, sequence, outstanding nonce, original request time and all existing deadlines. It accepts the next challenge only after committing that lease. It drops one byte-identical copy arriving from the opposite connection within the last 16 renewals. Same-connection repeats, altered pairs, additional copies and stale leases fail the session. A copy carries no ready message, command or Stop proof. Stop closes media immediately. A remaining control response can drain without starting another request.
+
+Deploy the matching single-device relay before the viewer. Restore the old viewer before rolling the gateway back. Verify the private pilot with the real devices. A healthy return path on at least one connection is required. A blocked outgoing request, two blocked paths, expired authorization or a lost Stop receipt must still produce the appropriate timeout or unconfirmed result. A confirmed Stop still requires the original signed evidence.

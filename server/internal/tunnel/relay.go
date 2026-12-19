@@ -386,6 +386,7 @@ func (r *Relay) getOrCreateHub(s *Session) (*sessionHub, bool) {
 				return
 			case <-t.C:
 				h.syncState(h.now())
+				h.wakeDueReply()
 			}
 		}
 	}()
@@ -453,7 +454,8 @@ func (h *audienceHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	sess, ok := h.admitFirstFrame(conn, lane)
+	var paired bool
+	sess, ok := h.admitFirstFrame(conn, lane, &paired)
 	if !ok {
 		rejectSocket(conn)
 		return
@@ -467,6 +469,7 @@ func (h *audienceHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	lc := newLaneConn(conn, h.role, lane)
+	lc.paired = paired
 	if !hub.attach(lc) {
 		sess.Disconnect(h.role, lane, hub.now())
 		hub.syncState(hub.now())
@@ -477,7 +480,7 @@ func (h *audienceHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hub.serveLane(lc)
 }
 
-func (h *audienceHandler) admitFirstFrame(conn *websocket.Conn, lane Lane) (*Session, bool) {
+func (h *audienceHandler) admitFirstFrame(conn *websocket.Conn, lane Lane, paired *bool) (*Session, bool) {
 	conn.SetReadLimit(maxAdmissionBytes + 1)
 	ctx, cancel := context.WithTimeout(h.relay.ctx, admissionTimeout)
 	defer cancel()
@@ -486,6 +489,14 @@ func (h *audienceHandler) admitFirstFrame(conn *websocket.Conn, lane Lane) (*Ses
 		return nil, false
 	}
 	fields, err := decodeStrictObject(raw, "sid", "ticket")
+	if err != nil && h.role == RoleViewer && lane == LaneControl {
+		fields, err = decodeStrictObject(raw, "sid", "ticket", "reply")
+		var option string
+		if err != nil || unmarshalStrictString(fields["reply"], &option) != nil || option != "paired-v1" {
+			return nil, false
+		}
+		*paired = true
+	}
 	if err != nil {
 		return nil, false
 	}
@@ -653,6 +664,8 @@ type laneSocket interface {
 
 type laneConn struct {
 	conn            laneSocket
+	paired          bool          // only negotiated on viewer control
+	replyWake       chan struct{} // only the viewer media writer receives optional copies
 	role            Role
 	lane            Lane
 	sendCh          chan []byte
@@ -687,7 +700,11 @@ func newLaneConn(conn laneSocket, role Role, lane Lane) *laneConn {
 	if role == RoleHost {
 		maxIn, maxOut = MaxHostMediaBytes, int64(maxHostOutQueue)
 	}
-	return &laneConn{conn: conn, role: role, lane: lane, sendCh: make(chan []byte, mediaQueueDepth), maxInFrameBytes: maxIn, maxOutQueueByte: maxOut}
+	lc := &laneConn{conn: conn, role: role, lane: lane, sendCh: make(chan []byte, mediaQueueDepth), maxInFrameBytes: maxIn, maxOutQueueByte: maxOut}
+	if role == RoleViewer {
+		lc.replyWake = make(chan struct{}, 1)
+	}
+	return lc
 }
 
 func (lc *laneConn) signalWakeLocked() {
@@ -798,6 +815,42 @@ type sessionHub struct {
 	bootstrapped, manifestSent bool
 	readySent, stopping        bool
 	stopSent, terminal, closed bool
+	reply                      []byte
+	replyAt                    time.Time
+}
+
+// The next valid viewer response proves the previous reply got through.
+// Keep only the latest pair, with at most one wake-up pending. Never sign
+// again, issue a new nonce, retry a challenge or move an expiry here.
+func (h *sessionHub) wakeDueReply() {
+	if !h.forwarding.Load() {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.reply == nil || h.replyAt.IsZero() || h.stopping || h.closed ||
+		h.now().Before(h.replyAt) {
+		return
+	}
+	if media := h.lanes[roleIdx(RoleViewer)][1]; media != nil && !media.sendClosed {
+		h.replyAt = time.Time{}
+		select {
+		case media.replyWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (h *sessionHub) takeReply(lc *laneConn) []byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.replyAt.IsZero() || h.stopping || h.closed || lc.sendClosed ||
+		lc != h.lanes[roleIdx(RoleViewer)][1] {
+		return nil
+	}
+	reply := h.reply
+	h.reply = nil
+	return reply
 }
 
 func (h *sessionHub) now() time.Time { return sessionNow(h.sess) }
@@ -959,6 +1012,7 @@ func (h *sessionHub) syncState(now time.Time) {
 	h.mu.Lock()
 	h.forwarding.Store(false)
 	h.stopping = true
+	h.reply = nil
 	m0, m1 = h.lanes[0][1], h.lanes[1][1]
 	m0.closeSendLocked()
 	m1.closeSendLocked()
@@ -1093,8 +1147,23 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 			defer close(lc.writerDone)
 		}
 		if !isCtrl {
-			for msg := range lc.sendCh {
-				lc.queuedBytes.Add(-int64(len(msg)))
+			for {
+				var msg []byte
+				typ := msgType
+				select {
+				case <-lc.replyWake:
+					msg = h.takeReply(lc)
+					if msg == nil {
+						continue
+					}
+					typ = websocket.MessageText
+				case data, open := <-lc.sendCh:
+					if !open {
+						return
+					}
+					msg = data
+					lc.queuedBytes.Add(-int64(len(msg)))
+				}
 				rem, ok := h.sess.mediaWriteBudget()
 				if !h.forwarding.Load() || !ok {
 					now := h.now()
@@ -1104,7 +1173,7 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 					}
 					return
 				}
-				if err := h.writeWithTimeout(laneCtx, lc.conn, msgType, msg, min(writeTimeout, rem)); err != nil {
+				if err := h.writeWithTimeout(laneCtx, lc.conn, typ, msg, min(writeTimeout, rem)); err != nil {
 					now := h.now()
 					h.syncState(now)
 					if !h.isStopping() {
@@ -1114,7 +1183,6 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 					return
 				}
 			}
-			return
 		}
 		for {
 			msg, kind, wait, done := h.popCtrlFrame(lc)
@@ -1271,7 +1339,18 @@ func (h *sessionHub) handleControlFrame(lc *laneConn, raw []byte, now time.Time)
 		var overflow bool
 		h.mu.Lock()
 		if !h.stopping && !h.terminal {
-			overflow = !lc.enqueueOrdinaryLocked(leaseWire, chWire)
+			if lc.paired && lc.role == RoleViewer && h.readySent {
+				// An atomic pair cannot expose the next challenge twice when
+				// the delayed original arrives after its identical copy.
+				pair := bytes.Join([][]byte{[]byte("FR1"), leaseWire, chWire}, []byte{'\n'})
+				overflow = !lc.enqueueOrdinaryLocked(pair)
+				if !overflow {
+					h.reply = pair
+					h.replyAt = h.now().Add(400 * time.Millisecond)
+				}
+			} else {
+				overflow = !lc.enqueueOrdinaryLocked(leaseWire, chWire)
+			}
 			if !overflow {
 				h.leased[roleIdx(lc.role)] = true
 				if !h.readySent && h.bootstrapped && h.leased[0] && h.leased[1] {

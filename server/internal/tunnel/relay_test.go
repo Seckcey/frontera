@@ -143,13 +143,17 @@ func relayTestDial(t *testing.T, srv *httptest.Server, host, rawURI string, hdr 
 }
 
 func relayTestAdmit(t *testing.T, srv *httptest.Server, host, origin, path, sid, ticket string) *websocket.Conn {
+	return relayTestAdmitWithOption(t, srv, host, origin, path, sid, ticket, "")
+}
+
+func relayTestAdmitWithOption(t *testing.T, srv *httptest.Server, host, origin, path, sid, ticket, option string) *websocket.Conn {
 	t.Helper()
 	conn, _, err := relayTestDial(t, srv, host, path, http.Header{"Origin": {origin}})
 	if err != nil {
 		t.Fatalf("dial %s: %v", path, err)
 	}
 	conn.SetReadLimit(MaxHostMediaBytes + 1024)
-	relayTestWriteText(t, conn, []byte(`{"sid":"`+sid+`","ticket":"`+ticket+`"}`))
+	relayTestWriteText(t, conn, []byte(`{"sid":"`+sid+`","ticket":"`+ticket+`"`+option+`}`))
 	return conn
 }
 
@@ -203,6 +207,10 @@ func relayTestAnswerChallenge(t *testing.T, authPub ed25519.PublicKey, p *relayT
 }
 
 func relayTestBootstrap(t *testing.T, env *relayTestEnv, sess *Session) (viewer, host relayTestPeer, digest string) {
+	return relayTestBootstrapWithOption(t, env, sess, "")
+}
+
+func relayTestBootstrapWithOption(t *testing.T, env *relayTestEnv, sess *Session, option string) (viewer, host relayTestPeer, digest string) {
 	t.Helper()
 	vKX, vPub, vPriv := relayTestGenKeys(t)
 	vTix, err := sess.Register(RoleViewer, vKX, vPub, time.Now().UTC())
@@ -210,7 +218,7 @@ func relayTestBootstrap(t *testing.T, env *relayTestEnv, sess *Session) (viewer,
 		t.Fatalf("Register viewer: %v", err)
 	}
 	viewer.signPriv = vPriv
-	viewer.ctrl = relayTestAdmit(t, env.viewerSrv, relayTestViewerHost, relayTestViewerOrigin, PathControl, sess.IDString(), vTix.Control)
+	viewer.ctrl = relayTestAdmitWithOption(t, env.viewerSrv, relayTestViewerHost, relayTestViewerOrigin, PathControl, sess.IDString(), vTix.Control, option)
 	viewer.media = relayTestAdmit(t, env.viewerSrv, relayTestViewerHost, relayTestViewerOrigin, PathMedia, sess.IDString(), vTix.Media)
 
 	hKX, hPub, hPriv := relayTestGenKeys(t)
