@@ -27,6 +27,7 @@ const HEADER_BYTES = 13;
 const AUTHENTICATION_BYTES = 17;
 export const MAX_CONSOLE_MESSAGE_BYTES = MAX_HOST_MEDIA_BYTES - RECORD_PREFIX_BYTES - AUTHENTICATION_BYTES;
 export const MAX_SCREEN_DIMENSION = 16_384;
+export const MAX_SCREEN_PIXELS = 16_777_216; // 64 MiB uncompressed, the existing capture limit.
 
 // Stop may be Milepost-only on the lock and sign-in screens. The desktop and a UAC prompt need the local one.
 export function coverageAllows(kind: ScreenKind, coverage: StopCoverage): boolean {
@@ -36,12 +37,14 @@ export function coverageAllows(kind: ScreenKind, coverage: StopCoverage): boolea
 
 const uint32 = (value: number, min = 0): boolean => Number.isInteger(value) && value >= min && value <= 0xffff_ffff;
 const dimension = (value: number): boolean => uint32(value, 1) && value <= MAX_SCREEN_DIMENSION;
+export const validScreen = (width: number, height: number): boolean =>
+  dimension(width) && dimension(height) && width * height <= MAX_SCREEN_PIXELS;
 const validFrame = (frame: Uint8Array): boolean => decodeFrameAckPayload(frame) !== null;
 
 // Accepts only the exact text our encoder writes, so two parsers cannot read one input differently.
 function canonicalInput(bytes: Uint8Array): RemoteInput | null {
   const input = decodeValidatedInput(bytes);
-  if (!input || (input.type === 'key' && /[\u0000-\u001f]|\p{Surrogate}/u.test(input.key))) return null;
+  if (!input || (input.type === 'key' && /[\p{Control}\p{Surrogate}]/u.test(input.key))) return null;
   const again = encodeValidatedInput(input);
   return again && again.length === bytes.length && again.every((byte, index) => byte === bytes[index]) ? input : null;
 }
@@ -50,7 +53,7 @@ function bodyOf(message: ConsoleMessage): Uint8Array | null {
   switch (message.op) {
     case 'switch': return new Uint8Array();
     case 'screen': {
-      if (!coverageAllows(message.kind, message.coverage) || !dimension(message.width) || !dimension(message.height)) return null;
+      if (!coverageAllows(message.kind, message.coverage) || !validScreen(message.width, message.height)) return null;
       const body = new Uint8Array(10);
       body[0] = KINDS.indexOf(message.kind);
       body[1] = COVERAGES.indexOf(message.coverage);
@@ -114,7 +117,7 @@ export function decodeConsole(bytes: Uint8Array, direction: ConsoleDirection): C
     const coverage = COVERAGES[body[1]!];
     const width = view.getUint32(HEADER_BYTES + 2);
     const height = view.getUint32(HEADER_BYTES + 6);
-    return kind && coverage && coverageAllows(kind, coverage) && dimension(width) && dimension(height)
+    return kind && coverage && coverageAllows(kind, coverage) && validScreen(width, height)
       ? { op, ...stamp, kind, coverage, width, height } : null;
   }
   const frame = body.slice(0, FRAME_ID_BYTES);

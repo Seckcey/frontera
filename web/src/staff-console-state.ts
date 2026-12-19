@@ -3,12 +3,27 @@
 // Each screen gets its own generation. Leaving a screen ends its pictures and input for good.
 // Kept in step with native/staff_console_state.hpp by the shared cases.
 
-import { coverageAllows, MAX_SCREEN_DIMENSION, type ScreenKind, type StopCoverage } from './staff-console-records';
+import { coverageAllows, validScreen, type ConsoleMessage, type ScreenKind, type ScreenStamp, type StopCoverage } from './staff-console-records';
+import { decodeFrameAckPayload } from './tunnel-records';
 
 export type ConsolePhase = 'switching' | 'await_frame' | 'await_ack' | 'controlling' | 'stopping' | 'ended';
 export type ConsoleEnd = 'none' | 'stop' | 'revoked' | 'expired' | 'clock' | 'exhausted' | 'unsettled' | 'frame_timeout' | 'picture_stale'
   | 'first_frame' | 'panel_lost' | 'helper_lost' | 'remote_session' | 'session_replaced' | 'identity_changed' | 'signed_out';
 export type InputEffect = 'none' | 'down' | 'up' | 'release';
+export type Delivery = 'delivered' | 'refused' | 'unknown';
+// What must be given back before a screen is finished with. Each is proved separately.
+export type Owed = 'input' | 'helper' | 'peer' | 'viewer';
+
+// The one attempt that evidence must belong to.
+export interface ConsoleScope {
+  readonly attempt: string;
+  readonly connection: string;
+  readonly binding: string;
+  readonly enrollment: number;
+  readonly hardExpiry: number;
+}
+
+export interface FrameRef extends ScreenStamp { readonly id: Uint8Array }
 
 export interface ConsoleObservation {
   readonly console: boolean; // The physical console, never RDP.
@@ -18,13 +33,15 @@ export interface ConsoleObservation {
   readonly prelogon: boolean; // Positively verified that nobody is signed in.
   readonly desktop: 'other' | 'default' | 'winlogon';
   readonly uac: boolean; // A verified UAC prompt, not only the Winlogon desktop.
-  readonly context: number; // Changes when the account shown for sign-in changes.
+  readonly context: number; // The verified account or prompt asking for credentials. Zero is not verified.
   readonly helper: number;
+  readonly layout: number; // The verified monitor, bounds, rotation and scaling. Zero is not verified.
   readonly width: number;
   readonly height: number;
   readonly coverage: StopCoverage;
 }
 
+const ACQUIRE_MS = 1_000;
 const FRESH_MS = 2_000;
 const SETTLE_MS = 2_500;
 const CONFIRM_MS = 3_000;
@@ -32,194 +49,246 @@ const OUTSTANDING_MS = 3_500;
 const VISIBLE_MS = 4_000;
 const FIRST_FRAME_MS = 8_000;
 const OBSERVE_MS = 8_000;
+const MAX_DISPATCHES = 64;
 const LAST_ID = 0xffff_ffff;
 
 // The lock screen picture is on the ordinary Default desktop, so the lock state decides, not the desktop name.
+// Facts that contradict each other are unknown.
 export function classifyScreen(seen: ConsoleObservation): ScreenKind {
-  if (!seen.console || !seen.session || !seen.helper || !seen.width || !seen.height || seen.width > MAX_SCREEN_DIMENSION
-    || seen.height > MAX_SCREEN_DIMENSION || seen.desktop === 'other' || seen.prelogon === (seen.logon !== 0)) return 'unknown';
-  if (seen.prelogon) return 'sign_in';
-  if (seen.lock === 'locked') return seen.desktop === 'default' ? 'locked' : 'sign_in';
+  if (!seen.console || !seen.session || !seen.helper || !seen.layout || !validScreen(seen.width, seen.height)
+    || seen.desktop === 'other' || !verified(seen)) return 'unknown';
+  const winlogon = seen.desktop === 'winlogon';
+  if (seen.uac && (!winlogon || seen.prelogon || seen.lock !== 'unlocked')) return 'unknown';
+  if (winlogon && !seen.context) return 'unknown';
+  if (seen.prelogon) return winlogon ? 'sign_in' : 'unknown';
+  if (seen.lock === 'locked') return winlogon ? 'sign_in' : 'locked';
   if (seen.lock !== 'unlocked') return 'unknown';
-  if (seen.desktop === 'default') return 'ordinary';
+  if (!winlogon) return 'ordinary';
   return seen.uac ? 'uac' : 'unknown';
 }
 
-const same = (a: ConsoleObservation, b: ConsoleObservation): boolean =>
-  (Object.keys(a) as (keyof ConsoleObservation)[]).every(key => a[key] === b[key]);
+const verified = (seen: ConsoleObservation): boolean => seen.prelogon !== (seen.logon !== 0);
+const sameFields = <T extends object>(a: T, b: T): boolean => (Object.keys(a) as (keyof T)[]).every(key => a[key] === b[key]);
+const sameStamp = (a: ScreenStamp, b: ScreenStamp): boolean => a.generation === b.generation && a.mapping === b.mapping;
+const sameFrame = (a: FrameRef, b: FrameRef): boolean =>
+  sameStamp(a, b) && a.id.length === b.id.length && a.id.every((byte, index) => byte === b.id[index]);
 
 export class ConsoleState {
   #phase: ConsolePhase = 'switching';
   #reason: ConsoleEnd = 'none';
+  #view = false;
+  #control = false;
   #confirmed = false;
-  #authority = false;
   #receipt = false;
   #lost = false;
   #seen: ConsoleObservation | null = null;
   #anchored = false;
   #session = 0;
   #logon = 0;
-  #helper = 0;
-  #sessionHelper = 0;
+  readonly #sessionHelpers = new Set<number>();
+  readonly #exited = new Set<number>();
   #announcedAt = 0;
+  #acquiredAt = 0;
   #sentAt = 0;
   #acknowledgedAt = 0;
   #stoppedAt = 0;
-  #outstanding = 0;
+  #captured = false;
+  #outstanding: FrameRef | null = null;
+  #acknowledged: FrameRef | null = null;
   #lastFrame = 0;
-  #acknowledged = 0;
   #inputSequence = 0;
   #inputElapsed = 0;
+  #nextDispatch = 0;
+  readonly #dispatches = new Map<number, { readonly effect: InputEffect; readonly slot: number }>();
   readonly #held = new Set<number>();
-  #settling: { readonly generation: number; readonly helper: number; readonly held: boolean; readonly by: number } | null = null;
+  readonly #owed = new Set<Owed>();
+  #owedGeneration = 0;
+  #owedHelper = 0;
+  #owedBy = 0;
 
+  readonly #scope: ConsoleScope;
   #now: number;
-  readonly #hard: number;
   #grant: number;
   #generation: number;
   #mapping: number;
 
-  constructor(now: number, hardExpiry: number, grantUntil: number, generation = 1, mapping = 0) {
+  constructor(scope: ConsoleScope, now: number, grantUntil: number, first: ScreenStamp = { generation: 1, mapping: 0 }) {
+    this.#scope = { ...scope };
     this.#now = now;
-    this.#hard = hardExpiry;
     this.#grant = grantUntil;
-    this.#generation = generation;
-    this.#mapping = mapping;
+    this.#generation = first.generation;
+    this.#mapping = first.mapping;
   }
 
   get phase(): ConsolePhase { return this.#phase; }
   get reason(): ConsoleEnd { return this.#reason; }
-  get control(): boolean { return this.#phase === 'controlling' && this.#authority; }
+  get control(): boolean { return this.#phase === 'controlling' && this.#control && this.#now - this.#acquiredAt < FRESH_MS; }
   get confirmed(): boolean { return this.#confirmed; }
-  get generation(): number { return this.#generation; }
-  get mapping(): number { return this.#mapping; }
+  get stamp(): ScreenStamp { return { generation: this.#generation, mapping: this.#mapping }; }
 
-  // A quiet screen still needs a genuine new capture. Nothing else keeps a picture current.
+  // A quiet screen still needs genuine new captures, also while a picture waits for its acknowledgment.
+  get needsAcquisition(): boolean {
+    return this.#phase === 'await_frame'
+      || ((this.#phase === 'await_ack' || this.#phase === 'controlling') && this.#now - this.#acquiredAt >= ACQUIRE_MS);
+  }
   get needsFrame(): boolean {
     return this.#phase === 'await_frame'
       || (this.#phase === 'controlling' && !this.#outstanding && this.#now - this.#sentAt >= FRESH_MS);
   }
 
-  observe(now: number, seen: ConsoleObservation): boolean {
-    if (!this.#advance(now)) return false;
+  observe(now: number, scope: ConsoleScope, seen: ConsoleObservation): boolean {
+    if (!this.#advance(now) || !this.#owns(scope)) return false;
     const before = this.#seen;
-    if (before && same(before, seen)) return true;
+    if (before && sameFields(before, seen)) return true;
     const end = this.#identity(seen);
-    if (end !== 'none') return this.#finish(end);
+    if (end !== 'none') return this.#finish(end, this.#now);
     if (before && classifyScreen(before) === 'ordinary' && classifyScreen(seen) === 'ordinary' && before.helper === seen.helper
-      && before.coverage === 'local' && seen.coverage !== 'local') return this.#finish('panel_lost');
+      && before.coverage === 'local' && seen.coverage !== 'local') return this.#finish('panel_lost', this.#now);
     if (before && !this.#retire()) return false;
     this.#seen = { ...seen };
-    this.#helper = seen.helper;
-    if (seen.session === this.#session) this.#sessionHelper = seen.helper;
+    if (this.#anchored && seen.session === this.#session && seen.helper) this.#sessionHelpers.add(seen.helper);
+    return true;
+  }
+
+  // Viewing comes before any picture. Control comes before any input.
+  authority(now: number, scope: ConsoleScope, view: boolean, control: boolean): boolean {
+    if (!this.#advance(now) || !this.#owns(scope) || (control && !view)) return false;
+    const reduced = (this.#view && !view) || (this.#control && !control);
+    if (reduced && this.#phase !== 'switching' && !this.#retire()) return false;
+    this.#view = view;
+    this.#control = control;
+    return true;
+  }
+
+  grant(now: number, scope: ConsoleScope, until: number): boolean {
+    if (!this.#advance(now) || !this.#owns(scope) || until < this.#grant || until > this.#scope.hardExpiry) return false;
+    this.#grant = until;
     return true;
   }
 
   screen(now: number): boolean {
     const seen = this.#seen;
-    if (!this.#advance(now) || this.#phase !== 'switching' || !seen || this.#settling || !this.#anchored
-      || seen.session !== this.#session || !coverageAllows(classifyScreen(seen), seen.coverage)) return false;
-    if (this.#mapping === LAST_ID) return this.#finish('exhausted');
+    if (!this.#advance(now) || this.#phase !== 'switching' || !this.#view || this.#owed.size || !seen || !this.#anchored
+      || seen.session !== this.#session || seen.logon !== this.#logon || this.#exited.has(seen.helper)
+      || !coverageAllows(classifyScreen(seen), seen.coverage)) return false;
+    if (this.#mapping === LAST_ID) return this.#finish('exhausted', this.#now);
     this.#mapping += 1;
     this.#phase = 'await_frame';
     this.#announcedAt = this.#now;
     return true;
   }
 
-  frame(now: number, sequence: number, fresh: boolean): boolean {
-    if (!this.#advance(now) || !fresh || this.#outstanding || !Number.isSafeInteger(sequence) || sequence <= this.#lastFrame
+  // A genuine capture finished on this exact screen.
+  acquired(now: number, stamp: ScreenStamp): boolean {
+    if (!this.#advance(now) || !sameStamp(stamp, this.stamp) || !this.#showing) return false;
+    this.#acquiredAt = this.#now;
+    this.#captured = true;
+    return true;
+  }
+
+  frame(now: number, frame: FrameRef): boolean {
+    const sequence = decodeFrameAckPayload(frame.id)?.frameSeq ?? 0;
+    if (!this.#advance(now) || !sameStamp(frame, this.stamp) || !this.#captured || this.#outstanding || sequence <= this.#lastFrame
       || (this.#phase !== 'await_frame' && this.#phase !== 'controlling')) return false;
-    this.#lastFrame = this.#outstanding = sequence;
+    this.#lastFrame = sequence;
+    this.#outstanding = { generation: frame.generation, mapping: frame.mapping, id: frame.id.slice() };
+    this.#captured = false;
     this.#sentAt = this.#now;
     if (this.#phase === 'await_frame') this.#phase = 'await_ack';
     return true;
   }
 
-  ack(now: number, generation: number, mapping: number, sequence: number): boolean {
-    if (!this.#advance(now) || !this.#outstanding || generation !== this.#generation || mapping !== this.#mapping
-      || sequence !== this.#outstanding) return false;
-    this.#acknowledged = sequence;
+  // The viewer painted this exact picture while it was current.
+  ack(now: number, frame: FrameRef): boolean {
+    if (!this.#advance(now) || !this.#outstanding || !sameFrame(frame, this.#outstanding)) return false;
+    this.#acknowledged = this.#outstanding;
     this.#acknowledgedAt = this.#now;
-    this.#outstanding = 0;
+    this.#outstanding = null;
     this.#phase = 'controlling';
     return true;
   }
 
-  // A refused event in the current scope also uses up its number, so it cannot be sent again.
-  input(now: number, generation: number, mapping: number, frame: number, sequence: number, elapsed: number,
-    effect: InputEffect, code: number): boolean {
-    if (!this.#advance(now) || this.#phase !== 'controlling' || generation !== this.#generation || mapping !== this.#mapping
-      || frame !== this.#acknowledged || sequence <= this.#inputSequence) return false;
+  // Returns a dispatch number, or zero. The slot stands for a key or button the caller holds. It is not a key code.
+  // Events on this screen are numbered from one without gaps. A refused one is used up. A gap needs a new screen.
+  beginInput(now: number, frame: FrameRef, sequence: number, elapsed: number, effect: InputEffect, slot: number): number {
+    if (!this.#advance(now) || !sameStamp(frame, this.stamp) || !this.#showing || sequence <= this.#inputSequence) return 0;
+    if (sequence !== this.#inputSequence + 1) {
+      this.#retire();
+      return 0;
+    }
     this.#inputSequence = sequence;
-    if (!this.#authority || elapsed < this.#inputElapsed) return false;
+    if (!this.control || !this.#acknowledged || !sameFrame(frame, this.#acknowledged) || elapsed < this.#inputElapsed
+      || this.#dispatches.size >= MAX_DISPATCHES || this.#nextDispatch === LAST_ID) return 0;
     this.#inputElapsed = elapsed;
-    if (effect === 'down') this.#held.add(code);
-    if (effect === 'up') this.#held.delete(code);
-    if (effect === 'release') this.#held.clear();
-    return true;
+    this.#nextDispatch += 1;
+    this.#dispatches.set(this.#nextDispatch, { effect, slot });
+    return this.#nextDispatch;
   }
 
-  grant(now: number, until: number): boolean {
-    if (!this.#advance(now) || until < this.#grant || until > this.#hard) return false;
-    this.#grant = until;
-    return true;
-  }
-
-  authority(now: number, verified: boolean): boolean {
+  // Windows took the event, refused it, or nobody can tell. A key is released only when its release was delivered.
+  completeInput(now: number, dispatch: number, delivery: Delivery): boolean {
     if (!this.#advance(now)) return false;
-    if (this.#authority && !verified && this.#phase !== 'switching' && !this.#retire()) return false;
-    this.#authority = verified;
+    const done = this.#dispatches.get(dispatch);
+    if (!done) return false;
+    if (delivery === 'unknown') {
+      this.#lost = true;
+      return this.#finish('unsettled', this.#now);
+    }
+    this.#dispatches.delete(dispatch);
+    if (delivery === 'delivered') {
+      if (done.effect === 'down') this.#held.add(done.slot);
+      if (done.effect === 'up') this.#held.delete(done.slot);
+      if (done.effect === 'release') this.#held.clear();
+    }
     return true;
   }
 
-  // Evidence that held input was released and buffers were returned on the screen they belonged to.
-  settle(now: number, generation: number, complete: boolean): boolean {
+  // Proof that one kind of work on an earlier screen was given back, or that it was not.
+  settle(now: number, scope: ConsoleScope, generation: number, kind: Owed, complete: boolean): boolean {
     const live = this.#advance(now);
-    if (this.#phase === 'ended' || generation !== this.#settling?.generation) return false;
+    if (!this.#owns(scope) || this.#phase === 'ended' || !this.#owed.has(kind) || generation !== this.#owedGeneration) return false;
     if (!complete) {
       this.#lost = true;
-      if (live) this.#finish('unsettled');
+      if (live) this.#finish('unsettled', this.#now);
       return false;
     }
-    this.#settling = null;
+    this.#owed.delete(kind);
     this.#conclude();
     return true;
   }
 
-  // The exit of this exact helper is verified. Its buffers are gone. Held input it never released is not.
-  helperLost(now: number, helper: number): boolean {
+  // The exit of this exact helper is verified, and it can never come back. That returns its own buffers only.
+  helperExited(now: number, scope: ConsoleScope, helper: number): boolean {
     const live = this.#advance(now);
-    if (this.#phase === 'ended' || !helper) return false;
-    let known = false;
-    if (this.#settling?.helper === helper) {
-      known = true;
-      if (this.#settling.held) this.#lost = true;
-      else this.#settling = null;
-      if (live && this.#lost) return this.#finish('unsettled');
+    if (!this.#owns(scope) || this.#phase === 'ended' || !helper || this.#exited.has(helper)) return false;
+    this.#exited.add(helper);
+    if (this.#owed.size && helper === this.#owedHelper) {
+      this.#owed.delete('helper');
+      if (this.#owed.has('input')) {
+        this.#lost = true;
+        if (live) return this.#finish('unsettled', this.#now);
+      }
       this.#conclude();
     }
-    if (!live || !this.#seen || helper !== this.#seen.helper) return known;
-    if (this.#held.size) {
-      this.#lost = true;
-      return this.#finish('unsettled');
-    }
-    this.#outstanding = 0;
-    if (classifyScreen(this.#seen) === 'ordinary') return this.#finish('helper_lost');
-    if (!this.#retire()) return false;
-    this.#seen = null;
+    if (!live || !this.#seen || helper !== this.#seen.helper) return true;
+    const input = this.#held.size > 0 || this.#dispatches.size > 0;
+    if (input) this.#lost = true;
+    if (input || classifyScreen(this.#seen) === 'ordinary') this.#finish(input ? 'unsettled' : 'helper_lost', this.#now);
+    else if (this.#retire()) this.#seen = null;
+    if (this.#owedHelper === helper) this.#owed.delete('helper');
+    return this.#phase === 'switching';
+  }
+
+  stop(now: number, scope: ConsoleScope, reason: 'stop' | 'revoked'): boolean {
+    if (!this.#advance(now) || !this.#owns(scope)) return false;
+    this.#finish(reason, this.#now);
     return true;
   }
 
-  stop(now: number, reason: 'stop' | 'revoked'): boolean {
-    if (!this.#advance(now)) return false;
-    this.#finish(reason);
-    return true;
-  }
-
-  // A verified signed receipt. It confirms only with complete local settlement inside the time limit.
-  receipt(now: number, valid: boolean): boolean {
+  // A verified signed receipt for this attempt. It confirms only with everything given back inside the time limit.
+  receipt(now: number, scope: ConsoleScope, valid: boolean): boolean {
     this.#advance(now);
-    if (this.#phase !== 'stopping' || !valid || this.#now - this.#stoppedAt >= CONFIRM_MS) return false;
+    if (!this.#owns(scope) || this.#phase !== 'stopping' || !valid || this.#now - this.#stoppedAt >= CONFIRM_MS) return false;
     this.#receipt = true;
     this.#conclude();
     return true;
@@ -227,88 +296,144 @@ export class ConsoleState {
 
   tick(now: number): void { this.#advance(now); }
 
+  get #showing(): boolean { return this.#phase === 'await_frame' || this.#phase === 'await_ack' || this.#phase === 'controlling'; }
+
+  #owns(scope: ConsoleScope): boolean { return sameFields(this.#scope, scope); }
+
   #identity(seen: ConsoleObservation): ConsoleEnd {
     if (!seen.console) return 'remote_session';
-    const verified = seen.prelogon !== (seen.logon !== 0);
     if (!this.#anchored) {
-      if (verified) this.#anchor(seen);
+      if (verified(seen) && seen.session && seen.helper) {
+        this.#anchored = true;
+        this.#session = seen.session;
+        this.#logon = seen.logon;
+      }
       return 'none';
     }
     if (!seen.session) return 'none'; // Windows names no console session while it switches.
+    const signedIn = verified(seen) && seen.logon !== 0 && seen.lock === 'unlocked' && seen.helper !== 0;
     if (seen.session !== this.#session) {
-      // Windows can give a first sign-in its own session. Follow it once, into a new helper, and only
-      // when this attempt began with nobody signed in. Until then the new session stays hidden.
-      if (this.#logon || seen.helper === this.#sessionHelper) return 'session_replaced';
-      if (verified && seen.logon && seen.lock === 'unlocked') this.#anchor(seen);
+      // Windows can give a first sign-in its own session. Follow it once, complete and into a helper that
+      // never served the old session. Until then the new session stays hidden and changes nothing.
+      if (this.#logon) return 'session_replaced';
+      if (!signedIn) return 'none';
+      if (this.#sessionHelpers.has(seen.helper) || this.#exited.has(seen.helper)) return 'session_replaced';
+      this.#session = seen.session;
+      this.#logon = seen.logon;
+      this.#sessionHelpers.clear();
       return 'none';
     }
-    if (!verified || seen.logon === this.#logon) return 'none';
-    if (!this.#logon) {
-      this.#anchor(seen);
-      return 'none';
-    }
-    return seen.logon ? 'identity_changed' : 'signed_out';
+    if (!verified(seen) || seen.logon === this.#logon) return 'none';
+    if (this.#logon) return seen.logon ? 'identity_changed' : 'signed_out';
+    if (signedIn) this.#logon = seen.logon;
+    return 'none';
   }
 
-  #anchor(seen: ConsoleObservation): void {
-    this.#anchored = true;
-    this.#session = seen.session;
-    this.#logon = seen.logon;
-  }
-
+  // Handles every limit that passed, earliest first, before any new fact counts.
   // Returns false once the attempt is stopping or ended.
   #advance(now: number): boolean {
     if (this.#phase === 'ended') return false;
     if (now < this.#now) {
-      if (this.#phase !== 'stopping') return this.#finish('clock');
       this.#lost = true;
-      return false;
+      return this.#phase === 'stopping' ? false : this.#finish('clock', this.#now);
     }
     this.#now = now;
-    if (this.#phase === 'stopping') {
-      if (this.#settling && now >= this.#settling.by) this.#lost = true;
-      if (now - this.#stoppedAt >= OBSERVE_MS) this.#phase = 'ended';
-      return false;
+    if (this.#phase !== 'stopping') {
+      const limits: readonly (readonly [boolean, number, ConsoleEnd])[] = [
+        [this.#owed.size > 0, this.#owedBy, 'unsettled'],
+        [true, Math.min(this.#grant, this.#scope.hardExpiry), 'expired'],
+        [this.#outstanding !== null, this.#sentAt + OUTSTANDING_MS, 'frame_timeout'],
+        [this.#phase === 'controlling', this.#acknowledgedAt + VISIBLE_MS, 'picture_stale'],
+        [this.#phase === 'await_frame', this.#announcedAt + FIRST_FRAME_MS, 'first_frame'],
+      ];
+      let first = now + 1;
+      let reason: ConsoleEnd = 'none';
+      for (const [applies, at, why] of limits) if (applies && at < first) [first, reason] = [at, why];
+      if (reason === 'none') return true;
+      this.#finish(reason, first);
     }
-    if (now >= this.#hard || now >= this.#grant) return this.#finish('expired');
-    if (this.#settling && now >= this.#settling.by) {
-      this.#lost = true;
-      return this.#finish('unsettled');
-    }
-    if (this.#outstanding && now - this.#sentAt >= OUTSTANDING_MS) return this.#finish('frame_timeout');
-    if (this.#phase === 'controlling' && now - this.#acknowledgedAt >= VISIBLE_MS) return this.#finish('picture_stale');
-    if (this.#phase === 'await_frame' && now - this.#announcedAt >= FIRST_FRAME_MS) return this.#finish('first_frame');
-    return true;
+    if (this.#owed.size && now >= this.#owedBy) this.#lost = true;
+    if (now - this.#stoppedAt >= OBSERVE_MS) this.#phase = 'ended';
+    return false;
   }
 
-  #awaitSettlement(): void {
-    if (!this.#settling && (this.#outstanding || this.#held.size)) {
-      this.#settling = { generation: this.#generation, helper: this.#helper, held: this.#held.size > 0, by: this.#now + SETTLE_MS };
+  // An older debt keeps its own deadline. No screen opens until it is paid, so there is never a second one.
+  #leave(at: number): void {
+    if (!this.#owed.size) {
+      if (this.#held.size || this.#dispatches.size) this.#owed.add('input');
+      if (this.#captured || this.#outstanding) this.#owed.add('helper');
+      if (this.#outstanding) this.#owed.add('peer').add('viewer');
+      if (this.#owed.size) {
+        this.#owedGeneration = this.#generation;
+        this.#owedHelper = this.#seen?.helper ?? 0;
+        this.#owedBy = at + SETTLE_MS;
+      }
     }
+    this.#captured = false;
+    this.#outstanding = this.#acknowledged = null;
     this.#held.clear();
-    this.#outstanding = this.#acknowledged = this.#inputSequence = this.#inputElapsed = 0;
+    this.#dispatches.clear();
+    this.#inputSequence = this.#inputElapsed = 0;
   }
 
   #retire(): boolean {
-    if (this.#generation === LAST_ID) return this.#finish('exhausted');
-    this.#awaitSettlement();
+    if (this.#generation === LAST_ID) return this.#finish('exhausted', this.#now);
+    this.#leave(this.#now);
     this.#generation += 1;
     this.#phase = 'switching';
     return true;
   }
 
-  #finish(reason: ConsoleEnd): false {
-    this.#awaitSettlement();
+  #finish(reason: ConsoleEnd, at: number): false {
+    this.#leave(at);
     this.#reason = reason;
     this.#phase = 'stopping';
-    this.#stoppedAt = this.#now;
+    this.#stoppedAt = at;
     return false;
   }
 
   #conclude(): void {
-    if (this.#phase !== 'stopping' || !this.#receipt || this.#settling || this.#lost
+    if (this.#phase !== 'stopping' || !this.#receipt || this.#owed.size || this.#lost
       || this.#now - this.#stoppedAt >= CONFIRM_MS) return;
     this.#confirmed = true;
     this.#phase = 'ended';
+  }
+}
+
+// The viewer's side of one screen. It acknowledges a picture only after painting that exact picture while
+// its screen is still current, so a slow decode can never vouch for a screen that has gone.
+export class ViewerScreen {
+  #generation = 0;
+  #mapping = 0;
+  #pending: FrameRef | null = null;
+
+  // Returns what the page must do: clear the canvas, or decode this picture.
+  receive(message: ConsoleMessage): { readonly clear: boolean; readonly decode: FrameRef | null } {
+    const nothing = { clear: false, decode: null };
+    if (message.op === 'switch') {
+      if (message.generation <= this.#generation) return nothing;
+      this.#generation = message.generation;
+      this.#mapping = 0;
+      this.#pending = null;
+      return { clear: true, decode: null };
+    }
+    if (message.op === 'screen') {
+      if (message.generation !== this.#generation || this.#mapping) return nothing;
+      this.#mapping = message.mapping;
+      return { clear: true, decode: null };
+    }
+    if (message.op !== 'frame' || this.#pending || !this.#mapping || !sameStamp(message, { generation: this.#generation, mapping: this.#mapping }))
+      return nothing;
+    this.#pending = { generation: message.generation, mapping: message.mapping, id: message.frame.slice() };
+    return { clear: false, decode: this.#pending };
+  }
+
+  // Call right before painting. A picture from an earlier screen must not reach the canvas.
+  mayPaint(frame: FrameRef): boolean { return this.#pending !== null && sameFrame(frame, this.#pending); }
+
+  painted(frame: FrameRef, succeeded: boolean): ConsoleMessage | null {
+    if (!this.mayPaint(frame)) return null;
+    this.#pending = null;
+    return succeeded ? { op: 'ack', generation: frame.generation, mapping: frame.mapping, frame: frame.id } : null;
   }
 }

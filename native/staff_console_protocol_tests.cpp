@@ -13,7 +13,7 @@ int main(int count, char** values) {
             words >> type >> name >> direction >> verdict >> hex;
             if (type != "message") continue;
             std::vector<std::uint8_t> bytes;
-            for (std::size_t at = 0; at + 1 < hex.size(); at += 2)
+            for (std::size_t at = 0; hex != "-" && at + 1 < hex.size(); at += 2)
                 bytes.push_back(static_cast<std::uint8_t>(std::stoul(hex.substr(at, 2), nullptr, 16)));
             const auto from = direction == "host" ? Direction::host_to_viewer : Direction::viewer_to_host;
             const auto message = decode(bytes, from);

@@ -2,11 +2,11 @@ import { expect, test } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { ConsoleState, type ConsoleEnd, type ConsoleObservation, type InputEffect } from '../src/staff-console-state';
-import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, type ConsoleDirection, type StopCoverage } from '../src/staff-console-records';
+import { ConsoleState, ViewerScreen, type ConsoleObservation, type ConsoleScope, type Delivery, type FrameRef, type InputEffect, type Owed } from '../src/staff-console-state';
+import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, type ConsoleDirection, type ConsoleMessage, type StopCoverage } from '../src/staff-console-records';
 
 // The Agent keeps a copy of this file and checks the same hash, so the three versions cannot drift apart.
-const SHARED_SHA256 = '02ad3e0047535a0e258ad1e781d69c18a7197d9a06b9ab764fda095b8aa4c2ac';
+const SHARED_SHA256 = '2bfddc8bcf18aa2adeeae2e541e6bae7ced2c6618627382208a745ead7e9ece3';
 const text = readFileSync(fileURLToPath(new URL('../../native/staff_console_vectors.txt', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 const lines = text.split('\n').filter(line => line && !line.startsWith('#'));
 
@@ -19,7 +19,7 @@ test('console messages accept and refuse the shared cases and encode to the same
   expect(messages.length).toBeGreaterThanOrEqual(86);
   for (const line of messages) {
     const [, name, direction, verdict, hex = ''] = line.split(' ') as [string, string, ConsoleDirection, string, string?];
-    const bytes = new Uint8Array(Buffer.from(hex, 'hex'));
+    const bytes = new Uint8Array(Buffer.from(hex === '-' ? '' : hex, 'hex'));
     const message = decodeConsole(bytes, direction);
     expect(message !== null, name).toBe(verdict === 'ok');
     if (message) expect(encodeConsole(message, direction), name).toEqual(bytes);
@@ -36,36 +36,52 @@ test('the largest picture fits the existing packet and one byte more does not', 
   expect(picture(MAX_CONSOLE_MESSAGE_BYTES - 13 - 24 + 1)).toBeNull();
 });
 
-function apply(state: ConsoleState, line: string): boolean {
-  const [time, event, ...words] = line.split(' ');
+const scopeUntil = (hardExpiry: number): ConsoleScope =>
+  ({ attempt: 'attempt-a', connection: 'connection-a', binding: 'binding-a', enrollment: 7, hardExpiry });
+
+function picture(generation: number, mapping: number, sequence: number, nonce: number): FrameRef {
+  const id = new Uint8Array(24);
+  new DataView(id.buffer).setBigUint64(0, BigInt(sequence));
+  id[8] = nonce;
+  return { generation, mapping, id };
+}
+
+function apply(state: ConsoleState, own: ConsoleScope, line: string): boolean {
+  const [time, name, ...words] = line.split(' ') as [string, string, ...string[]];
   const now = Number(time);
   const n = words.map(Number);
-  switch (event) {
+  const other = name.startsWith('other:'); // Genuine evidence, but for another attempt.
+  const scope = other ? { ...own, attempt: 'attempt-b' } : own;
+  const frame = () => picture(n[0]!, n[1]!, n[2]!, n[3]!);
+  switch (other ? name.slice(6) : name) {
     case 'observe': {
       const seen: ConsoleObservation = {
-        console: words[0] === '1', session: n[1]!, lock: words[2] as ConsoleObservation['lock'], logon: n[3]!, prelogon: words[4] === '1',
-        desktop: words[5] as ConsoleObservation['desktop'], uac: words[6] === '1', context: n[7]!, helper: n[8]!, width: n[9]!, height: n[10]!,
-        coverage: words[11] as StopCoverage,
+        console: n[0] === 1, session: n[1]!, lock: words[2] as ConsoleObservation['lock'], logon: n[3]!, prelogon: n[4] === 1,
+        desktop: words[5] as ConsoleObservation['desktop'], uac: n[6] === 1, context: n[7]!, helper: n[8]!, layout: n[9]!, width: n[10]!,
+        height: n[11]!, coverage: words[12] as StopCoverage,
       };
-      return state.observe(now, seen);
+      return state.observe(now, scope, seen);
     }
     case 'screen': return state.screen(now);
-    case 'frame': return state.frame(now, n[0]!, n[1] === 1);
-    case 'ack': return state.ack(now, n[0]!, n[1]!, n[2]!);
-    case 'input': return state.input(now, n[0]!, n[1]!, n[2]!, n[3]!, n[4]!, words[5] as InputEffect, n[6]!);
-    case 'grant': return state.grant(now, n[0]!);
-    case 'authority': return state.authority(now, n[0] === 1);
-    case 'settle': return state.settle(now, n[0]!, n[1] === 1);
-    case 'helper_lost': return state.helperLost(now, n[0]!);
-    case 'stop': return state.stop(now, words[0] as 'stop' | 'revoked');
-    case 'receipt': return state.receipt(now, n[0] === 1);
+    case 'acquired': return state.acquired(now, { generation: n[0]!, mapping: n[1]! });
+    case 'frame': return state.frame(now, frame());
+    case 'ack': return state.ack(now, frame());
+    case 'input': return state.beginInput(now, frame(), n[4]!, n[5]!, words[6] as InputEffect, n[7]!) !== 0;
+    case 'done': return state.completeInput(now, n[0]!, words[1] as Delivery);
+    case 'grant': return state.grant(now, scope, n[0]!);
+    case 'authority': return state.authority(now, scope, n[0] === 1, n[1] === 1);
+    case 'settle': return state.settle(now, scope, n[0]!, words[1] as Owed, n[2] === 1);
+    case 'helper_exited': return state.helperExited(now, scope, n[0]!);
+    case 'stop': return state.stop(now, scope, words[0] as 'stop' | 'revoked');
+    case 'receipt': return state.receipt(now, scope, n[0] === 1);
     case 'tick': state.tick(now); return true;
-    default: throw new Error('Unknown event in the shared cases: ' + event);
+    default: throw new Error('Unknown event in the shared cases: ' + name);
   }
 }
 
 test('the console rules follow every shared trace', () => {
   let state: ConsoleState | undefined;
+  let scope = scopeUntil(0);
   let trace = '';
   let traces = 0;
   for (const line of lines.filter(line => !line.startsWith('message '))) {
@@ -73,30 +89,83 @@ test('the console rules follow every shared trace', () => {
       const [, name, start, hard, grant, generation, mapping] = line.split(' ');
       trace = name!;
       traces += 1;
-      state = new ConsoleState(Number(start), Number(hard), Number(grant), Number(generation), Number(mapping));
+      scope = scopeUntil(Number(hard));
+      state = new ConsoleState(scope, Number(start), Number(grant), { generation: Number(generation), mapping: Number(mapping) });
       continue;
     }
     const [event, expected] = line.split(' => ') as [string, string];
-    const accepted = apply(state!, event);
-    const reason: ConsoleEnd = state!.reason;
-    expect([accepted ? 'ok' : 'no', state!.phase, Number(state!.control), state!.generation, state!.mapping, reason, Number(state!.confirmed)].join(' '),
+    const accepted = apply(state!, scope, event);
+    const { generation, mapping } = state!.stamp;
+    expect([accepted ? 'ok' : 'no', state!.phase, Number(state!.control), generation, mapping, state!.reason, Number(state!.confirmed)].join(' '),
       trace + ': ' + event).toBe(expected);
   }
-  expect(traces).toBeGreaterThanOrEqual(48);
+  expect(traces).toBeGreaterThanOrEqual(70);
 });
 
-test('three quiet minutes stay on one screen with about one picture every two seconds', () => {
-  const state = new ConsoleState(0, 185_000, 3_000);
-  expect(state.observe(0, { console: true, session: 1, lock: 'locked', logon: 1, prelogon: false, desktop: 'default', uac: false, context: 0,
-    helper: 1, width: 1280, height: 800, coverage: 'milepost' }) && state.screen(0)).toBe(true);
+const lockScreen: ConsoleObservation = { console: true, session: 1, lock: 'locked', logon: 1, prelogon: false, desktop: 'default', uac: false,
+  context: 0, helper: 1, layout: 1, width: 1280, height: 800, coverage: 'milepost' };
+
+test('three quiet minutes stay on one screen without losing control', () => {
+  const scope = scopeUntil(185_000);
+  const state = new ConsoleState(scope, 0, 3_000);
+  expect(state.authority(0, scope, true, true) && state.observe(0, scope, lockScreen) && state.screen(0)).toBe(true);
   let pictures = 0;
+  let captures = 0;
   for (let now = 100; now <= 180_000; now += 100) {
-    expect(state.grant(now, now + 3_000)).toBe(true);
-    if (!state.needsFrame) continue;
-    pictures += 1;
-    expect(state.frame(now, pictures, true) && state.ack(now, 1, 1, pictures)).toBe(true);
+    let healthy = state.grant(now, scope, now + 3_000);
+    if (state.needsAcquisition) {
+      captures += 1;
+      healthy &&= state.acquired(now, state.stamp);
+    }
+    if (state.needsFrame) {
+      const frame = picture(state.stamp.generation, state.stamp.mapping, pictures += 1, 1);
+      healthy &&= state.frame(now, frame) && state.ack(now, frame);
+    }
+    if (!healthy || !state.control) throw new Error('A healthy quiet screen lapsed at ' + now);
   }
-  expect([state.phase, state.generation]).toEqual(['controlling', 1]);
-  expect(pictures).toBeGreaterThanOrEqual(85);
+  expect([state.phase, state.stamp.generation]).toEqual(['controlling', 1]);
+  expect(pictures).toBeGreaterThanOrEqual(80);
   expect(pictures).toBeLessThanOrEqual(91);
+  expect(captures).toBeGreaterThanOrEqual(170);
+  expect(captures).toBeLessThanOrEqual(181);
+});
+
+test('evidence that differs in one scope field is refused', () => {
+  const own = scopeUntil(50_000);
+  for (const change of [{ attempt: 'x' }, { connection: 'x' }, { binding: 'x' }, { enrollment: 8 }, { hardExpiry: 50_001 }]) {
+    const other = { ...own, ...change };
+    const state = new ConsoleState(own, 0, 1_000);
+    expect([state.authority(0, other, true, true), state.observe(0, other, lockScreen), state.grant(0, other, 2_000),
+      state.helperExited(0, other, 1), state.stop(0, other, 'stop'), state.phase]).toEqual([false, false, false, false, false, 'switching']);
+    expect([state.stop(0, own, 'stop'), state.receipt(1, other, true), state.receipt(1, own, true), state.confirmed]).toEqual([true, false, true, true]);
+  }
+});
+
+test('the viewer acknowledges only the exact picture it painted on the current screen', () => {
+  const screen = new ViewerScreen();
+  const show = (generation: number, mapping: number): ConsoleMessage =>
+    ({ op: 'screen', generation, mapping, kind: 'locked', coverage: 'milepost', width: 1280, height: 800 });
+  const frame = (ref: FrameRef): ConsoleMessage => ({ op: 'frame', generation: ref.generation, mapping: ref.mapping, frame: ref.id, jpeg: new Uint8Array([255]) });
+  const first = picture(1, 1, 1, 1);
+  const second = picture(2, 2, 2, 1);
+
+  expect(screen.receive(frame(first)).decode, 'no picture before its screen').toBeNull();
+  expect(screen.receive({ op: 'switch', generation: 1, mapping: 0 }).clear).toBe(true);
+  expect(screen.receive(show(1, 1)).clear).toBe(true);
+  expect(screen.receive(frame(first)).decode).toEqual(first);
+  expect(screen.receive(frame(picture(1, 1, 2, 1))).decode, 'one picture at a time').toBeNull();
+  expect(screen.mayPaint(picture(1, 1, 1, 2)), 'another identifier').toBe(false);
+  expect(screen.mayPaint(first)).toBe(true);
+  expect(screen.painted(first, true)).toEqual({ op: 'ack', generation: 1, mapping: 1, frame: first.id });
+  expect(screen.painted(first, true), 'one acknowledgment').toBeNull();
+
+  expect(screen.receive(frame(picture(1, 1, 2, 1))).decode).not.toBeNull();
+  expect(screen.receive({ op: 'switch', generation: 2, mapping: 0 }).clear).toBe(true);
+  expect(screen.mayPaint(picture(1, 1, 2, 1)), 'a slow decode from the old screen').toBe(false);
+  expect(screen.painted(picture(1, 1, 2, 1), true)).toBeNull();
+  expect(screen.receive({ op: 'switch', generation: 1, mapping: 0 }).clear, 'an old switch').toBe(false);
+  expect(screen.receive(show(1, 1)).clear, 'an old screen').toBe(false);
+  expect(screen.receive(show(2, 2)).clear).toBe(true);
+  expect(screen.receive(frame(second)).decode).toEqual(second);
+  expect(screen.painted(second, false), 'a failed paint is never acknowledged').toBeNull();
 });

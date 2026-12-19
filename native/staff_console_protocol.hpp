@@ -30,6 +30,7 @@ inline constexpr std::size_t max_input_bytes = 192;
 // The existing 262,144-byte host packet less its 19-byte prefix and 17-byte authentication overhead.
 inline constexpr std::size_t max_message_bytes = 262'108;
 inline constexpr std::uint32_t max_dimension = 16'384;
+inline constexpr std::uint64_t max_pixels = 16'777'216; // 64 MiB uncompressed, the existing capture limit.
 inline constexpr std::uint64_t max_frame_sequence = 0x1F'FFFF'FFFF'FFFF;
 
 // Stop may be Milepost-only on the lock and sign-in screens. The desktop and a UAC prompt need the local one.
@@ -44,6 +45,10 @@ constexpr bool coverage_allows(ScreenKind kind, Coverage coverage) {
     default:
         return false;
     }
+}
+
+constexpr bool valid_screen(std::uint32_t width, std::uint32_t height) {
+    return width && height && width <= max_dimension && height <= max_dimension && std::uint64_t{width} * height <= max_pixels;
 }
 
 struct Message {
@@ -117,7 +122,7 @@ private:
         int units = 0;
         while (!text_.empty() && text_[0] != '"') {
             const auto lead = static_cast<std::uint8_t>(text_[0]);
-            if (lead < 0x20) return false;
+            if (lead < 0x20 || lead == 0x7F) return false;
             if (lead == '\\') {
                 if (!take("\\\"") && !take("\\\\")) return false;
                 ++units;
@@ -134,7 +139,7 @@ private:
                     point = point << 6 | (next & 0x3F);
                 }
                 if ((length == 3 && point < 0x800) || (length == 4 && point < 0x10000) || point > 0x10FFFF ||
-                    (point >= 0xD800 && point <= 0xDFFF)) return false;
+                    (point >= 0xD800 && point <= 0xDFFF) || point < 0xA0) return false;
                 text_.remove_prefix(length);
                 units += length == 4 ? 2 : 1;
             }
@@ -159,8 +164,7 @@ inline bool valid(const Message& message, Direction direction) {
     case Op::screen_switch:
         return from_host;
     case Op::screen:
-        return from_host && coverage_allows(message.kind, message.coverage) && message.width && message.height &&
-               message.width <= max_dimension && message.height <= max_dimension;
+        return from_host && coverage_allows(message.kind, message.coverage) && valid_screen(message.width, message.height);
     case Op::frame:
         return from_host && valid_frame(message.frame) && !message.body.empty() &&
                header_bytes + message.frame.size() + message.body.size() <= max_message_bytes;

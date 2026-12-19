@@ -1,9 +1,12 @@
 # Shared cases for frontera_console_v1. The C++, C# and TypeScript tests all read this exact file.
-# message <name> <direction> <ok|bad> <hex>
+# message <name> <direction> <ok|bad> <hex, or - for no bytes>
 # trace <name> <start> <hard expiry> <grant until> <generation> <mapping>
 # <time> <event> => <ok|no> <phase> <control> <generation> <mapping> <end reason> <confirmed>
-# observe <console> <session> <lock> <logon> <prelogon> <desktop> <uac> <context> <helper> <width> <height> <stop coverage>
-# input <generation> <mapping> <frame> <sequence> <elapsed> <effect> <code>
+# An event starting with other: is genuine evidence for a different attempt.
+# observe <console> <session> <lock> <logon> <prelogon> <desktop> <uac> <context> <helper> <layout> <width> <height> <stop coverage>
+# authority <view> <control>, acquired <generation> <mapping>, settle <generation> <input|helper|peer|viewer> <complete>
+# frame and ack <generation> <mapping> <picture number> <nonce byte>
+# input <generation> <mapping> <picture number> <nonce byte> <sequence> <elapsed> <effect> <slot>, then done <dispatch> <delivery>
 message switch host ok 46433031010000000100000000
 message switch-last-generation host ok 4643303101ffffffff00000000
 message switch-with-mapping host bad 46433031010000000100000001
@@ -21,7 +24,10 @@ message screen-uac-milepost host bad 4643303102000000020000000103020000050000000
 message screen-unknown host bad 4643303102000000020000000104010000050000000320
 message screen-kind-5 host bad 4643303102000000020000000105010000050000000320
 message screen-coverage-3 host bad 4643303102000000020000000100030000050000000320
-message screen-largest host ok 4643303102000000020000000102010000400000004000
+message screen-widest host ok 4643303102000000020000000102010000400000000400
+message screen-most-pixels host ok 4643303102000000020000000102010000100000001000
+message screen-too-many-pixels host bad 4643303102000000020000000102010000100000001001
+message screen-square-too-large host bad 4643303102000000020000000102010000400000004000
 message screen-too-wide host bad 4643303102000000020000000102010000400100000320
 message screen-no-height host bad 4643303102000000020000000102010000050000000000
 message screen-zero-mapping host bad 4643303102000000020000000002010000050000000320
@@ -68,6 +74,9 @@ message input-wheel-600 viewer bad 464330310500000003000000020000000000000007111
 message input-key-empty viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226b6579222c226b6579223a22222c22766b223a36352c22646f776e223a747275657d
 message input-key-thirteen viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226b6579222c226b6579223a224142434445464748494a4b4c4d222c22766b223a36352c22646f776e223a747275657d
 message input-key-control viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226b6579222c226b6579223a2201222c22766b223a36352c22646f776e223a747275657d
+message input-key-delete-control viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226b6579222c226b6579223a227f222c22766b223a36352c22646f776e223a747275657d
+message input-key-c1-first viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226b6579222c226b6579223a22c280222c22766b223a36352c22646f776e223a747275657d
+message input-key-c1-last viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226b6579222c226b6579223a22c29f222c22766b223a36352c22646f776e223a747275657d
 message input-key-escape-n viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226b6579222c226b6579223a225c6e222c22766b223a36352c22646f776e223a747275657d
 message input-key-unicode-escape viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226b6579222c226b6579223a225c7530303631222c22766b223a36352c22646f776e223a747275657d
 message input-key-overlong viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226b6579222c226b6579223a22c0af222c22766b223a36352c22646f776e223a747275657d
@@ -79,6 +88,7 @@ message input-key-text-flag viewer bad 46433031050000000300000002000000000000000
 message input-password-field viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a2270617373776f7264222c2276616c7565223a2278227d
 message input-array viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000005b5d
 message input-too-long viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226d6f7665222c2278223a302c2279223a307d2020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020
+message input-key-first-after-c1 viewer ok 4643303105000000030000000200000000000000071111111111111111111111111111111100000001000000007b2274797065223a226b6579222c226b6579223a22c2a0222c22766b223a36352c22646f776e223a747275657d
 message input-sequence-zero viewer bad 4643303105000000030000000200000000000000071111111111111111111111111111111100000000000000007b2274797065223a226d6f7665222c2278223a302c2279223a36353533357d
 message input-last-sequence viewer ok 46433031050000000300000002000000000000000711111111111111111111111111111111ffffffffffffffff7b2274797065223a226d6f7665222c2278223a302c2279223a36353533357d
 message input-zero-frame viewer bad 4643303105000000030000000200000000000000001111111111111111111111111111111100000001000000007b2274797065223a226d6f7665222c2278223a302c2279223a36353533357d
@@ -89,452 +99,898 @@ message old-record host bad 46545632010000000100000000
 message opcode-0 host bad 46433031000000000100000000
 message opcode-6 viewer bad 46433031060000000100000001
 message header-short host bad 464330310100000001000000
-message nothing host bad 
+message nothing host bad -
 trace lock-signin-desktop-uac-relock 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 input 1 1 1 1 0 down 32 => ok controlling 1 1 1 none 0
-60 input 1 1 1 2 10 up 32 => ok controlling 1 1 1 none 0
-100 observe 1 1 locked 10 0 winlogon 0 0 100 1280 800 milepost => ok switching 0 2 1 none 0
-110 input 1 1 1 3 20 down 65 => no switching 0 2 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+60 input 1 1 1 1 2 10 up 1 => ok controlling 1 1 1 none 0
+61 done 2 delivered => ok controlling 1 1 1 none 0
+100 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+110 input 1 1 1 1 3 20 down 1 => no switching 0 2 1 none 0
 120 screen => ok await_frame 0 2 2 none 0
-130 frame 2 1 => ok await_ack 0 2 2 none 0
-135 ack 1 1 1 => no await_ack 0 2 2 none 0
-140 ack 2 2 2 => ok controlling 1 2 2 none 0
-150 input 2 2 2 1 0 down 13 => ok controlling 1 2 2 none 0
-160 input 2 2 2 2 5 up 13 => ok controlling 1 2 2 none 0
-300 observe 1 1 unlocked 10 0 default 0 0 200 1280 800 none => ok switching 0 3 2 none 0
+130 acquired 2 2 => ok await_frame 0 2 2 none 0
+131 frame 2 2 2 1 => ok await_ack 0 2 2 none 0
+135 ack 1 1 1 1 => no await_ack 0 2 2 none 0
+140 ack 2 2 2 1 => ok controlling 1 2 2 none 0
+150 input 2 2 2 1 1 0 down 1 => ok controlling 1 2 2 none 0
+151 done 3 delivered => ok controlling 1 2 2 none 0
+160 input 2 2 2 1 2 5 up 1 => ok controlling 1 2 2 none 0
+161 done 4 delivered => ok controlling 1 2 2 none 0
+300 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 none => ok switching 0 3 2 none 0
 310 screen => no switching 0 3 2 none 0
-320 observe 1 1 unlocked 10 0 default 0 0 200 1280 800 local => ok switching 0 4 2 none 0
+320 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 4 2 none 0
 330 screen => ok await_frame 0 4 3 none 0
-340 frame 3 1 => ok await_ack 0 4 3 none 0
-350 ack 4 3 3 => ok controlling 1 4 3 none 0
-400 observe 1 1 unlocked 10 0 winlogon 1 0 100 1280 800 local => ok switching 0 5 3 none 0
+340 acquired 4 3 => ok await_frame 0 4 3 none 0
+341 frame 4 3 3 1 => ok await_ack 0 4 3 none 0
+350 ack 4 3 3 1 => ok controlling 1 4 3 none 0
+400 observe 1 1 unlocked 10 0 winlogon 1 5 100 1 1280 800 local => ok switching 0 5 3 none 0
 410 screen => ok await_frame 0 5 4 none 0
-420 frame 4 1 => ok await_ack 0 5 4 none 0
-430 ack 5 4 4 => ok controlling 1 5 4 none 0
-500 observe 1 1 unlocked 10 0 default 0 0 200 1280 800 local => ok switching 0 6 4 none 0
+420 acquired 5 4 => ok await_frame 0 5 4 none 0
+421 frame 5 4 4 1 => ok await_ack 0 5 4 none 0
+430 ack 5 4 4 1 => ok controlling 1 5 4 none 0
+500 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 6 4 none 0
 510 screen => ok await_frame 0 6 5 none 0
-520 frame 5 1 => ok await_ack 0 6 5 none 0
-530 ack 6 5 5 => ok controlling 1 6 5 none 0
-600 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 7 5 none 0
+520 acquired 6 5 => ok await_frame 0 6 5 none 0
+521 frame 6 5 5 1 => ok await_ack 0 6 5 none 0
+530 ack 6 5 5 1 => ok controlling 1 6 5 none 0
+600 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 7 5 none 0
 610 screen => ok await_frame 0 7 6 none 0
-620 frame 6 1 => ok await_ack 0 7 6 none 0
-630 ack 7 6 6 => ok controlling 1 7 6 none 0
+620 acquired 7 6 => ok await_frame 0 7 6 none 0
+621 frame 7 6 6 1 => ok await_ack 0 7 6 none 0
+630 ack 7 6 6 1 => ok controlling 1 7 6 none 0
 700 stop stop => ok stopping 0 7 6 stop 0
 710 receipt 1 => ok ended 0 7 6 stop 1
-720 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => no ended 0 7 6 stop 1
+720 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => no ended 0 7 6 stop 1
 trace restart-then-new-session 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unknown 0 1 winlogon 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 input 1 1 1 1 0 down 13 => ok controlling 1 1 1 none 0
-60 input 1 1 1 2 5 up 13 => ok controlling 1 1 1 none 0
-100 observe 1 0 unknown 0 0 other 0 0 100 1280 800 milepost => ok switching 0 2 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+60 input 1 1 1 1 2 5 up 1 => ok controlling 1 1 1 none 0
+61 done 2 delivered => ok controlling 1 1 1 none 0
+100 observe 1 0 unknown 0 0 other 0 0 0 1 1280 800 milepost => ok switching 0 2 1 none 0
 110 screen => no switching 0 2 1 none 0
-120 observe 1 2 unknown 0 1 winlogon 0 0 300 1280 800 milepost => ok switching 0 3 1 none 0
+120 observe 1 2 unknown 0 1 winlogon 0 5 300 1 1280 800 milepost => ok switching 0 3 1 none 0
 130 screen => no switching 0 3 1 none 0
-140 observe 1 2 unlocked 10 0 default 0 0 300 1280 800 local => ok switching 0 4 1 none 0
+140 observe 1 2 unlocked 10 0 default 0 0 300 1 1280 800 local => ok switching 0 4 1 none 0
 150 screen => ok await_frame 0 4 2 none 0
-160 frame 2 1 => ok await_ack 0 4 2 none 0
-170 ack 4 2 2 => ok controlling 1 4 2 none 0
-200 observe 1 3 unlocked 11 0 default 0 0 301 1280 800 local => no stopping 0 4 2 session_replaced 0
+160 acquired 4 2 => ok await_frame 0 4 2 none 0
+161 frame 4 2 2 1 => ok await_ack 0 4 2 none 0
+170 ack 4 2 2 1 => ok controlling 1 4 2 none 0
+200 observe 1 3 unlocked 11 0 default 0 0 301 1 1280 800 local => no stopping 0 4 2 session_replaced 0
+trace a-second-session-change-ends-it 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 2 unlocked 10 0 default 0 0 300 1 1280 800 local => ok switching 0 2 1 none 0
+110 observe 1 3 unlocked 10 0 default 0 0 400 1 1280 800 local => no stopping 0 2 1 session_replaced 0
 trace restart-then-same-session 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unknown 0 1 winlogon 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-100 observe 1 1 unlocked 10 0 default 0 0 200 1280 800 local => ok switching 0 2 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 2 1 none 0
 110 screen => ok await_frame 0 2 2 none 0
-120 frame 2 1 => ok await_ack 0 2 2 none 0
-130 ack 2 2 2 => ok controlling 1 2 2 none 0
-200 observe 1 1 unlocked 11 0 default 0 0 200 1280 800 local => no stopping 0 2 2 identity_changed 0
-trace new-session-needs-a-new-helper 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unknown 0 1 winlogon 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+120 acquired 2 2 => ok await_frame 0 2 2 none 0
+121 frame 2 2 2 1 => ok await_ack 0 2 2 none 0
+130 ack 2 2 2 1 => ok controlling 1 2 2 none 0
+200 observe 1 1 unlocked 11 0 default 0 0 200 1 1280 800 local => no stopping 0 2 2 identity_changed 0
+trace an-incomplete-first-sign-in-stays-hidden 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-100 observe 1 2 unlocked 10 0 default 0 0 100 1280 800 local => no stopping 0 1 1 session_replaced 0
-trace another-user-switches-in 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-100 observe 1 2 unlocked 11 0 default 0 0 300 1280 800 local => no stopping 0 1 1 session_replaced 0
-trace another-user-same-session 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-100 observe 1 1 locked 11 0 default 0 0 100 1280 800 milepost => no stopping 0 1 1 identity_changed 0
-trace sign-out 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unlocked 10 0 default 0 0 200 1280 800 local => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-100 observe 1 1 unknown 0 1 winlogon 0 0 100 1280 800 milepost => no stopping 0 1 1 signed_out 0
-trace remote-session-takes-over 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-100 observe 0 1 locked 10 0 default 0 0 100 1280 800 milepost => no stopping 0 1 1 remote_session 0
-trace unknown-identity-hides-the-screen 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-100 observe 1 1 locked 0 0 default 0 0 100 1280 800 milepost => ok switching 0 2 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 1 unknown 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 2 1 none 0
 110 screen => no switching 0 2 1 none 0
-120 observe 1 1 locked 10 1 default 0 0 100 1280 800 milepost => ok switching 0 3 1 none 0
+120 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 3 1 none 0
 130 screen => no switching 0 3 1 none 0
-140 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 4 1 none 0
+140 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 4 1 none 0
 150 screen => ok await_frame 0 4 2 none 0
-160 frame 2 1 => ok await_ack 0 4 2 none 0
-170 ack 4 2 2 => ok controlling 1 4 2 none 0
+160 acquired 4 2 => ok await_frame 0 4 2 none 0
+161 frame 4 2 2 1 => ok await_ack 0 4 2 none 0
+170 ack 4 2 2 1 => ok controlling 1 4 2 none 0
+trace new-session-needs-a-new-helper 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 2 unlocked 10 0 default 0 0 100 1 1280 800 local => no stopping 0 1 1 session_replaced 0
+trace a-sighting-without-a-helper-changes-nothing 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 2 unlocked 10 0 default 0 0 0 1 1280 800 local => ok switching 0 2 1 none 0
+110 screen => no switching 0 2 1 none 0
+120 observe 1 2 unlocked 10 0 default 0 0 100 1 1280 800 local => no stopping 0 2 1 session_replaced 0
+trace an-exited-helper-never-comes-back 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 helper_exited 100 => ok switching 0 2 1 none 0
+110 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+120 screen => no switching 0 2 1 none 0
+130 helper_exited 100 => no switching 0 2 1 none 0
+140 observe 1 2 unlocked 10 0 default 0 0 100 1 1280 800 local => no stopping 0 2 1 session_replaced 0
+trace another-user-switches-in 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 2 unlocked 11 0 default 0 0 300 1 1280 800 local => no stopping 0 1 1 session_replaced 0
+trace another-user-same-session 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 1 locked 11 0 default 0 0 100 1 1280 800 milepost => no stopping 0 1 1 identity_changed 0
+trace sign-out 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => no stopping 0 1 1 signed_out 0
+trace remote-session-takes-over 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 0 1 locked 10 0 default 0 0 100 1 1280 800 milepost => no stopping 0 1 1 remote_session 0
+trace unknown-identity-hides-the-screen 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 1 locked 0 0 default 0 0 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+110 screen => no switching 0 2 1 none 0
+120 observe 1 1 locked 10 1 default 0 0 100 1 1280 800 milepost => ok switching 0 3 1 none 0
+130 screen => no switching 0 3 1 none 0
+140 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 4 1 none 0
+150 screen => ok await_frame 0 4 2 none 0
+160 acquired 4 2 => ok await_frame 0 4 2 none 0
+161 frame 4 2 2 1 => ok await_ack 0 4 2 none 0
+170 ack 4 2 2 1 => ok controlling 1 4 2 none 0
 trace unknown-lock-state 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unknown 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => no switching 0 1 0 none 0
 trace unknown-desktop 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 other 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 other 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => no switching 0 1 0 none 0
 trace unverified-secure-desktop 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unlocked 10 0 winlogon 0 0 100 1280 800 local => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unlocked 10 0 winlogon 0 5 100 1 1280 800 local => ok switching 0 1 0 none 0
 20 screen => no switching 0 1 0 none 0
 trace desktop-without-local-stop 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unlocked 10 0 default 0 0 200 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => no switching 0 1 0 none 0
 trace uac-without-local-stop 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unlocked 10 0 winlogon 1 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unlocked 10 0 winlogon 1 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => no switching 0 1 0 none 0
 trace lock-without-any-stop 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 none => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 none => ok switching 0 1 0 none 0
 20 screen => no switching 0 1 0 none 0
 trace no-helper 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 0 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 0 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => no switching 0 1 0 none 0
 trace display-too-large 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 16385 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 16385 800 milepost => ok switching 0 1 0 none 0
+20 screen => no switching 0 1 0 none 0
+trace too-many-pixels 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 8192 8192 milepost => ok switching 0 1 0 none 0
+20 screen => no switching 0 1 0 none 0
+trace unverified-layout 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 0 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => no switching 0 1 0 none 0
+trace unverified-sign-in-account 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 winlogon 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => no switching 0 1 0 none 0
+trace unverified-prompt 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unlocked 10 0 winlogon 1 0 100 1 1280 800 local => ok switching 0 1 0 none 0
+20 screen => no switching 0 1 0 none 0
+trace locked-and-uac-contradict 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 winlogon 1 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => no switching 0 1 0 none 0
+trace uac-on-the-desktop-contradicts 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unlocked 10 0 default 1 0 100 1 1280 800 local => ok switching 0 1 0 none 0
+20 screen => no switching 0 1 0 none 0
+trace nobody-signed-in-on-the-desktop-contradicts 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => no switching 0 1 0 none 0
 trace sign-in-account-changes-in-place 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 winlogon 0 1 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 winlogon 0 1 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-100 observe 1 1 locked 10 0 winlogon 0 2 100 1280 800 milepost => ok switching 0 2 1 none 0
-110 input 1 1 1 1 0 down 65 => no switching 0 2 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 1 locked 10 0 winlogon 0 2 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+110 input 1 1 1 1 1 0 down 1 => no switching 0 2 1 none 0
 120 screen => ok await_frame 0 2 2 none 0
-130 frame 2 1 => ok await_ack 0 2 2 none 0
-140 ack 2 2 2 => ok controlling 1 2 2 none 0
-150 input 2 2 2 1 0 down 65 => ok controlling 1 2 2 none 0
-trace display-changes 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+130 acquired 2 2 => ok await_frame 0 2 2 none 0
+131 frame 2 2 2 1 => ok await_ack 0 2 2 none 0
+140 ack 2 2 2 1 => ok controlling 1 2 2 none 0
+150 input 2 2 2 1 1 0 down 1 => ok controlling 1 2 2 none 0
+151 done 1 delivered => ok controlling 1 2 2 none 0
+trace same-size-monitor-changes 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-100 observe 1 1 locked 10 0 default 0 0 100 1920 1080 milepost => ok switching 0 2 1 none 0
-110 screen => ok await_frame 0 2 2 none 0
-120 frame 2 1 => ok await_ack 0 2 2 none 0
-130 ack 2 2 2 => ok controlling 1 2 2 none 0
-150 observe 1 1 locked 10 0 default 0 0 100 1920 1080 milepost => ok controlling 1 2 2 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 1 locked 10 0 default 0 0 100 2 1280 800 milepost => ok switching 0 2 1 none 0
+110 input 1 1 1 1 1 0 none 0 => no switching 0 2 1 none 0
+120 screen => ok await_frame 0 2 2 none 0
+130 acquired 2 2 => ok await_frame 0 2 2 none 0
+131 frame 2 2 2 1 => ok await_ack 0 2 2 none 0
+140 ack 2 2 2 1 => ok controlling 1 2 2 none 0
+150 observe 1 1 locked 10 0 default 0 0 100 2 1280 800 milepost => ok controlling 1 2 2 none 0
+trace only-the-exact-picture-counts 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 frame 1 1 7 1 => no await_frame 0 1 1 none 0
+40 acquired 1 1 => ok await_frame 0 1 1 none 0
+41 frame 1 1 7 0 => no await_frame 0 1 1 none 0
+42 frame 1 1 7 1 => ok await_ack 0 1 1 none 0
+50 ack 1 1 7 2 => no await_ack 0 1 1 none 0
+51 ack 1 1 8 1 => no await_ack 0 1 1 none 0
+52 ack 1 2 7 1 => no await_ack 0 1 1 none 0
+60 ack 1 1 7 1 => ok controlling 1 1 1 none 0
+70 input 1 1 7 2 1 0 none 0 => no controlling 1 1 1 none 0
+80 acquired 1 1 => ok controlling 1 1 1 none 0
+81 frame 1 1 7 1 => no controlling 1 1 1 none 0
+82 frame 1 1 6 1 => no controlling 1 1 1 none 0
+83 frame 1 1 9 1 => ok controlling 1 1 1 none 0
+84 frame 1 1 10 1 => no controlling 1 1 1 none 0
+trace an-old-capture-cannot-fill-a-new-screen 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+60 screen => ok await_frame 0 2 2 none 0
+70 acquired 1 1 => no await_frame 0 2 2 none 0
+71 frame 1 1 2 1 => no await_frame 0 2 2 none 0
+72 frame 2 2 2 1 => no await_frame 0 2 2 none 0
+80 acquired 2 2 => ok await_frame 0 2 2 none 0
+81 frame 1 1 2 1 => no await_frame 0 2 2 none 0
+82 frame 2 2 2 1 => ok await_ack 0 2 2 none 0
 trace late-picture-cannot-return 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 frame 2 1 => ok controlling 1 1 1 none 0
-60 observe 1 1 locked 10 0 winlogon 0 0 100 1280 800 milepost => ok switching 0 2 1 none 0
-65 ack 1 1 2 => no switching 0 2 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 acquired 1 1 => ok controlling 1 1 1 none 0
+51 frame 1 1 2 1 => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+65 ack 1 1 2 1 => no switching 0 2 1 none 0
 70 screen => no switching 0 2 1 none 0
-80 settle 2 1 => no switching 0 2 1 none 0
-90 settle 1 1 => ok switching 0 2 1 none 0
+80 settle 2 helper 1 => no switching 0 2 1 none 0
+81 settle 1 input 1 => no switching 0 2 1 none 0
+82 settle 1 helper 1 => ok switching 0 2 1 none 0
+83 settle 1 helper 1 => no switching 0 2 1 none 0
+84 settle 1 peer 1 => ok switching 0 2 1 none 0
+85 screen => no switching 0 2 1 none 0
+86 settle 1 viewer 1 => ok switching 0 2 1 none 0
 100 screen => ok await_frame 0 2 2 none 0
-110 frame 3 1 => ok await_ack 0 2 2 none 0
-120 ack 2 2 3 => ok controlling 1 2 2 none 0
-130 ack 2 2 3 => no controlling 1 2 2 none 0
-trace settlement-fails 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+110 acquired 2 2 => ok await_frame 0 2 2 none 0
+111 frame 2 2 3 1 => ok await_ack 0 2 2 none 0
+120 ack 2 2 3 1 => ok controlling 1 2 2 none 0
+trace a-capture-in-hand-is-owed-by-the-helper 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 frame 2 1 => ok controlling 1 1 1 none 0
-60 observe 1 1 locked 10 0 winlogon 0 0 100 1280 800 milepost => ok switching 0 2 1 none 0
-70 settle 1 0 => no stopping 0 2 1 unsettled 0
-80 receipt 1 => ok stopping 0 2 1 unsettled 0
-8069 tick => ok stopping 0 2 1 unsettled 0
-8070 tick => ok ended 0 2 1 unsettled 0
-trace settlement-too-late 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 frame 2 1 => ok controlling 1 1 1 none 0
-60 observe 1 1 locked 10 0 winlogon 0 0 100 1280 800 milepost => ok switching 0 2 1 none 0
-2559 tick => ok switching 0 2 1 none 0
-2560 settle 1 1 => ok stopping 0 2 1 unsettled 0
-2570 receipt 1 => ok stopping 0 2 1 unsettled 0
-trace input-checks 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 input 2 1 1 1 0 none 0 => no controlling 1 1 1 none 0
-51 input 1 2 1 1 0 none 0 => no controlling 1 1 1 none 0
-52 input 1 1 2 1 0 none 0 => no controlling 1 1 1 none 0
-53 input 1 1 1 3 10 none 0 => ok controlling 1 1 1 none 0
-54 input 1 1 1 3 10 none 0 => no controlling 1 1 1 none 0
-55 input 1 1 1 2 10 none 0 => no controlling 1 1 1 none 0
-56 input 1 1 1 4 9 none 0 => no controlling 1 1 1 none 0
-57 input 1 1 1 4 20 none 0 => no controlling 1 1 1 none 0
-58 input 1 1 1 5 20 none 0 => ok controlling 1 1 1 none 0
-60 frame 2 1 => ok controlling 1 1 1 none 0
-61 input 1 1 1 6 21 none 0 => ok controlling 1 1 1 none 0
-62 ack 1 1 2 => ok controlling 1 1 1 none 0
-63 input 1 1 1 7 22 none 0 => no controlling 1 1 1 none 0
-64 input 1 1 2 7 22 none 0 => ok controlling 1 1 1 none 0
-trace no-control-without-viewer-authority 0 100000 50000 1 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 0 1 1 none 0
-50 input 1 1 1 1 0 down 65 => no controlling 0 1 1 none 0
-60 authority 1 => ok controlling 1 1 1 none 0
-70 input 1 1 1 1 0 down 65 => no controlling 1 1 1 none 0
-80 input 1 1 1 2 0 down 65 => ok controlling 1 1 1 none 0
-90 authority 0 => ok switching 0 2 1 none 0
-100 settle 1 1 => ok switching 0 2 1 none 0
-110 screen => ok await_frame 0 2 2 none 0
-trace held-keys-settle-before-the-next-screen 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 input 1 1 1 1 0 down 16 => ok controlling 1 1 1 none 0
-60 observe 1 1 locked 10 0 winlogon 0 0 100 1280 800 milepost => ok switching 0 2 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 acquired 1 1 => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
 70 screen => no switching 0 2 1 none 0
-80 settle 1 1 => ok switching 0 2 1 none 0
+80 settle 1 peer 1 => no switching 0 2 1 none 0
+81 settle 1 helper 1 => ok switching 0 2 1 none 0
 90 screen => ok await_frame 0 2 2 none 0
-trace released-keys-need-no-settlement 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 input 1 1 1 1 0 down 16 => ok controlling 1 1 1 none 0
-51 input 1 1 1 2 0 down 1 => ok controlling 1 1 1 none 0
-55 input 1 1 1 3 1 release 0 => ok controlling 1 1 1 none 0
-60 observe 1 1 locked 10 0 winlogon 0 0 100 1280 800 milepost => ok switching 0 2 1 none 0
-70 screen => ok await_frame 0 2 2 none 0
-trace stop-with-held-keys-confirms-after-release 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 input 1 1 1 1 0 down 16 => ok controlling 1 1 1 none 0
-60 stop stop => ok stopping 0 1 1 stop 0
-70 receipt 1 => ok stopping 0 1 1 stop 0
-80 settle 1 1 => ok ended 0 1 1 stop 1
-trace stop-with-held-keys-never-released 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 input 1 1 1 1 0 down 16 => ok controlling 1 1 1 none 0
-60 stop stop => ok stopping 0 1 1 stop 0
-70 receipt 1 => ok stopping 0 1 1 stop 0
-2560 settle 1 1 => ok stopping 0 1 1 stop 0
-8060 tick => ok ended 0 1 1 stop 0
-trace stop-while-switching 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 stop revoked => ok stopping 0 1 0 revoked 0
-30 screen => no stopping 0 1 0 revoked 0
-3019 receipt 1 => ok ended 0 1 0 revoked 1
-trace stop-awaiting-picture 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 stop stop => ok stopping 0 1 1 stop 0
-40 frame 1 1 => no stopping 0 1 1 stop 0
-3030 receipt 1 => no stopping 0 1 1 stop 0
-8029 tick => ok stopping 0 1 1 stop 0
-8030 tick => ok ended 0 1 1 stop 0
-trace stop-awaiting-ack 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 stop stop => ok stopping 0 1 1 stop 0
-50 ack 1 1 1 => no stopping 0 1 1 stop 0
-60 receipt 0 => no stopping 0 1 1 stop 0
-70 settle 1 1 => ok stopping 0 1 1 stop 0
-80 receipt 1 => ok ended 0 1 1 stop 1
-trace a-second-stop-changes-nothing 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 stop stop => ok stopping 0 1 1 stop 0
-60 stop revoked => no stopping 0 1 1 stop 0
-70 authority 1 => no stopping 0 1 1 stop 0
-trace grant-runs-out 0 100000 1000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-500 grant 1500 => ok controlling 1 1 1 none 0
-510 grant 1400 => no controlling 1 1 1 none 0
-520 grant 100001 => no controlling 1 1 1 none 0
-1499 tick => ok controlling 1 1 1 none 0
-1500 input 1 1 1 1 0 down 65 => no stopping 0 1 1 expired 0
-1501 grant 9000 => no stopping 0 1 1 expired 0
-trace hard-limit 0 1000 1000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-999 tick => ok controlling 1 1 1 none 0
-1000 tick => ok stopping 0 1 1 expired 0
-trace switching-cannot-outlive-the-grant 0 100000 900 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-900 screen => no stopping 0 1 0 expired 0
 trace first-picture-never-comes 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
 8019 tick => ok await_frame 0 1 1 none 0
 8020 tick => ok stopping 0 1 1 first_frame 0
 trace picture-never-acknowledged 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
+29 acquired 1 1 => ok await_frame 0 1 1 none 0
+30 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
 3529 tick => ok await_ack 0 1 1 none 0
 3530 tick => ok stopping 0 1 1 frame_timeout 0
 trace picture-goes-stale 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+1900 acquired 1 1 => ok controlling 1 1 1 none 0
+3800 acquired 1 1 => ok controlling 1 1 1 none 0
 4039 tick => ok controlling 1 1 1 none 0
-4040 input 1 1 1 1 0 down 65 => no stopping 0 1 1 picture_stale 0
-trace only-genuine-pictures 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+4040 input 1 1 1 1 1 0 down 1 => no stopping 0 1 1 picture_stale 0
+trace control-needs-a-recent-capture 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 0 => no await_frame 0 1 1 none 0
-40 frame 5 1 => ok await_ack 0 1 1 none 0
-50 frame 6 1 => no await_ack 0 1 1 none 0
-60 ack 1 1 5 => ok controlling 1 1 1 none 0
-70 frame 5 1 => no controlling 1 1 1 none 0
-80 frame 4 1 => no controlling 1 1 1 none 0
-90 frame 6 1 => ok controlling 1 1 1 none 0
+29 acquired 1 1 => ok await_frame 0 1 1 none 0
+30 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+3529 ack 1 1 1 1 => ok controlling 0 1 1 none 0
+3540 input 1 1 1 1 1 0 down 1 => no controlling 0 1 1 none 0
+3600 acquired 1 1 => ok controlling 1 1 1 none 0
+3610 input 1 1 1 1 1 0 down 1 => no controlling 1 1 1 none 0
+3620 input 1 1 1 1 2 0 down 1 => ok controlling 1 1 1 none 0
+5599 tick => ok controlling 1 1 1 none 0
+5600 tick => ok controlling 0 1 1 none 0
+trace input-checks 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 2 1 1 1 1 0 none 0 => no controlling 1 1 1 none 0
+51 input 1 2 1 1 1 0 none 0 => no controlling 1 1 1 none 0
+52 input 1 1 1 1 1 10 none 0 => ok controlling 1 1 1 none 0
+53 input 1 1 1 1 1 10 none 0 => no controlling 1 1 1 none 0
+54 input 1 1 1 1 2 9 none 0 => no controlling 1 1 1 none 0
+55 input 1 1 1 1 2 20 none 0 => no controlling 1 1 1 none 0
+56 input 1 1 2 1 3 20 none 0 => no controlling 1 1 1 none 0
+57 input 1 1 1 1 4 20 none 0 => ok controlling 1 1 1 none 0
+60 done 1 delivered => ok controlling 1 1 1 none 0
+61 done 1 delivered => no controlling 1 1 1 none 0
+62 done 9 delivered => no controlling 1 1 1 none 0
+63 done 2 delivered => ok controlling 1 1 1 none 0
+70 acquired 1 1 => ok controlling 1 1 1 none 0
+71 frame 1 1 2 1 => ok controlling 1 1 1 none 0
+72 input 1 1 1 1 5 21 none 0 => ok controlling 1 1 1 none 0
+73 ack 1 1 2 1 => ok controlling 1 1 1 none 0
+74 input 1 1 1 1 6 22 none 0 => no controlling 1 1 1 none 0
+75 input 1 1 2 1 7 22 none 0 => ok controlling 1 1 1 none 0
+trace a-missing-first-event-needs-a-new-screen 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 3 0 none 0 => no switching 0 2 1 none 0
+60 screen => ok await_frame 0 2 2 none 0
+trace a-gap-needs-a-new-screen 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 none 0 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+60 input 1 1 1 1 3 0 none 0 => no switching 0 2 1 none 0
+70 input 1 1 1 1 2 0 none 0 => no switching 0 2 1 none 0
+80 screen => ok await_frame 0 2 2 none 0
+90 acquired 2 2 => ok await_frame 0 2 2 none 0
+91 frame 2 2 2 1 => ok await_ack 0 2 2 none 0
+100 ack 2 2 2 1 => ok controlling 1 2 2 none 0
+110 input 2 2 2 1 1 0 none 0 => ok controlling 1 2 2 none 0
+111 done 2 delivered => ok controlling 1 2 2 none 0
+trace input-before-the-picture-is-used-up 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+29 acquired 1 1 => ok await_frame 0 1 1 none 0
+30 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+35 input 1 1 1 1 1 0 down 1 => no await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => no controlling 1 1 1 none 0
+60 input 1 1 1 1 2 0 down 1 => ok controlling 1 1 1 none 0
+trace held-keys-are-owed-before-the-next-screen 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+70 screen => no switching 0 2 1 none 0
+80 settle 1 input 1 => ok switching 0 2 1 none 0
+90 screen => ok await_frame 0 2 2 none 0
+trace released-keys-are-not-owed 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+52 input 1 1 1 1 2 0 down 2 => ok controlling 1 1 1 none 0
+53 done 2 delivered => ok controlling 1 1 1 none 0
+55 input 1 1 1 1 3 1 release 0 => ok controlling 1 1 1 none 0
+56 done 3 delivered => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+70 screen => ok await_frame 0 2 2 none 0
+trace a-release-windows-refused-is-still-held 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+55 input 1 1 1 1 2 1 up 1 => ok controlling 1 1 1 none 0
+56 done 2 refused => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+70 screen => no switching 0 2 1 none 0
+80 settle 1 input 1 => ok switching 0 2 1 none 0
+90 screen => ok await_frame 0 2 2 none 0
+trace a-press-windows-refused-is-not-held 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 refused => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+70 screen => ok await_frame 0 2 2 none 0
+trace an-event-in-flight-is-owed 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 none 0 => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+65 done 1 delivered => no switching 0 2 1 none 0
+70 screen => no switching 0 2 1 none 0
+80 settle 1 input 1 => ok switching 0 2 1 none 0
+90 screen => ok await_frame 0 2 2 none 0
+trace an-unknown-delivery-ends-it 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 none 0 => ok controlling 1 1 1 none 0
+51 done 1 unknown => no stopping 0 1 1 unsettled 0
+60 settle 1 input 1 => ok stopping 0 1 1 unsettled 0
+70 receipt 1 => ok stopping 0 1 1 unsettled 0
+trace helper-exits-before-shift-is-released 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+55 input 1 1 1 1 2 1 up 1 => ok controlling 1 1 1 none 0
+60 helper_exited 100 => no stopping 0 1 1 unsettled 0
+70 settle 1 input 1 => ok stopping 0 1 1 unsettled 0
+80 receipt 1 => ok stopping 0 1 1 unsettled 0
+trace nothing-shows-before-viewing-is-allowed 0 100000 50000 1 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => no switching 0 1 0 none 0
+25 authority 0 1 => no switching 0 1 0 none 0
+30 authority 1 0 => ok switching 0 1 0 none 0
+40 screen => ok await_frame 0 1 1 none 0
+50 acquired 1 1 => ok await_frame 0 1 1 none 0
+51 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+60 ack 1 1 1 1 => ok controlling 0 1 1 none 0
+70 input 1 1 1 1 1 0 down 1 => no controlling 0 1 1 none 0
+80 authority 1 1 => ok controlling 1 1 1 none 0
+90 input 1 1 1 1 1 0 down 1 => no controlling 1 1 1 none 0
+100 input 1 1 1 1 2 0 down 1 => ok controlling 1 1 1 none 0
+101 done 1 delivered => ok controlling 1 1 1 none 0
+110 authority 1 0 => ok switching 0 2 1 none 0
+120 settle 1 input 1 => ok switching 0 2 1 none 0
+130 authority 0 0 => ok switching 0 2 1 none 0
+140 screen => no switching 0 2 1 none 0
+trace evidence-for-another-attempt-counts-for-nothing 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 acquired 1 1 => ok controlling 1 1 1 none 0
+51 frame 1 1 2 1 => ok controlling 1 1 1 none 0
+60 other:authority 0 0 => no controlling 1 1 1 none 0
+61 other:grant 60000 => no controlling 1 1 1 none 0
+62 other:observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => no controlling 1 1 1 none 0
+63 other:helper_exited 100 => no controlling 1 1 1 none 0
+64 other:stop stop => no controlling 1 1 1 none 0
+70 stop stop => ok stopping 0 1 1 stop 0
+71 other:settle 1 helper 1 => no stopping 0 1 1 stop 0
+72 other:receipt 1 => no stopping 0 1 1 stop 0
+73 settle 1 helper 1 => ok stopping 0 1 1 stop 0
+74 settle 1 peer 1 => ok stopping 0 1 1 stop 0
+75 settle 1 viewer 1 => ok stopping 0 1 1 stop 0
+80 receipt 1 => ok ended 0 1 1 stop 1
+trace grant-runs-out 0 100000 1000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+500 grant 1500 => ok controlling 1 1 1 none 0
+510 grant 1400 => no controlling 1 1 1 none 0
+520 grant 100001 => no controlling 1 1 1 none 0
+1499 tick => ok controlling 1 1 1 none 0
+1500 input 1 1 1 1 1 0 down 1 => no stopping 0 1 1 expired 0
+1501 grant 9000 => no stopping 0 1 1 expired 0
+trace hard-limit 0 1000 1000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+999 tick => ok controlling 1 1 1 none 0
+1000 tick => ok stopping 0 1 1 expired 0
+trace switching-cannot-outlive-the-grant 0 100000 900 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+900 screen => no stopping 0 1 0 expired 0
+trace settlement-fails 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 acquired 1 1 => ok controlling 1 1 1 none 0
+51 frame 1 1 2 1 => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+70 settle 1 viewer 0 => no stopping 0 2 1 unsettled 0
+80 settle 1 helper 1 => ok stopping 0 2 1 unsettled 0
+81 settle 1 peer 1 => ok stopping 0 2 1 unsettled 0
+82 settle 1 viewer 1 => ok stopping 0 2 1 unsettled 0
+90 receipt 1 => ok stopping 0 2 1 unsettled 0
+8069 tick => ok stopping 0 2 1 unsettled 0
+8070 tick => ok ended 0 2 1 unsettled 0
+trace settlement-too-late 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 acquired 1 1 => ok controlling 1 1 1 none 0
+51 frame 1 1 2 1 => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+2559 tick => ok switching 0 2 1 none 0
+2560 settle 1 helper 1 => ok stopping 0 2 1 unsettled 0
+2570 receipt 1 => ok stopping 0 2 1 unsettled 0
+trace a-missed-deadline-stays-missed-after-expiry 0 100000 1000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+2560 settle 1 input 1 => ok stopping 0 2 1 expired 0
+2561 receipt 1 => ok stopping 0 2 1 expired 0
+8999 tick => ok stopping 0 2 1 expired 0
+9000 tick => ok ended 0 2 1 expired 0
+trace a-late-look-counts-from-the-real-deadline 0 100000 1000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+4500 receipt 1 => no stopping 0 1 1 expired 0
+8999 tick => ok stopping 0 1 1 expired 0
+9000 tick => ok ended 0 1 1 expired 0
+trace a-very-late-look-ends-it-at-once 0 100000 1000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+60000 receipt 1 => no ended 0 1 1 expired 0
+trace clock-goes-back 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+39 tick => ok stopping 0 1 1 clock 0
+50 receipt 1 => ok stopping 0 1 1 clock 0
+trace stop-while-switching 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 stop stop => ok stopping 0 1 0 stop 0
+30 screen => no stopping 0 1 0 stop 0
+3019 receipt 1 => ok ended 0 1 0 stop 1
+trace stop-while-settling 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 acquired 1 1 => ok controlling 1 1 1 none 0
+51 frame 1 1 2 1 => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+70 stop stop => ok stopping 0 2 1 stop 0
+80 settle 1 helper 1 => ok stopping 0 2 1 stop 0
+81 settle 1 peer 1 => ok stopping 0 2 1 stop 0
+82 settle 1 viewer 1 => ok stopping 0 2 1 stop 0
+90 receipt 1 => ok ended 0 2 1 stop 1
+trace stop-awaiting-picture 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+25 acquired 1 1 => ok await_frame 0 1 1 none 0
+30 stop stop => ok stopping 0 1 1 stop 0
+40 frame 1 1 1 1 => no stopping 0 1 1 stop 0
+45 settle 1 helper 1 => ok stopping 0 1 1 stop 0
+3030 receipt 1 => no stopping 0 1 1 stop 0
+8029 tick => ok stopping 0 1 1 stop 0
+8030 tick => ok ended 0 1 1 stop 0
+trace stop-awaiting-ack 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+29 acquired 1 1 => ok await_frame 0 1 1 none 0
+30 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 stop stop => ok stopping 0 1 1 stop 0
+50 ack 1 1 1 1 => no stopping 0 1 1 stop 0
+60 receipt 0 => no stopping 0 1 1 stop 0
+65 receipt 1 => ok stopping 0 1 1 stop 0
+70 settle 1 helper 1 => ok stopping 0 1 1 stop 0
+71 settle 1 peer 1 => ok stopping 0 1 1 stop 0
+72 settle 1 viewer 1 => ok ended 0 1 1 stop 1
+trace stop-while-controlling 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+60 stop stop => ok stopping 0 1 1 stop 0
+65 input 1 1 1 1 2 1 up 1 => no stopping 0 1 1 stop 0
+70 receipt 1 => ok stopping 0 1 1 stop 0
+80 settle 1 input 1 => ok ended 0 1 1 stop 1
+trace stop-with-keys-never-released 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+60 stop stop => ok stopping 0 1 1 stop 0
+70 receipt 1 => ok stopping 0 1 1 stop 0
+2560 settle 1 input 1 => ok stopping 0 1 1 stop 0
+8060 tick => ok ended 0 1 1 stop 0
+trace revoked-while-switching 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 stop revoked => ok stopping 0 1 0 revoked 0
+30 screen => no stopping 0 1 0 revoked 0
+3019 receipt 1 => ok ended 0 1 0 revoked 1
+trace revoked-while-settling 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 acquired 1 1 => ok controlling 1 1 1 none 0
+51 frame 1 1 2 1 => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+70 stop revoked => ok stopping 0 2 1 revoked 0
+80 settle 1 helper 1 => ok stopping 0 2 1 revoked 0
+81 settle 1 peer 1 => ok stopping 0 2 1 revoked 0
+82 settle 1 viewer 1 => ok stopping 0 2 1 revoked 0
+90 receipt 1 => ok ended 0 2 1 revoked 1
+trace revoked-awaiting-picture 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+25 acquired 1 1 => ok await_frame 0 1 1 none 0
+30 stop revoked => ok stopping 0 1 1 revoked 0
+40 frame 1 1 1 1 => no stopping 0 1 1 revoked 0
+45 settle 1 helper 1 => ok stopping 0 1 1 revoked 0
+3030 receipt 1 => no stopping 0 1 1 revoked 0
+8029 tick => ok stopping 0 1 1 revoked 0
+8030 tick => ok ended 0 1 1 revoked 0
+trace revoked-awaiting-ack 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+29 acquired 1 1 => ok await_frame 0 1 1 none 0
+30 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 stop revoked => ok stopping 0 1 1 revoked 0
+50 ack 1 1 1 1 => no stopping 0 1 1 revoked 0
+60 receipt 0 => no stopping 0 1 1 revoked 0
+65 receipt 1 => ok stopping 0 1 1 revoked 0
+70 settle 1 helper 1 => ok stopping 0 1 1 revoked 0
+71 settle 1 peer 1 => ok stopping 0 1 1 revoked 0
+72 settle 1 viewer 1 => ok ended 0 1 1 revoked 1
+trace revoked-while-controlling 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+60 stop revoked => ok stopping 0 1 1 revoked 0
+65 input 1 1 1 1 2 1 up 1 => no stopping 0 1 1 revoked 0
+70 receipt 1 => ok stopping 0 1 1 revoked 0
+80 settle 1 input 1 => ok ended 0 1 1 revoked 1
+trace revoked-with-keys-never-released 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+60 stop revoked => ok stopping 0 1 1 revoked 0
+70 receipt 1 => ok stopping 0 1 1 revoked 0
+2560 settle 1 input 1 => ok stopping 0 1 1 revoked 0
+8060 tick => ok ended 0 1 1 revoked 0
+trace a-second-stop-changes-nothing 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 stop stop => ok stopping 0 1 1 stop 0
+60 stop revoked => no stopping 0 1 1 stop 0
+70 authority 1 1 => no stopping 0 1 1 stop 0
 trace desktop-helper-exits 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unlocked 10 0 default 0 0 200 1280 800 local => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 helper_lost 999 => no controlling 1 1 1 none 0
-60 helper_lost 200 => no stopping 0 1 1 helper_lost 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 helper_exited 999 => ok controlling 1 1 1 none 0
+60 helper_exited 200 => no stopping 0 1 1 helper_lost 0
 70 receipt 1 => ok ended 0 1 1 helper_lost 1
 trace lock-screen-helper-is-replaced 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 frame 2 1 => ok controlling 1 1 1 none 0
-60 helper_lost 100 => ok switching 0 2 1 none 0
-70 screen => no switching 0 2 1 none 0
-80 observe 1 1 locked 10 0 default 0 0 101 1280 800 milepost => ok switching 0 2 1 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 acquired 1 1 => ok controlling 1 1 1 none 0
+51 frame 1 1 2 1 => ok controlling 1 1 1 none 0
+60 helper_exited 100 => ok switching 0 2 1 none 0
+70 observe 1 1 locked 10 0 default 0 0 101 1 1280 800 milepost => ok switching 0 2 1 none 0
+75 screen => no switching 0 2 1 none 0
+76 settle 1 helper 1 => no switching 0 2 1 none 0
+80 settle 1 peer 1 => ok switching 0 2 1 none 0
+81 settle 1 viewer 1 => ok switching 0 2 1 none 0
 90 screen => ok await_frame 0 2 2 none 0
-100 frame 3 1 => ok await_ack 0 2 2 none 0
-110 ack 2 2 3 => ok controlling 1 2 2 none 0
-trace helper-exits-with-a-held-key 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+100 acquired 2 2 => ok await_frame 0 2 2 none 0
+101 frame 2 2 3 1 => ok await_ack 0 2 2 none 0
+110 ack 2 2 3 1 => ok controlling 1 2 2 none 0
+trace an-exit-returns-only-the-helpers-buffers 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 input 1 1 1 1 0 down 16 => ok controlling 1 1 1 none 0
-60 helper_lost 100 => no stopping 0 1 1 unsettled 0
-70 receipt 1 => ok stopping 0 1 1 unsettled 0
-trace old-helper-exit-returns-its-pictures 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unknown 0 1 winlogon 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 frame 2 1 => ok controlling 1 1 1 none 0
-60 observe 1 2 unlocked 10 0 default 0 0 300 1280 800 local => ok switching 0 2 1 none 0
-70 screen => no switching 0 2 1 none 0
-80 helper_lost 100 => ok switching 0 2 1 none 0
-90 screen => ok await_frame 0 2 2 none 0
-100 frame 3 1 => ok await_ack 0 2 2 none 0
-110 ack 2 2 3 => ok controlling 1 2 2 none 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 acquired 1 1 => ok controlling 1 1 1 none 0
+51 frame 1 1 2 1 => ok controlling 1 1 1 none 0
+60 observe 1 2 unlocked 10 0 default 0 0 300 1 1280 800 local => ok switching 0 2 1 none 0
+80 helper_exited 100 => ok switching 0 2 1 none 0
+85 screen => no switching 0 2 1 none 0
+90 settle 1 peer 1 => ok switching 0 2 1 none 0
+91 settle 1 viewer 1 => ok switching 0 2 1 none 0
+100 screen => ok await_frame 0 2 2 none 0
+110 acquired 2 2 => ok await_frame 0 2 2 none 0
+111 frame 2 2 3 1 => ok await_ack 0 2 2 none 0
+120 ack 2 2 3 1 => ok controlling 1 2 2 none 0
 trace old-helper-exits-holding-a-key 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unknown 0 1 winlogon 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 input 1 1 1 1 0 down 13 => ok controlling 1 1 1 none 0
-60 observe 1 2 unlocked 10 0 default 0 0 300 1280 800 local => ok switching 0 2 1 none 0
-70 helper_lost 100 => no stopping 0 2 1 unsettled 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 input 1 1 1 1 1 0 down 1 => ok controlling 1 1 1 none 0
+51 done 1 delivered => ok controlling 1 1 1 none 0
+60 observe 1 2 unlocked 10 0 default 0 0 300 1 1280 800 local => ok switching 0 2 1 none 0
+70 helper_exited 100 => no stopping 0 2 1 unsettled 0
 trace local-stop-panel-disappears 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 unlocked 10 0 default 0 0 200 1280 800 local => ok switching 0 1 0 none 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 1 0 none 0
 20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-50 observe 1 1 unlocked 10 0 default 0 0 200 1280 800 none => no stopping 0 1 1 panel_lost 0
+30 acquired 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 none => no stopping 0 1 1 panel_lost 0
 trace last-generation 0 100000 50000 4294967295 0
-0 authority 1 => ok switching 0 4294967295 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 4294967295 0 none 0
-20 observe 1 1 locked 10 0 winlogon 0 0 100 1280 800 milepost => no stopping 0 4294967295 0 exhausted 0
+0 authority 1 1 => ok switching 0 4294967295 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 4294967295 0 none 0
+20 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => no stopping 0 4294967295 0 exhausted 0
 trace last-mapping 0 100000 50000 1 4294967295
-0 authority 1 => ok switching 0 1 4294967295 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 4294967295 none 0
+0 authority 1 1 => ok switching 0 1 4294967295 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 4294967295 none 0
 20 screen => no stopping 0 1 4294967295 exhausted 0
-trace clock-goes-back 0 100000 50000 1 0
-0 authority 1 => ok switching 0 1 0 none 0
-10 observe 1 1 locked 10 0 default 0 0 100 1280 800 milepost => ok switching 0 1 0 none 0
-20 screen => ok await_frame 0 1 1 none 0
-30 frame 1 1 => ok await_ack 0 1 1 none 0
-40 ack 1 1 1 => ok controlling 1 1 1 none 0
-39 tick => ok stopping 0 1 1 clock 0

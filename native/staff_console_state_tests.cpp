@@ -26,62 +26,130 @@ const std::map<std::string, Lock> locks{{"unknown", Lock::unknown}, {"locked", L
 const std::map<std::string, Desktop> desktops{{"other", Desktop::other}, {"default", Desktop::standard}, {"winlogon", Desktop::winlogon}};
 const std::map<std::string, Coverage> coverages{{"none", Coverage::none}, {"local", Coverage::local_verified}, {"milepost", Coverage::milepost_only}};
 const std::map<std::string, Effect> effects{{"none", Effect::none}, {"down", Effect::down}, {"up", Effect::up}, {"release", Effect::release}};
+const std::map<std::string, Delivery> deliveries{{"delivered", Delivery::delivered}, {"refused", Delivery::refused}, {"unknown", Delivery::unknown}};
+const std::map<std::string, Owed> debts{{"input", Owed::input}, {"helper", Owed::helper}, {"peer", Owed::peer}, {"viewer", Owed::viewer}};
 
-bool apply(ConsoleState& state, Time now, std::istringstream& words) {
+Scope scope_until(Time hard) { return {"attempt-a", "connection-a", "binding-a", 7, hard}; }
+
+// A picture in the cases is "<generation> <mapping> <sequence> <nonce byte>".
+FrameRef picture(std::istringstream& words) {
+    FrameRef frame;
+    std::uint64_t sequence = 0;
+    unsigned nonce = 0;
+    words >> frame.stamp.generation >> frame.stamp.mapping >> sequence >> nonce;
+    for (int at = 7; at >= 0; --at, sequence >>= 8) frame.id[static_cast<std::size_t>(at)] = static_cast<std::uint8_t>(sequence);
+    frame.id[8] = static_cast<std::uint8_t>(nonce);
+    return frame;
+}
+
+bool apply(ConsoleState& state, const Scope& own, Time now, std::istringstream& words) {
     std::string event;
     words >> event;
+    Scope scope = own;
+    if (event.starts_with("other:")) { // Genuine evidence, but for another attempt.
+        scope.attempt = "attempt-b";
+        event = event.substr(6);
+    }
     if (event == "observe") {
         Observation seen;
         std::string lock, desktop, coverage;
         words >> seen.console >> seen.session >> lock >> seen.logon >> seen.prelogon >> desktop >> seen.uac >> seen.context >>
-            seen.helper >> seen.width >> seen.height >> coverage;
+            seen.helper >> seen.layout >> seen.width >> seen.height >> coverage;
         seen.lock = named(locks, lock);
         seen.desktop = named(desktops, desktop);
         seen.coverage = named(coverages, coverage);
-        return state.observe(now, seen);
+        return state.observe(now, scope, seen);
     }
     if (event == "screen") return state.screen(now);
     if (event == "tick") { state.tick(now); return true; }
     if (event == "stop") {
         std::string reason;
         words >> reason;
-        return state.stop(now, named(ends, reason));
+        return state.stop(now, scope, named(ends, reason));
     }
+    if (event == "frame") return state.frame(now, picture(words));
+    if (event == "ack") return state.ack(now, picture(words));
     if (event == "input") {
-        std::uint32_t generation = 0, mapping = 0, sequence = 0, elapsed = 0, code = 0;
-        std::uint64_t frame = 0;
+        const auto frame = picture(words);
+        std::uint32_t sequence = 0, elapsed = 0, slot = 0;
         std::string effect;
-        words >> generation >> mapping >> frame >> sequence >> elapsed >> effect >> code;
-        return state.input(now, generation, mapping, frame, sequence, elapsed, named(effects, effect), code);
+        words >> sequence >> elapsed >> effect >> slot;
+        return state.begin_input(now, frame, sequence, elapsed, named(effects, effect), slot) != 0;
     }
-    std::uint64_t first = 0, second = 0, third = 0;
-    words >> first;
-    if (event == "grant") return state.grant(now, static_cast<Time>(first));
-    if (event == "authority") return state.authority(now, first != 0);
-    if (event == "receipt") return state.receipt(now, first != 0);
-    if (event == "helper_lost") return state.helper_lost(now, static_cast<std::uint32_t>(first));
+    std::uint64_t number = 0;
+    words >> number;
+    if (event == "grant") return state.grant(now, scope, static_cast<Time>(number));
+    if (event == "receipt") return state.receipt(now, scope, number != 0);
+    const auto first = static_cast<std::uint32_t>(number);
+    if (event == "helper_exited") return state.helper_exited(now, scope, first);
+    if (event == "done") {
+        std::string delivery;
+        words >> delivery;
+        return state.complete_input(now, first, named(deliveries, delivery));
+    }
+    if (event == "settle") {
+        std::string kind;
+        bool complete = false;
+        words >> kind >> complete;
+        return state.settle(now, scope, first, named(debts, kind), complete);
+    }
+    std::uint32_t second = 0;
     words >> second;
-    if (event == "frame") return state.frame(now, first, second != 0);
-    if (event == "settle") return state.settle(now, static_cast<std::uint32_t>(first), second != 0);
-    words >> third;
-    if (event == "ack") return state.ack(now, static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(second), third);
+    if (event == "authority") return state.authority(now, scope, first != 0, second != 0);
+    if (event == "acquired") return state.acquired(now, {first, second});
     throw std::runtime_error("Unknown event in the shared cases: " + event);
+}
+
+FrameRef numbered(Stamp stamp, std::uint64_t sequence) {
+    FrameRef frame{stamp, {}};
+    for (int at = 7; at >= 0; --at, sequence >>= 8) frame.id[static_cast<std::size_t>(at)] = static_cast<std::uint8_t>(sequence);
+    frame.id[8] = 1;
+    return frame;
+}
+
+Observation lock_screen() {
+    return {.console = true, .session = 1, .lock = Lock::locked, .logon = 1, .desktop = Desktop::standard, .helper = 1, .layout = 1,
+        .width = 1280, .height = 800, .coverage = Coverage::milepost_only};
 }
 
 void quiet_screen() {
     constexpr Time three_minutes = 180'000;
-    ConsoleState state(0, three_minutes + 5'000, 3'000);
-    check(state.observe(0, {.console = true, .session = 1, .lock = Lock::locked, .logon = 1, .desktop = Desktop::standard,
-        .helper = 1, .width = 1280, .height = 800, .coverage = Coverage::milepost_only}) && state.screen(0), "a quiet lock screen opens");
-    std::uint64_t pictures = 0;
+    const auto scope = scope_until(three_minutes + 5'000);
+    ConsoleState state(scope, 0, 3'000);
+    check(state.authority(0, scope, true, true) && state.observe(0, scope, lock_screen()) && state.screen(0), "a quiet lock screen opens");
+    std::uint64_t pictures = 0, captures = 0;
     for (Time now = 100; now <= three_minutes; now += 100) {
-        check(state.grant(now, now + 3'000), "the grant renews");
-        if (!state.needs_frame()) continue;
-        ++pictures;
-        check(state.frame(now, pictures, true) && state.ack(now, 1, 1, pictures), "a genuine picture keeps it current");
+        check(state.grant(now, scope, now + 3'000), "the grant renews");
+        if (state.needs_acquisition()) {
+            ++captures;
+            check(state.acquired(now, state.stamp()), "a genuine capture counts");
+        }
+        if (state.needs_frame()) {
+            const auto frame = numbered(state.stamp(), ++pictures);
+            check(state.frame(now, frame) && state.ack(now, frame), "a genuine picture keeps it current");
+        }
+        check(state.control(), "control never lapses on a healthy quiet screen");
     }
-    check(state.phase() == Phase::controlling && state.generation() == 1 && pictures >= 85 && pictures <= 91,
-          "three quiet minutes stay on one screen with about one picture every two seconds");
+    check(state.phase() == Phase::controlling && state.stamp().generation == 1 && pictures >= 80 && pictures <= 91 &&
+          captures >= 170 && captures <= 181, "three quiet minutes stay on one screen");
+}
+
+void every_scope_field_counts() {
+    const auto own = scope_until(50'000);
+    for (int field = 0; field < 5; ++field) {
+        auto other = own;
+        if (field == 0) other.attempt += "x";
+        if (field == 1) other.connection += "x";
+        if (field == 2) other.binding += "x";
+        if (field == 3) ++other.enrollment;
+        if (field == 4) ++other.hard_expiry;
+        ConsoleState state(own, 0, 1'000);
+        check(!state.authority(0, other, true, true) && !state.observe(0, other, lock_screen()) && !state.grant(0, other, 2'000) &&
+              !state.helper_exited(0, other, 1) && !state.stop(0, other, End::stop) && state.phase() == Phase::switching,
+              "evidence that differs in one scope field is refused");
+        check(state.stop(0, own, End::stop) && !state.receipt(1, other, true) && state.receipt(1, own, true) && state.confirmed(),
+              "only this attempt's receipt confirms it");
+    }
 }
 
 } // namespace
@@ -89,6 +157,7 @@ void quiet_screen() {
 int main(int count, char** values) {
     return staff_console_cases::run(count, values, "Staff console state", [](const std::vector<std::string>& lines) {
         std::optional<ConsoleState> state;
+        Scope scope;
         std::string trace;
         int traces = 0;
         for (const auto& line : lines) {
@@ -97,9 +166,10 @@ int main(int count, char** values) {
             if (line.starts_with("trace ")) {
                 std::string type;
                 Time start = 0, hard = 0, grant = 0;
-                std::uint32_t generation = 0, mapping = 0;
-                words >> type >> trace >> start >> hard >> grant >> generation >> mapping;
-                state.emplace(start, hard, grant, generation, mapping);
+                Stamp first;
+                words >> type >> trace >> start >> hard >> grant >> first.generation >> first.mapping;
+                scope = scope_until(hard);
+                state.emplace(scope, start, grant, first);
                 ++traces;
                 continue;
             }
@@ -108,16 +178,17 @@ int main(int count, char** values) {
             std::istringstream event(line.substr(0, split)), expected(line.substr(split + 4));
             Time now = 0;
             event >> now;
-            const bool accepted = apply(*state, now, event);
+            const bool accepted = apply(*state, scope, now, event);
             std::string verdict, phase, reason;
             bool control = false, confirmed = false;
-            std::uint32_t generation = 0, mapping = 0;
-            expected >> verdict >> phase >> control >> generation >> mapping >> reason >> confirmed;
-            check(!expected.fail() && accepted == (verdict == "ok") && state->phase() == named(phases, phase) && state->control() == control &&
-                  state->generation() == generation && state->mapping() == mapping && state->reason() == named(ends, reason) &&
+            Stamp stamp;
+            expected >> verdict >> phase >> control >> stamp.generation >> stamp.mapping >> reason >> confirmed;
+            check(!event.fail() && !expected.fail() && accepted == (verdict == "ok") && state->phase() == named(phases, phase) &&
+                  state->control() == control && state->stamp() == stamp && state->reason() == named(ends, reason) &&
                   state->confirmed() == confirmed, trace + ": " + line);
         }
-        check(traces >= 48, "the shared traces were read");
+        check(traces >= 70, "the shared traces were read");
         quiet_screen();
+        every_scope_field_counts();
     });
 }
