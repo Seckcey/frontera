@@ -555,6 +555,12 @@ void ConsoleHelper::end() {
     over_ = true;
 }
 
+bool ConsoleHelper::capture_rests() {
+    if (over_) return true;
+    if (working_) return false;
+    return finishing_ ? capture_.given_back(0) : !owes_account_ || (capture_.given_back(0) && capture_.page_forgotten());
+}
+
 std::uint64_t ConsoleHelper::next_wake() {
     const auto now = clock_();
     if (working_ || owes_account_ || finishing_ || input_.busy()) return now + 2'000;

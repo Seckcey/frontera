@@ -107,6 +107,8 @@ struct Stage {
     std::vector<Stroke> down;             // By somebody at the computer.
     std::vector<std::pair<int, Stroke>> landed; // Every stroke, and the screen that got it.
     std::function<void(InputStage)> at = [](InputStage) {};
+    std::function<void()> timed = [] {};  // Whenever somebody asks for the time, from any thread.
+    std::function<void()> checking = [] {}; // While a signature is checked.
     std::function<void()> amid = [] {};   // After the last look at the screen, and before Windows has taken anything.
     HANDLE go_on = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     ~Stage() { CloseHandle(go_on); }
@@ -174,11 +176,12 @@ struct World {
         crypto::make(viewer);
         crypto::make(stranger);
 #ifdef FRONTERA_REAL
-        const Verify verify = signed_by; // Exactly what the product uses.
+        const Verify real = signed_by; // Exactly what the product uses.
 #else
-        const Verify verify = [](const staff_console::Key32& key, staff_console::Bytes text, const std::array<std::uint8_t, 64>& signature) { return crypto::verify(signature, text, key); };
+        const Verify real = [](const staff_console::Key32& key, staff_console::Bytes text, const std::array<std::uint8_t, 64>& signature) { return crypto::verify(signature, text, key); };
 #endif
-        input = console_input([on = stage] { return std::make_unique<PlayedDesk>(on); }, [clock = now] { return clock->load(); }, verify);
+        const Verify verify = [real, on = stage](const staff_console::Key32& key, staff_console::Bytes text, const std::array<std::uint8_t, 64>& signature) { on->checking(); return real(key, text, signature); };
+        input = console_input([on = stage] { return std::make_unique<PlayedDesk>(on); }, [clock = now, on = stage] { on->timed(); return clock->load(); }, verify);
         permission.stamp = {1, 1};
         permission.kind = kind;
         permission.control = true;
@@ -253,7 +256,7 @@ struct World {
         made.body.assign(text.begin(), text.end());
         return sign(made, painted.value_or(static_cast<std::uint32_t>((*now - taken_at) / 1'000)));
     }
-    bool give(const std::vector<std::uint8_t>& proof) { return input->dispatch({++dispatches, proof}); }
+    bool give(const std::vector<std::uint8_t>& proof) { return input->dispatch({++dispatches, proof, *now}); }
     // One whose times cannot be right, so it is refused as soon as it is here: painted before the picture was taken.
     std::vector<std::uint8_t> untimely(const std::string& text) { return event(text, ++sequence, static_cast<std::uint32_t>((*now - taken_at) / 1'000) + 6); }
     void pass(std::uint64_t us) { // The Agent renews its leave all the time.
@@ -324,6 +327,72 @@ void layouts() {
         check(it.outcome() == InputOutcome::refused && it.typed().empty(), "nobody knows the layout");
     }
     check(!strokes_for(PlayedKeyboard(american(), false, false), 0x1F) && !strokes_for(PlayedKeyboard(american(), false, false), 0x1F600), "no control characters, and nothing beyond one unit");
+}
+
+// What can still happen at the very last moment.
+thread_local bool somebody_else = false;
+void last_moment() {
+    int looks = 0;
+    for (const bool in_time : {true, false}) { // Checking the signature takes nearly all of the time that a key has here, or all of it.
+        World it;
+        it.permit(900'000);
+        it.stage->checking = [&, once = false]() mutable { if (!std::exchange(once, true)) *it.now += in_time ? 249'999 : 250'000; };
+        check(it.say(World::key("a", 65)) == in_time, "a key counts from when it came, not from when it was checked");
+        check((it.outcome() == InputOutcome::delivered) == in_time && it.typed().empty() != in_time, "and is typed only within that time");
+    }
+    for (const std::string what : {"a withdrawal", "another page", "the end of the permission", "a gap in the permission"}) {
+        int moments = 0;
+        const bool gap = what == "a gap in the permission"; // It ends the screen of a key. Only a move is lost alone.
+        for (int at = 1;; ++at) { // At each single time that the typing thread asks for the time.
+            World it;
+            const auto own = std::this_thread::get_id();
+            std::atomic<int> asked{0};
+            std::atomic<bool> happened{false}, went_through{false};
+            std::thread other;
+            it.stage->timed = [&] {
+                if (std::this_thread::get_id() == own || somebody_else || ++asked != at) return;
+                happened = true;
+                if (what == "the end of the permission") { *it.now += 250'000; went_through = true; return; }
+                auto next = it.permission;
+                if (what == "another page") next.page_revision = 2;
+                if (gap) next.until = (*it.now += 100'000) + 250'000; // The old one has just ended. The move itself would still have time.
+                other = std::thread([&, next] { somebody_else = true; if (what == "a withdrawal") it.input->withdraw(); else it.input->permit(next); went_through = true; });
+                for (const auto end = GetTickCount64() + 200; !went_through && GetTickCount64() < end;) Sleep(0); // Nobody may hold it up now.
+            };
+            if (gap) it.permit(100'000);
+            it.say(gap ? World::move(65'535, 65'535) : World::key("a", 65));
+            const auto outcome = it.outcome();
+            if (other.joinable()) other.join();
+            if (!happened) { check(outcome == InputOutcome::delivered && it.typed() == (gap ? "m1919,1079" : "+65 -65"), "nothing happened, so it is typed"); break; }
+            ++moments;
+            check(outcome == InputOutcome::refused && it.typed().empty(), "nothing is typed after " + what + ", at moment " + std::to_string(at));
+            const auto account = it.settled();
+            check(account.started == 0 && account.finished == 0 && account.inputs_released, "and Windows was never asked");
+        }
+        check(moments >= 4, "before each of the two looks: " + std::to_string(moments));
+        looks = moments;
+    }
+    { // Somebody has the lock from the last look on. The key waits for nothing any more, so nothing can happen unseen.
+        World it;
+        const auto own = std::this_thread::get_id();
+        std::atomic<int> asked{0};
+        std::atomic<bool> has_it{false}, gives_it{false};
+        std::thread other;
+        const auto next = it.picture();
+        it.stage->timed = [&] {
+            if (somebody_else) { has_it = true; while (!gives_it) Sleep(0); return; }
+            if (std::this_thread::get_id() == own || ++asked != looks) return;
+            other = std::thread([&] { somebody_else = true; it.input->published(next); });
+            while (!has_it) Sleep(0);
+        };
+        it.say(World::key("a", 65));
+        for (const auto end = GetTickCount64() + 2'000; it.typed().empty() && GetTickCount64() < end;) Sleep(0);
+        const bool typed = has_it && it.typed() == "+65 -65";
+        gives_it = true;
+        const auto outcome = it.outcome();
+        if (other.joinable()) other.join();
+        check(typed && outcome == InputOutcome::delivered, "between the last look and Windows there is no waiting");
+    }
 }
 
 void sign_in() {
@@ -1194,6 +1263,7 @@ int main(int count, char** values) {
         if (count != 2) throw std::runtime_error("Give the shared cases");
         proofs(values[1]);
         layouts();
+        last_moment();
         sign_in();
         curtain();
         desktop();

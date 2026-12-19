@@ -206,7 +206,7 @@ void slot_order() {
 struct Stage {
     std::atomic<int> front{1};          // What is on the screen. Its color, and the page's look.
     std::atomic<int> switches{0};       // How often Windows moved to another desktop.
-    std::atomic<bool> winlogon{true}, hangs{false}, fails{false};
+    std::atomic<bool> winlogon{true}, hangs{false}, fails{false}, amid{false}; // The last one: in_copy is running.
     std::function<void()> in_copy = [] {}; // On the capture thread, in the middle of a picture.
     HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<int> copies{0};
@@ -225,7 +225,9 @@ public:
         if (stage_->fails || !into.reserve(layout.width, layout.height)) return false;
         const auto color = static_cast<std::uint8_t>(stage_->front * 20);
         std::fill(into.pixels().begin(), into.pixels().end(), color);
+        stage_->amid = true;
         stage_->in_copy();
+        stage_->amid = false;
         return true;
     }
     std::optional<FocusShape> focus(const LayoutIdentity&) override { return FocusShape{7, {42}, 50004, true, true, {10, 10, 30, 20}}; }
@@ -387,6 +389,8 @@ struct World {
         step();
         moment();
         step();
+        // On a busy PC that thread can wait long for its turn. The clock of this test stands still meanwhile, unless it is held up on purpose.
+        for (const auto end = GetTickCount64() + 500; !helper->capture_rests() && !stage->hangs && !stage->amid && GetTickCount64() < end;) { moment(); step(); }
     }
     void run(std::uint64_t us) { for (std::uint64_t at = 0; at < us; at += 10'000) turn(); }
     CaptureAsk wanted() { return {stamp, ++number, context, layout_number, width, 48, desktop(), stage->winlogon.load()}; }

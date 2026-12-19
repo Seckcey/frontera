@@ -235,7 +235,7 @@ struct Session {
     }
     InputOutcome say(const std::string& text) {
         renew();
-        input->dispatch({++dispatches, proof(staff_console::Op::input, text)});
+        input->dispatch({++dispatches, proof(staff_console::Op::input, text), now_us()});
         for (const auto end = GetTickCount64() + 5'000; GetTickCount64() < end; Sleep(0)) if (const auto result = input->completed()) { check(result->dispatch == dispatches, "its own result"); return result->outcome; }
         throw std::runtime_error("an event never ended");
     }

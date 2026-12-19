@@ -141,6 +141,7 @@ public:
     std::uint64_t next_wake(); // On the shared clock.
     bool started() const { return helper_ != 0; } // Looking may begin.
     bool over() const { return over_; }
+    bool capture_rests(); // Nothing is awaited from the capture's own thread. For tests, whose clock must not run ahead of it.
     std::uint64_t pages_told() const { return pages_told_; } // Goes up with each comparison. Worth a look at once, because the Agent judges both together.
 
 private:
