@@ -69,6 +69,14 @@ public:
 
 // Which control has the keyboard: its number, its kind and its place. Never its name, its value or any text. It belongs to one
 // thread, and to the desktop that this thread is on when it is made.
+// What can be seen after something went into a text box.
+struct FocusReading {
+    std::optional<FocusShape> shape; // What has the keyboard, also when nobody can use it. Nothing when Windows would not say.
+    // Only asked for when no text box has the keyboard.
+    bool answered = false;           // The page itself was there to say so, and not only Windows in its place.
+    bool closed = false;             // The text box that was read last says that it is gone, shut or hidden.
+};
+
 class FocusReader {
 public:
     FocusReader(); // Connecting takes a while.
@@ -76,6 +84,7 @@ public:
     FocusReader(const FocusReader&) = delete;
     FocusReader& operator=(const FocusReader&) = delete;
     std::optional<FocusShape> read(const LayoutIdentity& layout); // Nothing when Windows would not say, or when nobody can use it.
+    FocusReading after(const LayoutIdentity& layout);
 
 private:
     struct Parts;

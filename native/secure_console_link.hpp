@@ -143,7 +143,7 @@ struct Message {
     Op op{};
     CaptureAsk ask;                // ask; answer has the same one
     std::uint32_t publication = 0; // give_back, wiped; answer: zero without a picture
-    std::uint64_t until = 0;       // answer: when this picture ends, from the leave that it was begun with. Zero without one. dispatch: when it ends
+    std::uint64_t until = 0;       // answer: when this picture ends, from the leave that it was begun with. Zero without one. dispatch: the end of the leave under which the peer has sent it. It limits nothing in the helper, which has its own from the Agent.
     LinkId nonce{};                // answer: random, made by the helper for this one picture. Zero without one.
     records::Buffer proof;         // paint, dispatch: exactly what the viewer has signed, see staff_console_proof.hpp
     staff_console::Stamp stamp;    // paint and dispatch: the one in the proof. fence, result, input_closed, released

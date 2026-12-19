@@ -80,6 +80,7 @@ struct Desk final : secure_console::InputDesk {
     bool enter(secure_console::Desktop) override { return true; }
     bool settled(const secure_console::InputPermit& permit) override { return permit.context == front; }
     std::optional<secure_console::FocusShape> focus(const secure_console::LayoutIdentity&) override { return password_box; }
+    secure_console::FocusReading after(const secure_console::LayoutIdentity&) override { return {password_box, true, false}; }
     std::unique_ptr<secure_console::Keyboard> keyboard() override { return std::make_unique<Keys>(); }
     bool reachable(bool) override { return true; }
     bool modifiers_down(bool) override { return false; }
