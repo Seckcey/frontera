@@ -345,8 +345,17 @@ void ConsoleAttempt::clean() {
         // so a missing receipt never comes, and then this Stop is not called clean.
         const auto owed = state_ ? state_->owed() : 0;
         const bool receipt_lost = (owed & bit(Owed::viewer)) && state_->owed_generation() != state_->stamp().generation;
+        const bool clean = !receipt_lost && !(owed & ~bit(Owed::viewer)) && !(state_ && state_->lost());
         cleaned_ = true;
-        transport_->cleaned_up(!receipt_lost && !(owed & ~bit(Owed::viewer)) && !(state_ && state_->lost()));
+        if (begun_told_) { // All kinds at once: this is the whole account, and the Agent compares it with the helper's own.
+            control::Message news;
+            news.op = Op::settled;
+            news.generation = state_ ? state_->stamp().generation : 1;
+            news.kinds = 15;
+            news.complete = clean;
+            tell(news);
+        }
+        transport_->cleaned_up(clean);
     }
     const bool closed = !transport_ || transport_->phase() == TransportPhase::prepared || transport_->phase() == TransportPhase::ended;
     if (!released || !closed) return;

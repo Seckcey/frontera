@@ -8,7 +8,7 @@
 namespace frontera::staff_peer::control {
 namespace {
 
-constexpr std::uint64_t max_safe = (std::uint64_t{1} << 53) - 1;
+constexpr std::uint64_t max_safe = (std::uint64_t{1} << 53) - 1, max_enrollment = std::uint64_t{1} << 60; // The second is Milepost's own limit.
 
 bool any(std::span<const std::uint8_t> bytes) { return std::any_of(bytes.begin(), bytes.end(), [](std::uint8_t byte) { return byte != 0; }); }
 bool printable(std::string_view text) { return std::all_of(text.begin(), text.end(), [](char letter) { return letter > 0x20 && letter < 0x7F; }); }
@@ -66,7 +66,7 @@ template <class F, class M> bool walk(F& f, M& m) {
     const auto yes = [&](auto& value) { return choice(f, value, 1); };
     const auto word = [&](auto& value, std::size_t limit) { return f.text(value, limit) && !value.empty() && value.size() <= limit && printable(value); };
     switch (m.op) {
-    case Op::open: return f.number(m.enrollment) && m.enrollment && m.enrollment <= max_safe && f.raw(m.connection) && any(m.connection);
+    case Op::open: return f.number(m.enrollment) && m.enrollment && m.enrollment <= max_enrollment && f.raw(m.connection) && any(m.connection);
     case Op::begin:
         return f.raw(m.run) && any(m.run) && f.raw(m.begin) && any(m.begin) && word(m.session, 22) && word(m.binding, 43) && word(m.authority, 43) && f.number(m.hard_expiry) && m.hard_expiry &&
                m.hard_expiry <= max_safe && word(m.viewer_origin, 512) && word(m.socket_target, 512) && word(m.control_ticket, 43) && word(m.media_ticket, 43);

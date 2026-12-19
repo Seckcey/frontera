@@ -314,6 +314,7 @@ void whole() {
     it.turn();
     check(it.port.last_text == "{\"type\":\"stop\"}", "a Stop goes to the relay");
     check(it.relay_stops(), "the peer signs that it has cleaned up");
+    check(it.agent.last(Op::settled)->kinds == 15 && it.agent.last(Op::settled)->complete, "and gives the Agent its whole account");
     const auto ended = it.agent.last(Op::ended);
     check(ended && ended->is_signed && ended->confirmed && !ended->expired && ended->why == "stop_confirmed" && it.agent.last(Op::evidence)->kind == 3, "the Agent hears the signed end with its evidence");
     it.finish();
@@ -492,10 +493,10 @@ void stops() {
         it.stage.front = it.believed = 3;
         it.permit();
         it.run(100);
-        check(!it.viewer_mapping && it.agent.last(Op::settled)->kinds != 8, "the next screen waits for the receipt");
+        check(!it.viewer_mapping && !(it.agent.last(Op::settled)->kinds & 8), "the next screen waits for the receipt");
         it.stop();
         it.turn();
-        check(!it.relay_stops() && it.agent.last(Op::ended)->is_signed && !it.agent.last(Op::ended)->confirmed, "a lost receipt is never called a clean Stop");
+        check(!it.relay_stops() && it.agent.last(Op::settled)->kinds == 15 && !it.agent.last(Op::settled)->complete && it.agent.last(Op::ended)->is_signed && !it.agent.last(Op::ended)->confirmed, "a lost receipt is never called a clean Stop");
         it.finish();
     }
     { // The viewer never answers after a switch at all.
