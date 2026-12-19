@@ -4,6 +4,7 @@ import { type Role } from './protocol';
 /* staff-viewer:begin */
 import { StaffLeaseClock } from './staff-lease-clock';
 import { StaffRenewalReplies } from './staff-renewal-replies';
+import { signConsole } from './staff-console-proof';
 import { type ConsoleMessage, decodeConsole, encodeConsole, PAYLOAD_CONSOLE, verifyConsoleManifestPayload } from './staff-console-records';
 /* staff-viewer:end */
 import {
@@ -182,7 +183,8 @@ export interface TunnelSession {
   readonly sendFrame: (jpegBytes: Uint8Array) => boolean;
   readonly sendInput: (input: RemoteInput) => boolean;
   /* staff-viewer:begin */
-  readonly sendConsole?: (message: ConsoleMessage) => boolean;
+  // `at` is when the technician did it, on the clock of performance.now(). Without it, now.
+  readonly sendConsole?: (message: ConsoleMessage, at?: number) => boolean;
   /* staff-viewer:end */
   readonly present: (frameId: string, paint: () => boolean) => boolean;
 }
@@ -2047,14 +2049,21 @@ function runTunnelSession(
     }
   };
 
-  const sendConsole = (message: ConsoleMessage): boolean => {
+  const sendConsole = (message: ConsoleMessage, at = performance.now()): boolean => {
     // Whatever the page believes: only the picture that waits can be acknowledged, only the one that was acknowledged takes
     // input, and only the last one of the screen before is cleared, once.
     const fits = message.op === 'ack' ? consoleReceivedAt !== null && isPicture(message, consoleReceived) :
       message.op === 'input' ? isPicture(message, consoleShown) : message.op === 'cleared' && isPicture(message, consoleLeft);
     const bytes = staffConsole && fits && isForwardingLive() ? encodeConsole(message, 'viewer') : null;
-    if (!bytes) return false;
-    if (!sendEncryptedRecord(message.op === 'input' ? RecordKind.Input : RecordKind.FrameAck, bytes)) {
+    if (!bytes || !manifest || !signSecret) return false;
+    // The PC compares this time with its own, so an event that waited somewhere on its way is never typed late.
+    const painted = message.op === 'input' && consolePaintedAt !== null ? Math.max(0, Math.floor(at - consolePaintedAt)) : 0;
+    const proof = signConsole(bytes, painted, manifest.digestBytes, signSecret);
+    sodium.memzero(bytes); // It can be a key of a password.
+    if (!proof) return false;
+    const sent = sendEncryptedRecord(message.op === 'input' ? RecordKind.Input : RecordKind.FrameAck, proof);
+    sodium.memzero(proof);
+    if (!sent) {
       if (!isStoppingOrTerminal()) enterStopping('media_send_failed', true);
       return false;
     }

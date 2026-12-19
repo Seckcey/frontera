@@ -14,8 +14,8 @@ void (async () => {
   const active = (): boolean => session?.getSnapshot().state === 'active';
   const view = createConsoleView({
     canvas, live: active, fillsStage: () => false, signal: new AbortController().signal,
-    send: (message) => {
-      if (!session?.sendConsole?.(message)) return false;
+    send: (message, at) => {
+      if (!session?.sendConsole?.(message, at)) return false;
       if (message.op === 'ack') {
         const [red, green, blue] = canvas.getContext('2d')!.getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data;
         say(`painted ${message.generation} ${red} ${green} ${blue}`);

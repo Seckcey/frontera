@@ -1,7 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import sodium from 'libsodium-wrappers-sumo';
+import { openConsoleProof, signConsole } from '../src/staff-console-proof';
 import { type ConsoleMessage, decodeConsole, encodeConsole, MAX_SCREEN_DIMENSION, PAYLOAD_CONSOLE } from '../src/staff-console-records';
 import { readJpegSize } from '../src/staff-jpeg';
 import { prepareTunnel, type TunnelEndStatus } from '../src/tunnel-client';
@@ -125,14 +127,24 @@ test('a screen is shown, controlled and replaced, and nothing of the old one sur
   await page.keyboard.press('e');
   now = await look(page);
   expect(now.sent.slice(-2)).toEqual(['cleared 1.1 #2', 'ack 2.2 #3']);
-  expect(now.status).toBe('Windows changed the sign-in page. Check the selected account before continuing.');
+  expect(now.status, 'nobody goes on with half a password').toBe('Input paused. Check the screen before you continue.');
   await page.locator('canvas').click();
   expect((await look(page)).sent.slice(-4)).toEqual(['input 2.2 #3 1 move', 'input 2.2 #3 2 button', 'input 2.2 #3 3 move', 'input 2.2 #3 4 button']);
   expect((await look(page)).status).toContain('Windows sign-in — input active.');
 
+  // A page that changes by itself is another matter.
   await say(page, 'switch', 3);
-  await say(page, 'screen', 3, 3, 'ordinary', 'local');
-  await picture(page, 3, 3, 4, '#00f');
+  await say(page, 'screen', 3, 3, 'locked');
+  await say(page, 'switch', 4);
+  await say(page, 'screen', 4, 4, 'sign_in');
+  await say(page, 'switch', 5);
+  await say(page, 'screen', 5, 5, 'sign_in');
+  await picture(page, 5, 5, 4, '#f00');
+  await expect.poll(async () => (await look(page)).status).toBe('Windows changed the sign-in page. Check the selected account before continuing.');
+
+  await say(page, 'switch', 6);
+  await say(page, 'screen', 6, 6, 'ordinary', 'local');
+  await picture(page, 6, 6, 5, '#00f');
   await expect.poll(async () => (await look(page)).status).toBe('Live session — select screen to control.');
   expect((await look(page)).open).toBe(0);
 });
@@ -209,7 +221,7 @@ test('a picture that fails leaves nothing that looks live', async ({ page }) => 
   }
 });
 
-async function control(page: Page, kind = 'locked', coverage = 'milepost'): Promise<void> {
+async function control(page: Page, kind = 'ordinary', coverage = kind === 'ordinary' ? 'local' : 'milepost'): Promise<void> {
   await open(page);
   await say(page, 'switch', 1);
   await say(page, 'screen', 1, 1, kind, coverage);
@@ -351,6 +363,103 @@ test('input is numbered without gaps, its time never goes back, and it stays bel
   expect(seen.inputs.at(-1)!.type, 'letting go is never held back').toBe('key');
 });
 
+const IMPOSSIBLE = 'This key cannot be sent. Use another key or type at the computer.';
+
+test('a key that cannot be sent is explained in one sentence that never names it', async ({ page }) => {
+  const press = (init: Record<string, unknown>) => page.evaluate((init) => {
+    const canvas = document.querySelector('canvas')!;
+    for (const type of ['keydown', 'keyup']) canvas.dispatchEvent(new KeyboardEvent(type, { ...init, bubbles: true } as KeyboardEventInit));
+  }, init);
+  for (const kind of ['sign_in', 'ordinary']) {
+    await control(page, kind);
+    const active = (await look(page)).status;
+    expect(active).toContain('input active.');
+    for (const init of [{ key: 'Dead', keyCode: 222 }, { key: 'Process', keyCode: 229 }, { key: '@', keyCode: 81, ctrlKey: true, altKey: true }, { key: 'AltGraph', keyCode: 18 }, { key: 'Control', keyCode: 17, ctrlKey: true },
+      { key: 'v', keyCode: 86, ctrlKey: true }, { key: 'Meta', keyCode: 91, metaKey: true }, { key: 'Tab', keyCode: 9 }, { key: 'F5', keyCode: 116 }, { key: 'e', keyCode: 69, isComposing: true }]) {
+      await press(init);
+      const now = await look(page);
+      expect([now.status, now.sent], JSON.stringify(init)).toEqual([IMPOSSIBLE, []]);
+      await page.evaluate(() => { document.querySelector('canvas')!.dispatchEvent(new PointerEvent('pointercancel')); });
+      expect((await look(page)).status, 'it stays until something else arrives').toBe(IMPOSSIBLE);
+      await page.keyboard.press('a');
+      expect((await look(page)).status).toBe(active);
+      await page.evaluate(() => { window.h.sent.length = 0; });
+    }
+    // These make other characters and are no keys to send by themselves.
+    for (const init of [{ key: 'CapsLock', keyCode: 20 }, { key: 'NumLock', keyCode: 144 }]) await press(init);
+    expect((await look(page)).status).toBe(active);
+    await page.keyboard.press('Escape');
+    expect((await look(page)).status, 'Escape leaves the screen and is not sent either').toBe(IMPOSSIBLE);
+  }
+});
+
+test('on a sign-in page only complete characters, and clicks with their place, are sent', async ({ page }) => {
+  await control(page, 'sign_in');
+  await page.keyboard.type('aZ');
+  const keys = async () => (await page.evaluate(() => window.h.sent.flatMap((it) => it.op !== 'input' ? [] : it.input.type === 'key' ? [`${it.input.key}${it.input.down ? '+' : '-'}`] : [it.input.type]))).join(' ');
+  await page.keyboard.down('Shift');
+  await page.keyboard.up('Shift');
+  expect(await keys(), 'Shift has done its work here').toBe('a+ a- Z+ Z-');
+  await page.evaluate(() => { window.h.sent.length = 0; });
+  await page.mouse.move(60, 60);
+  await page.waitForTimeout(40);
+  await page.mouse.move(90, 90);
+  expect(await keys(), 'pointing alone would change the page').toBe('');
+  await page.mouse.down();
+  await page.waitForTimeout(40);
+  await page.mouse.move(120, 90);
+  await page.mouse.up();
+  expect(await keys()).toBe('move button move move button');
+
+  await control(page, 'ordinary');
+  await page.waitForTimeout(40);
+  await page.mouse.move(60, 60);
+  await page.keyboard.down('Shift');
+  await page.keyboard.up('Shift');
+  expect(await keys(), 'a desktop gets all of it').toBe('move Shift+ Shift-');
+});
+
+test('the lock screen is only opened', async ({ page }) => {
+  await control(page, 'locked');
+  await page.keyboard.type('pa');
+  let now = await look(page);
+  expect([now.sent, now.status], 'nobody knows where a password would end up there').toEqual([[], 'Press Enter or click to open the sign-in page first.']);
+  await page.keyboard.press('Enter');
+  now = await look(page);
+  expect(now.sent).toEqual(['input 1.1 #1 5 key', 'input 1.1 #1 6 key']);
+  expect(now.status).toContain('Lock screen — input active.');
+  await say(page, 'switch', 2);
+  await say(page, 'screen', 2, 2, 'sign_in');
+  await picture(page, 2, 2, 2, '#00f');
+  await expect.poll(async () => (await look(page)).status).toBe('Windows sign-in — select screen to control. Stop works only from here on this screen.');
+});
+
+test('a password with a hole in it is never typed on', async ({ page }) => {
+  await control(page, 'sign_in');
+  await page.keyboard.press('a');
+  await page.evaluate(() => { window.h.sendFails = true; });
+  await page.keyboard.press('b');
+  let now = await look(page);
+  expect(now.status).toBe('Input paused. Check the screen before you continue.');
+  await page.evaluate(() => { window.h.sendFails = false; });
+  await page.keyboard.press('c');
+  expect((await look(page)).sent, 'nothing more without selecting the screen again').toEqual(now.sent);
+  await page.locator('canvas').click();
+  await page.keyboard.press('d');
+  now = await look(page);
+  expect(now.status).toContain('Windows sign-in — input active.');
+
+  // The host could not type it, so it has closed this screen and opened it again.
+  await say(page, 'switch', 2);
+  await say(page, 'screen', 2, 2, 'sign_in');
+  await picture(page, 2, 2, 2, '#00f');
+  await expect.poll(async () => (await look(page)).status).toBe('Input paused. Check the screen before you continue.');
+  await page.keyboard.press('e');
+  expect((await look(page)).sent.at(-1)).toBe('ack 2.2 #2');
+  await page.locator('canvas').click();
+  expect((await look(page)).status).toContain('input active.');
+});
+
 test('keys without a place in the contract are not sent, and nothing typed stays in the page', async ({ page }) => {
   await control(page);
   await page.evaluate(() => {
@@ -361,6 +470,7 @@ test('keys without a place in the contract are not sent, and nothing typed stays
     }
   });
   expect((await look(page)).sent).toEqual([]);
+  expect((await look(page)).status).toBe(IMPOSSIBLE);
   const logs: string[] = [];
   page.on('console', (message) => logs.push(message.text()));
   await page.keyboard.type('Zq7!');
@@ -467,7 +577,11 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
     answers: () => {
       const list = media.sent.filter((data): data is ArrayBuffer => data instanceof ArrayBuffer).slice(read).map((packet) => rx.decrypt(new Uint8Array(packet))!);
       read += list.length;
-      return list.map((record) => ({ kind: record.kind, message: decodeConsole(record.payload, 'viewer') }));
+      return list.map((record) => {
+        const proof = openConsoleProof(record.payload, digestBytes, new Uint8Array(Buffer.from(viewer.sign, 'base64url')));
+        expect(proof, 'this viewer has signed it, for this connection').not.toBeNull();
+        return { kind: record.kind, message: decodeConsole(proof!.message, 'viewer'), paintedMs: proof!.paintedMs };
+      });
     },
     end: () => end,
   };
@@ -502,6 +616,49 @@ test('the connection carries screens, pictures, answers and input, each in its o
     session.stop();
     expect(session.sendConsole!({ op: 'cleared', ...about }), 'nothing after Stop').toBe(false);
   });
+});
+
+test('every event says how old its picture was when the technician did it', async () => {
+  await connect(async ({ session, host, frame, screen, answers }) => {
+    const first = frame(1, 1, 1) as Extract<ConsoleMessage, { op: 'frame' }>;
+    host({ op: 'switch', generation: 1, mapping: 0 });
+    host(screen(1, 1));
+    host(first);
+    const about = { generation: 1, mapping: 1, frame: first.frame };
+    session.sendConsole!({ op: 'ack', ...about });
+    const painted = performance.now();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const press = (sequence: number, at?: number) => session.sendConsole!({ op: 'input', ...about, sequence, elapsedMs: sequence, input: { type: 'key', key: 'a', vk: 65, down: true } }, at);
+    expect([press(1), press(2, painted + 40), press(3, painted - 500)]).toEqual([true, true, true]);
+    const [ack, now, then, before] = answers().map((it) => it.paintedMs);
+    expect(ack, 'a receipt has no age').toBe(0);
+    expect(now).toBeGreaterThanOrEqual(115);
+    expect(now).toBeLessThan(2_000);
+    expect(Math.abs(then! - 40), 'the moment of the key counts, not the one of sending').toBeLessThanOrEqual(2);
+    expect(before, 'never less than nothing').toBe(0);
+  });
+});
+
+test('what the viewer signs is what the PC checks', async () => {
+  await sodium.ready;
+  const hex = (text: string) => new Uint8Array(Buffer.from(text === '-' ? '' : text, 'hex'));
+  const lines = readFileSync(fileURLToPath(new URL('../../lab/signin-proof/safety/proof_vectors.txt', import.meta.url)), 'utf8').split(/\r?\n/).filter((line) => line && !line.startsWith('#')).map((line) => line.split(' '));
+  const value = (name: string) => hex(lines.find(([kind]) => kind === name)![1]!);
+  const pair = sodium.crypto_sign_seed_keypair(value('seed'));
+  expect(pair.publicKey).toEqual(value('signer'));
+  let good = 0, bad = 0;
+  for (const [, name, result, data, painted, inner] of lines.filter(([kind]) => kind === 'proof')) {
+    const proof = hex(data!);
+    const read = openConsoleProof(proof, value('manifest'), pair.publicKey);
+    expect(read !== null, name).toBe(result === 'ok');
+    if (!read) { bad++; continue; }
+    good++;
+    expect([read.paintedMs, read.message], name).toEqual([Number(painted), hex(inner!)]);
+    expect(signConsole(read.message, read.paintedMs, value('manifest'), pair.privateKey), name).toEqual(proof);
+  }
+  expect([good, bad]).toEqual([8, 18]);
+  const ack = encodeConsole({ op: 'ack', generation: 1, mapping: 1, frame: new Uint8Array(id(1)) }, 'viewer')!;
+  for (const [message, paintedMs, digest] of [[ack, 1, 32], [ack, 0, 31], [ack.slice(1), 0, 32], [ack, -1, 32], [ack, 0.5, 32]] as const) expect(signConsole(message, paintedMs, new Uint8Array(digest), pair.privateKey)).toBeNull();
 });
 
 test('the page, the bootstrap and the signed manifest must name the same kind of session', async () => {

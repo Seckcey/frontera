@@ -13,6 +13,10 @@ export interface StaffCanvasInputOptions {
   readonly canSendInput: (at?: number) => boolean;
   readonly sendInput: (input: RemoteInput, at?: number) => boolean;
   readonly fillsStage: () => boolean;
+  // Whether the pointer may be followed while no button is down. Without it, always.
+  readonly followsPointer?: () => boolean;
+  // Somebody pressed a key that can never be sent. Nobody is told which one.
+  readonly onImpossibleKey?: () => void;
   readonly onInteractionStateChange?: (
     active: boolean,
     reason: 'active' | 'blurred' | 'hidden',
@@ -28,6 +32,9 @@ export interface StaffCanvasInputBinding {
 }
 
 const MOVE_PACE_MS = 24;
+
+// These change what other keys do, and are not meant to arrive by themselves.
+const QUIET_KEYS = ['Shift', 'CapsLock', 'NumLock', 'ScrollLock'];
 
 export function mapCanvasPointToRemote(
   bounds: CanvasRect,
@@ -76,7 +83,7 @@ export function mapCanvasPointToRemote(
 }
 
 export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCanvasInputBinding {
-  const { canvas, canSendInput, sendInput, fillsStage, onInteractionStateChange, signal } = options;
+  const { canvas, canSendInput, sendInput, fillsStage, followsPointer, onImpossibleKey, onInteractionStateChange, signal } = options;
   const localAbort = new AbortController();
   const listenerSignal = localAbort.signal;
 
@@ -201,7 +208,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
   canvas.addEventListener(
     'pointermove',
     (event: PointerEvent): void => {
-      if (!isInputActive()) {
+      if (!isInputActive() || (buttons.size === 0 && followsPointer?.() === false)) {
         return;
       }
       const now = performance.now();
@@ -313,18 +320,17 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
     'keydown',
     (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
+        if (isInputActive()) onImpossibleKey?.();
         releaseFocus();
         return;
       }
       if (!isInputActive()) {
         return;
       }
-      if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) {
-        return;
-      }
       const vk = event.keyCode;
       const key = event.key;
-      if (key.length === 0 || key.length > 12 || !typingKey(vk)) {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || key.length === 0 || key.length > 12 || !typingKey(vk)) {
+        if (!QUIET_KEYS.includes(key)) onImpossibleKey?.();
         return;
       }
       if (sendInput({ type: 'key', key, vk, down: true }, event.timeStamp)) {
