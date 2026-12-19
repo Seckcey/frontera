@@ -41,7 +41,7 @@ bool write_results(const wchar_t* path, const std::vector<CaseResult>& results) 
     for (const auto& it : results) // Reasons are fixed phrases without quotes, so nothing needs escaping.
         file << "{\"case\":\"" << name(it.id) << "\",\"barrier\":\"" << name(it.barrier) << "\",\"iteration\":" << it.iteration << ",\"verdict\":\"" << name(it.verdict)
              << "\",\"reason\":\"" << it.reason << "\",\"elapsedUs\":" << it.elapsed_us << ",\"generations\":" << it.generations << ",\"unexpected\":" << it.unexpected_deliveries
-             << ",\"stalePaints\":" << it.stale_paints << ",\"redirectedReleases\":" << it.redirected_releases << ",\"outstanding\":" << it.outstanding
+             << ",\"stalePaints\":" << it.stale_paints << ",\"staleAnswers\":" << it.stale_answers << ",\"mixedPictures\":" << it.mixed_pictures << ",\"overtakenPaints\":" << it.overtaken_paints << ",\"redirectedReleases\":" << it.redirected_releases << ",\"outstanding\":" << it.outstanding
              << ",\"cleaned\":" << (it.cleaned ? "true" : "false") << "}\n";
     file.close();
     return !file.fail();

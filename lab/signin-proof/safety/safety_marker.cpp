@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <array>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -10,8 +11,7 @@
 namespace frontera::safety {
 namespace {
 
-constexpr UINT deliver_message = WM_APP + 1, read_message = WM_APP + 2, reset_message = WM_APP + 3, end_message = WM_APP + 4;
-constexpr UINT reply_ms = 2'000;
+constexpr UINT deliver_message = WM_APP + 1, read_message = WM_APP + 2, reset_message = WM_APP + 3, stall_message = WM_APP + 4, end_message = WM_APP + 5;
 constexpr LRESULT accepted_reply = 1, refused_reply = 2;
 constexpr wchar_t class_name[] = L"8West.Frontera.SafetyMarker";
 
@@ -19,6 +19,10 @@ struct Face {
     Marker marker;
     std::set<std::uint32_t> held;
     HWND window = nullptr, stop = nullptr;
+    // A caller that stops waiting can be gone when its answer is ready. So the answer stays here, with the question's number.
+    std::mutex lock;
+    Marker answer;
+    std::uint64_t answered = 0;
 };
 
 LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM first, LPARAM second) {
@@ -42,9 +46,15 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM first, LPARAM secon
         face->marker.holds = static_cast<int>(face->held.size());
         return accepted_reply;
     }
-    case read_message:
-        *reinterpret_cast<Marker*>(second) = face->marker;
+    case read_message: {
+        const std::scoped_lock held(face->lock);
+        face->answer = face->marker;
+        face->answered = first;
         return accepted_reply;
+    }
+    case stall_message:
+        Sleep(static_cast<DWORD>(first));
+        return 0;
     case reset_message:
         face->marker = {face->marker.identity};
         face->held.clear();
@@ -66,6 +76,8 @@ struct Markers::Ui {
     std::thread thread;
     DWORD thread_id = 0;
     bool made = false;
+    UINT reply_ms = 0;
+    std::uint64_t questions = 0;
 
     void run() {
         thread_id = GetCurrentThreadId();
@@ -114,7 +126,8 @@ struct Markers::Ui {
     }
 };
 
-Markers::Markers() : ui_(std::make_unique<Ui>()) {
+Markers::Markers(std::uint32_t reply_ms) : ui_(std::make_unique<Ui>()) {
+    ui_->reply_ms = reply_ms;
     const auto name = L"FronteraSafety-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
     ui_->desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
     if (ui_->ready && ui_->desktop && SetThreadDesktop(ui_->desktop)) {
@@ -135,17 +148,24 @@ std::optional<bool> Markers::send(std::uint32_t at, std::uint32_t intended, Mark
 }
 
 std::optional<Marker> Markers::read(std::uint32_t at) {
-    Marker marker;
-    if (ui_->ask(at, read_message, 0, reinterpret_cast<LPARAM>(&marker)) != accepted_reply) return std::nullopt;
-    return marker;
+    const auto question = ++ui_->questions;
+    if (ui_->ask(at, read_message, static_cast<WPARAM>(question), 0) != accepted_reply) return std::nullopt;
+    auto& face = ui_->faces[at - 1];
+    const std::scoped_lock held(face.lock);
+    if (face.answered != question) return std::nullopt;
+    return face.answer;
 }
 
 bool Markers::press_stop(std::uint32_t at) {
     if (at < 1 || at > ui_->faces.size()) return false;
     DWORD_PTR reply = 0;
-    if (!SendMessageTimeoutW(ui_->faces[at - 1].stop, BM_CLICK, 0, 0, SMTO_NORMAL, reply_ms, &reply)) return false;
+    if (!SendMessageTimeoutW(ui_->faces[at - 1].stop, BM_CLICK, 0, 0, SMTO_NORMAL, ui_->reply_ms, &reply)) return false;
     const auto marker = read(at);
     return marker && marker->stopped;
+}
+
+void Markers::stall(std::uint32_t at, std::uint32_t milliseconds) {
+    if (at >= 1 && at <= ui_->faces.size()) SendNotifyMessageW(ui_->faces[at - 1].window, stall_message, milliseconds, 0); // In order with the questions.
 }
 
 void Markers::reset() {

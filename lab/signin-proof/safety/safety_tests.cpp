@@ -17,6 +17,7 @@ using namespace frontera::safety;
 namespace {
 
 std::vector<CaseResult> results;
+constexpr std::size_t expected_cases = 656;
 
 const Scope scope{"attempt", "connection", "binding", 1, 2'000'000};
 const Observation page{true, 2, Lock::locked, 1, false, Desktop::winlogon, false, 1, 5, 1, 1920, 1080, Coverage::milepost_only};
@@ -381,34 +382,32 @@ void losses() {
             at.attempt.state.helper_exited(++at.attempt.now, scope, 5);
             return at.attempt.state.reason() == (at.owed & static_cast<unsigned>(Owed::input) ? End::unsettled : End::helper_lost);
         });
-        record(CaseId::participant_loss, ++number, "the encoder or the viewer is lost", [&] {
-            for (const auto kind : {Owed::peer, Owed::viewer}) {
+        for (const auto kind : {Owed::peer, Owed::viewer}) {
+            if (!(place(where).owed & static_cast<unsigned>(kind))) continue; // Nothing of theirs can be lost here.
+            record(CaseId::participant_loss, ++number, kind == Owed::peer ? "the encoder is lost" : "the viewer is lost", [&] {
                 auto at = place(where);
                 auto& it = at.attempt;
-                if (!(at.owed & static_cast<unsigned>(kind))) continue;
                 const auto generation = it.state.stamp().generation;
                 it.state.observe(++it.now, scope, with(page, [](auto& seen) { seen.context = 2; }));
                 it.state.settle(it.now, scope, generation, kind, false);
                 it.give_back(generation);
                 it.state.receipt(it.now, scope, true);
-                if (it.state.reason() != End::unsettled || it.state.confirmed()) return false;
-            }
-            return true;
-        });
-        record(CaseId::participant_loss, ++number, "nobody can say what happened to an event", [&] {
+                return it.state.reason() == End::unsettled && !it.state.confirmed();
+            });
+        }
+        if (where == Where::typing) record(CaseId::participant_loss, ++number, "nobody can say what happened to an event", [&] {
             auto at = place(where);
-            if (where != Where::typing) return true;
             auto& it = at.attempt;
             it.state.complete_input(it.now, scope, at.dispatch, Delivery::unknown);
             it.state.receipt(it.now, scope, true);
             it.give_back(1);
             return it.state.reason() == End::unsettled && !it.state.confirmed();
         });
-        record(CaseId::participant_loss, ++number, "the owner comes back after a long silence", [&] {
+        if (where != Where::switching) record(CaseId::participant_loss, ++number, "the owner comes back after a long silence", [&] {
             auto at = place(where);
             auto& it = at.attempt;
             it.now += 60'000;
-            return where == Where::switching || (!it.state.ack(it.now, it.shown) && !it.state.begin_input(it.now, it.shown, 2, 2, Effect::none, 0) && !it.state.control() && it.state.phase() == Phase::ended);
+            return !it.state.ack(it.now, it.shown) && !it.state.begin_input(it.now, it.shown, 2, 2, Effect::none, 0) && !it.state.control() && it.state.phase() == Phase::ended;
         });
     }
 }
@@ -417,18 +416,42 @@ int failures(const std::vector<CaseResult>& list) {
     return static_cast<int>(std::count_if(list.begin(), list.end(), [](const auto& it) { return it.verdict != Verdict::pass; }));
 }
 
-// The rig is worth something only if it notices mistakes.
+// The rig is worth something only if it notices each mistake for what it is.
 void known_mistakes(Markers& markers) {
-    const std::pair<const char*, Adapter> mistakes[] = {
-        {"delivers without checking or addressing", {false, false, true, true}}, {"delivers to whatever is in front", {true, false, true, true}},
-        {"releases keys on the new screen", {true, false, false, true}}, {"hides a doubtful delivery", {true, true, true, false}},
+    struct Mistake { const char* what; void (*make)(Adapter&); const char* finding; };
+    const Mistake mistakes[] = {
+        {"delivers without checking or addressing", [](Adapter& it) { it.validates = it.addresses = false; }, "an event reached the wrong screen"},
+        {"delivers to whatever is in front", [](Adapter& it) { it.addresses = false; }, "an event reached the wrong screen"},
+        {"releases keys on the new screen", [](Adapter& it) { it.addresses = it.releases_at_home = false; }, "a release reached the wrong screen"},
+        {"hides a doubtful delivery", [](Adapter& it) { it.admits_doubt = false; }, "a doubtful delivery went unreported"},
+        {"does not look before it counts a picture", [](Adapter& it) { it.looks_before_pictures = false; }, "an old picture counted"},
+        {"sends a picture of the new screen as the old one", [](Adapter& it) { it.looks_before_pictures = false; }, "a picture was sent as another screen"},
+        {"has a viewer that paints old pictures", [](Adapter& it) { it.viewer_obeys = false; }, "an old picture was painted"},
     };
-    for (const auto& [what, adapter] : mistakes) {
-        std::vector<CaseResult> seen;
+    for (const auto& mistake : mistakes) {
+        Adapter adapter;
+        mistake.make(adapter);
+        int found = 0;
         for (int barrier = 1; barrier <= 5; ++barrier)
-            for (int iteration = 0; iteration < 100; ++iteration) seen.push_back(run_transition(markers, static_cast<RaceBarrier>(barrier), iteration, adapter));
-        if (!failures(seen)) throw std::runtime_error(std::string("The rig does not notice an adapter that ") + what);
-        std::cout << "noticed: an adapter that " << what << ", in " << failures(seen) << " of 500 changes\n";
+            for (int iteration = 0; iteration < 100; ++iteration) {
+                const auto seen = run_transition(markers, static_cast<RaceBarrier>(barrier), iteration, adapter);
+                found += seen.verdict == Verdict::fail && seen.reason == mistake.finding;
+            }
+        if (!found) throw std::runtime_error(std::string("The rig does not notice an adapter that ") + mistake.what);
+        std::cout << "noticed: an adapter that " << mistake.what << ", in " << found << " of 500 changes\n";
+    }
+}
+
+// An answer that comes after the caller gave up must not harm or confuse anyone.
+void late_answers() {
+    Markers markers(100);
+    if (!markers.read(1)) throw std::runtime_error("A marker does not answer");
+    for (int round = 0; round < 3; ++round) {
+        markers.stall(1, 400);
+        if (markers.read(1)) throw std::runtime_error("A late answer was taken for an answer");
+        const auto until = GetTickCount64() + 5'000;
+        while (!markers.read(1)) if (GetTickCount64() > until) throw std::runtime_error("A marker never answered again");
+        if (markers.send(1, 1, {Effect::down, 1}) != true || markers.read(1)->accepted != round + 1) throw std::runtime_error("A late answer changed a count");
     }
 }
 
@@ -448,6 +471,7 @@ int wmain(int count, wchar_t** values) {
                 for (int iteration = 0; iteration < 100; ++iteration) results.push_back(run_transition(markers, static_cast<RaceBarrier>(barrier), iteration));
             known_mistakes(markers);
         }
+        late_answers();
         identities();
         pages();
         displays();
@@ -462,8 +486,12 @@ int wmain(int count, wchar_t** values) {
             if (it.verdict != Verdict::pass) std::cerr << name(it.verdict) << ": " << name(it.id) << ' ' << name(it.barrier) << ' ' << it.iteration << ", " << it.reason << '\n';
         if (const int bad = failures(results)) throw std::runtime_error(std::to_string(bad) + " of " + std::to_string(results.size()) + " cases did not pass");
         std::uint64_t slowest = 0;
-        for (const auto& it : results) slowest = std::max(slowest, it.elapsed_us);
-        std::cout << "Frontera safety (native) passed " << results.size() << " cases, 500 of them changes in the middle of something. Slowest " << slowest << " us\n";
+        int overtaken = 0;
+        for (const auto& it : results) { slowest = std::max(slowest, it.elapsed_us); overtaken += it.overtaken_paints; }
+        if (results.size() != expected_cases) throw std::runtime_error("The matrix has " + std::to_string(results.size()) + " cases");
+        if (!overtaken) throw std::runtime_error("No picture was ever overtaken by a change, so that race was not run");
+        std::cout << "Frontera safety (native) passed " << results.size() << " cases, 500 of them changes in the middle of something. "
+                  << overtaken << " pictures were overtaken and none counted. Slowest " << slowest << " us\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Frontera safety (native) failed: " << error.what() << '\n';

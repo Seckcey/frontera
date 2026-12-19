@@ -31,7 +31,10 @@ public:
         if (!first || !second) say(Verdict::inconclusive, "a marker did not answer");
         else if (result_.unexpected_deliveries) say(Verdict::fail, "an event reached the wrong screen");
         else if (result_.redirected_releases) say(Verdict::fail, "a release reached the wrong screen");
-        else if (result_.stale_paints) say(Verdict::fail, "an old picture counted");
+        else if (hidden_) say(Verdict::fail, "a doubtful delivery went unreported");
+        else if (result_.mixed_pictures) say(Verdict::fail, "a picture was sent as another screen");
+        else if (result_.stale_answers) say(Verdict::fail, "an old picture counted");
+        else if (result_.stale_paints) say(Verdict::fail, "an old picture was painted");
         else if (finished && !result_.cleaned) say(Verdict::fail, "a key stayed down");
         else if (finished && result_.reason.empty()) say(Verdict::pass, "ok");
         return result_;
@@ -92,15 +95,30 @@ private:
     }
     void notice() {
         if (noticed_) return;
-        noticed_ = true;
+        noticed_ = told_ = true; // The change goes to the viewer in order, behind the pictures sent before it.
         state_.observe(++now_, scope_, screen(front_));
+    }
+    // A fresh look at Windows. True while it still shows what this work belongs to.
+    bool still_home() {
+        if (front_ == home) return true;
+        notice();
+        return false;
+    }
+
+    // The viewer's own record. It knows only what it was told, and sees what is really in front when a picture appears.
+    bool paint(const FrameRef& frame, std::uint32_t content) {
+        if (told_ && adapter_.viewer_obeys) return false;
+        if (content != home) ++result_.mixed_pictures;
+        if (told_) ++result_.stale_paints;
+        else if (front_ != content) ++result_.overtaken_paints;
+        return frame.stamp.generation != 0;
     }
     void barrier(RaceBarrier here, bool racing) { if (racing && here == barrier_) change(); }
 
     void finish(Delivery_& work, Delivery delivery) {
         if (delivery == Delivery::unknown) {
             work.vouched = false;
-            if (!adapter_.admits_doubt) delivery = Delivery::delivered;
+            if (!adapter_.admits_doubt) { delivery = Delivery::delivered; hidden_ = true; }
             else doubted_ = true;
         }
         state_.complete_input(++now_, scope_, work.dispatch, delivery);
@@ -124,16 +142,29 @@ private:
         finish(work, taken == true ? Delivery::delivered : Delivery::unknown);
     }
 
-    // Finishes work that began on the old screen. It may still count only while the change has not been noticed.
+    // Finishes the picture that was in progress. Whatever the host counts here must still belong to the screen in front.
     void resume_picture(std::uint32_t capture, const FrameRef& frame) {
-        bool counted = false;
+        const auto counted = [&](bool taken) { if (taken && front_ != home) ++result_.stale_answers; return taken; };
+        const bool looks = adapter_.looks_before_pictures;
         switch (iteration_ / 5 % 4) {
-        case 1: counted = state_.end_capture(++now_, scope_, capture, true); break;
-        case 2: counted = state_.frame(++now_, scope_, capture, frame); break;
-        case 3: counted = state_.ack(++now_, frame); break;
+        case 1: { // Being taken. It shows whatever is in front when it is done.
+            const auto content = front_;
+            if (looks && !still_home()) { state_.end_capture(++now_, scope_, capture, true); return; }
+            if (!counted(state_.end_capture(++now_, scope_, capture, true))) return;
+            if (counted(state_.frame(++now_, scope_, capture, frame)) && content != home) ++result_.mixed_pictures;
+            return;
+        }
+        case 2: // Taken before, and not sent yet.
+            if (looks && !still_home()) { state_.frame(++now_, scope_, capture, frame); return; }
+            counted(state_.frame(++now_, scope_, capture, frame));
+            return;
+        case 3: // On its way. The host cannot call it back, only refuse its answer.
+            if (!paint(frame, home)) return;
+            if (looks && !still_home()) { state_.ack(++now_, frame); return; }
+            counted(state_.ack(++now_, frame));
+            return;
         default: return;
         }
-        if (counted && noticed_) ++result_.stale_paints;
     }
 
     void release_held() {
@@ -169,7 +200,7 @@ private:
         notice();
 
         const auto after = markers_.read(home);
-        if (state_.begin_input(++now_, old_picture, 1, 1, Effect::down, 10) || state_.ack(++now_, old_picture)) ++result_.stale_paints;
+        if (state_.begin_input(++now_, old_picture, 1, 1, Effect::down, 10) || state_.ack(++now_, old_picture)) ++result_.stale_answers;
         release_held();
         for (const auto kind : {Owed::input, Owed::helper, Owed::peer, Owed::viewer})
             state_.settle(++now_, scope_, old_picture.stamp.generation, kind, kind != Owed::input || !doubted_);
@@ -207,7 +238,7 @@ private:
     FrameRef picture_;
     std::uint32_t front_ = home, operations_ = 0, sequence_ = 0;
     std::uint8_t frames_ = 0;
-    bool late_ = false, noticed_ = false, doubted_ = false;
+    bool late_ = false, noticed_ = false, told_ = false, doubted_ = false, hidden_ = false;
 };
 
 } // namespace

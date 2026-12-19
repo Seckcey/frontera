@@ -45,7 +45,11 @@ struct CaseResult {
     std::string reason; // A fixed phrase from the rig. Never data from the machine.
     std::uint64_t elapsed_us = 0;
     std::uint32_t generations = 0;
-    int unexpected_deliveries = 0, stale_paints = 0, redirected_releases = 0, outstanding = 0;
+    int unexpected_deliveries = 0, redirected_releases = 0, outstanding = 0;
+    int stale_paints = 0;     // An old picture appeared after the viewer had been told of the change.
+    int stale_answers = 0;    // An old picture, or the answer to one, counted on the host after Windows had changed.
+    int mixed_pictures = 0;   // A picture of one screen was sent as the other.
+    int overtaken_paints = 0; // An old picture appeared before anyone could know. Allowed, but it must never count.
     bool cleaned = false;
 };
 
@@ -53,7 +57,7 @@ struct CaseResult {
 // events addressed to it and has a working Stop button. The creating thread uses that desktop until this is destroyed.
 class Markers {
 public:
-    Markers();
+    explicit Markers(std::uint32_t reply_ms = 2'000); // How long to wait for an answer.
     ~Markers();
     Markers(const Markers&) = delete;
     Markers& operator=(const Markers&) = delete;
@@ -63,6 +67,7 @@ public:
     std::optional<Marker> read(std::uint32_t at);
     bool press_stop(std::uint32_t at);
     void reset();
+    void stall(std::uint32_t at, std::uint32_t milliseconds); // Makes the next answers late.
 
 private:
     struct Ui;
@@ -75,6 +80,8 @@ struct Adapter {
     bool addresses = true;        // Addresses the marker that the picture showed, not whichever is in front.
     bool releases_at_home = true; // Releases held keys where they were pressed.
     bool admits_doubt = true;     // Reports a delivery that nobody can vouch for.
+    bool looks_before_pictures = true; // Looks at Windows again before it takes, sends or counts a picture.
+    bool viewer_obeys = true;     // The viewer drops pictures of a screen it was told is gone.
 };
 
 CaseResult run_transition(Markers& markers, RaceBarrier barrier, int iteration, const Adapter& adapter = {});
