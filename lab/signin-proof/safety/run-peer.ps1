@@ -125,6 +125,7 @@ switch ($Step) {
         $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
         "fresh-restart $(if ((Get-Content $file -TotalCount 1) -ceq "run $armed" -and [math]::Abs($boot.Ticks - [long]$armed.Split(' ')[1]) -gt 300000000) { 'pass' } else { 'FAIL' }) booted $($boot.ToString('u'))"
         Get-Content $file | Select-Object -Skip 1
+        "peer-service-exit-code $((Get-CimInstance Win32_Service -Filter "Name='$peer'").ServiceSpecificExitCode)"
     }
     'Remove' { Remove-Fixture }
 }

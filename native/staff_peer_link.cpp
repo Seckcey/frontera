@@ -63,9 +63,10 @@ PeerFailure transfer(HANDLE pipe, HANDLE stop, ULONGLONG deadline, std::uint8_t*
 }
 
 // The owner waits for an answer after every record, so anything already queued behind one is wrong.
-bool more_is_queued(HANDLE pipe) {
+PeerFailure nothing_queued(HANDLE pipe) {
     DWORD waiting = 0;
-    return PeekNamedPipe(pipe, nullptr, 0, nullptr, &waiting, nullptr) && waiting != 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &waiting, nullptr)) return PeerFailure::disconnected;
+    return waiting ? PeerFailure::protocol : PeerFailure::none;
 }
 
 // The pipe exists before the peer starts, so a missing pipe is final. Nothing here waits for one to appear.
@@ -136,11 +137,14 @@ PeerResult run_peer(const PeerOptions& options) {
         if (const auto failure = transfer(pipe.get(), options.stop, deadline, record.data(), record.size(), true); failure != PeerFailure::none)
             return failure;
         const auto received = decode(record, op, options.launch, challenge);
-        if (!received || more_is_queued(pipe.get())) return PeerFailure::protocol;
+        if (!received) return PeerFailure::protocol;
         challenge = received;
-        return PeerFailure::none;
+        return nothing_queued(pipe.get());
     };
-    const auto send = [&](PeerOp op, ULONGLONG deadline) {
+    // Proves the owner again, then that it sent nothing meanwhile, right before answering it.
+    const auto answer = [&](PeerOp op, ULONGLONG deadline) {
+        if (!options.verify_owner(pipe.get())) return PeerFailure::identity;
+        if (const auto failure = nothing_queued(pipe.get()); failure != PeerFailure::none) return failure;
         const auto record = encode(op, options.launch, *challenge);
         std::vector<std::uint8_t> bytes(record.begin(), record.end());
         if (options.outgoing && !options.outgoing(op, bytes)) return PeerFailure::none;
@@ -148,8 +152,7 @@ PeerResult run_peer(const PeerOptions& options) {
     };
 
     if (const auto failure = receive(PeerOp::challenge, starting); failure != PeerFailure::none) return fail(failure);
-    if (!options.verify_owner(pipe.get())) return fail(PeerFailure::identity);
-    if (const auto failure = send(PeerOp::ready, starting); failure != PeerFailure::none) return fail(failure);
+    if (const auto failure = answer(PeerOp::ready, starting); failure != PeerFailure::none) return fail(failure);
     result.phase = PeerPhase::ready;
     result.authenticated = true;
 
@@ -158,9 +161,8 @@ PeerResult run_peer(const PeerOptions& options) {
     const auto settling = after(settle_ms);
     const bool released = options.release(); // Always, also when the owner has gone.
     if (closing != PeerFailure::none) return fail(closing);
-    if (!released || more_is_queued(pipe.get())) return fail(PeerFailure::protocol);
-    if (!options.verify_owner(pipe.get())) return fail(PeerFailure::identity);
-    if (const auto failure = send(PeerOp::drained, settling); failure != PeerFailure::none) return fail(failure);
+    if (!released) return fail(PeerFailure::protocol);
+    if (const auto failure = answer(PeerOp::drained, settling); failure != PeerFailure::none) return fail(failure);
     result.drained = true;
     result.phase = PeerPhase::closed;
     result.elapsed_ms = GetTickCount64() - began;

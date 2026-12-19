@@ -2,6 +2,7 @@
 // Usage: peer_tests <peer_vectors.txt>
 
 #include "../../../native/staff_peer_link.hpp"
+#include "window_check.hpp"
 
 #include <atomic>
 #include <fstream>
@@ -183,6 +184,35 @@ void link() {
                  [calls = std::make_shared<int>(0)](PeerOptions& options) { options.verify_owner = [calls](HANDLE) { return ++*calls < 3; }; }),
             PeerFailure::identity, true, 1, "an owner that changes during release gets no Drained");
 
+    // Records that arrive while the peer is busy proving its owner.
+    struct Step {
+        HANDLE checking = CreateEventW(nullptr, FALSE, FALSE, nullptr), sent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        ~Step() { CloseHandle(checking); CloseHandle(sent); }
+    };
+    const auto during = [&](int which, auto act) { // which: 2 is the check before Ready, 3 the one before Drained
+        Step step;
+        return play([&](Owner& owner) {
+            owner.send(PeerOp::challenge);
+            if (which == 3) { check(owner.receive(PeerOp::ready), "Ready"); owner.send(PeerOp::close); }
+            check(WaitForSingleObject(step.checking, 5'000) == WAIT_OBJECT_0, "the peer checks its owner");
+            act(owner);
+            SetEvent(step.sent);
+            check(owner.ended(), "no answer after a surprise");
+        }, [&, calls = std::make_shared<int>(0)](PeerOptions& options) {
+            options.verify_owner = [&, calls, which](HANDLE) {
+                if (++*calls == which) { SetEvent(step.checking); WaitForSingleObject(step.sent, 5'000); }
+                return true;
+            };
+        });
+    };
+    const std::uint8_t extra[] = {0};
+    refused(during(2, [](Owner& owner) { owner.send(PeerOp::close); }), PeerFailure::protocol, false, 0, "a Close during the check before Ready ends it");
+    refused(during(2, [&](Owner& owner) { owner.send(extra); }), PeerFailure::protocol, false, 0, "a byte during the check before Ready ends it");
+    refused(during(3, [](Owner& owner) { owner.send(PeerOp::close); }), PeerFailure::protocol, true, 1, "a Close during the check before Drained ends it");
+    refused(during(3, [&](Owner& owner) { owner.send(extra); }), PeerFailure::protocol, true, 1, "a byte during the check before Drained ends it");
+    for (const int which : {2, 3})
+        refused(during(which, [](Owner& owner) { owner.hang_up(); }), PeerFailure::disconnected, which == 3, which == 3 ? 1 : 0, "a pipe that cannot be inspected is not quiet");
+
     const auto began = GetTickCount64();
     refused(play([](Owner& owner) { check(owner.ended(), "the peer gives up by itself"); }), PeerFailure::timeout, false, 0, "a silent owner is limited");
     const auto waited = GetTickCount64() - began;
@@ -209,6 +239,23 @@ void link() {
     check(run_peer(missing).failure == PeerFailure::arguments, "an empty launch ID is refused");
 }
 
+void windows() {
+    const auto two = [](auto visit) { visit(reinterpret_cast<HWND>(1)); visit(reinterpret_cast<HWND>(2)); return true; };
+    const auto cut = [&](auto visit) { two(visit); return false; };
+    const auto others = [](HWND, DWORD& process) { process = 8; return true; };
+    const auto second = [](HWND window, DWORD& process) { process = window == reinterpret_cast<HWND>(2) ? 7 : 8; return true; };
+    const auto fails = [](HWND window, DWORD& process) { if (window == reinterpret_cast<HWND>(1)) return false; process = 8; return true; };
+    const auto silent = [](HWND, DWORD&) { return true; };
+    check(inspect_windows(7, two, others) == Windows::none, "other windows are not ours");
+    check(inspect_windows(7, two, second) == Windows::present && inspect_windows(7, cut, second) == Windows::present, "our own window is found");
+    check(inspect_windows(7, cut, others) == Windows::unknown, "an incomplete list proves nothing");
+    check(saw_every_window(true, true, NO_ERROR) && saw_every_window(true, false, ERROR_INVALID_HANDLE) && saw_every_window(false, false, NO_ERROR),
+          "a full list and an empty desktop are both complete");
+    check(!saw_every_window(false, true, NO_ERROR) && !saw_every_window(false, false, ERROR_INVALID_HANDLE) && !saw_every_window(false, true, ERROR_ACCESS_DENIED),
+          "a list that stopped or failed is not");
+    check(inspect_windows(7, two, fails) == Windows::unknown && inspect_windows(7, two, silent) == Windows::unknown, "a failed owner lookup proves nothing");
+}
+
 } // namespace
 
 int main(int count, char** values) {
@@ -216,6 +263,7 @@ int main(int count, char** values) {
         if (count != 2) throw std::runtime_error("Give the shared records file");
         vectors(values[1]);
         launches();
+        windows();
         link();
         DWORD before = 0, after = 0;
         GetProcessHandleCount(GetCurrentProcess(), &before);

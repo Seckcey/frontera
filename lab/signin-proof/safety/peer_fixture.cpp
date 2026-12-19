@@ -3,6 +3,7 @@
 // Service arguments: <launch ID> [fault].
 
 #include "../../../native/staff_peer_link.hpp"
+#include "window_check.hpp"
 
 #include <memory>
 
@@ -33,20 +34,20 @@ DWORD WINAPI control(DWORD code, DWORD, void*, void*) {
                                                                                                                 : ERROR_CALL_NOT_IMPLEMENTED;
 }
 
-// Looks at this process's own desktop. An inspection that fails counts as a window.
-bool has_window() {
-    struct Search { DWORD process; bool found; } search{GetCurrentProcessId(), false};
+// Looks at this process's own desktop.
+Windows own_windows() {
     const HDESK desktop = GetThreadDesktop(GetCurrentThreadId());
-    if (!desktop) return true;
-    SetLastError(NO_ERROR);
-    const BOOL complete = EnumDesktopWindows(desktop, [](HWND window, LPARAM data) -> BOOL {
-        auto& looking = *reinterpret_cast<Search*>(data);
-        DWORD process = 0;
-        GetWindowThreadProcessId(window, &process);
-        looking.found |= process == looking.process;
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&search));
-    return search.found || (!complete && GetLastError() != NO_ERROR);
+    return inspect_windows(GetCurrentProcessId(), [&](auto visit) {
+        if (!desktop) return false;
+        bool visited = false;
+        auto each = [&](HWND window) { visited = true; visit(window); };
+        SetLastError(NO_ERROR);
+        const BOOL returned = EnumDesktopWindows(desktop, [](HWND window, LPARAM data) -> BOOL {
+            (*reinterpret_cast<decltype(each)*>(data))(window);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&each));
+        return saw_every_window(returned != FALSE, visited, GetLastError());
+    }, [](HWND window, DWORD& process) { return GetWindowThreadProcessId(window, &process) != 0; });
 }
 
 void WINAPI service_main(DWORD count, wchar_t** values) {
@@ -62,7 +63,7 @@ void WINAPI service_main(DWORD count, wchar_t** values) {
         report(SERVICE_STOPPED, 1);
         return;
     }
-    if (has_window()) { // The owner never sees Ready, so this cannot pass by accident.
+    if (own_windows() != Windows::none) { // The owner never sees Ready, so this cannot pass by accident.
         report(SERVICE_STOPPED, 2);
         return;
     }
