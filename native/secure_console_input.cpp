@@ -375,12 +375,17 @@ private:
                 if (epoch != began || stopped || !allows(event.picture)) return false;
                 ground = grounds;
             }
-            if (!event.picture.unbroken || !event.picture.unbroken() || (permit.cancelled && permit.cancelled())) return false;
+            // What can wait longest comes first: Windows can take a while to say that its desktop has not changed, the panel has a lock, and
+            // the Agent's word is there at once.
+            if (!event.picture.unbroken || !event.picture.unbroken()) return false;
             if (permit.kind == ScreenKind::ordinary && !(permit.stop_visible && permit.stop_visible())) return false;
-            // Without the lock, because somebody who is withdrawing can have it. Every withdrawal and every lapse changes the first of
-            // these, and the time comes before them. The permission is the one that holds now, which can be a later one.
+            if (permit.cancelled && permit.cancelled()) return false;
+            // From here on nothing waits, also not for our own lock, because somebody who is withdrawing can have it. The order matters.
+            // Whoever withdraws or lets a permission lapse counts that first, and only then gives a new one. So whoever sees the new
+            // one here sees that count as well.
+            const auto until = std::min(event.until, leave.load());
             const auto now = clock();
-            return epoch == began && grounds == ground && now < std::min(event.until, leave.load());
+            return now < until && grounds == ground && epoch == began;
         }
 
         bool holds(std::uint32_t slot) {

@@ -108,6 +108,7 @@ struct Stage {
     std::vector<std::pair<int, Stroke>> landed; // Every stroke, and the screen that got it.
     std::function<void(InputStage)> at = [](InputStage) {};
     std::function<void()> timed = [] {};  // Whenever somebody asks for the time, from any thread.
+    std::function<void()> comparing = [] {}; // While Windows says whether its desktop has changed.
     std::function<void()> checking = [] {}; // While a signature is checked.
     std::function<void()> amid = [] {};   // After the last look at the screen, and before Windows has taken anything.
     HANDLE go_on = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -212,7 +213,7 @@ struct World {
         made.began_at = *now;
         made.page_revision = permission.page_revision;
         if (permission.kind == ScreenKind::sign_in) { const std::scoped_lock held(stage->lock); made.focus = stage->focus; }
-        made.unbroken = [on = stage, was = stage->screen.load()] { return on->late_news || on->screen == was; };
+        made.unbroken = [on = stage, was = stage->screen.load()] { on->comparing(); return on->late_news || on->screen == was; };
         return made;
     }
     static staff_console::FrameId id_of(const LinkId& nonce, std::uint8_t number) {
@@ -371,6 +372,29 @@ void last_moment() {
         }
         check(moments >= 4, "before each of the two looks: " + std::to_string(moments));
         looks = moments;
+    }
+    // The Agent cancels while the panel is asked, which can wait for a lock of its own. Or somebody presses Stop on the panel while Windows
+    // takes its time to say that the desktop is the same. At each single time that it is asked.
+    for (const bool stop : {false, true}) {
+        int moments = 0;
+        for (int at = 1;; ++at) {
+            World it(ScreenKind::ordinary);
+            const auto own = std::this_thread::get_id();
+            auto asked = std::make_shared<std::atomic<int>>(0);
+            auto happened = std::make_shared<std::atomic<bool>>(false);
+            const auto meanwhile = [=, on = it.stage.get()] {
+                if (std::this_thread::get_id() != own && ++*asked == at) { *happened = true; (stop ? on->panel : on->cancelled) = !stop; }
+            };
+            if (stop) it.stage->comparing = meanwhile;
+            else it.permission.stop_visible = [=, on = it.stage] { meanwhile(); return on->panel.load(); };
+            it.permit();
+            it.say(World::key("a", 65));
+            const auto outcome = it.outcome();
+            if (!it.typed().empty() && at > 4) { check(outcome == InputOutcome::delivered || stop, "nothing happened before it, so it is typed"); break; }
+            ++moments;
+            check(*happened && outcome == InputOutcome::refused && it.typed().empty(), std::string("nothing is typed once ") + (stop ? "Stop was pressed" : "the Agent has cancelled") + ", at moment " + std::to_string(at));
+        }
+        check(moments >= 4, "before each of the two looks, on a desktop too: " + std::to_string(moments));
     }
     { // Somebody has the lock from the last look on. The key waits for nothing any more, so nothing can happen unseen.
         World it;
