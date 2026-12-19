@@ -53,6 +53,9 @@ class PanelPort {
 public:
     virtual ~PanelPort() = default;
     virtual PanelEvidence now() const = 0; // From any thread. Never waits for the panel's own.
+    // Goes up with Stop and with everything else that ends or interrupts the proof, before `now` says so. From any thread, and nobody
+    // ever waits here, not even for a lock. So it can still be asked when there is no time for anything else.
+    virtual std::uint64_t interruptions() const noexcept = 0;
     // Takes it down, after everything that somebody has already pressed there. Returns at once, and `closed` says when it is done.
     virtual void close() = 0;
 };

@@ -146,7 +146,8 @@ void ConsoleHelper::refresh() {
     input_.permit({permit_->stamp, permit_->kind, permit_->prelogon, permit_->control, now.ref.session, helper_, permit_->context, permit_->page_revision, now.ref.desktop, now.ref.layout, now.until,
                    permit_->manifest, permit_->viewer, [cancelled = attachment_.input_cancelled] { return !cancelled || cancelled(); },
                    // Asked again right before every key. Stop on the panel counts here at once as well.
-                   ordinary_ ? std::function<bool()>([allowance = allowance_, clock = clock_, breaks = breaks_] { return allowance->panel_fits(breaks, clock()); }) : nullptr});
+                   ordinary_ ? std::function<bool()>([allowance = allowance_, clock = clock_, breaks = breaks_] { return allowance->panel_fits(breaks, clock()); }) : nullptr,
+                   ordinary_ ? std::function<std::uint64_t()>([panel = attachment_.panel] { return panel->interruptions(); }) : nullptr});
 }
 
 void ConsoleHelper::looked(const std::optional<SurfaceFacts>& facts, std::uint64_t at) {

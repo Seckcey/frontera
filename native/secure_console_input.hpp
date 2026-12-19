@@ -33,6 +33,7 @@ struct InputPermit {
     // The panel with the local Stop is proven to be visible at this moment. From any thread. Without it nothing is ever typed on an
     // ordinary desktop. The lock and sign-in screens have no panel, and nobody asks this there.
     std::function<bool()> stop_visible;
+    std::function<std::uint64_t()> interruptions; // Of that panel, see PanelPort. Needed as well, and it never waits.
 };
 
 // A picture that this helper has really given out, and all that it was of.

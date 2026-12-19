@@ -375,17 +375,18 @@ private:
                 if (epoch != began || stopped || !allows(event.picture)) return false;
                 ground = grounds;
             }
-            // What can wait longest comes first: Windows can take a while to say that its desktop has not changed, the panel has a lock, and
-            // the Agent's word is there at once.
+            // What can wait comes first: Windows can take a while to say that its desktop has not changed, and the panel has a lock.
+            const bool panel = permit.kind == ScreenKind::ordinary;
+            if (panel && !(permit.stop_visible && permit.interruptions)) return false;
             if (!event.picture.unbroken || !event.picture.unbroken()) return false;
-            if (permit.kind == ScreenKind::ordinary && !(permit.stop_visible && permit.stop_visible())) return false;
-            if (permit.cancelled && permit.cancelled()) return false;
+            const auto quiet = panel ? permit.interruptions() : 0;
+            if (panel && !permit.stop_visible()) return false;
             // From here on nothing waits, also not for our own lock, because somebody who is withdrawing can have it. The order matters.
             // Whoever withdraws or lets a permission lapse counts that first, and only then gives a new one. So whoever sees the new
-            // one here sees that count as well.
+            // one here sees that count as well. Everything that somebody can do meanwhile is asked after the time.
             const auto until = std::min(event.until, leave.load());
             const auto now = clock();
-            return now < until && grounds == ground && epoch == began;
+            return now < until && !(permit.cancelled && permit.cancelled()) && (!panel || permit.interruptions() == quiet) && grounds == ground && epoch == began;
         }
 
         bool holds(std::uint32_t slot) {

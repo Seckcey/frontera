@@ -5,6 +5,7 @@
 #include <wtsapi32.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -30,6 +31,7 @@ constexpr auto pause_caption = managed_panel::tunnel_pause_caption;
 struct Shared {
     mutable std::mutex lock;
     PanelEvidence evidence;
+    std::atomic<std::uint64_t> interruptions{0};
     HWND window = nullptr;
     bool closing = false;
 };
@@ -165,6 +167,7 @@ private:
 
     // Not proven any more. It can be again.
     void doubt() {
+        ++shared_->interruptions;
         {
             const std::scoped_lock held(shared_->lock);
             if (shared_->evidence.state != PanelState::visible) return;
@@ -179,6 +182,7 @@ private:
 
     // For good. The first reason stays, except that somebody who pressed Stop or closed it is always heard.
     void lose(PanelLoss reason) {
+        ++shared_->interruptions;
         {
             const std::scoped_lock held(shared_->lock);
             auto& now = shared_->evidence;
@@ -356,6 +360,7 @@ public:
         if (WaitForSingleObject(thread_.native_handle(), 500) == WAIT_OBJECT_0) thread_.join(); else thread_.detach();
     }
     PanelEvidence now() const override { const std::scoped_lock held(shared_->lock); return shared_->evidence; }
+    std::uint64_t interruptions() const noexcept override { return shared_->interruptions; }
 
 private:
     const std::shared_ptr<Shared> shared_ = std::make_shared<Shared>();

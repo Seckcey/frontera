@@ -56,6 +56,7 @@ private:
 class PlayedPanel final : public PanelPort {
 public:
     PanelEvidence now() const override { const std::scoped_lock held(lock_); return evidence_; }
+    std::uint64_t interruptions() const noexcept override { return interruptions_; }
     void close() override {
         if (at_close) at_close();
         if (!hangs) { const std::scoped_lock held(lock_); evidence_.closed = true; }
@@ -64,11 +65,12 @@ public:
     std::function<void()> at_close; // Somebody is faster than the end.
     void beat(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.beat = at; }
     void prove(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.state = PanelState::visible; evidence_.at = evidence_.beat = at; ++evidence_.sequence; }
-    void doubt() { const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::starting; }
-    void lose(PanelLoss why) { const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::lost; evidence_.loss = why; }
+    void doubt() { ++interruptions_; const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::starting; }
+    void lose(PanelLoss why) { ++interruptions_; const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::lost; evidence_.loss = why; }
 
 private:
     mutable std::mutex lock_;
+    std::atomic<std::uint64_t> interruptions_{0};
     PanelEvidence evidence_{PanelState::starting, PanelLoss::none, 0, 0, 0, 0};
 };
 

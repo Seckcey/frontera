@@ -99,6 +99,7 @@ struct Stage {
     std::atomic<bool> answered{true}, closed{false}; // The page is there to answer, and the box says that it is gone.
     Desktop desktop = Desktop::winlogon;
     std::atomic<bool> panel{true}, cancelled{false}, taken_over{false}, modifiers{false}, shift{false}, lies{false}, caps{false}, hangs{false}, hung{false};
+    std::atomic<std::uint64_t> interruptions{0}; // Of the panel.
     std::atomic<int> takes{1'000};        // How many strokes Windows takes at once.
     std::optional<FocusShape> focus = FocusShape{7, {42}, 50004, true, true, {10, 10, 300, 40}};
     Layout layout = american();
@@ -195,7 +196,10 @@ struct World {
         permission.manifest = manifest;
         permission.viewer = viewer.open;
         permission.cancelled = [on = stage] { return on->cancelled.load(); };
-        if (kind == ScreenKind::ordinary) permission.stop_visible = [on = stage] { return on->panel.load(); };
+        if (kind == ScreenKind::ordinary) {
+            permission.stop_visible = [on = stage] { return on->panel.load(); };
+            permission.interruptions = [on = stage] { return on->interruptions.load(); };
+        }
         if (ready) { permit(); check(show(), "the technician sees the first picture"); }
     }
     ~World() { SetEvent(stage->go_on); }
@@ -374,18 +378,22 @@ void last_moment() {
         looks = moments;
     }
     // The Agent cancels while the panel is asked, which can wait for a lock of its own. Or somebody presses Stop on the panel while Windows
-    // takes its time to say that the desktop is the same. At each single time that it is asked.
-    for (const bool stop : {false, true}) {
+    // takes its time to say that the desktop is the same. Or either of them while the time is asked, which comes after both. At each
+    // single time that it is asked.
+    for (const auto& [stop, late] : {std::pair{false, false}, {true, false}, {false, true}, {true, true}}) {
         int moments = 0;
         for (int at = 1;; ++at) {
             World it(ScreenKind::ordinary);
             const auto own = std::this_thread::get_id();
             auto asked = std::make_shared<std::atomic<int>>(0);
             auto happened = std::make_shared<std::atomic<bool>>(false);
-            const auto meanwhile = [=, on = it.stage.get()] {
-                if (std::this_thread::get_id() != own && ++*asked == at) { *happened = true; (stop ? on->panel : on->cancelled) = !stop; }
+            const auto meanwhile = [=, stop = stop, on = it.stage.get()] {
+                if (std::this_thread::get_id() == own || ++*asked != at) return;
+                *happened = true;
+                if (stop) { ++on->interruptions; on->panel = false; } else on->cancelled = true;
             };
-            if (stop) it.stage->comparing = meanwhile;
+            if (late) it.stage->timed = meanwhile;
+            else if (stop) it.stage->comparing = meanwhile;
             else it.permission.stop_visible = [=, on = it.stage] { meanwhile(); return on->panel.load(); };
             it.permit();
             it.say(World::key("a", 65));

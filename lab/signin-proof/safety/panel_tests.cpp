@@ -78,7 +78,8 @@ struct World {
         for (const auto end = GetTickCount64() + milliseconds; GetTickCount64() < end; Sleep(1)) { pump(); if (reached()) return true; }
         return false;
     }
-    World& shown() { check(until([&] { return proven(now(), clock_us()); }), "the panel is proven: state " + std::to_string(static_cast<int>(now().state)) + ", loss " + std::to_string(static_cast<int>(now().loss))); return *this; }
+    std::uint64_t quiet = 0; // The interruptions at the last proof.
+    World& shown() { check(until([&] { return proven(now(), clock_us()); }), "the panel is proven: state " + std::to_string(static_cast<int>(now().state)) + ", loss " + std::to_string(static_cast<int>(now().loss))); quiet = panel->interruptions(); return *this; }
     static HWND window() {
         for (HWND at = nullptr; (at = FindWindowExW(nullptr, at, console_panel_class, nullptr)) != nullptr;) {
             DWORD process = 0;
@@ -98,6 +99,7 @@ struct World {
         check(until([&] { return !IsWindowVisible(window()); }), what + ": and it does not stay there");
         Sleep(150);
         check(now().state == PanelState::lost && !proven(now(), clock_us()), what + ": for good");
+        check(panel->interruptions() > quiet, what + ": who only asks for interruptions hears of it too");
     }
 };
 
@@ -153,6 +155,7 @@ void comes_and_goes() {
     for (int round = 1; round <= 3; ++round) {
         it.played->open = false; // The PC is being locked, or asks for an approval.
         check(it.until([&] { return it.now().state == PanelState::starting; }, 250) && it.now().breaks == static_cast<std::uint32_t>(round), "a desktop that is gone proves nothing");
+        check(it.panel->interruptions() > it.quiet, "and it is counted as an interruption");
         {
             const Cover lock(World::place()); // Windows' own lock screen lies above it. That is nobody's Stop.
             Sleep(400);

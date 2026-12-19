@@ -196,6 +196,7 @@ struct Session {
         permission.manifest.fill(1);
         permission.viewer.fill(2);
         permission.stop_visible = [] { return true; };
+        permission.interruptions = [] { return std::uint64_t{0}; };
         sequence = 0;
         renew();
         InputPicture picture;
@@ -209,6 +210,7 @@ struct Session {
         check(capture.hand_over(picture.ref, &witness).has_value() && witness.unbroken, "with a witness for its desktop");
         picture.unbroken = witness.unbroken;
         picture.nonce.fill(static_cast<std::uint8_t>(number % 255 + 1));
+        renew(); // The first picture can take longer than leave lasts.
         input->published(picture);
         frame = {};
         frame[7] = static_cast<std::uint8_t>(number);
