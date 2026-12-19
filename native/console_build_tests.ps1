@@ -1,0 +1,51 @@
+# Checks the two programs as they were built, and that nothing but the reviewed library can be linked. Both programs do nothing
+# unless the Agent or Windows starts them, so running them here only shows that they load and refuse.
+param([Parameter(Mandatory)][string] $BuildDirectory, [Parameter(Mandatory)][string] $SodiumDirectory)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'console_build.ps1')
+$passed = 0
+function Check([bool] $Good, [string] $Name) { if (!$Good) { throw "Console build: $Name" }; $script:passed++ }
+function Refuse([string] $Pattern, [string] $Name, [scriptblock] $Operation) {
+    $message = ''
+    try { $null = & $Operation } catch { $message = $_.Exception.Message }
+    Check ($message -match $Pattern) "$Name ($message)"
+}
+
+$console = Join-Path $BuildDirectory 'console'
+Check ((@(Get-ChildItem -LiteralPath $console -File).Name | Sort-Object) -join '|' -ceq 'Frontera.Console.exe|Frontera.Peer.exe|libsodium-LICENSE.txt') 'the folder holds exactly the two programs and the license'
+Check ((Get-Content -Raw -LiteralPath (Join-Path $console 'libsodium-LICENSE.txt')) -match 'ISC License[\s\S]+Frank Denis') 'the license is the one of libsodium'
+
+# Programs, their Windows subsystem, what they answer when started by hand, and the Windows libraries that they may need.
+$system = 'KERNEL32.dll', 'USER32.dll', 'GDI32.dll', 'ADVAPI32.dll', 'api-ms-win-shcore-scaling-l1-1-1.dll', 'ole32.dll', 'OLEAUT32.dll',
+          'POWRPROF.dll', 'WTSAPI32.dll', 'WINHTTP.dll', 'CRYPT32.dll', 'bcrypt.dll'
+foreach ($case in @('Frontera.Console.exe', 2, 1), @('Frontera.Peer.exe', 3, 2)) {
+    $program = Join-Path $console $case[0]
+    $bytes = [IO.File]::ReadAllBytes($program)
+    $header = [BitConverter]::ToInt32($bytes, 0x3c)
+    Check ([BitConverter]::ToUInt16($bytes, $header + 4) -eq 0x8664 -and [BitConverter]::ToUInt16($bytes, $header + 24 + 68) -eq $case[1]) "$($case[0]) is x64 with its own subsystem"
+    $needed = @(& dumpbin.exe /nologo /dependents $program | ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } })
+    Check ($LASTEXITCODE -eq 0 -and $needed.Count -gt 0 -and !($needed | Where-Object { $system -notcontains $_ })) "$($case[0]) needs only Windows itself: $($needed -join ' ')"
+    $process = Start-Process -FilePath $program -PassThru -WindowStyle Hidden
+    $null = $process.Handle # Keeps the exit code readable.
+    if (!$process.WaitForExit(10000)) { $process.Kill(); throw "Console build: $($case[0]) did not end by itself." }
+    Check ($process.ExitCode -eq $case[2]) "$($case[0]) refuses to work by itself ($($process.ExitCode))"
+}
+
+$scratch = Join-Path $BuildDirectory ('console-checks-' + [guid]::NewGuid().ToString('N'))
+$fake = Join-Path $scratch 'libsodium'
+$into = Join-Path $scratch 'into'
+New-Item -ItemType Directory -Path (Join-Path $fake 'x64\Release\v143\static'), (Join-Path $fake 'include'), $into | Out-Null
+try {
+    Refuse 'must hold the include files' 'an empty folder is refused' { Copy-FronteraSodium $fake $into }
+    Copy-Item -LiteralPath (Join-Path $SodiumDirectory 'include\sodium.h') -Destination (Join-Path $fake 'include')
+    $library = Join-Path $fake 'x64\Release\v143\static\libsodium.lib'
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $SodiumDirectory 'x64\Release\v143\static\libsodium.lib'))
+    $bytes[$bytes.Length - 1] = $bytes[$bytes.Length - 1] -bxor 1
+    [IO.File]::WriteAllBytes($library, $bytes)
+    Refuse 'not the reviewed' 'one changed bit in the library is refused' { Copy-FronteraSodium $fake $into }
+    Check (@(Get-ChildItem -LiteralPath $into).Count -eq 0) 'a refused library leaves no copy'
+    foreach ($define in '/DFRONTERA_PEER_FIXTURE', '/DFRONTERA_TEST_CERTIFICATE') {
+        Refuse 'never built with a fixture' "$define is refused" { New-FronteraConsolePrograms $SodiumDirectory @('/nologo', $define) $into }
+    }
+} finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+Write-Output "PASS $passed console build checks."
