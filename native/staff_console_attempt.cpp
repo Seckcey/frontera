@@ -111,6 +111,17 @@ void ConsoleAttempt::take(const control::Message& message) {
             capturing_.reset();
             if (state_) state_->end_capture(now(), scope_, capture_, false);
         }
+        // The desktop's own helper is missed, and that ends the attempt. Not when the Agent has said that another one follows: then the
+        // screen is left first, as with any other change. What this one still owed is still owed, and its end still shows that.
+        if (state_ && message.planned && seen_ && seen_->helper == message.helper) {
+            auto left = *seen_;
+            left.helper = left.context = left.layout = left.width = left.height = 0;
+            left.desktop = staff_console::Desktop::other;
+            left.uac = false;
+            left.coverage = staff_console::Coverage::none;
+            seen_ = left;
+            state_->observe(now(), scope_, left);
+        }
         if (state_) state_->helper_exited(now(), scope_, message.helper);
         return;
     case Op::stop: return stop(message.reason == 1 ? End::stop : End::revoked, message.reason == 1 ? "stop" : "revoked");
@@ -166,10 +177,14 @@ void ConsoleAttempt::apply() {
         if (std::exchange(applied_, 0)) state_->authority(now(), scope_, false, false);
         // Nobody may see anything, but who is signed in can be known all the same. The first person to sign in is followed from then on.
         const auto& seen = permit_ ? permit_->seen : staff_console::Observation{};
-        if (permit_ && !permit_->view && permit_->version > revoked_ && clock.monotonic < seen_at_ + fresh_ms && seen.console && seen.session && seen.verified()) state_->observe(now(), scope_, seen);
+        if (permit_ && !permit_->view && permit_->version > revoked_ && clock.monotonic < seen_at_ + fresh_ms && seen.console && seen.session && seen.verified()) {
+            seen_ = seen;
+            state_->observe(now(), scope_, seen);
+        }
         return;
     }
     if (applied_ == permit_->version) return;
+    seen_ = permit_->seen;
     state_->observe(now(), scope_, permit_->seen);
     state_->authority(now(), scope_, permit_->view, permit_->control);
     applied_ = permit_->version;

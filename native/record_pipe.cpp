@@ -32,7 +32,7 @@ void RecordPipe::fail() {
 
 void RecordPipe::read() {
     for (;;) {
-        std::vector<std::uint8_t> bytes(8);
+        Buffer bytes(8);
         if (transfer(pipe_, abort_.get(), no_limit, bytes.data(), bytes.size(), true) != PeerFailure::none) return fail();
         const std::size_t size = std::size_t{bytes[6]} << 8 | bytes[7];
         if (!std::equal(magic_.begin(), magic_.end(), bytes.begin()) || size < header_ || size > largest_) return fail();
@@ -54,10 +54,10 @@ void RecordPipe::read() {
 
 void RecordPipe::write() {
     for (;;) {
-        std::vector<std::uint8_t> bytes;
+        Buffer bytes;
         {
             const std::scoped_lock held(lock_);
-            if (!waiting_.empty()) bytes = waiting_.front();
+            if (!waiting_.empty()) bytes = std::move(waiting_.front()); // Its place stays taken until it has left.
         }
         if (bytes.empty()) {
             const HANDLE waits[] = {abort_.get(), wake_.get()};
@@ -71,7 +71,7 @@ void RecordPipe::write() {
     }
 }
 
-std::optional<std::vector<std::uint8_t>> RecordPipe::next() {
+std::optional<Buffer> RecordPipe::next() {
     const std::scoped_lock held(lock_);
     if (received_.empty()) return std::nullopt;
     auto record = std::move(received_.front());
@@ -80,7 +80,7 @@ std::optional<std::vector<std::uint8_t>> RecordPipe::next() {
     return record;
 }
 
-bool RecordPipe::send(std::vector<std::uint8_t> record) {
+bool RecordPipe::send(Buffer record) {
     {
         const std::scoped_lock held(lock_);
         if (failed_ || record.empty()) return false;

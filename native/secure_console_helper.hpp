@@ -2,11 +2,12 @@
 
 // What the helper does inside the Windows session, without the Windows calls themselves. It looks only while the Agent says so
 // and only at what that permission names, puts one picture at a time into the memory that it shares with the media peer, and
-// after every withdrawal gives the Agent its own account. It has no network, no keys, no commands and no input. Everything here
-// runs on one thread and never waits.
+// after every withdrawal gives the Agent its own account. It has no network, no keys and no commands. Typing and clicking are
+// secure_console_input.hpp's, and only what the technician's browser has signed. Everything here runs on one thread and never waits.
 
 #include "record_pipe.hpp"
 #include "secure_console_capture.hpp"
+#include "secure_console_input.hpp"
 #include "secure_console_link.hpp"
 
 #include <atomic>
@@ -111,11 +112,13 @@ public:
         std::unique_ptr<PeerPort> peer;   // Null when something about it was wrong.
         std::span<std::uint8_t> memory;   // Writable, and zero.
         std::function<bool()> cancelled;  // The Agent wants no wake any more. Asked on any thread.
+        std::function<bool()> input_cancelled; // The Agent wants nothing typed or clicked now. Asked on any thread.
     };
     using Attach = std::function<Attachment(const agent_link::Message& open)>;
     using Clock = std::function<std::uint64_t()>;
 
-    ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock, std::unique_ptr<DisplayPort> display = nullptr);
+    ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock, std::unique_ptr<DisplayPort> display = nullptr,
+                  std::unique_ptr<ConsoleInput> input = nullptr); // Without one, nothing can be typed.
     ~ConsoleHelper();
 
     // From the thread that looks, at a steady pace. `at` was read before Windows was asked anything.
@@ -189,6 +192,8 @@ private:
     std::shared_ptr<std::atomic<bool>> may_wake_; // For the wake that is going on.
     std::uint64_t wake_revision_ = 0, keep_revision_ = 0, keep_until_ = 0;
     std::uint64_t finishing_at_ = 0;
+
+    InputLane input_;
 };
 
 } // namespace frontera::secure_console

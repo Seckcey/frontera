@@ -24,6 +24,7 @@ struct CaptureAnswer {
     CaptureAsk ask;
     Picture picture; // Our own copy. The shared memory has been wiped and given back. Empty when there is no picture.
     double until = 0; // On the monotonic clock: when it ends, from the leave that the helper had when it began.
+    secure_console::LinkId nonce{}; // The helper's own number for it. Zero without a picture.
 };
 
 // One verified helper. Calls return at once.
@@ -89,6 +90,7 @@ private:
     staff_console::Scope scope_;
 
     std::optional<control::Permit> permit_;
+    std::optional<staff_console::Observation> seen_; // The last one that the state was given.
     double seen_at_ = 0, until_ = 0;
     double cutoff() const { return std::min(seen_at_ + fresh_ms, until_); } // Of the permit that holds now.
     std::uint64_t revoked_ = 0, applied_ = 0; // Nothing is applied while it is zero.

@@ -4,6 +4,8 @@
 // process, and both end at once when they are told to. What the records mean, and which may come next, is for the caller to
 // check. All our private records begin the same way: four letters, the kind, a zero byte and the whole size.
 
+#include "record_fields.hpp"
+
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -31,8 +33,8 @@ public:
     RecordPipe& operator=(const RecordPipe&) = delete;
 
     HANDLE ready() const { return ready_.get(); } // Signaled while a record waits, and for good once the pipe has failed.
-    std::optional<std::vector<std::uint8_t>> next(); // What arrived before a failure is still given.
-    bool send(std::vector<std::uint8_t> record);     // False once the other end does not listen any more.
+    std::optional<Buffer> next(); // What arrived before a failure is still given.
+    bool send(Buffer record);     // False once the other end does not listen any more.
     bool failed() const;
     bool sent(DWORD wait_ms); // Everything that was accepted has left.
 
@@ -50,7 +52,7 @@ private:
     std::optional<std::uint8_t> last_;
     Handle abort_{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, ready_{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, wake_{CreateEventW(nullptr, FALSE, FALSE, nullptr)}, empty_{CreateEventW(nullptr, TRUE, TRUE, nullptr)};
     mutable std::mutex lock_;
-    std::deque<std::vector<std::uint8_t>> received_, waiting_;
+    std::deque<Buffer> received_, waiting_;
     bool failed_ = false;
     std::thread reader_, writer_; // Last, so that everything above is there when they begin.
 };
