@@ -26,6 +26,7 @@ public:
     // False when it may not be sent now, or when the Agent has stopped listening.
     bool send(const Message& message) override;
     bool failed() const override;
+    void end() { fail(); } // From any thread. As if the Agent had gone.
     // Waits until everything that was accepted has left, and Finish was read. Then the pipe is free for FPL1.
     bool finished(DWORD wait_ms);
     const std::optional<Id>& attempt() const override { return attempt_; } // Known once Open was taken.

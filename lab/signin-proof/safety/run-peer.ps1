@@ -4,9 +4,11 @@
 #   -Step Run        suite, then the two ways of losing the owner
 #   -Step ArmBoot    the owner starts by itself at the next restart
 #   -Step ReadBoot   prints the restart result
+#   -Step Screens    real helpers on the secure screen that is there now, then the loss of their owner
+#   -Step Watch      starts following the screen while somebody changes it; -Step WatchEnd stops that and prints the result
 #   -Step Remove     removes everything, also after a failed run
-param([Parameter(Mandatory)][ValidateSet('Refusals', 'Install', 'Run', 'ArmBoot', 'ReadBoot', 'Remove')][string]$Step,
-    [string]$Source, [string]$PeerHash, [string]$OwnerHash, [Parameter(Mandatory)][string]$ExpectedComputer)
+param([Parameter(Mandatory)][ValidateSet('Refusals', 'Install', 'Run', 'ArmBoot', 'ReadBoot', 'Screens', 'Watch', 'WatchEnd', 'Remove')][string]$Step,
+    [string]$Source, [string]$PeerHash, [string]$OwnerHash, [string]$HelperHash, [string]$ViewerHash, [Parameter(Mandatory)][string]$ExpectedComputer)
 $ErrorActionPreference = 'Stop'
 if ($env:COMPUTERNAME -ne $ExpectedComputer) { throw "Wrong computer: $env:COMPUTERNAME" }
 if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne 'S-1-5-18') { throw 'Run as SYSTEM.' }
@@ -35,6 +37,13 @@ function Install-Fixture([string]$PeerBuild, [string]$OwnerBuild) {
         New-Item -ItemType Directory $folder | Out-Null
         Copy-Item (Join-Path $Source 'peer_fixture.exe'), (Join-Path $Source 'FronteraPeerFixtureOwner.exe') $folder
         [IO.File]::WriteAllText((Join-Path $folder 'pin.txt'), $PeerBuild)
+        if ($HelperHash) {
+            foreach ($tool in @('helper_fixture.exe', $HelperHash), @('viewer_fixture.exe', $ViewerHash)) {
+                Copy-Item (Join-Path $Source $tool[0]) $folder
+                Assert-Hash (Join-Path $folder $tool[0]) $tool[1]
+            }
+            [IO.File]::WriteAllText((Join-Path $folder 'helper-pin.txt'), $HelperHash)
+        }
         New-Item -ItemType Directory $results | Out-Null
         # Check the copies that will run, in the folder they will run from.
         Assert-Hash (Join-Path $folder 'peer_fixture.exe') $PeerBuild
@@ -64,7 +73,7 @@ function Remove-Fixture {
         if ($service.Status -ne 'Stopped') { Stop-Service $name -Force -ErrorAction SilentlyContinue }
         Invoke-Sc delete $name
     }
-    Get-Process peer_fixture, FronteraPeerFixtureOwner -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process peer_fixture, FronteraPeerFixtureOwner, helper_fixture, viewer_fixture -ErrorAction SilentlyContinue | Stop-Process -Force
     if (Test-Path $folder) { $null = Wait-Until { try { Remove-Item $folder -Recurse -Force -ErrorAction Stop; $true } catch { $false } } 15 }
     "removed $(if ((Test-Path $folder) -or (Get-Service $peer, $owner -ErrorAction SilentlyContinue)) { 'FAIL' } else { 'pass' })"
 }
@@ -126,6 +135,27 @@ switch ($Step) {
         "fresh-restart $(if ((Get-Content $file -TotalCount 1) -ceq "run $armed" -and [math]::Abs($boot.Ticks - [long]$armed.Split(' ')[1]) -gt 300000000) { 'pass' } else { 'FAIL' }) booted $($boot.ToString('u'))"
         Get-Content $file | Select-Object -Skip 1
         "peer-service-exit-code $((Get-CimInstance Win32_Service -Filter "Name='$peer'").ServiceSpecificExitCode)"
+    }
+    'Screens' {
+        Start-Plan 'screens'
+        if (-not (Wait-Until { (Get-Service $owner).Status -eq 'Stopped' } 200)) { 'screens FAIL did not finish' }
+        Get-Content (Join-Path $results 'screens.txt')
+        Start-Plan 'hold-helper'
+        $file = Join-Path $results 'hold-helper.txt'
+        if (-not (Wait-Until { (Test-Path $file) -and (Get-Content $file -Raw) -match 'owner=(\d+) peer=(\d+)' } 15)) { 'hold-helper FAIL never showed anything'; return }
+        $null = (Get-Content $file -Raw) -match 'owner=(\d+) peer=(\d+)'
+        $ownerId = [int]$Matches[1]; $helperId = [int]$Matches[2]
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Stop-Process -Id $ownerId -Force
+        $gone = Wait-Until { -not (Get-Process -Id $helperId -ErrorAction SilentlyContinue) } 10
+        "owner-killed-helper $(if ($gone) { 'pass' } else { 'FAIL' }) helper gone after ms=$($clock.ElapsedMilliseconds)"
+        $null = Wait-Until { (Get-Service $owner).Status -eq 'Stopped' } 10
+    }
+    'Watch' { Start-Plan 'watch'; if (Wait-Until { Test-Path (Join-Path $results 'watch.txt.live') } 15) { 'watching' } else { 'watch FAIL did not start' } }
+    'WatchEnd' {
+        [IO.File]::WriteAllText((Join-Path $results 'stop.txt'), '')
+        if (-not (Wait-Until { (Get-Service $owner).Status -eq 'Stopped' } 20)) { 'watch FAIL did not finish' }
+        Get-Content (Join-Path $results 'watch.txt')
     }
     'Remove' { Remove-Fixture }
 }

@@ -1,0 +1,101 @@
+// The helper program. The Agent's service starts it inside the console session and gives it one number: its private link. It
+// does nothing without the Agent, shows no window, writes no file and opens no connection to anywhere else.
+
+#include "secure_console_helper.hpp"
+#include "staff_peer_link.hpp"
+
+#include <atomic>
+#include <thread>
+
+namespace {
+
+using namespace frontera;
+using namespace frontera::secure_console;
+
+#ifdef FRONTERA_HELPER_FIXTURE // Only for the isolated test machine.
+constexpr wchar_t pipe_prefix[] = L"\\\\.\\pipe\\8West.Frontera.HelperFixture.";
+constexpr wchar_t owner_name[] = L"FronteraPeerFixtureOwner";
+#else
+constexpr wchar_t pipe_prefix[] = L"\\\\.\\pipe\\8WestIT.Frontera.Helper.";
+constexpr wchar_t owner_name[] = L"EightWestAgent";
+#endif
+
+std::uint64_t shared_now() { // The same numbers as FronteraSharedClock.
+    static const LONGLONG frequency = [] { LARGE_INTEGER value{}; QueryPerformanceFrequency(&value); return value.QuadPart; }();
+    LARGE_INTEGER ticks{};
+    QueryPerformanceCounter(&ticks);
+    return static_cast<std::uint64_t>(ticks.QuadPart / frequency * 1'000'000 + ticks.QuadPart % frequency * 1'000'000 / frequency);
+}
+
+struct Attached {
+    HANDLE section = nullptr, channel = nullptr;
+    void* view = nullptr;
+    ~Attached() {
+        if (view) UnmapViewOfFile(view);
+        if (section) CloseHandle(section);
+        if (channel) CloseHandle(channel);
+    }
+};
+
+int run(const LinkId& link, const std::wstring& name) {
+    // The pipe exists before this process does, so a missing one is final.
+    const HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) return 2;
+    if (!staff_peer::owner_is_service(pipe, owner_name)) return 3;
+
+    AgentEnd agent(pipe, link);
+    PeerEnd* peer = nullptr;
+    std::uint32_t number = 0;
+    ConsoleHelper helper(agent, [&](const agent_link::Message& open) {
+        ConsoleHelper::Attachment made;
+        const auto owned = std::make_shared<Attached>();
+        owned->section = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(open.section));
+        owned->channel = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(open.channel));
+        if (GetFileType(owned->channel) != FILE_TYPE_PIPE || open.section_bytes < slot_header_bytes || open.section_bytes > slot_bytes) return made;
+        owned->view = MapViewOfFile(owned->section, FILE_MAP_WRITE, 0, 0, open.section_bytes);
+        if (!owned->view) return made;
+        auto end = std::make_unique<PeerEnd>(owned->channel, open.peer_link, true);
+        peer = end.get();
+        number = open.helper;
+        made.peer = std::move(end);
+        made.memory = {static_cast<std::uint8_t*>(owned->view), open.section_bytes};
+        made.owner = owned;
+        return made;
+    }, windows_screen_source(), shared_now);
+
+    // Looking has a thread of its own, so a call that hangs never holds up a withdrawal.
+    const HANDLE looked = CreateEventW(nullptr, FALSE, FALSE, nullptr), ended = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread looking;
+    while (!helper.over()) {
+        helper.step();
+        if (helper.over()) break;
+        if (helper.started() && !looking.joinable())
+            looking = std::thread([&, number] {
+                SurfaceObserver observer(number);
+                do {
+                    const auto at = shared_now();
+                    helper.looked(observer.read(), at);
+                    SetEvent(looked);
+                } while (WaitForSingleObject(ended, 100) == WAIT_TIMEOUT);
+            });
+        const auto now = shared_now(), wake = helper.next_wake();
+        const HANDLE waits[] = {looked, agent.ready(), peer ? peer->ready() : looked};
+        const bool failed = agent.failed() || (peer && peer->failed()); // Then the handle stays signaled and says nothing new.
+        WaitForMultipleObjects(failed ? 1 : peer ? 3 : 2, waits, FALSE, wake > now ? static_cast<DWORD>((wake - now + 999) / 1'000) : 0);
+    }
+    agent.sent(500);
+    SetEvent(ended);
+    // A look that hangs is ended together with the process. Everything else has been given back.
+    if (looking.joinable() && WaitForSingleObject(looking.native_handle(), 200) != WAIT_OBJECT_0) TerminateProcess(GetCurrentProcess(), 4);
+    if (looking.joinable()) looking.join();
+    return 0;
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); // Pictures and places are in real pixels.
+    const auto link = __argc == 2 ? staff_peer::parse_launch(__wargv[1]) : std::nullopt;
+    return link ? run(*link, std::wstring(pipe_prefix) + __wargv[1]) : 1;
+}

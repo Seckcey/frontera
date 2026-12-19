@@ -243,6 +243,14 @@ void faults() {
     ends("a closed pipe", [&](Pair& pair) { CloseHandle(std::exchange(pair.agent.pipe, nullptr)); });
     ends("a flood that nobody takes", [&](Pair& pair) { for (int at = 0; at < 400 && pair.agent.say(message(Op::permit), 300); ++at) {} });
 
+    { // Windows stops the service. For the attempt that is the same as an Agent that has gone.
+        Pair pair;
+        pair.begun();
+        check(pair.agent.say(message(Op::permit)) && WaitForSingleObject(pair.link->ready(), 5'000) == WAIT_OBJECT_0, "something still waits");
+        std::thread([&] { pair.link->end(); }).join();
+        check(pair.link->failed() && !pair.link->send(message(Op::granted)) && !pair.link->finished(0), "nothing more is said");
+        check(pair.next()->op == Op::permit && !pair.next() && WaitForSingleObject(pair.link->ready(), 0) == WAIT_OBJECT_0, "and the owner of the attempt hears it at once");
+    }
     { // The Agent has stopped reading. The attempt is not held up, and nothing is lost in silence.
         Pair pair;
         pair.begun();
