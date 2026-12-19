@@ -92,6 +92,7 @@ struct Stage {
     std::mutex lock;
     std::atomic<int> screen{1};           // What has the input. Another number is another desktop, also when it looks the same.
     std::atomic<bool> facts{true};        // Console, session, lock and display are as they were.
+    std::atomic<bool> late_news{false};   // Nobody has heard of the switch yet, and only who asks for the desktop in front sees it.
     std::atomic<bool> panel{true}, cancelled{false}, taken_over{false}, modifiers{false}, shift{false}, lies{false}, caps{false}, hangs{false}, hung{false};
     std::atomic<int> takes{1'000};        // How many strokes Windows takes at once.
     std::optional<FocusShape> focus = FocusShape{7, {42}, 50004, true, true, {10, 10, 300, 40}};
@@ -101,6 +102,7 @@ struct Stage {
     std::vector<Stroke> down;             // By somebody at the computer.
     std::vector<std::pair<int, Stroke>> landed; // Every stroke, and the screen that got it.
     std::function<void(InputStage)> at = [](InputStage) {};
+    std::function<void()> amid = [] {};   // After the last look at the screen, and before Windows has taken anything.
     HANDLE go_on = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     ~Stage() { CloseHandle(go_on); }
 };
@@ -109,7 +111,7 @@ struct PlayedDesk final : InputDesk {
     std::shared_ptr<Stage> it;
     int own = 0;
     explicit PlayedDesk(std::shared_ptr<Stage> on) : it(std::move(on)) {}
-    bool enter(Desktop) override { own = it->screen; return true; }
+    bool enter(Desktop) override { own = it->screen; return !it->late_news || own == 1; }
     bool settled(const InputPermit& permit) override { return enter(permit.desktop) && it->facts; }
     std::optional<FocusShape> focus(const LayoutIdentity&) override { const std::scoped_lock held(it->lock); return it->focus; }
     std::unique_ptr<Keyboard> keyboard() override { const std::scoped_lock held(it->lock); return it->keyboard ? std::make_unique<PlayedKeyboard>(it->layout, it->caps, it->lies) : nullptr; }
@@ -119,6 +121,7 @@ struct PlayedDesk final : InputDesk {
     std::optional<Pixel> cursor() override { const std::scoped_lock held(it->lock); return it->cursor; }
     std::size_t send(std::span<const Stroke> strokes) override {
         if (it->hangs) { it->hung = true; WaitForSingleObject(it->go_on, INFINITE); }
+        it->amid();
         const std::scoped_lock held(it->lock);
         const auto count = std::min<std::size_t>(strokes.size(), static_cast<std::size_t>(it->takes.load()));
         for (std::size_t at = 0; at < count; ++at) {
@@ -195,7 +198,7 @@ struct World {
         made.began_at = *now;
         made.page_revision = permission.page_revision;
         if (permission.kind == ScreenKind::sign_in) { const std::scoped_lock held(stage->lock); made.focus = stage->focus; }
-        made.unbroken = [on = stage, was = stage->screen.load()] { return on->screen == was; };
+        made.unbroken = [on = stage, was = stage->screen.load()] { return on->late_news || on->screen == was; };
         return made;
     }
     static staff_console::FrameId id_of(const LinkId& nonce, std::uint8_t number) {
@@ -558,6 +561,8 @@ void limits() {
 
 // ---- the screen changes, or leave ends, at every single point of an event
 
+void show_other_box(Stage& stage) { const std::scoped_lock held(stage.lock); stage.focus->identity = {43}; }
+
 void barriers() {
     const InputStage stages[] = {InputStage::queued, InputStage::before_validation, InputStage::after_validation, InputStage::before_delivery, InputStage::after_delivery};
     const std::pair<const char*, std::function<void(World&)>> changes[] = {
@@ -568,24 +573,25 @@ void barriers() {
         {"the end of the permission", [](World& it) { *it.now += 250'000; }},
         {"a covered panel", [](World& it) { it.stage->panel = false; }},
         {"another page or session", [](World& it) { it.stage->facts = false; }},
+        {"another box on the same page", [](World& it) { show_other_box(*it.stage); }},
     };
     int landed = 0, stopped = 0;
     for (const auto kind : {ScreenKind::sign_in, ScreenKind::ordinary})
         for (const auto stage : stages)
             for (const auto& [what, change] : changes)
                 for (const bool tap : {true, false}) {
-                    if (kind == ScreenKind::sign_in && what == std::string("a covered panel")) continue;
+                    const bool box = what == std::string("another box on the same page");
+                    if ((kind == ScreenKind::sign_in && what == std::string("a covered panel")) || (kind == ScreenKind::ordinary && box)) continue;
                     World it(kind);
                     it.stage->at = [&it, stage, change = change, done = false](InputStage here) mutable { if (here == stage && !std::exchange(done, true)) change(it); };
                     it.say(kind == ScreenKind::sign_in ? World::key(tap ? "a" : "Enter", tap ? 65 : 13) : tap ? World::key("a", 65) : World::key("Shift", 16));
                     const auto outcome = it.outcome();
                     const auto name = std::string(what) + " at " + std::to_string(static_cast<int>(stage));
-                    const bool early = stage < InputStage::before_delivery, moved = what == std::string("another desktop");
+                    const bool early = stage < InputStage::after_delivery, moved = what == std::string("another desktop");
                     if (early) check(outcome == InputOutcome::refused && it.typed().empty(), "nothing is typed after " + name);
-                    else if (moved) check(outcome == InputOutcome::unknown, "nobody vouches for an event after " + name);
+                    else if (moved || (box && tap)) check(outcome == InputOutcome::unknown, "nobody vouches for an event after " + name);
                     else check(outcome == InputOutcome::delivered && it.only_here(), "an event that was already on its way arrived where it belongs, with " + name);
                     (it.typed().empty() ? stopped : landed) += 1;
-                    it.stage->at = [](InputStage) {};
                     it.input->withdraw();
                     const auto account = it.settled();
                     if (moved && !early) {
@@ -594,10 +600,167 @@ void barriers() {
                         check(account.held == (held ? 1 : 0) && account.inputs_released == !held, "a key that was held there is not let go on another desktop");
                         const std::scoped_lock lock(it.stage->lock);
                         check(std::none_of(it.stage->landed.begin(), it.stage->landed.end(), [&](const auto& one) { return held && one.second.up; }), "nothing is let go that the other desktop never saw going down");
-                    } else check(account.held == 0 && account.inputs_released && !account.delivery_doubted && it.only_here(), "and whatever was held is let go, after " + name);
-                    check(account.started == account.finished, "every event that Windows was asked for has an end");
+                    } else check(account.held == 0 && account.inputs_released && account.delivery_doubted == (box && tap && !early) && it.only_here(), "and whatever was held is let go, after " + name);
+                    check(account.started == account.finished && account.started == (early ? 0u : 1u), "every event that Windows was asked for has an end, and no other one counts");
                 }
-    check(landed > 30 && stopped > 60, "both sides were tried: " + std::to_string(landed) + ", " + std::to_string(stopped));
+    check(landed == 28 && stopped == 112, "both sides were tried: " + std::to_string(landed) + ", " + std::to_string(stopped));
+}
+
+// Letting go at every possible moment of a switch. The end of a key arrives at most once, and when nobody can say where, the
+// account says that.
+void releases() {
+    const auto ups = [](World& it) { const std::scoped_lock lock(it.stage->lock); return std::count_if(it.stage->landed.begin(), it.stage->landed.end(), [](const auto& one) { return one.second.up; }); };
+    const std::pair<const char*, std::function<void(World&)>> ways[] = {
+        {"its own end", [](World& it) { it.say(World::key("Shift", 16, false)); }},
+        {"one word for everything", [](World& it) { it.say("{\"type\":\"release\"}"); }},
+        {"a withdrawal", [](World& it) { it.input->withdraw(); }},
+    };
+    for (const auto& [way, let_go] : ways)
+        for (const auto moment : {-1, static_cast<int>(InputStage::queued), static_cast<int>(InputStage::before_validation), static_cast<int>(InputStage::after_validation), static_cast<int>(InputStage::before_delivery), static_cast<int>(InputStage::after_delivery)}) {
+            if (way == std::string("a withdrawal") && (moment == 0 || moment == 1)) continue; // That is no event, so it passes neither.
+            World it(ScreenKind::ordinary);
+            it.say(World::key("Shift", 16));
+            check(it.outcome() == InputOutcome::delivered && it.input->account().held == 1, "a key is held");
+            const std::function<void()> away = [&it, done = false]() mutable { if (!std::exchange(done, true)) it.stage->screen = 2; };
+            if (moment < 0) it.stage->amid = away; else it.stage->at = [away, moment](InputStage here) { if (static_cast<int>(here) == moment) away(); };
+            let_go(it);
+            const auto name = std::string(way) + " at " + std::to_string(moment);
+            if (way != std::string("a withdrawal")) check(it.outcome() == InputOutcome::unknown, "nobody vouches for " + name);
+            const bool asked = moment < 0 || moment == static_cast<int>(InputStage::after_delivery);
+            check(it.until([&] { return it.input->account().delivery_doubted; }) && it.input->account().held == 1 && !it.input->account().inputs_released, "the key stays in the account after " + name);
+            check(ups(it) == (asked ? 1 : 0), "Windows was asked once or never");
+            it.stage->screen = 1; // It looks just like before.
+            it.input->withdraw();
+            Sleep(50);
+            const auto account = it.settled();
+            check(account.held == 1 && !account.inputs_released && account.delivery_doubted && ups(it) == (asked ? 1 : 0), "and nobody tries again after " + name);
+        }
+    for (const bool press : {true, false}) { // The news of a switch can take a moment.
+        World it(ScreenKind::ordinary);
+        it.stage->late_news = true;
+        if (!press) { it.say(World::key("Shift", 16)); check(it.outcome() == InputOutcome::delivered, "a key is held"); }
+        it.stage->amid = [&it] { it.stage->screen = 2; };
+        it.say(World::key("Shift", 16, press));
+        check(it.outcome() == InputOutcome::unknown && it.input->account().delivery_doubted && it.input->account().held == 1, "nobody vouches for it before the news is there");
+    }
+}
+
+// The end of a key or of a click that is refused. Nothing may stay down because of that, on no screen.
+void late_releases() {
+    const auto shift = World::key("Shift", 16, false), word = std::string("{\"type\":\"release\"}");
+    const auto gone = [](World& it, const std::string& typed, const std::string& what) {
+        check(it.input->ended(), what + " ends the screen");
+        const auto account = it.settled();
+        check(account.held == 0 && account.inputs_released && !account.delivery_doubted && it.typed() == typed, "and what was held is let go at once: " + it.typed());
+        it.permit();
+    };
+    const std::pair<const char*, std::function<void(World&)>> ways[] = {
+        {"an end that took too long", [=](World& it) { const auto late = it.event(shift, ++it.sequence); *it.now += 250'000; it.permit(); it.give(late); }},
+        {"an end whose time was over", [=](World& it) { it.give(it.event(shift, ++it.sequence), 0); }},
+        {"an end for a picture from before", [=](World& it) { const auto late = it.event(shift, ++it.sequence); it.show(); it.give(late); }},
+        {"a late word for everything", [=](World& it) { it.give(it.event(word, ++it.sequence), 0); }},
+        {"something that nobody can read", [](World& it) { it.say(World::key("Dead", 222, false)); }},
+    };
+    for (const auto& [what, late] : ways) {
+        World it(ScreenKind::ordinary);
+        it.say(World::key("Shift", 16));
+        check(it.outcome() == InputOutcome::delivered, "held");
+        late(it);
+        check(it.outcome() == InputOutcome::refused, std::string("refused: ") + what);
+        gone(it, "+42 -42", what);
+    }
+    {
+        World it(ScreenKind::ordinary);
+        it.say(World::move(0, 0));
+        it.say(World::button(0, true));
+        check(it.outcome() == InputOutcome::delivered, "a button is down");
+        it.give(it.event(World::button(0, false), ++it.sequence), 0);
+        gone(it, "m0,0 +b0 -b0", "the late end of a click");
+    }
+    { // The beginning is still under way. Nobody knows yet whether it arrives.
+        World it(ScreenKind::ordinary);
+        it.stage->hangs = true;
+        it.say(World::key("Shift", 16));
+        check(it.until([&] { return it.stage->hung.load(); }), "Windows takes its time");
+        it.give(it.event(shift, ++it.sequence), 0);
+        check(it.input->ended(), "the screen ends all the same");
+        it.stage->hangs = false;
+        SetEvent(it.stage->go_on);
+        check(it.settled().held == 0 && it.typed() == "+42 -42", "and the key is let go as soon as it is down");
+    }
+    { // Nothing of these was ever down.
+        World it(ScreenKind::ordinary);
+        it.say(World::key("Shift", 16));
+        it.give(it.event(World::key("Enter", 13, false), ++it.sequence), 0);
+        it.say(World::key("a", 65));
+        it.give(it.event(World::key("a", 65, false), ++it.sequence), 0);
+        check(it.outcome() == InputOutcome::refused && !it.input->ended() && it.input->account().held == 1, "the end of another key, or of a character, changes nothing");
+        it.say(shift);
+        check(it.outcome() == InputOutcome::delivered && it.settled().held == 0, "and the desktop goes on");
+    }
+}
+
+// An event that waits keeps what it came with: its picture, and the moment at which it is too late.
+void waiting() {
+    for (const bool later_picture : {true, false}) {
+        World it;
+        std::atomic<bool> there{false}, go{false};
+        it.stage->at = [&, done = false](InputStage here) mutable { if (here == InputStage::queued && !std::exchange(done, true)) { there = true; while (!go) Sleep(0); } };
+        it.say(World::move(10, 10)); // Nobody misses this one when it is refused.
+        check(it.until([&] { return there.load(); }), "one is on its way");
+        if (!later_picture) *it.now += 230'000; // Twenty milliseconds are left of the quarter of a second.
+        it.permit();
+        it.give(it.event(World::key("a", 65), ++it.sequence, 0));
+        if (later_picture) {
+            show_other_box(*it.stage);
+            check(it.show(), "the page has another box now, and the technician sees that");
+        } else {
+            *it.now += 20'000;
+            it.permit();
+        }
+        go = true;
+        check(it.outcome() == InputOutcome::refused && it.typed().empty(), later_picture ? "but the letter was meant for the first one" : "the wait was too long, whatever is allowed now");
+    }
+    { // Up to the last moment.
+        World it;
+        it.stage->at = [&it, done = false](InputStage here) mutable { if (here == InputStage::before_delivery && !std::exchange(done, true)) { *it.now += 20'000; it.permit(); } };
+        *it.now += 230'000;
+        it.permit();
+        check(it.give(it.event(World::key("a", 65), ++it.sequence, 0)), "in time when it came");
+        check(it.outcome() == InputOutcome::refused && it.typed().empty(), "and too late when it would have been typed");
+    }
+}
+
+// A click belongs to the place where the technician has pointed last, and to no other one.
+void pointing() {
+    for (const auto kind : {ScreenKind::ordinary, ScreenKind::locked}) {
+        World it(kind);
+        it.say(World::move(0, 0));
+        check(it.outcome() == InputOutcome::delivered, "the pointer is somewhere");
+        it.stage->takes = 0;
+        it.say(World::move(32'768, 32'768));
+        check(it.outcome() == InputOutcome::refused, "Windows does not take the next move");
+        it.stage->takes = 1'000;
+        it.clear();
+        it.say(World::button(0, true));
+        check(it.outcome() == InputOutcome::refused && it.typed().empty(), "so nothing is clicked at the place from before");
+        if (kind != ScreenKind::ordinary) { check(it.input->ended(), "and the technician looks again"); continue; }
+        it.say(World::move(32'768, 32'768));
+        it.say(World::button(0, true));
+        it.say(World::button(0, false));
+        check(it.outcome() == InputOutcome::delivered && it.typed() == "m960,540 +b0 -b0", "a move that arrives makes it good");
+    }
+    { // The second move is refused at once, while the first one still waits.
+        World it(ScreenKind::ordinary);
+        std::atomic<bool> there{false}, go{false};
+        it.stage->at = [&, done = false](InputStage here) mutable { if (here == InputStage::queued && !std::exchange(done, true)) { there = true; while (!go) Sleep(0); } };
+        it.say(World::move(0, 0));
+        check(it.until([&] { return there.load(); }), "a move is on its way");
+        check(!it.give(it.event(World::move(32'768, 32'768), ++it.sequence), 0), "the next one comes too late");
+        it.say(World::button(0, true));
+        go = true;
+        check(it.outcome() == InputOutcome::refused && it.typed() == "m0,0", "and its click never hits where the first one went");
+    }
 }
 
 void cleanup() {
@@ -754,6 +917,23 @@ void lanes() {
         it.lane->step(*it.it.now);
         check(it.lane->settled(), "the same screen never opens again");
     }
+    { // The Agent repeats its word before it has heard that the screen is over.
+        Lane it(ScreenKind::ordinary);
+        it.permit();
+        it.show();
+        it.say(World::key("Shift", 16));
+        check(it.until([&] { return it.count(Op::result) == 1; }), "a key is held");
+        auto late = it.made(Op::dispatch, it.it.event(World::key("Shift", 16, false), ++it.it.sequence));
+        late.dispatch = ++it.dispatched;
+        late.until = *it.it.now;
+        it.hear(std::move(late));
+        it.permit();
+        check(it.until([&] { return it.lane->account().held == 0; }) && it.it.typed() == "+42 -42", "the key is let go all the same");
+        it.say(World::key("a", 65));
+        check(it.until([&] { return it.count(Op::input_closed) == 1; }) && it.it.typed() == "+42 -42", "and nothing more is typed on that screen");
+        it.fence();
+        check(it.until([&] { return it.lane->settled(); }) && last(it).inputs_released && !last(it).delivery_doubted, "which settles like any other");
+    }
     {
         Lane it(ScreenKind::sign_in);
         it.it.permission.control = false;
@@ -906,6 +1086,10 @@ int main(int count, char** values) {
         refusals();
         limits();
         barriers();
+        releases();
+        late_releases();
+        waiting();
+        pointing();
         cleanup();
         lanes();
         crossing();
