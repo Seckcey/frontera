@@ -111,6 +111,7 @@ public:
     virtual bool enter(Desktop desktop) = 0; // This thread belongs to the desktop that has the input, and it is this one.
     virtual bool settled(const InputPermit& permit) = 0; // That, and the console, the session, its lock and the display are still as the permit has them.
     virtual std::optional<FocusShape> focus(const LayoutIdentity& layout) = 0;
+    virtual FocusReading after(const LayoutIdentity& layout) = 0; // The same once more, when a character went into the box that focus has found.
     virtual std::unique_ptr<Keyboard> keyboard() = 0;    // Of the window that has the keyboard. Null when nobody can say.
     virtual bool reachable(bool pointer) = 0;            // The window in front, or the one under the pointer, takes input from a program like this one.
     virtual bool modifiers_down(bool shift_too) = 0;     // Ctrl, Alt, the Windows key or Shift are down, whoever holds them.

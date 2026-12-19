@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 using namespace frontera;
 using namespace frontera::secure_console;
@@ -93,6 +94,10 @@ struct Stage {
     std::atomic<int> screen{1};           // What has the input. Another number is another desktop, also when it looks the same.
     std::atomic<bool> facts{true};        // Console, session, lock and display are as they were.
     std::atomic<bool> late_news{false};   // Nobody has heard of the switch yet, and only who asks for the desktop in front sees it.
+    std::atomic<bool> signed_in{false}, signs_in{false}; // Windows has gone on to the desktop, or does that while somebody asks.
+    std::atomic<int> silent{0};           // So many times nobody says what has the keyboard.
+    std::atomic<bool> answered{true}, closed{false}; // The page is there to answer, and the box says that it is gone.
+    Desktop desktop = Desktop::winlogon;
     std::atomic<bool> panel{true}, cancelled{false}, taken_over{false}, modifiers{false}, shift{false}, lies{false}, caps{false}, hangs{false}, hung{false};
     std::atomic<int> takes{1'000};        // How many strokes Windows takes at once.
     std::optional<FocusShape> focus = FocusShape{7, {42}, 50004, true, true, {10, 10, 300, 40}};
@@ -111,9 +116,15 @@ struct PlayedDesk final : InputDesk {
     std::shared_ptr<Stage> it;
     int own = 0;
     explicit PlayedDesk(std::shared_ptr<Stage> on) : it(std::move(on)) {}
-    bool enter(Desktop) override { own = it->screen; return !it->late_news || own == 1; }
+    bool enter(Desktop wanted) override { own = it->screen; return it->signed_in ? wanted == Desktop::standard : wanted == it->desktop && (!it->late_news || own == 1); }
     bool settled(const InputPermit& permit) override { return enter(permit.desktop) && it->facts; }
     std::optional<FocusShape> focus(const LayoutIdentity&) override { const std::scoped_lock held(it->lock); return it->focus; }
+    FocusReading after(const LayoutIdentity&) override {
+        const std::scoped_lock held(it->lock);
+        if (it->signs_in) it->signed_in = true;
+        if (it->silent > 0) { --it->silent; return {std::nullopt, false, it->closed}; }
+        return {it->focus, it->answered, it->closed};
+    }
     std::unique_ptr<Keyboard> keyboard() override { const std::scoped_lock held(it->lock); return it->keyboard ? std::make_unique<PlayedKeyboard>(it->layout, it->caps, it->lies) : nullptr; }
     bool reachable(bool) override { return !it->taken_over; }
     bool modifiers_down(bool shift_too) override { return it->modifiers || (shift_too && it->shift); }
@@ -175,7 +186,7 @@ struct World {
         permission.helper = 5;
         permission.context = kind == ScreenKind::sign_in ? 3u : 0u;
         permission.page_revision = kind == ScreenKind::sign_in ? 1u : 0u;
-        permission.desktop = kind == ScreenKind::sign_in ? Desktop::winlogon : Desktop::standard;
+        permission.desktop = stage->desktop = kind == ScreenKind::sign_in ? Desktop::winlogon : Desktop::standard;
         permission.layout = {1, 0, 1, L"monitor", 0, 0, 1920, 1080, 1, 96};
         permission.manifest = manifest;
         permission.viewer = viewer.open;
@@ -731,6 +742,47 @@ void waiting() {
     }
 }
 
+// After a character. Only what was really seen says that the box has got it, and a question without an answer says nothing.
+void last_character() {
+    const auto set = [](World& it, const FocusShape& shape) { const std::scoped_lock held(it.stage->lock); it.stage->focus = shape; };
+    const FocusShape button{7, {50}, 50000, false, false, {10, 60, 60, 80}}, desktop{1, {}, 50033, false, false, {0, 0, 1920, 1080}}, other{7, {43}, 50004, true, true, {10, 10, 300, 40}};
+    auto nameless = FocusShape{7, {}, 50004, true, true, {10, 10, 300, 40}};
+    constexpr int for_ever = 1'000'000;
+    const std::tuple<const char*, std::function<void(World&)>, bool> cases[] = {
+        {"nothing has changed", [](World&) {}, true},
+        {"nobody ever says what has the keyboard", [](World& it) { it.stage->silent = for_ever; }, false},
+        {"it takes three questions, and then the box still has it", [](World& it) { it.stage->silent = 3; }, true},
+        {"it takes three questions, and then another box has it", [=](World& it) { set(it, other); it.stage->silent = 3; }, false},
+        {"another box has it at once", [=](World& it) { set(it, other); }, false},
+        {"the box is gone, and nobody says more", [](World& it) { it.stage->closed = true; it.stage->silent = for_ever; }, true},
+        {"the box is gone, and another one has the keyboard", [=](World& it) { it.stage->closed = true; set(it, other); }, false},
+        {"another control of the page has the keyboard", [=](World& it) { set(it, button); }, true},
+        {"Windows names a control for a page that does not answer", [=](World& it) { set(it, button); it.stage->answered = false; }, false},
+        {"Windows names only its own desktop window", [=](World& it) { set(it, desktop); }, false},
+        {"a box that will not say which one it is", [=](World& it) { set(it, nameless); }, false},
+        {"Windows has gone on to the desktop", [](World& it) { it.stage->silent = for_ever; it.stage->signs_in = true; }, true},
+        {"the desktop changes before anybody could ask", [](World& it) { it.stage->signed_in = true; }, false},
+    };
+    for (const auto& [what, happens, known] : cases) {
+        World it;
+        it.stage->at = [&it, happens = happens](InputStage here) { if (here == InputStage::after_delivery) happens(it); };
+        it.say(World::key("7", 55));
+        const auto outcome = it.outcome();
+        check(it.typed() == "+55 -55" && outcome == (known ? InputOutcome::delivered : InputOutcome::unknown), std::string(known ? "the character has arrived: " : "nobody knows where it went: ") + what);
+        check(it.input->account().delivery_doubted == !known && it.input->account().held == 0 && it.input->ended() == !known, "and the account says the same");
+    }
+    { // A Stop while nobody answers.
+        World it;
+        std::atomic<bool> there{false};
+        it.stage->at = [&](InputStage here) { if (here == InputStage::after_delivery) { it.stage->silent = for_ever; there = true; } };
+        it.say(World::key("7", 55));
+        check(it.until([&] { return there.load(); }), "a character is typed");
+        const auto began = GetTickCount64();
+        it.input->stop();
+        check(GetTickCount64() - began < 100 && it.settled().delivery_doubted && GetTickCount64() - began < 2'000, "a Stop waits for nothing, and the account is there in time");
+    }
+}
+
 // A click belongs to the place where the technician has pointed last, and to no other one.
 void pointing() {
     for (const auto kind : {ScreenKind::ordinary, ScreenKind::locked}) {
@@ -1089,6 +1141,7 @@ int main(int count, char** values) {
         releases();
         late_releases();
         waiting();
+        last_character();
         pointing();
         cleanup();
         lanes();

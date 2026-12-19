@@ -167,7 +167,7 @@ public:
 private:
     static constexpr std::size_t max_pictures = 48, max_waiting = 32;
     static constexpr std::uint64_t visible_us = 4'000'000, acquired_us = 2'000'000, transport_us = 250'000, clock_step_us = 5'000;
-    static constexpr int retry_ms = 20, retries = 10;
+    static constexpr int retry_ms = 20, retries = 10, answer_ms = 1'000; // Well within the time that a Stop has.
 
     struct Event {
         std::uint32_t dispatch = 0, last_move = 0; // The move before it, whatever became of that one.
@@ -398,6 +398,21 @@ private:
             return desk.enter(permit.desktop) && live(event, began, permit) ? std::move(strokes) : std::nullopt;
         }
 
+        // Whether a character has reached the box that it was meant for. When another box has the keyboard now, nobody knows which of
+        // the two has got it. But a character can also end a page, for example the last one of a PIN. That has to be seen: the box
+        // says that it is closed, another control of the same page has the keyboard, or Windows has gone on to the desktop. A question
+        // without an answer says nothing. It is asked again for a while, and then nobody knows.
+        bool arrived(InputDesk& desk, const Event& event, const InputPermit& permit) {
+            const auto& box = *event.picture.focus;
+            for (const auto end = GetTickCount64() + answer_ms;; Sleep(retry_ms)) {
+                const auto now = desk.after(permit.layout);
+                const bool same_page = now.shape && now.shape->process == box.process;
+                if (now.shape && now.shape->edit && !now.shape->identity.empty()) return same_page && now.shape->identity == box.identity;
+                if (now.closed || (same_page && now.answered && !now.shape->edit) || (permit.desktop != Desktop::standard && desk.enter(Desktop::standard))) return true;
+                if (GetTickCount64() >= end) return false;
+            }
+        }
+
         InputOutcome deliver(InputDesk& desk, const Event& event, std::uint64_t began, const InputPermit& permit) {
             const auto& action = *event.action;
             desk.reached(InputStage::before_validation);
@@ -436,10 +451,7 @@ private:
             const auto taken = std::min(desk.send(*strokes), strokes->size());
             desk.reached(InputStage::after_delivery);
             bool still = desk.enter(permit.desktop) && event.picture.unbroken(); // The first one knows at once, the second one also knows what is over again.
-            // A character can end a page, for example the last one of a PIN. But when another box has the keyboard now, nobody knows
-            // which of the two has got it.
-            if (still && taken && permit.kind == ScreenKind::sign_in && action.character)
-                if (const auto focus = desk.focus(permit.layout)) still = !focus->edit || same_focus(*focus, *event.picture.focus);
+            if (still && taken && permit.kind == ScreenKind::sign_in && action.character) still = arrived(desk, event, permit);
             const std::scoped_lock hold(lock);
             ++account.finished;
             if (!taken) return InputOutcome::refused; // Certainly none of it.
