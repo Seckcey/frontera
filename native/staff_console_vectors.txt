@@ -6,6 +6,7 @@
 # observe <console> <session> <lock> <logon> <prelogon> <desktop> <uac> <context> <helper> <layout> <width> <height> <stop coverage>
 # authority <view> <control>, settle <generation> <input|helper|peer|viewer> <complete>
 # capture <generation> <mapping> gives the next capture number, then captured <capture> <succeeded> and returned <capture>
+# wants_capture asks whether a new capture is due
 # frame <capture> <generation> <mapping> <picture number> <nonce byte>, ack <generation> <mapping> <picture number> <nonce byte>
 # input <generation> <mapping> <picture number> <nonce byte> <sequence> <elapsed> <effect> <slot>, then done <dispatch> <delivery>
 message switch host ok 46433031010000000100000000
@@ -1283,6 +1284,82 @@ trace release-all-waits-for-every-key 0 100000 50000 1 0
 60 done 3 delivered => ok controlling 1 1 1 none 0
 70 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
 80 screen => ok await_frame 0 2 2 none 0
+trace a-refused-sign-in-helper-may-exit 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 capture 1 1 => ok await_frame 0 1 1 none 0
+30 captured 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 capture 1 1 => ok controlling 1 1 1 none 0
+50 captured 2 1 => ok controlling 1 1 1 none 0
+51 frame 2 1 1 2 1 => ok controlling 1 1 1 none 0
+100 observe 1 1 unlocked 10 0 default 0 0 100 1 1280 800 local => ok switching 0 2 1 none 0
+110 helper_exited 100 => ok switching 0 3 1 none 0
+120 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 3 1 none 0
+125 screen => no switching 0 3 1 none 0
+130 settle 1 peer 1 => ok switching 0 3 1 none 0
+131 settle 1 viewer 1 => ok switching 0 3 1 none 0
+140 screen => ok await_frame 0 3 2 none 0
+150 capture 3 2 => ok await_frame 0 3 2 none 0
+150 captured 3 1 => ok await_frame 0 3 2 none 0
+151 frame 3 3 2 3 1 => ok await_ack 0 3 2 none 0
+160 ack 3 2 3 1 => ok controlling 1 3 2 none 0
+200 helper_exited 200 => no stopping 0 3 2 helper_lost 0
+trace a-refused-sign-in-helper-may-drop-its-panel 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 capture 1 1 => ok await_frame 0 1 1 none 0
+30 captured 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 observe 1 1 unlocked 10 0 default 0 0 100 1 1280 800 local => ok switching 0 2 1 none 0
+110 observe 1 1 unlocked 10 0 default 0 0 100 1 1280 800 none => ok switching 0 3 1 none 0
+120 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 4 1 none 0
+130 screen => ok await_frame 0 4 2 none 0
+140 capture 4 2 => ok await_frame 0 4 2 none 0
+140 captured 2 1 => ok await_frame 0 4 2 none 0
+141 frame 2 4 2 2 1 => ok await_ack 0 4 2 none 0
+150 ack 4 2 2 1 => ok controlling 1 4 2 none 0
+200 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 none => no stopping 0 4 2 panel_lost 0
+trace a-fresh-helper-seen-while-locked-may-serve 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 unknown 0 1 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 capture 1 1 => ok await_frame 0 1 1 none 0
+30 captured 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+100 helper_exited 100 => ok switching 0 2 1 none 0
+110 observe 1 1 locked 10 0 default 0 0 200 1 1280 800 milepost => ok switching 0 2 1 none 0
+120 screen => no switching 0 2 1 none 0
+130 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 3 1 none 0
+140 screen => ok await_frame 0 3 2 none 0
+150 capture 3 2 => ok await_frame 0 3 2 none 0
+150 captured 2 1 => ok await_frame 0 3 2 none 0
+151 frame 2 3 2 2 1 => ok await_ack 0 3 2 none 0
+160 ack 3 2 2 1 => ok controlling 1 3 2 none 0
+trace a-waiting-capture-is-replaced-in-time 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+15 wants_capture => no switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+25 wants_capture => ok await_frame 0 1 1 none 0
+30 capture 1 1 => ok await_frame 0 1 1 none 0
+31 wants_capture => no await_frame 0 1 1 none 0
+40 captured 1 1 => ok await_frame 0 1 1 none 0
+1029 wants_capture => no await_frame 0 1 1 none 0
+1030 wants_capture => ok await_frame 0 1 1 none 0
+1031 returned 1 => ok await_frame 0 1 1 none 0
+1032 capture 1 1 => ok await_frame 0 1 1 none 0
+1033 captured 2 1 => ok await_frame 0 1 1 none 0
+1034 frame 2 1 1 1 1 => ok await_ack 0 1 1 none 0
+2031 wants_capture => no await_ack 0 1 1 none 0
+2032 wants_capture => ok await_ack 0 1 1 none 0
+2040 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+2041 wants_capture => ok controlling 1 1 1 none 0
 trace last-generation 0 100000 50000 4294967295 0
 0 authority 1 1 => ok switching 0 4294967295 0 none 0
 10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 4294967295 0 none 0

@@ -70,6 +70,8 @@ export function classifyScreen(seen: ConsoleObservation): ScreenKind {
 const verified = (seen: ConsoleObservation): boolean => seen.prelogon !== (seen.logon !== 0);
 const sameFields = <T extends object>(a: T, b: T): boolean => (Object.keys(a) as (keyof T)[]).every(key => a[key] === b[key]);
 const sameStamp = (a: ScreenStamp, b: ScreenStamp): boolean => a.generation === b.generation && a.mapping === b.mapping;
+// Buffer.slice() shares its bytes with the original, so keep and hand out real copies.
+const copyFrame = (generation: number, mapping: number, id: Uint8Array): FrameRef => ({ generation, mapping, id: new Uint8Array(id) });
 const sameFrame = (a: FrameRef, b: FrameRef): boolean =>
   sameStamp(a, b) && a.id.length === b.id.length && a.id.every((byte, index) => byte === b.id[index]);
 
@@ -133,8 +135,8 @@ export class ConsoleState {
   // Give back an unpublished capture before starting the next one.
   get needsCapture(): boolean {
     if (this.#capture && !this.#capture.complete) return false;
-    return (this.#phase === 'await_frame' && !this.#capture)
-      || ((this.#phase === 'await_ack' || this.#phase === 'controlling') && this.#now - this.#acquiredAt >= ACQUIRE_MS);
+    if (this.#phase === 'await_frame') return !this.#capture || this.#now - this.#capture.begun >= ACQUIRE_MS;
+    return (this.#phase === 'await_ack' || this.#phase === 'controlling') && this.#now - this.#acquiredAt >= ACQUIRE_MS;
   }
   get needsFrame(): boolean {
     return this.#phase === 'await_frame'
@@ -147,11 +149,11 @@ export class ConsoleState {
     if (before && sameFields(before, seen)) return true;
     const end = this.#identity(seen);
     if (end !== 'none') return this.#finish(end, this.#now);
-    if (before && classifyScreen(before) === 'ordinary' && classifyScreen(seen) === 'ordinary' && before.helper === seen.helper
+    if (before && this.#servesDesktop && classifyScreen(seen) === 'ordinary' && before.helper === seen.helper
       && before.coverage === 'local' && seen.coverage !== 'local') return this.#finish('panel_lost', this.#now);
     if (before && !this.#retire()) return false;
     this.#seen = { ...seen };
-    if (this.#anchored && !this.#logon && seen.session === this.#session && seen.helper) this.#prelogonHelpers.add(seen.helper);
+    if (seen.prelogon && verified(seen) && seen.session === this.#session && seen.helper) this.#prelogonHelpers.add(seen.helper);
     return true;
   }
 
@@ -217,7 +219,7 @@ export class ConsoleState {
       || this.#now - this.#capture.begun >= FRESH_MS || this.#outstanding || sequence <= this.#lastFrame
       || (this.#phase !== 'await_frame' && this.#phase !== 'controlling')) return false;
     this.#lastFrame = sequence;
-    this.#outstanding = { generation: frame.generation, mapping: frame.mapping, id: frame.id.slice() };
+    this.#outstanding = copyFrame(frame.generation, frame.mapping, frame.id);
     this.#capture = null;
     this.#sentAt = this.#now;
     if (this.#phase === 'await_frame') this.#phase = 'await_ack';
@@ -293,6 +295,7 @@ export class ConsoleState {
   // The exit of this exact helper is verified, and it can never come back. That returns its own buffers only.
   helperExited(now: number, scope: ConsoleScope, helper: number): boolean {
     const live = this.#advance(now);
+    const desktop = this.#servesDesktop;
     if (!this.#owns(scope) || this.#phase === 'ended' || !helper || this.#exited.has(helper)) return false;
     this.#exited.add(helper);
     if (this.#owed.size && helper === this.#owedHelper) {
@@ -306,7 +309,7 @@ export class ConsoleState {
     if (!live || !this.#seen || helper !== this.#seen.helper) return true;
     const input = this.#held.size > 0 || this.#dispatches.size > 0;
     if (input) this.#lost = true;
-    if (input || classifyScreen(this.#seen) === 'ordinary') this.#finish(input ? 'unsettled' : 'helper_lost', this.#now);
+    if (input || desktop) this.#finish(input ? 'unsettled' : 'helper_lost', this.#now);
     else if (this.#retire()) this.#seen = null;
     if (this.#owedHelper === helper) this.#owed.delete('helper');
     return this.#phase === 'switching';
@@ -335,6 +338,13 @@ export class ConsoleState {
 
   // A helper that exited, or that served the sign-in page before the first sign-in, never shows another screen.
   #eligible(helper: number): boolean { return !this.#exited.has(helper) && !(this.#logon && this.#prelogonHelpers.has(helper)); }
+
+  // The desktop's own helper, not a sign-in helper that is waiting to be replaced.
+  get #servesDesktop(): boolean {
+    const seen = this.#seen;
+    return seen !== null && this.#logon !== 0 && seen.session === this.#session && seen.logon === this.#logon
+      && this.#eligible(seen.helper) && classifyScreen(seen) === 'ordinary';
+  }
 
   #identity(seen: ConsoleObservation): ConsoleEnd {
     if (!seen.console) return 'remote_session';
@@ -475,8 +485,8 @@ export class ViewerScreen {
     const sequence = decodeFrameAckPayload(message.frame)?.frameSeq ?? 0;
     if (sequence <= this.#lastFrame) return nothing;
     this.#lastFrame = sequence;
-    this.#pending = { generation: message.generation, mapping: message.mapping, id: message.frame.slice() };
-    return { clear: false, decode: { ...this.#pending, id: this.#pending.id.slice() } };
+    this.#pending = copyFrame(message.generation, message.mapping, message.frame);
+    return { clear: false, decode: copyFrame(message.generation, message.mapping, message.frame) };
   }
 
   // Call right before painting. A picture from an earlier screen must not reach the canvas.

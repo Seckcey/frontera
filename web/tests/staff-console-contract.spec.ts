@@ -6,7 +6,7 @@ import { ConsoleState, ViewerScreen, type ConsoleObservation, type ConsoleScope,
 import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, type ConsoleDirection, type ConsoleMessage, type StopCoverage } from '../src/staff-console-records';
 
 // The Agent keeps a copy of this file and checks the same hash, so the three versions cannot drift apart.
-const SHARED_SHA256 = '8ad35e2ec872028ef2f377e50c177721bd9cd838a523efe575f5a649d1b4b7f3';
+const SHARED_SHA256 = 'a3edc404970321f66b79a486666ad9aeb5a081287c153805147d351806378684';
 const text = readFileSync(fileURLToPath(new URL('../../native/staff_console_vectors.txt', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 const lines = text.split('\n').filter(line => line && !line.startsWith('#'));
 
@@ -77,6 +77,7 @@ function apply(state: ConsoleState, own: ConsoleScope, line: string): boolean {
     case 'stop': return state.stop(now, scope, words[0] as 'stop' | 'revoked');
     case 'receipt': return state.receipt(now, scope, n[0] === 1);
     case 'tick': state.tick(now); return true;
+    case 'wants_capture': state.tick(now); return state.needsCapture;
     default: throw new Error('Unknown event in the shared cases: ' + name);
   }
 }
@@ -183,4 +184,30 @@ test('the viewer acknowledges only the exact picture it painted on the current s
   screen.close();
   expect([screen.mayPaint(last), screen.painted(last, true)], 'nothing after Stop').toEqual([false, null]);
   expect(screen.receive({ op: 'switch', generation: 9, mapping: 0 }).clear).toBe(false);
+});
+
+test('identifiers are copied even when they arrive in a shared Buffer', () => {
+  const first = picture(1, 1, 1, 1);
+  const shared = Buffer.from(first.id);
+  const screen = new ViewerScreen();
+  screen.receive({ op: 'switch', generation: 1, mapping: 0 });
+  screen.receive({ op: 'screen', generation: 1, mapping: 1, kind: 'locked', coverage: 'milepost', width: 1280, height: 800 });
+  const decoding = screen.receive({ op: 'frame', generation: 1, mapping: 1, frame: shared, jpeg: new Uint8Array([255]) }).decode!;
+  decoding.id[8] = 2;
+  shared[8] = 3;
+  expect([screen.mayPaint(decoding), screen.mayPaint({ ...first, id: shared }), screen.mayPaint(first)]).toEqual([false, false, true]);
+
+  const wire = Buffer.from(encodeConsole({ op: 'ack', generation: 1, mapping: 1, frame: first.id }, 'viewer')!);
+  const ack = decodeConsole(wire, 'viewer');
+  wire.fill(0);
+  expect(ack).toEqual({ op: 'ack', generation: 1, mapping: 1, frame: first.id });
+
+  const scope = scopeUntil(50_000);
+  const state = new ConsoleState(scope, 0, 3_000);
+  expect(state.authority(0, scope, true, true) && state.observe(0, scope, lockScreen) && state.screen(0)).toBe(true);
+  const capture = state.beginCapture(0, state.stamp);
+  const sent = Buffer.from(first.id);
+  expect(state.endCapture(0, scope, capture, true) && state.frame(0, scope, capture, { ...first, id: sent })).toBe(true);
+  sent[8] = 2;
+  expect([state.ack(1, { ...first, id: sent }), state.ack(1, first)]).toEqual([false, true]);
 });

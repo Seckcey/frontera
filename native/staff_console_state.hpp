@@ -104,8 +104,8 @@ public:
     // Give back an unpublished capture before starting the next one.
     bool needs_capture() const {
         if (capture_ && !capture_->complete) return false;
-        return (phase_ == Phase::await_frame && !capture_) ||
-               ((phase_ == Phase::await_ack || phase_ == Phase::controlling) && now_ - acquired_at_ >= acquire_ms);
+        if (phase_ == Phase::await_frame) return !capture_ || now_ - capture_->begun >= acquire_ms;
+        return (phase_ == Phase::await_ack || phase_ == Phase::controlling) && now_ - acquired_at_ >= acquire_ms;
     }
     bool needs_frame() const {
         return phase_ == Phase::await_frame || (phase_ == Phase::controlling && !outstanding_ && now_ - sent_at_ >= fresh_ms);
@@ -115,11 +115,11 @@ public:
         if (!advance(now) || scope != scope_) return false;
         if (seen_ && *seen_ == seen) return true;
         if (const auto end = identity(seen); end != End::none) return finish(end, now_);
-        if (seen_ && classify(*seen_) == ScreenKind::ordinary && classify(seen) == ScreenKind::ordinary && seen_->helper == seen.helper &&
+        if (serves_desktop() && classify(seen) == ScreenKind::ordinary && seen_->helper == seen.helper &&
             seen_->coverage == Coverage::local_verified && seen.coverage != Coverage::local_verified) return finish(End::panel_lost, now_);
         if (seen_ && !retire()) return false;
         seen_ = seen;
-        if (anchored_ && !logon_ && seen.session == session_ && seen.helper) prelogon_helpers_.insert(seen.helper);
+        if (seen.prelogon && seen.verified() && seen.session == session_ && seen.helper) prelogon_helpers_.insert(seen.helper);
         return true;
     }
 
@@ -260,6 +260,7 @@ public:
     // The exit of this exact helper is verified, and it can never come back. That returns its own buffers only.
     bool helper_exited(Time now, const Scope& scope, std::uint32_t helper) {
         const bool live = advance(now);
+        const bool desktop = serves_desktop();
         if (scope != scope_ || phase_ == Phase::ended || !helper || !exited_.insert(helper).second) return false;
         if (owed_ && helper == owed_helper_) {
             owed_ &= ~bit(Owed::helper);
@@ -272,7 +273,7 @@ public:
         if (!live || !seen_ || helper != seen_->helper) return true;
         const bool input = !held_.empty() || !dispatches_.empty();
         if (input) lost_ = true;
-        if (input || classify(*seen_) == ScreenKind::ordinary) finish(input ? End::unsettled : End::helper_lost, now_);
+        if (input || desktop) finish(input ? End::unsettled : End::helper_lost, now_);
         else if (retire()) seen_.reset();
         if (owed_helper_ == helper) owed_ &= ~bit(Owed::helper);
         return phase_ == Phase::switching;
@@ -307,6 +308,11 @@ private:
     }
     // A helper that exited, or that served the sign-in page before the first sign-in, never shows another screen.
     bool eligible(std::uint32_t helper) const { return !exited_.contains(helper) && !(logon_ && prelogon_helpers_.contains(helper)); }
+    // The desktop's own helper, not a sign-in helper that is waiting to be replaced.
+    bool serves_desktop() const {
+        return seen_ && logon_ && seen_->session == session_ && seen_->logon == logon_ && eligible(seen_->helper) &&
+               classify(*seen_) == ScreenKind::ordinary;
+    }
     bool showing() const { return phase_ == Phase::await_frame || phase_ == Phase::await_ack || phase_ == Phase::controlling; }
 
     End identity(const Observation& seen) {

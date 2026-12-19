@@ -108,7 +108,7 @@ export function decodeConsole(bytes: Uint8Array, direction: ConsoleDirection): C
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const stamp = { generation: view.getUint32(5), mapping: view.getUint32(9) };
   if (!stamp.generation || (op === 'switch') !== (stamp.mapping === 0)) return null;
-  const body = bytes.slice(HEADER_BYTES);
+  const body = new Uint8Array(bytes.subarray(HEADER_BYTES)); // A copy, also when given a Buffer.
 
   if (op === 'switch') return body.length ? null : { op, ...stamp };
   if (op === 'screen') {

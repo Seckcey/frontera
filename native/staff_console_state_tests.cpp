@@ -62,6 +62,7 @@ bool apply(ConsoleState& state, const Scope& own, Time now, std::istringstream& 
     }
     if (event == "screen") return state.screen(now);
     if (event == "tick") { state.tick(now); return true; }
+    if (event == "wants_capture") { state.tick(now); return state.needs_capture(); }
     if (event == "stop") {
         std::string reason;
         words >> reason;
