@@ -167,7 +167,7 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	defer gone()
 
 	deadline := time.After(90 * time.Second)
-	colors, painted := map[string][3]int{}, map[string]int{}
+	colors, painted, typed := map[string][3]int{}, map[string]int{}, map[string]bool{}
 	var heard []string
 	var hostEnd, viewerEnd string
 	next := func() string {
@@ -190,6 +190,11 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 					}
 				}
 				painted[fields[2]]++
+			case len(fields) >= 4 && fields[1] == "typed": // Every key of the browser, through every check up to the keyboard.
+				if fields[3] != "right" || typed[fields[2]] {
+					t.Fatalf("%s\n%s", word, strings.Join(heard, "\n"))
+				}
+				typed[fields[2]] = true
 			case fields[1] == "failed":
 				t.Fatalf("%s\n%s", word, strings.Join(heard, "\n"))
 			case strings.HasPrefix(word, "host ended "):
@@ -219,9 +224,9 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	}
 	tell(fmt.Sprintf("begin %s %s %s %d %s wss://%s %s %s", sess.IDString(), encodeB64URL(binding[:]), encodeB64URL(auth.PublicKey()), sess.HardExpiry().UnixMilli(), viewerOrigin, hostHost, tickets.Control, tickets.Media))
 
-	for screen := 1; screen <= 6; screen++ { // Each new page is painted before Windows goes to the next.
+	for screen := 1; screen <= 6; screen++ { // Each new page is painted and typed on before Windows goes to the next.
 		tell(fmt.Sprintf("show %d", screen))
-		for before := len(painted); len(painted) == before; {
+		for before := len(painted); len(painted) == before || !typed[fmt.Sprint(screen)]; {
 			next()
 		}
 	}
@@ -263,5 +268,5 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	case <-deadline:
 		t.Fatal("the host program does not end")
 	}
-	t.Logf("%d screens, %d pictures, %s", len(painted), total, hostEnd)
+	t.Logf("%d screens, %d pictures, typed on %d, %s", len(painted), total, len(typed), hostEnd)
 }

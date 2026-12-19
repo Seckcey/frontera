@@ -55,7 +55,6 @@ try {
     Build panel_tests panel_tests ('secure_console_panel', 'secure_console_observation')
     Build input_tests ('input_tests', 'fake_crypto') (@('secure_console_input', 'secure_console_link') + $capture)
     Build input_windows_tests input_windows_tests (@('secure_console_input', 'secure_console_input_windows', 'secure_console_link') + $capture)
-    Build viewer_fixture viewer_fixture $ends
     # With the test encryption, so this one is for the isolated test machine only.
     Build console_peer_fixture fake_crypto $peer '/DFRONTERA_PEER_FIXTURE'
 
@@ -74,9 +73,11 @@ try {
         Build input_real ('input_tests', 'viewer_crypto') (@('secure_console_input', 'secure_console_signature', 'secure_console_link', 'staff_peer_crypto') + $capture) ($with + '/DFRONTERA_REAL') $library
         Build console_peer_real @() ($peer + 'staff_peer_crypto') ($with + '/DFRONTERA_PEER_FIXTURE' + '/DFRONTERA_TEST_CERTIFICATE') $library
         Build helper_fixture @() ($helper + 'secure_console_signature') ($with + '/DFRONTERA_HELPER_FIXTURE') (@($library) + $window)
+        Build viewer_fixture viewer_fixture ($ends + 'staff_peer_crypto') $with $library
         $programs += @(New-FronteraConsolePrograms $Sodium @($flags | Where-Object { $_ -ne '/MP' }) $Out | Where-Object { $_ -like '*Frontera.Console.exe' })
     } else {
         Build helper_fixture fake_signature $helper '/DFRONTERA_HELPER_FIXTURE' $window
+        Build viewer_fixture ('viewer_fixture', 'fake_crypto') $ends
     }
     foreach ($program in $programs + (Join-Path $Out 'helper_fixture.exe')) {
         if ((Get-FronteraConsoleMarker $program) -cne $fronteraConsoleMarker) { throw "$program does not carry the marker that the Agent looks for." }

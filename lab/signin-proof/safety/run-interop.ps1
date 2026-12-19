@@ -17,8 +17,9 @@ try { & go test -c -o $test ./internal/tunnel; if ($LASTEXITCODE -ne 0) { throw 
 & (Join-Path $VisualStudioPath 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
 Push-Location $Out
 try {
-    $parts = 'staff_console_attempt', 'staff_peer_control', 'staff_console_encoder', 'staff_peer_transport', 'staff_peer_records', 'staff_peer_sockets', 'staff_peer_crypto', 'secure_console_capture', 'secure_console_observation', 'secure_console_page' | ForEach-Object { Join-Path $native "$_.cpp" }
-    & cl.exe /nologo /std:c++20 /EHsc /W4 /WX /permissive- /utf-8 /O2 /MT /DUNICODE /D_UNICODE /DFRONTERA_TEST_CERTIFICATE /DSODIUM_STATIC "/I$(Join-Path $Sodium 'include')" (Join-Path $PSScriptRoot 'interop_host.cpp') @parts /Feinterop_host.exe /link $library winhttp.lib crypt32.lib bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
+    . (Join-Path $native 'console_build.ps1')
+    $parts = @('staff_console_attempt', 'staff_peer_control', 'staff_console_encoder', 'staff_peer_transport', 'staff_peer_records', 'staff_peer_sockets', 'staff_peer_crypto', 'staff_shared_helper', 'secure_console_signature') + $fronteraShared | ForEach-Object { Join-Path $native "$_.cpp" }
+    & cl.exe /nologo /std:c++20 /EHsc /W4 /WX /permissive- /utf-8 /O2 /MT /MP /DUNICODE /D_UNICODE /DFRONTERA_TEST_CERTIFICATE /DSODIUM_STATIC "/I$(Join-Path $Sodium 'include')" (Join-Path $PSScriptRoot 'interop_host.cpp') @parts /Feinterop_host.exe /link $library winhttp.lib crypt32.lib bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
     if ($LASTEXITCODE -ne 0) { throw 'interop_host did not build.' }
 } finally { Pop-Location }
 $env:FRONTERA_INTEROP_HOST = Join-Path $Out 'interop_host.exe'

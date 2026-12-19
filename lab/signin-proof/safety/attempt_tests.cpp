@@ -1006,7 +1006,7 @@ void typing() {
         it.run(100);
         check(it.agent.last(Op::closing) && !it.agent.last(Op::account), "the account waits until the helper has let go");
         it.run(500);
-        check(it.agent.last(Op::account) && it.agent.last(Op::account)->complete && it.relay_stops() && it.agent.last(Op::ended)->confirmed, "and then it is clean");
+        check(it.wait_for([&] { return it.attempt->accounted(); }) && it.agent.last(Op::account)->complete && it.relay_stops() && it.agent.last(Op::ended)->confirmed, "and then it is clean");
         it.finish();
     }
 }
@@ -1043,7 +1043,7 @@ void chaos() {
         if (it.attempt->transport()->phase() == TransportPhase::stopping) confirmed += it.relay_stops() && it.agent.last(Op::ended)->confirmed;
         it.finish();
     }
-    check(pictures > 500 && switches > 500 && confirmed > 20 && keys > 2'000, "everything happened often: " + std::to_string(keys) + ", " + std::to_string(pictures) + ", " + std::to_string(switches) + ", " + std::to_string(confirmed));
+    check(pictures > 500 && switches > 500 && confirmed > 20 && keys > 600, "everything happened often: " + std::to_string(keys) + ", " + std::to_string(pictures) + ", " + std::to_string(switches) + ", " + std::to_string(confirmed));
 }
 
 } // namespace

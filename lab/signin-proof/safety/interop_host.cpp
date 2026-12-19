@@ -1,12 +1,17 @@
-// TEST ONLY. The Windows host of the browser test: the real attempt, connection, sockets and encryption, with a played Agent and
-// helper that draw plain colors. server/internal/tunnel/console_browser_test.go starts it and speaks to it in lines.
+// TEST ONLY. The Windows host of the browser test: the real attempt, connection, sockets and encryption, the real link to a helper
+// and the real part of the helper that types, with the real check of signatures. The Agent is played, and so is Windows: it shows
+// plain colors and has a keyboard that only notes what arrives. Nothing here ever types. A key from the browser has to pass every
+// check that there is. server/internal/tunnel/console_browser_test.go starts this and speaks to it in lines.
 // Usage: interop_host <SHA-256 of the relay's certificate>
 
 #include "../../../native/staff_console_attempt.hpp"
 #include "../../../native/staff_peer_sockets.hpp"
+#include "../../../native/staff_shared_helper.hpp"
 
+#include <atomic>
 #include <deque>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -41,28 +46,147 @@ struct Agent final : control::Port {
     const std::optional<control::Id>& attempt() const override { return known; }
 };
 
-struct Helper final : HelperPort {
-    PeerSockets& clock;
-    const std::uint32_t& front;
-    std::optional<CaptureAsk> work;
-    double ready = 0;
-    bool stopped = false;
+std::uint64_t shared_now() { // The one clock that all programs of an attempt share.
+    static const LONGLONG frequency = [] { LARGE_INTEGER value{}; QueryPerformanceFrequency(&value); return value.QuadPart; }();
+    LARGE_INTEGER ticks{};
+    QueryPerformanceCounter(&ticks);
+    return static_cast<std::uint64_t>(ticks.QuadPart / frequency * 1'000'000 + ticks.QuadPart % frequency * 1'000'000 / frequency);
+}
 
-    Helper(PeerSockets& time, const std::uint32_t& screen) : clock(time), front(screen) {}
-    bool begin(const CaptureAsk& ask) override { if (work || stopped) return false; work = ask; ready = clock.now().monotonic + 20; return true; }
-    std::optional<CaptureAnswer> finished() override {
-        const auto now = clock.now().monotonic;
-        if (!work || (!stopped && now < ready)) return std::nullopt;
-        CaptureAnswer answer{*std::exchange(work, std::nullopt), {}, now + 200, {}};
-        answer.nonce.fill(static_cast<std::uint8_t>(answer.ask.number % 255 + 1));
-        if (!stopped && answer.ask.context == front && answer.picture.reserve(answer.ask.width, answer.ask.height)) {
-            auto pixels = answer.picture.pixels();
-            for (std::size_t at = 0; at < pixels.size(); ++at) pixels[at] = at % 4 == 3 ? 255 : color_of(front, static_cast<int>(at % 4));
-        }
-        return answer;
+// What the played keyboard has heard, on which screen.
+std::atomic<std::uint32_t> front{1};
+std::mutex noting;
+std::map<std::uint32_t, std::string> noted;
+
+struct Keys final : secure_console::Keyboard { // American, as far as the test needs it. The place of a key is its number here.
+    std::optional<Place> find(wchar_t character) const override {
+        if (character >= L'a' && character <= L'z') return Place{static_cast<std::uint16_t>(character - 32), false, false};
+        if (character >= L'A' && character <= L'Z') return Place{static_cast<std::uint16_t>(character), true, false};
+        if (character >= L'0' && character <= L'9') return Place{static_cast<std::uint16_t>(character), false, false};
+        if (character == L'!') return Place{49, true, false};
+        return std::nullopt;
     }
-    void stop() override { stopped = true; }
-    bool given_back() override { return !work || stopped; }
+    std::uint16_t scan(std::uint16_t key) const override { return key; }
+    std::optional<wchar_t> gives(std::uint16_t key, std::uint16_t, bool shift) const override {
+        if (key >= 65 && key <= 90) return static_cast<wchar_t>(shift ? key : key + 32);
+        if (key == 49 && shift) return L'!';
+        return key >= 48 && key <= 57 && !shift ? std::optional(static_cast<wchar_t>(key)) : std::nullopt;
+    }
+};
+const secure_console::FocusShape password_box{7, {42}, 50'004, true, true, {200, 150, 440, 180}};
+
+struct Desk final : secure_console::InputDesk {
+    secure_console::Pixel at;
+    bool enter(secure_console::Desktop) override { return true; }
+    bool settled(const secure_console::InputPermit& permit) override { return permit.context == front; }
+    std::optional<secure_console::FocusShape> focus(const secure_console::LayoutIdentity&) override { return password_box; }
+    std::unique_ptr<secure_console::Keyboard> keyboard() override { return std::make_unique<Keys>(); }
+    bool reachable(bool) override { return true; }
+    bool modifiers_down(bool) override { return false; }
+    bool is_down(const secure_console::Stroke&) override { return false; }
+    std::optional<secure_console::Pixel> cursor() override { return at; }
+    std::size_t send(std::span<const secure_console::Stroke> strokes) override {
+        const std::scoped_lock held(noting);
+        auto& all = noted[front];
+        for (const auto& stroke : strokes) {
+            using Kind = secure_console::Stroke::Kind;
+            if (stroke.kind == Kind::move) { at = {stroke.x, stroke.y}; all += "m"; continue; }
+            all += (stroke.up ? "-" : "+") + std::string(stroke.kind == Kind::button ? "b" : "") + std::to_string(stroke.code);
+        }
+        return strokes.size();
+    }
+};
+
+// Both ends of the real link, in one process. Each end holds the other one to the order, and every record is really written and read.
+using SlotMessage = secure_console::peer_link::Message;
+using SlotOp = secure_console::peer_link::Op;
+struct Wire { std::deque<records::Buffer> to_helper, to_peer; };
+struct End final : secure_console::PeerPort {
+    std::shared_ptr<Wire> wire;
+    bool helper;
+    secure_console::peer_link::Order order;
+    std::uint32_t sent = 0, received = 0;
+    const secure_console::LinkId link{3};
+    End(std::shared_ptr<Wire> on, bool is_helper) : wire(std::move(on)), helper(is_helper) {}
+    std::optional<SlotMessage> next() override {
+        auto& from = helper ? wire->to_helper : wire->to_peer;
+        if (from.empty()) return std::nullopt;
+        auto message = secure_console::peer_link::decode(from.front(), link, ++received);
+        from.pop_front();
+        if (!message || !order.next(*message)) quit("something arrived between peer and helper that does not follow");
+        return message;
+    }
+    bool send(const SlotMessage& message) override {
+        auto record = secure_console::peer_link::encode(message, link, sent + 1);
+        if (!record || !order.next(message)) return false;
+        ++sent;
+        (helper ? wire->to_peer : wire->to_helper).push_back(std::move(*record));
+        return true;
+    }
+    bool failed() const override { return false; }
+};
+
+// The helper's side. The Agent's leave comes to it directly, and never over the peer.
+struct Helper {
+    std::shared_ptr<Wire> wire = std::make_shared<Wire>();
+    std::vector<std::uint8_t> memory = std::vector<std::uint8_t>(secure_console::slot_header_bytes + std::size_t{width} * height * 4);
+    End link{wire, true};
+    secure_console::InputLane input{secure_console::console_input([] { return std::make_unique<Desk>(); }, shared_now, secure_console::signed_by), [this](const SlotMessage& news) { return !closed && link.send(news); }};
+    std::optional<CaptureAsk> ask;
+    secure_console::InputPermit leave;
+    std::uint64_t asked_at = 0;
+    std::uint32_t publication = 0, out = 0;
+    bool stopping = false, closed = false;
+
+    static secure_console::LayoutIdentity display() { return {1, 0, 1, L"played", 0, 0, width, height, 1, 96}; }
+    void permit(const staff_console::Stamp& stamp, std::uint32_t context, const staff_console::Key32& manifest, const staff_console::Key32& viewer) {
+        leave = {stamp, staff_console::ScreenKind::sign_in, false, true, 2, 5, context, context, secure_console::Desktop::winlogon, display(), shared_now() + 250'000, manifest, viewer, [] { return false; }, nullptr};
+        input.permit(leave);
+    }
+    void step() {
+        const auto now = shared_now();
+        while (const auto message = link.next()) {
+            if (input.heard(*message, now)) continue;
+            if (message->op == SlotOp::ask) { ask = message->ask; asked_at = now; }
+            if (message->op == SlotOp::give_back) {
+                std::fill(memory.begin(), memory.end(), std::uint8_t{0});
+                out = 0;
+                SlotMessage news;
+                news.op = SlotOp::wiped;
+                news.publication = message->publication;
+                link.send(news);
+            }
+        }
+        if (ask && (stopping || now - asked_at >= 20'000)) {
+            SlotMessage news;
+            news.op = SlotOp::answer;
+            news.ask = *std::exchange(ask, std::nullopt);
+            if (!stopping && news.ask.context == front) {
+                const secure_console::SlotHeader header{secure_console::slot_magic, ++publication, news.ask.number, width, height};
+                std::memcpy(memory.data(), &header, sizeof(header));
+                for (std::size_t at = 0; at < std::size_t{width} * height * 4; ++at) memory[secure_console::slot_header_bytes + at] = at % 4 == 3 ? 255 : color_of(front, static_cast<int>(at % 4));
+                news.publication = out = publication;
+                news.until = now + 200'000;
+                crypto::random(news.nonce);
+                secure_console::InputPicture picture;
+                picture.ref = {{}, 2, 5, secure_console::Desktop::winlogon, news.ask.stamp, news.ask.context, display(), news.ask.number, 0, news.until};
+                picture.nonce = news.nonce;
+                picture.began_at = asked_at;
+                picture.page_revision = news.ask.context;
+                picture.focus = password_box;
+                picture.unbroken = [was = front.load()] { return front == was; };
+                input.published(picture);
+            }
+            link.send(news);
+        }
+        input.step(now);
+        if (stopping && !closed && !ask && !out && input.settled()) {
+            SlotMessage last;
+            last.op = SlotOp::closing;
+            closed = link.send(last);
+        }
+    }
+    void finish() { if (!std::exchange(stopping, true)) input.stop(shared_now()); }
 };
 
 std::mutex reading;
@@ -79,8 +203,8 @@ int main(int count, char** values) {
     options.test_certificate = certificate;
     PeerSockets sockets(options);
     Agent agent;
-    std::uint32_t front = 1;
-    auto attempt = std::make_unique<ConsoleAttempt>(agent, sockets, [&](const control::Message&) { return std::make_unique<Helper>(sockets, front); });
+    Helper helper;
+    auto attempt = std::make_unique<ConsoleAttempt>(agent, sockets, [&](const control::Message&) { return std::make_unique<SharedHelper>(std::make_unique<End>(helper.wire, false), helper.memory); });
 
     std::thread([] { for (std::string line; std::getline(std::cin, line);) { const std::scoped_lock held(reading); lines.push_back(line); } ExitProcess(3); }).detach();
 
@@ -93,38 +217,62 @@ int main(int count, char** values) {
     std::uint64_t version = 0;
     double last_permit = -1e9;
     bool active = false, stopping = false;
+    crypto::Key authority{};
+    staff_console::Key32 manifest{}, viewer{}; // As the Agent finds them in what the relay's authority has signed.
+    staff_console::Stamp screen;
+    std::uint32_t screen_shows = 0, told = 0;
     while (true) {
         while (attempt->transport() && sockets.deliver(*attempt->transport())) {}
         const auto now = sockets.now().monotonic;
         if (active && !stopping && now - last_permit >= 80) {
             auto permit = made(Op::permit);
-            permit.permit = {++version, static_cast<std::uint64_t>(now * 1'000), static_cast<std::uint64_t>((now + 400) * 1'000), true, false,
+            permit.permit = {++version, static_cast<std::uint64_t>(now * 1'000), static_cast<std::uint64_t>((now + 400) * 1'000), true, true,
                              {true, 2, staff_console::Lock::locked, 1, false, staff_console::Desktop::winlogon, false, front, 5, 3, width, height, staff_console::Coverage::milepost_only}};
             agent.say(permit);
             last_permit = now;
+            if (screen.mapping && screen_shows == front) helper.permit(screen, screen_shows, manifest, viewer);
+            else helper.input.withdraw(shared_now());
         }
         attempt->step();
+        helper.step();
+        { // P, a, 7, !, Backspace and Enter after a click, with the Shift that each one needs. Everything else is wrong.
+            const std::scoped_lock held(noting);
+            const std::string right = "m+b0m-b0" "+16+80-80-16" "+65-65" "+55-55" "+16+49-49-16" "+8-8" "+13-13";
+            for (const auto& [on, all] : noted) if (on > told && (all.size() >= right.size() || !right.starts_with(all))) {
+                std::cout << "typed " << on << (all == right ? " right" : " wrong " + all) << std::endl;
+                told = on;
+            }
+        }
         for (; !agent.heard.empty(); agent.heard.pop_front()) {
             const auto& news = agent.heard.front();
+            if (news.op == Op::evidence && news.kind == 1) {
+                const auto envelope = open_envelope(news.envelope, authority);
+                const auto key = envelope && envelope->fields.text("viewerSign") ? key_from(*envelope->fields.text("viewerSign")) : std::nullopt;
+                if (!key) quit("manifest");
+                manifest = crypto::sha256(envelope->body);
+                viewer = *key;
+            }
+            if (news.op == Op::screen) { screen = {news.generation, news.mapping}; screen_shows = news.mapping ? front.load() : 0; helper.input.withdraw(shared_now()); }
             if (news.op == Op::keys) std::cout << "keys " << attempt->transport()->exchange_key() << ' ' << attempt->transport()->signing_key() << std::endl;
             if (news.op == Op::begun) {
-                auto helper = made(Op::helper);
-                helper.helper = 5;
-                helper.process = helper.size = 1;
-                helper.section = 1;
-                helper.channel = 2;
-                helper.link.fill(3);
-                agent.say(helper);
+                auto given = made(Op::helper);
+                given.helper = 5;
+                given.process = given.size = 1;
+                given.section = 1;
+                given.channel = 2;
+                given.link.fill(3);
+                agent.say(given);
                 active = true;
             }
             if (news.op == Op::screen && news.mapping) std::cout << "screen " << news.generation << ' ' << +color_of(front, 2) << ' ' << +color_of(front, 1) << ' ' << +color_of(front, 0) << std::endl;
-            if (news.op == Op::closing) stopping = true;
+            if (news.op == Op::closing) { stopping = true; helper.finish(); }
             if (news.op == Op::account) {
                 auto release = made(Op::release);
                 release.generation = news.generation;
-                release.complete = news.complete;
+                const auto account = helper.input.account(); // The helper's own word, and not the peer's.
+                release.complete = news.complete && account.work_settled && account.inputs_released && !account.delivery_doubted && account.started == account.finished;
                 agent.say(release);
-                std::cout << "account " << (news.complete ? "complete" : "incomplete") << std::endl;
+                std::cout << "account " << (release.complete ? "complete" : "incomplete") << std::endl;
             }
             if (news.op == Op::ended) {
                 std::cout << "ended " << (news.is_signed ? "signed " : "unsigned ") << (news.confirmed ? "confirmed " : "unconfirmed ") << news.why << std::endl;
@@ -144,18 +292,23 @@ int main(int count, char** values) {
                 begin.run.fill(1);
                 begin.begin.fill(2);
                 words >> begin.session >> begin.binding >> begin.authority >> begin.hard_expiry >> begin.viewer_origin >> begin.socket_target >> begin.control_ticket >> begin.media_ticket;
-                if (!words) quit("begin");
+                const auto key = key_from(begin.authority);
+                if (!words || !key) quit("begin");
+                authority = *key;
                 agent.say(begin);
             } else if (word == "show") {
-                words >> front;
+                std::uint32_t next = 0;
+                words >> next;
+                front = next;
             } else if (word == "stop" && !stopping) {
                 stopping = true;
+                helper.finish();
                 auto stop = made(Op::stop);
                 stop.reason = 1;
                 agent.say(stop);
             }
         }
-        WaitForSingleObject(sockets.ready(), 5);
+        WaitForSingleObject(sockets.ready(), 2);
     }
     sockets.flushed(1'000);
     attempt.reset();
