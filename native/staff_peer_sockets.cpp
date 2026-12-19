@@ -43,6 +43,13 @@ struct PeerSockets::Queue {
     }
 };
 
+double monotonic_ms() {
+    static const double per_ms = [] { LARGE_INTEGER ticks{}; QueryPerformanceFrequency(&ticks); return static_cast<double>(ticks.QuadPart) / 1'000; }();
+    LARGE_INTEGER count{};
+    QueryPerformanceCounter(&count);
+    return static_cast<double>(count.QuadPart) / per_ms;
+}
+
 // One lane. Windows' callbacks hold a share each until the handle they belong to is really closed.
 struct PeerSockets::Lane_ {
     Lane lane;
@@ -52,7 +59,8 @@ struct PeerSockets::Lane_ {
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr); // Nothing more will be sent.
     std::size_t limit = 0; // The largest message this lane may receive.
     bool silent = false, closing = false, goodbye = false, ended = false, sending = false;
-    std::deque<std::pair<bool, Bytes>> outgoing; // The first one belongs to Windows while `sending`.
+    struct Outgoing { bool text = false; Bytes data; double until = 0; };
+    std::deque<Outgoing> outgoing; // The first one belongs to Windows while `sending`.
     std::size_t waiting = 0;
     std::array<std::uint8_t, 16'384> piece{};
     Bytes message;
@@ -109,7 +117,8 @@ struct PeerSockets::Lane_ {
             if (result != NO_ERROR && result != ERROR_IO_PENDING) end();
             return;
         }
-        auto& [text, data] = outgoing.front();
+        auto& [text, data, until] = outgoing.front();
+        if (monotonic_ms() >= until) return end(); // Too old. The other side could not go on without it, so this is the end.
         sending = true;
         if (WinHttpWebSocketSend(socket, text ? WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE : WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, data.data(), static_cast<DWORD>(data.size())) != NO_ERROR) end();
     }
@@ -155,7 +164,7 @@ struct PeerSockets::Lane_ {
             if (information && length >= sizeof(WINHTTP_WEB_SOCKET_STATUS)) it->received(*static_cast<WINHTTP_WEB_SOCKET_STATUS*>(information)); else it->end();
             break;
         case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
-            if (!it->outgoing.empty()) { it->waiting -= it->outgoing.front().second.size(); it->outgoing.pop_front(); }
+            if (!it->outgoing.empty()) { it->waiting -= it->outgoing.front().data.size(); it->outgoing.pop_front(); }
             it->sending = false;
             it->pump();
             break;
@@ -189,13 +198,10 @@ PeerSockets::~PeerSockets() {
 }
 
 Clock PeerSockets::now() {
-    static const double per_ms = [] { LARGE_INTEGER ticks{}; QueryPerformanceFrequency(&ticks); return static_cast<double>(ticks.QuadPart) / 1'000; }();
-    LARGE_INTEGER count{};
     FILETIME time{};
-    QueryPerformanceCounter(&count);
     GetSystemTimePreciseAsFileTime(&time);
     const auto wall = static_cast<std::int64_t>(std::uint64_t{time.dwHighDateTime} << 32 | time.dwLowDateTime);
-    return {static_cast<double>(count.QuadPart) / per_ms, (wall - 116'444'736'000'000'000) / 10'000};
+    return {monotonic_ms(), (wall - 116'444'736'000'000'000) / 10'000};
 }
 
 bool PeerSockets::connect(Lane lane, const SocketAddress& address, std::string_view path, std::string_view origin) {
@@ -230,13 +236,13 @@ bool PeerSockets::connect(Lane lane, const SocketAddress& address, std::string_v
     return false;
 }
 
-bool PeerSockets::send(Lane lane, bool text, Bytes data) {
+bool PeerSockets::send(Lane lane, bool text, Bytes data, double until) {
     const auto& it = lanes_[static_cast<std::size_t>(lane)];
     if (!it || data.empty()) return false;
     const std::scoped_lock held(it->lock);
     if (it->ended || it->closing || !it->socket) return false;
     it->waiting += data.size();
-    it->outgoing.emplace_back(text, std::move(data));
+    it->outgoing.push_back({text, std::move(data), until});
     it->pump();
     return !it->ended;
 }

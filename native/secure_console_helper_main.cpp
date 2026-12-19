@@ -61,10 +61,11 @@ int run(const LinkId& link, const std::wstring& name) {
         made.memory = {static_cast<std::uint8_t*>(owned->view), open.section_bytes};
         made.owner = owned;
         return made;
-    }, windows_screen_source(), shared_now);
+    }, windows_screen_source(), shared_now, windows_display());
 
     // Looking has a thread of its own, so a call that hangs never holds up a withdrawal.
-    const HANDLE looked = CreateEventW(nullptr, FALSE, FALSE, nullptr), ended = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const HANDLE looked = CreateEventW(nullptr, FALSE, FALSE, nullptr), again = CreateEventW(nullptr, FALSE, FALSE, nullptr), ended = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::uint64_t told = 0;
     std::thread looking;
     while (!helper.over()) {
         helper.step();
@@ -76,8 +77,11 @@ int run(const LinkId& link, const std::wstring& name) {
                     const auto at = shared_now();
                     helper.looked(observer.read(), at);
                     SetEvent(looked);
-                } while (WaitForSingleObject(ended, 100) == WAIT_TIMEOUT);
+                    const HANDLE either[] = {ended, again};
+                    if (WaitForMultipleObjects(2, either, FALSE, 100) == WAIT_OBJECT_0) break;
+                } while (true);
             });
+        if (std::exchange(told, helper.pages_told()) != helper.pages_told()) SetEvent(again); // The Agent judges a page together with a look.
         const auto now = shared_now(), wake = helper.next_wake();
         const HANDLE waits[] = {looked, agent.ready(), peer ? peer->ready() : looked};
         const bool failed = agent.failed() || (peer && peer->failed()); // Then the handle stays signaled and says nothing new.

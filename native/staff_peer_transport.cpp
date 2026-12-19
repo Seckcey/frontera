@@ -223,7 +223,8 @@ bool PeerTransport::send_record(RecordKind kind, View plain, double cutoff) {
     }
     // Everything that takes time comes first. The last look at the clock decides, right before the packet leaves.
     if (packet->size() > max_host_media_bytes || port_.buffered(Lane::media) + packet->size() > max_media_buffered || !allowed()) return false;
-    return port_.send(Lane::media, false, std::move(*packet));
+    if (kind == RecordKind::frame) cutoff = std::min({cutoff, local_->monotonic, hard_.monotonic});
+    return port_.send(Lane::media, false, std::move(*packet), cutoff);
 }
 
 // ---- the authority's questions
@@ -455,6 +456,7 @@ bool PeerTransport::send_screen(const staff_console::Message& screen) {
 std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff_console::Stamp stamp, View jpeg, double fresh_until, const std::function<bool(const staff_console::FrameRef&)>& accept) {
     const auto timely = [&] { return port_.now().monotonic < fresh_until; };
     if (payload_ != Payload::console || !stamp_.mapping || stamp != stamp_ || jpeg.empty() || jpeg.size() > picture_room() || !timely()) return std::nullopt;
+    if (port_.buffered(Lane::media)) return std::nullopt; // It would wait behind something else, and it has no time for that.
     staff_console::Message message;
     message.op = staff_console::Op::frame;
     message.generation = stamp.generation;

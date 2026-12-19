@@ -75,7 +75,7 @@ struct Message {
     std::uint8_t kind = 0;                            // evidence: 1 manifest, 2 stop, 3 ended
     std::string envelope, other;                      // evidence; granted: the host's lease and the viewer's
     std::uint64_t sequence = 0, wall = 0;             // granted; ended has the time
-    std::uint64_t until = 0;                          // granted
+    std::uint64_t until = 0;                          // granted; closing: when it stopped
     std::uint32_t generation = 0, mapping = 0;        // screen; settled, account and release have the first one
     std::uint8_t kinds = 0;                           // settled: input 1, helper 2, peer 4, viewer 8
     bool complete = false;                            // settled, account, release

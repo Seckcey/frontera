@@ -43,22 +43,28 @@ enum class Op : std::uint8_t {
     permit,   // Until then this screen may be looked at. Without a mapping it may only be compared, and nobody gets to see it.
     revoke,   // Nothing may be looked at any more.
     finish,   // The last one.
+    wake,     // Once at most: the display is off, and may be turned on for this screen until then.
+    keep,     // The display stays on from now, or no longer.
     // From the helper.
     ready = 65,
     look,     // What has the input, and on which display.
     page,     // How the sign-in page compares with its first picture.
     account,  // After a withdrawal: what was going on has ended, and what came back.
     finished, // The last one.
+    display,  // What became of a wake, and whether the display is being kept on.
 };
+
+// What became of the one event that wakes a display.
+enum class Wake : std::uint8_t { none, sent, late, other_screen, screen_saver, unknown, refused };
 
 struct Message {
     Op op{};
     std::uint32_t helper = 0, section_bytes = 0;      // open
     LinkId peer_link{};                               // open
     std::uint64_t section = 0, channel = 0;           // open
-    std::uint64_t revision = 0;                       // permit, revoke; account names the withdrawal that it answers
-    std::uint64_t look = 0;                           // permit: the look that it rests on; look: its own number; page: the display it was of
-    std::uint64_t at = 0;                             // permit: its end; look, page: when Windows was asked
+    std::uint64_t revision = 0;                       // permit, revoke, wake, keep; account and display name the one that they answer
+    std::uint64_t look = 0;                           // permit, wake: the look that it rests on; look: its own number; page: the display it was of
+    std::uint64_t at = 0;                             // permit, wake: its end; look, page: when Windows was asked
     staff_console::Stamp stamp;                       // permit; account has the last one
     std::uint32_t context = 0, layout = 0;            // permit: the Agent's own numbers
     std::uint32_t session = 0;                        // look
@@ -66,10 +72,12 @@ struct Message {
     bool ui_access = false;                           // look
     std::optional<LayoutIdentity> display;            // look
     std::uint64_t sequence = 0;                       // page
-    std::uint32_t page_revision = 0;                  // page
+    std::uint32_t page_revision = 0;                  // page; permit: the page that it names, or zero when it names none
     PageComparison comparison{};                      // page
     std::uint32_t capture = 0, publication = 0;       // account: the last ones there were, or zero
     bool work_settled = false, inputs_released = false, private_wiped = false, shared_returned = false; // account
+    bool on = false;                                  // keep; display: it is being kept on
+    Wake woken{};                                     // display
     bool operator==(const Message&) const = default;
 };
 
@@ -81,7 +89,7 @@ public:
     bool next(Op op);
 
 private:
-    bool opened_ = false, ready_ = false, finishing_ = false, finished_ = false;
+    bool opened_ = false, ready_ = false, finishing_ = false, finished_ = false, woken_ = false;
 };
 
 } // namespace agent_link
@@ -91,8 +99,10 @@ namespace peer_link { // FHP1
 enum class Op : std::uint8_t {
     ask = 1,     // From the peer: one picture of exactly this.
     give_back,   // From the peer: it has its own copy of this publication, or does not want it.
+    done,        // From the peer, after closing: it waits for nothing any more. The last one.
     answer = 65, // From the helper: the picture lies in the shared memory under this number, or there is none.
     wiped,       // From the helper: the memory is empty again.
+    closing,     // From the helper: it takes no more requests. One that crossed this gets no answer, and there is no picture of it.
 };
 
 struct Message {
@@ -110,11 +120,13 @@ class Order {
 public:
     bool next(const Message& message);
     bool idle() const { return phase_ == Phase::idle; }
+    bool closed() const { return closing_; }
 
 private:
     enum class Phase { idle, asked, published, returned } phase_ = Phase::idle;
     CaptureAsk ask_;
     std::uint32_t last_number_ = 0, publication_ = 0;
+    bool closing_ = false, crossed_ = false, done_ = false;
 };
 
 } // namespace peer_link

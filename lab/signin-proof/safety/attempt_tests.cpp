@@ -394,6 +394,50 @@ void permissions() {
         it.run(100);
         check(!it.viewer_mapping, "no leave to look, no screen");
     }
+    { // A long time without anything to look at. The attempt goes on as long as its own authority is renewed.
+        World it;
+        it.start().run(300);
+        it.talking = false;
+        it.valid = 400;
+        const auto asked = it.stage.asked;
+        for (int at = 0; at < 60; ++at) { it.permit(0, false); it.run(200); }
+        check(it.attempt->transport()->phase() == TransportPhase::active && !it.viewer_mapping && it.stage.asked <= asked + 1, "twelve seconds without a screen end nothing and show nothing");
+        it.talking = true;
+        it.run(400);
+        check(it.viewer_mapping && it.received, "then it goes on");
+        it.talking = false;
+        it.permit(0, false);
+        it.run(390);
+        check(it.attempt->transport()->phase() == TransportPhase::active, "until the authority ends");
+        it.run(30);
+        check(it.attempt->transport()->phase() == TransportPhase::stopping, "which ends the attempt as well");
+    }
+    for (const bool slow : {true, false}) { // A picture lives as long as the permit that it began with. A newer one never extends it.
+        World it;
+        it.start().run(300);
+        it.talking = false;
+        it.port.pass(100);
+        it.stage.front = it.believed = 2;
+        it.stage.takes_ms = slow ? 120 : 80;
+        it.permit(150); // 100 ms are left of it.
+        it.work();
+        it.view();
+        const auto asked = it.stage.asked;
+        it.work();
+        check(it.stage.asked == asked + 1, "a picture begins");
+        it.port.pass(60);
+        it.permit();
+        it.work();
+        const auto before = it.pictures;
+        it.port.pass(slow ? 60 : 20);
+        it.work();
+        it.view();
+        check(it.pictures == before + (slow ? 0 : 1), slow ? "too late for its own permit" : "in time for it");
+        it.talking = true;
+        it.stage.takes_ms = 20;
+        it.run(300);
+        check(it.pictures > before && it.received, "the next one is fine");
+    }
     { // The time of the authority itself.
         World it;
         it.start().run(300);

@@ -32,7 +32,7 @@ public:
     virtual bool begin(const CaptureAsk& ask) = 0; // One at a time.
     virtual std::optional<CaptureAnswer> finished() = 0; // Once for each.
     virtual void stop() = 0;
-    virtual bool given_back() = 0; // Nothing of any picture is in the shared memory, or on its way there.
+    virtual bool given_back() = 0; // Nothing of any picture is in the shared memory, on its way there, or still held at this end.
 };
 
 class ConsoleAttempt final : private TransportObserver {
@@ -102,6 +102,7 @@ private:
     bool encoding_ = false;
     std::uint32_t capture_ = 0; // The state's number for what is being taken or encoded.
     double begun_ = -1e9;
+    double picture_until_ = 0; // Of the picture that is being made, from the permit that it began with. A later permit never extends it.
     std::uint64_t last_picture_ = 0, sent_picture_ = 0; // Fingerprints. They never leave this process.
     std::string reason_;
     bool begun_told_ = false, ended_told_ = false;

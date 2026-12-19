@@ -48,7 +48,10 @@ std::string describe(const AgentMessage& m) {
     Fields f;
     switch (m.op) {
     case AgentOp::open: f("helper", m.helper)("peer", hex(m.peer_link))("section", m.section)("bytes", m.section_bytes)("channel", m.channel); break;
-    case AgentOp::permit: f("revision", m.revision)("look", m.look)("at", m.at)("generation", m.stamp.generation)("mapping", m.stamp.mapping)("context", m.context)("layout", m.layout); break;
+    case AgentOp::permit: f("revision", m.revision)("look", m.look)("at", m.at)("generation", m.stamp.generation)("mapping", m.stamp.mapping)("context", m.context)("layout", m.layout)("page", m.page_revision); break;
+    case AgentOp::wake: f("revision", m.revision)("look", m.look)("at", m.at); break;
+    case AgentOp::keep: f("revision", m.revision)("on", m.on); break;
+    case AgentOp::display: f("revision", m.revision)("woken", static_cast<int>(m.woken))("on", m.on); break;
     case AgentOp::revoke: f("revision", m.revision); break;
     case AgentOp::look: {
         f("look", m.look)("at", m.at)("session", m.session)("desktop", static_cast<int>(m.desktop))("uiaccess", m.ui_access);
@@ -68,6 +71,7 @@ std::string describe(const AgentMessage& m) {
     return f.out.str();
 }
 std::string describe(const SlotMessage& m) {
+    if (m.op == SlotOp::done || m.op == SlotOp::closing) return "-";
     Fields f;
     if (m.op == SlotOp::ask || m.op == SlotOp::answer)
         f("number", m.ask.number)("generation", m.ask.stamp.generation)("mapping", m.ask.stamp.mapping)("context", m.ask.context)("layout", m.ask.layout)("width", m.ask.width)("height", m.ask.height)
@@ -134,6 +138,12 @@ void slot_order() {
     ends_at("another one given back", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 1), say(SlotOp::give_back, {}, 2)}, 2);
     ends_at("wiped before it was given back", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 1), say(SlotOp::wiped, {}, 1)}, 2);
     ends_at("nothing to give back", {say(SlotOp::give_back, {}, 1)}, 0);
+    ends_at("closing in between", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 0), say(SlotOp::closing, {}, 0), say(SlotOp::done, {}, 0), say(SlotOp::ask, second, 0)}, 4);
+    ends_at("an ask that met closing, for the peer", {say(SlotOp::ask, first, 0), say(SlotOp::closing, {}, 0), say(SlotOp::done, {}, 0), say(SlotOp::closing, {}, 0)}, 3);
+    ends_at("an ask that met closing, for the helper", {say(SlotOp::closing, {}, 0), say(SlotOp::ask, first, 0), say(SlotOp::ask, second, 0)}, 2);
+    ends_at("nothing is answered after closing", {say(SlotOp::closing, {}, 0), say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 0)}, 2);
+    ends_at("closing while a picture is out", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 1), say(SlotOp::closing, {}, 0)}, 2);
+    ends_at("done before closing", {say(SlotOp::done, {}, 0)}, 0);
 }
 
 // ---- the helper in a played Windows
@@ -168,6 +178,17 @@ public:
 private:
     std::shared_ptr<Stage> stage_;
     int settled_ = -1;
+};
+
+// A display that does nothing by itself. The test says when the other thread gets its turn.
+struct PlayedDisplay final : DisplayPort {
+    struct Seen { int wakes = 0, kept = 0, given = 0; bool on = false, waking = false, stuck = false; Desktop desktop{}; std::function<bool()> still; std::optional<agent_link::Wake> result; };
+    std::shared_ptr<Seen> seen;
+    explicit PlayedDisplay(std::shared_ptr<Seen> it) : seen(std::move(it)) {}
+    bool begin_wake(Desktop desktop, std::function<bool()> still) override { ++seen->wakes; seen->waking = true; seen->desktop = desktop; seen->still = std::move(still); return true; }
+    std::optional<agent_link::Wake> finished() override { return std::exchange(seen->result, std::nullopt); }
+    bool idle() const override { return !seen->waking; }
+    bool keep(bool on) override { if (on && !seen->on) ++seen->kept; if (!on && seen->on) ++seen->given; return seen->on = on || (seen->on && seen->stuck); }
 };
 
 const LinkId agent_id{1}, peer_id{2};
@@ -214,6 +235,7 @@ using SlotWire = Wire<SlotMessage, PeerCodec>;
 
 struct World {
     std::shared_ptr<Stage> stage = std::make_shared<Stage>();
+    std::shared_ptr<PlayedDisplay::Seen> display = std::make_shared<PlayedDisplay::Seen>();
     std::shared_ptr<std::atomic<std::uint64_t>> now = std::make_shared<std::atomic<std::uint64_t>>(10'000'000);
     std::shared_ptr<AgentWire> agent_wire = std::make_shared<AgentWire>();
     std::shared_ptr<SlotWire> slot_wire = std::make_shared<SlotWire>();
@@ -241,7 +263,7 @@ struct World {
             made.peer = std::move(end);
             made.memory = memory;
             return made;
-        }, std::make_unique<Screen>(stage), [now = now] { return now->load(); });
+        }, std::make_unique<Screen>(stage), [now = now] { return now->load(); }, std::make_unique<PlayedDisplay>(display));
         auto end = std::make_unique<End<SlotMessage, PeerCodec, false>>(slot_wire);
         end->allowed = [order = std::make_shared<peer_link::Order>()](const SlotMessage& m) { return order->next(m); };
         peer = std::make_unique<staff_peer::SharedHelper>(std::move(end), memory);
@@ -275,6 +297,7 @@ struct World {
         made.stamp = shown ? stamp : staff_console::Stamp{};
         made.context = context;
         made.layout = layout_number;
+        if (const auto* compared = last(AgentOp::page); shown && stage->winlogon && compared) made.page_revision = compared->page_revision;
         return made;
     }
     bool viewing = true;
@@ -405,6 +428,39 @@ void permissions() {
         const auto first = quiet.last(AgentOp::page)->page_revision;
         check(shows(quiet.picture(), 1) && quiet.last(AgentOp::page)->page_revision == first, "once it may be shown it is still the same page");
     }
+    { // The page changes while it is only compared. Leave for the one before was already on its way, under a name that was never used.
+        World late;
+        late.viewing = false;
+        late.open().run(400'000);
+        late.permitting = false;
+        const auto travelling = late.permission(true);
+        late.stage->front = 2;
+        const auto pages = late.count(AgentOp::page);
+        check(travelling.page_revision && late.until([&] { return late.count(AgentOp::page) > pages && late.last(AgentOp::page)->comparison == PageComparison::changed; }, 40), "another page is noticed");
+        late.agent.send(travelling);
+        const auto answer = late.picture();
+        check(answer && !answer->picture && late.empty(), "and it is not shown as the page before");
+        ++late.context;
+        ++late.stamp.generation;
+        ++late.stamp.mapping;
+        late.permitting = late.viewing = true;
+        late.see();
+        late.run(300'000);
+        check(shows(late.picture(), 2), "only under its own");
+        late.permitting = false;
+        auto nameless = late.permission(true);
+        nameless.page_revision = 0;
+        late.agent.send(nameless);
+        const auto none = late.picture();
+        check(none && !none->picture, "a sign-in page is never shown without its name");
+    }
+    { // Without anything to do, nothing is done.
+        World lazy;
+        lazy.stage->winlogon = false;
+        lazy.context = 0;
+        lazy.open().run(400'000);
+        for (int at = 0; at < 30; ++at) { lazy.turn(); check(lazy.helper->next_wake() >= *lazy.now + 5'000, "a lock screen that nobody asks for lets the helper rest"); }
+    }
     { // To the microsecond: the permission, and the last look.
         for (const bool by_look : {false, true}) {
             World edge;
@@ -472,7 +528,7 @@ void withdrawals() {
             it.step();
             it.stage->in_copy = [] {};
             const auto before = it.heard.size();
-            check(it.until([&] { it.peer->given_back(); return it.last(AgentOp::account) && it.last(AgentOp::account)->revision == it.revision; }, 60), std::string("an account follows: ") + moment);
+            check(it.until([&] { it.peer->given_back(); return it.last(AgentOp::account) && it.last(AgentOp::account)->revision == it.revision; }, 200), std::string("an account follows: ") + moment);
             const auto& account = *it.last(AgentOp::account);
             check(account.work_settled && account.inputs_released && account.private_wiped && account.shared_returned && account.stamp == it.stamp, std::string("everything came back: ") + moment);
             check(it.empty() && it.count(AgentOp::account) == 1, "and the memory is empty");
@@ -533,7 +589,108 @@ void withdrawals() {
     }
 }
 
+// The one event that wakes a display, and keeping it on.
+void displays() {
+    const auto wake = [](World& it, std::uint64_t lasts = 250'000) {
+        auto made = it.permission(false, lasts);
+        made.op = AgentOp::wake;
+        it.agent.send(made);
+        it.step();
+        return made.revision;
+    };
+    const auto keep = [](World& it, bool on) { auto made = World::message(AgentOp::keep); made.revision = ++it.revision; made.on = on; it.agent.send(made); it.step(); };
+    {
+        World it;
+        it.permitting = false;
+        it.open().run(100'000);
+        const auto revision = wake(it);
+        check(it.display->wakes == 1 && it.display->desktop == Desktop::winlogon && it.display->still() && !it.last(AgentOp::display), "a wake goes to the desktop that the Agent has seen");
+        it.display->waking = false;
+        it.display->result = agent_link::Wake::sent;
+        it.step();
+        check(it.last(AgentOp::display)->woken == agent_link::Wake::sent && it.last(AgentOp::display)->revision == revision && !it.last(AgentOp::display)->on && !it.stage->copies, "the Agent hears what became of it, and nothing was looked at for it");
+        keep(it, true);
+        check(it.display->kept == 1 && it.last(AgentOp::display)->on && it.last(AgentOp::display)->revision == it.revision, "then the display is kept on");
+        it.revoke();
+        it.run(50'000);
+        check(it.display->on, "which a change of the page does not end");
+        keep(it, false);
+        check(!it.display->on && !it.last(AgentOp::display)->on, "but the Agent does");
+        keep(it, true);
+        it.looking = false;
+        it.agent.send(World::message(AgentOp::finish));
+        check(it.until([&] { it.peer->given_back(); return it.helper->over(); }, 60) && it.heard.back().op == AgentOp::finished && !it.display->on && it.display->given == 2, "and so does the end");
+    }
+    for (const auto* reason : {"late", "old look", "another display", "older number"}) {
+        const std::string_view why(reason);
+        World it;
+        it.permitting = false;
+        it.open().run(100'000);
+        auto made = it.permission(false, why == "late" ? 1 : 250'000);
+        made.op = AgentOp::wake;
+        if (why == "late") *it.now += 10;
+        if (why == "old look") made.look += 9;
+        if (why == "another display") { it.width = 65; it.see(); it.step(); }
+        if (why == "older number") { keep(it, false); made.revision = 1; }
+        it.agent.send(made);
+        it.step();
+        check(!it.display->wakes && it.last(AgentOp::display) && it.last(AgentOp::display)->woken != agent_link::Wake::sent && it.last(AgentOp::display)->woken != agent_link::Wake::none, std::string("refused and said: ") + reason);
+    }
+    for (const auto* reason : {"revoke", "finish", "another screen", "Windows would not say", "time", "the look"}) { // It is allowed, and then not any more, right before the event.
+        const std::string_view why(reason);
+        World it;
+        it.permitting = it.looking = false;
+        it.open();
+        it.see();
+        it.step();
+        wake(it, why == "the look" ? 900'000 : 200'000);
+        check(it.display->wakes == 1 && it.display->still(), "about to wake it");
+        if (why == "revoke") it.revoke();
+        if (why == "finish") it.agent.send(World::message(AgentOp::finish));
+        if (why == "another screen") { it.stage->winlogon = false; it.see(); }
+        if (why == "Windows would not say") it.helper->looked(std::nullopt, *it.now);
+        if (why == "time") *it.now += 200'000;
+        if (why == "the look") *it.now += 250'000;
+        it.step();
+        check(!it.display->still(), std::string("not after ") + reason);
+    }
+    { // Something about it hangs, or Windows does not let go. That is never called finished.
+        for (const bool hangs : {true, false}) {
+            World it;
+            it.permitting = false;
+            it.open().run(100'000);
+            if (hangs) wake(it); else { keep(it, true); it.display->stuck = true; }
+            it.agent.send(World::message(AgentOp::finish));
+            const auto began = it.now->load();
+            check(it.until([&] { it.peer->given_back(); return it.helper->over(); }) && *it.now - began >= 2'390'000 && !it.last(AgentOp::finished), "the helper ends without that word");
+        }
+    }
+}
+
 void endings() {
+    { // A request that crosses the helper's end.
+        World it;
+        it.open().run(300'000);
+        it.permitting = it.looking = false;
+        it.agent.send(World::message(AgentOp::finish));
+        it.step();
+        check(it.peer->begin(it.wanted()), "the peer cannot know yet");
+        std::optional<staff_peer::CaptureAnswer> answer;
+        check(it.until([&] { if (auto got = it.peer->finished()) answer = std::move(got); return it.helper->over(); }, 60) && answer && !answer->picture && it.peer->given_back() && it.heard.back().op == AgentOp::finished, "gets no picture, and both end clean");
+        check(!it.peer->begin(it.wanted()), "and nothing more is asked");
+    }
+    { // A Stop while the peer holds its own copy, before the helper has said that the memory is empty.
+        World it;
+        it.open().run(300'000);
+        check(it.peer->begin(it.wanted()) && it.until([&] { return !it.empty(); }, 60), "a picture lies in the memory");
+        check(!it.peer->given_back(), "the peer has its copy, and that counts as held");
+        it.step();
+        check(it.empty() && !it.peer->given_back(), "also once the memory is empty");
+        it.peer->stop();
+        check(it.peer->given_back(), "until it has wiped that too");
+        const auto answer = it.peer->finished();
+        check(answer && !answer->picture, "nothing of it is given out");
+    }
     for (const bool asked : {false, true}) {
         World it;
         it.open().run(300'000);
@@ -541,7 +698,8 @@ void endings() {
         it.permitting = it.looking = false;
         it.agent.send(World::message(AgentOp::finish));
         it.step();
-        if (asked) { it.run(50'000); check(!it.helper->over(), "the helper waits for the memory"); }
+        it.run(50'000);
+        check(!it.helper->over(), "the helper waits for the peer");
         it.peer->stop();
         check(it.until([&] { it.peer->given_back(); return it.helper->over(); }, 100) && it.heard.back().op == AgentOp::finished && it.empty(), "then it is finished and has left nothing");
         const auto said = it.heard.size();
@@ -563,7 +721,7 @@ void endings() {
         it.agent_wire->cut = true;
         const auto real = GetTickCount64();
         it.permitting = it.looking = false;
-        while (!it.helper->over() && GetTickCount64() - real < 3'000) { *it.now += 10'000; it.helper->step(); Sleep(1); }
+        while (!it.helper->over() && GetTickCount64() - real < 3'000) { *it.now += 10'000; it.helper->step(); it.peer->given_back(); Sleep(1); }
         const auto copies = it.stage->copies.load();
         check(it.helper->over() && it.empty(), "without the Agent the helper ends by itself");
         Sleep(20);
@@ -703,6 +861,7 @@ int main(int count, char** values) {
         pictures();
         permissions();
         withdrawals();
+        displays();
         endings();
         chaos();
         real_ends();

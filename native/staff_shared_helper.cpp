@@ -10,7 +10,7 @@ using PeerMessage = secure_console::peer_link::Message;
 using SlotOp = secure_console::peer_link::Op;
 
 bool SharedHelper::begin(const CaptureAsk& ask) {
-    if (busy_ || stopped_ || broken_) return false;
+    if (busy_ || stopped_ || broken_ || closed_) return false;
     PeerMessage message;
     message.op = SlotOp::ask;
     message.ask = ask;
@@ -27,6 +27,14 @@ void SharedHelper::poll() {
         if (message->op == SlotOp::wiped) {
             busy_ = false;
             ready_ = true;
+            continue;
+        }
+        if (message->op == SlotOp::closing) { // It takes nothing more. An ask that crossed this has no picture.
+            closed_ = true;
+            if (std::exchange(busy_, false)) ready_ = true;
+            PeerMessage last;
+            last.op = SlotOp::done;
+            link_->send(last);
             continue;
         }
         if (!message->publication) { // There is no picture of that. Nothing was in the memory.
@@ -49,6 +57,12 @@ void SharedHelper::poll() {
     }
 }
 
+// Our own copy goes at once, whatever the helper still has to say about the memory.
+void SharedHelper::stop() {
+    stopped_ = true;
+    if (answer_) answer_->picture.clear();
+}
+
 std::optional<CaptureAnswer> SharedHelper::finished() {
     poll();
     if (!ready_) return std::nullopt;
@@ -59,7 +73,7 @@ std::optional<CaptureAnswer> SharedHelper::finished() {
 
 bool SharedHelper::given_back() {
     poll();
-    return !busy_; // After a failure this stays false, because nobody can say what became of the memory.
+    return !busy_ && !(answer_ && answer_->picture); // After a failure this stays false, because nobody can say what became of the memory.
 }
 
 namespace {
@@ -83,7 +97,6 @@ std::unique_ptr<HelperPort> open_shared_helper(const control::Message& helper) {
     if (GetFileType(owned->channel) != FILE_TYPE_PIPE || helper.size < secure_console::slot_header_bytes || helper.size > secure_console::slot_bytes) return nullptr;
     owned->view = MapViewOfFile(owned->section, FILE_MAP_READ, 0, 0, helper.size);
     if (!owned->view) return nullptr;
-    // The link goes first when all of this ends, and the pipe under it after that.
     auto link = std::make_unique<secure_console::PeerEnd>(owned->channel, helper.link, false);
     return std::make_unique<SharedHelper>(std::move(link), std::span(static_cast<const std::uint8_t*>(owned->view), helper.size), owned);
 }

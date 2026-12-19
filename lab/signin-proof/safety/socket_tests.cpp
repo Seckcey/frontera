@@ -229,15 +229,49 @@ void endings() {
     for (int round = 0; round < 20; ++round) { Client client; client.open().echoes("warm"); }
     Sleep(300);
     GetProcessHandleCount(GetCurrentProcess(), &before);
-    for (int round = 0; round < 60; ++round) {
-        Client client;
-        client.open(Lane::control).open(Lane::media);
-        check(client.echoes("round"), "a round");
-        if (round % 3 == 1) client.say("vanish");
-        if (round % 3 == 2) client.sockets->close(Lane::control);
+    DWORD halfway = 0;
+    for (auto* count : {&halfway, &after}) { // Windows' own threads come and go, so a few handles say nothing. A connection that left one open would add sixty each time.
+        for (int round = 0; round < 60; ++round) {
+            Client client;
+            client.open(Lane::control).open(Lane::media);
+            check(client.echoes("round"), "a round");
+            if (round % 3 == 1) client.say("vanish");
+            if (round % 3 == 2) client.sockets->close(Lane::control);
+        }
+        for (int wait = 0; wait < 50; ++wait) { Sleep(50); GetProcessHandleCount(GetCurrentProcess(), count); if (*count <= before + 6) break; }
     }
-    for (int wait = 0; wait < 50; ++wait) { Sleep(50); GetProcessHandleCount(GetCurrentProcess(), &after); if (after <= before + 6) break; }
-    check(after <= before + 6, "sixty connections leave nothing open: " + std::to_string(before) + " to " + std::to_string(after));
+    check(after <= before + 15 && after <= halfway + 6, "a hundred and twenty connections leave nothing open: " + std::to_string(before) + ", " + std::to_string(halfway) + ", " + std::to_string(after));
+    std::cout << "handles: " << before << " before, " << halfway << " after sixty connections, " << after << " after a hundred and twenty\n";
+}
+
+// What could not leave in time never does, and then the lane is over.
+void deadlines() {
+    const Bytes word = bytes_of("in time");
+    {
+        Client client;
+        client.open();
+        check(client.sockets->send(Lane::control, true, word, client.sockets->now().monotonic + 5'000) && client.next().data == bytes_of("in time"), "in time");
+        check(!client.sockets->send(Lane::control, true, word, client.sockets->now().monotonic), "too late at once");
+        check(client.next().what != 0 && !client.say("more"), "ends the lane");
+    }
+    for (const bool late : {true, false}) { // Behind packets that the network does not take for a while.
+        Client client;
+        client.open(Lane::media);
+        client.say("pause 300", Lane::media);
+        for (int at = 0; at < 600; ++at) client.sockets->send(Lane::media, false, Bytes(15'000, 5)); // Small enough to come back.
+        check(client.sockets->buffered(Lane::media) > 1'000'000, "the network is busy");
+        check(client.sockets->send(Lane::media, false, bytes_of("in time"), client.sockets->now().monotonic + (late ? 50 : 60'000)), "it has to wait");
+        bool arrived = false, ended = false;
+        std::size_t heard = 0;
+        for (const auto until = GetTickCount64() + 10'000; !arrived && !ended && GetTickCount64() < until;) {
+            const auto got = client.next(100);
+            arrived = got.what == 'b' && got.data == bytes_of("in time");
+            ended = got.what == 'c';
+            heard += got.what != 0;
+        }
+        check(late ? ended && !arrived : arrived && !ended, (late ? "what waited too long never leaves, and the lane is over: " : "what waited and was in time arrives: ") + std::to_string(heard) + " events, " + std::to_string(client.sockets->buffered(Lane::media)) + " bytes left");
+        check(client.sockets->send(Lane::media, false, Bytes(5, 1)) == !late, "as the lane itself says");
+    }
 }
 
 void clocks() {
@@ -259,6 +293,7 @@ int main(int count, char** values) {
         port = static_cast<std::uint16_t>(std::stoi(values[1]));
         for (std::size_t at = 0; at < certificate.size(); ++at) certificate[at] = static_cast<std::uint8_t>(std::stoi(std::string(values[2]).substr(at * 2, 2), nullptr, 16));
         clocks();
+        deadlines();
         trust();
         talking();
         pressure();

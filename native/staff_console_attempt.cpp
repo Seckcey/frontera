@@ -154,7 +154,8 @@ void ConsoleAttempt::begin(const control::Message& message) {
     apply();
 }
 
-bool ConsoleAttempt::allowed(double at) const { return permit_ && permit_->version > revoked_ && at < cutoff() && !stopping_; }
+// A permit without viewing only says how long the attempt itself may go on.
+bool ConsoleAttempt::allowed(double at) const { return permit_ && permit_->view && permit_->version > revoked_ && at < cutoff() && !stopping_; }
 
 // Brings the state machine up to what is allowed now. Anything less closes the screen at once, and a new one needs a new permit.
 void ConsoleAttempt::apply() {
@@ -178,6 +179,7 @@ void ConsoleAttempt::step() {
     while (const auto message = agent_.next()) take(*message);
     if (agent_.failed()) stop(End::revoked, "agent_lost");
     if (transport_) transport_->tick();
+    if (helper_ && !capturing_) static_cast<void>(helper_->given_back()); // It may want to close, also while nobody asks it for anything.
     apply();
     if (state_) {
         state_->tick(now());
@@ -249,7 +251,7 @@ void ConsoleAttempt::produce() {
                 const bool worth = room && (print != sent_picture_ || state_->needs_frame());
                 last_picture_ = print;
                 const CaptureRef ref{scope_, 0, helper_id_, answer->ask.desktop, answer->ask.stamp, answer->ask.context, {}, capture_, GetTickCount64()};
-                const auto left = begun_ + staff_console::ConsoleState::fresh_ms - sockets_.now().monotonic;
+                const auto left = picture_until_ - sockets_.now().monotonic;
                 if (worth && left > 0 && encoder_.begin(ref, std::move(answer->picture), room, GetTickCount64() + static_cast<std::uint64_t>(left))) encoding_ = true;
                 else state_->return_capture(now(), scope_, capture_);
             }
@@ -269,6 +271,7 @@ void ConsoleAttempt::produce() {
     const CaptureAsk ask{state_->stamp(), number, seen.context, seen.layout, seen.width, seen.height, seen.desktop, staff_console::classify(seen) == staff_console::ScreenKind::sign_in};
     capture_ = number;
     begun_ = sockets_.now().monotonic;
+    picture_until_ = std::min(begun_ + staff_console::ConsoleState::fresh_ms, cutoff());
     if (helper_->begin(ask)) capturing_ = ask;
     else state_->end_capture(now(), scope_, number, false);
 }
@@ -276,8 +279,8 @@ void ConsoleAttempt::produce() {
 void ConsoleAttempt::publish(EncodedPicture& made) {
     const bool current = !stopping_ && made.ref.number == capture_ && made.ref.stamp == state_->stamp() && allowed(sockets_.now().monotonic);
     if (current && made.jpeg &&
-        transport_->send_console_picture(made.ref.stamp, made.jpeg.view(), std::min(begun_ + staff_console::ConsoleState::fresh_ms, cutoff()),
-                                         [&](const staff_console::FrameRef& frame) { return allowed(sockets_.now().monotonic) && state_->frame(now(), scope_, capture_, frame); })) {
+        transport_->send_console_picture(made.ref.stamp, made.jpeg.view(), std::min(picture_until_, cutoff()),
+                                         [&](const staff_console::FrameRef& frame) { return allowed(sockets_.now().monotonic) && sockets_.now().monotonic < picture_until_ && state_->frame(now(), scope_, capture_, frame); })) {
         sent_picture_ = last_picture_;
         return;
     }
@@ -328,6 +331,7 @@ void ConsoleAttempt::stop(End why, const char* reason) {
     if (begun_told_) { // At once, so that the Agent shuts out its helpers before anything else is asked.
         control::Message news;
         news.op = Op::closing;
+        news.until = static_cast<std::uint64_t>(std::floor(sockets_.now().monotonic * 1'000)); // The Agent's limits begin here, if it did not stop first.
         agent_.send(news);
     }
     if (state_) state_->stop(now(), scope_, why == End::stop ? End::stop : End::revoked);
@@ -405,6 +409,7 @@ double ConsoleAttempt::next_wake() {
     double wake = at + 1'000;
     if (transport_) wake = std::min(wake, transport_->next_wake().value_or(wake));
     if (capturing_ || encoding_ || cleaning_ || (state_ && state_->owed())) wake = std::min(wake, at + poll_ms);
+    if (helper_) wake = std::min(wake, at + pace_ms);
     if (permit_ && !stopping_) {
         wake = std::min(wake, until_);
         if (applied_) wake = std::min({wake, seen_at_ + fresh_ms, begun_ + pace_ms > at ? begun_ + pace_ms : at + pace_ms});

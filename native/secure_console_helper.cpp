@@ -60,11 +60,14 @@ bool Allowance::fits(const CaptureRef& ref, std::uint64_t at) const {
     return wanted == ref;
 }
 
-ConsoleHelper::ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock)
+ConsoleHelper::ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock, std::unique_ptr<DisplayPort> display)
     : agent_(agent), attach_(std::move(attach)), clock_(std::move(clock)),
-      capture_(std::move(source), [allowance = allowance_, clock = clock_](const CaptureRef& ref) { return allowance->fits(ref, clock()); }) {}
+      capture_(std::move(source), [allowance = allowance_, clock = clock_](const CaptureRef& ref) { return allowance->fits(ref, clock()); }), display_(std::move(display)) {}
 
-ConsoleHelper::~ConsoleHelper() { allowance_->close(); }
+ConsoleHelper::~ConsoleHelper() {
+    allowance_->close();
+    if (may_wake_) *may_wake_ = false;
+}
 
 bool ConsoleHelper::allowed() const {
     const auto now = clock_();
@@ -107,6 +110,7 @@ void ConsoleHelper::step() {
     take_peer();
     take_capture();
     begin_capture();
+    follow_display();
     account();
     end();
 }
@@ -135,7 +139,8 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         if (finishing_ || message.revision <= revision_ || !known) return withdraw();
         auto leave = message;
         // It was on its way when the page went. It may still be compared, but nobody gets to see another page under its name.
-        if (latest_->facts.desktop == Desktop::winlogon && leave.context <= dead_context_) leave.stamp.mapping = 0;
+        // The same goes for leave that names another page than the one that was compared last.
+        if (latest_->facts.desktop == Desktop::winlogon && (leave.context <= dead_context_ || !leave.page_revision || leave.page_revision != page_)) leave.stamp.mapping = 0;
         const bool same = permit_ && permit_->stamp == leave.stamp && permit_->context == leave.context && permit_->layout == leave.layout;
         if (!same) capture_.invalidate(); // Another screen. A picture that began for the one before is worthless.
         revision_ = message.revision;
@@ -149,6 +154,34 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         owes_account_ = message.revision;
         withdrawn_at_ = clock_();
         return;
+    case Op::wake: {
+        const auto look = looks_.find(message.look);
+        const bool known = look != looks_.end() && look->second.facts.layout && latest_ && look->second.facts.desktop == latest_->facts.desktop && look->second.facts.layout == latest_->facts.layout &&
+                           look->second.facts.session == latest_->facts.session;
+        const bool first = message.revision > revision_ && !may_wake_;
+        revision_ = std::max(revision_, message.revision);
+        wake_revision_ = message.revision;
+        may_wake_ = std::make_shared<std::atomic<bool>>(true);
+        const auto still = [open = may_wake_, clock = clock_, until = std::min(message.at, latest_ ? latest_->at + fresh_us : 0)] { return *open && clock() < until; };
+        if (finishing_ || !first || !known || !display_ || latest_->facts.desktop == Desktop::other || !still() || !display_->begin_wake(latest_->facts.desktop, still)) {
+            agent_link::Message news;
+            news.op = Op::display;
+            news.revision = message.revision;
+            news.woken = known && first ? agent_link::Wake::late : agent_link::Wake::other_screen;
+            agent_.send(news);
+        }
+        return;
+    }
+    case Op::keep: {
+        if (finishing_ || message.revision <= revision_) return;
+        revision_ = message.revision;
+        agent_link::Message news;
+        news.op = Op::display;
+        news.revision = message.revision;
+        news.on = display_ && display_->keep(message.on);
+        agent_.send(news);
+        return;
+    }
     case Op::finish:
         finishing_ = asked_to_finish_ = true;
         finishing_at_ = clock_();
@@ -159,6 +192,7 @@ void ConsoleHelper::take(const agent_link::Message& message) {
 
 // The page is not the one that the Agent has named. It may be compared further, and nothing of it is shown.
 void ConsoleHelper::hide() {
+    page_ = 0;
     if (!permit_) return;
     dead_context_ = std::max(dead_context_, permit_->context);
     permit_->stamp.mapping = 0;
@@ -170,8 +204,10 @@ void ConsoleHelper::hide() {
 // At once, whatever is going on. Giving everything back takes a little longer, see account.
 void ConsoleHelper::withdraw() {
     if (permit_) dead_context_ = std::max(dead_context_, permit_->context); // The next first picture could be of another page.
+    page_ = 0;
     permit_.reset();
     allowance_->close();
+    if (may_wake_) *may_wake_ = false; // Whatever was allowed, this too.
     capture_.invalidate();
     answer_nothing();
 }
@@ -211,8 +247,11 @@ void ConsoleHelper::take_peer() {
     if (!attachment_.peer) return;
     while (const auto message = attachment_.peer->next()) {
         if (message->op == peer_link::Op::ask) {
+            if (peer_closing_) continue; // It crossed our last word, which answers it.
             ask_ = message->ask;
             asked_at_ = clock_();
+        } else if (message->op == peer_link::Op::done) {
+            peer_done_ = true;
         } else if (message->op == peer_link::Op::give_back && message->publication == published_) {
             SecureZeroMemory(attachment_.memory.data(), used_);
             used_ = 0;
@@ -249,7 +288,9 @@ void ConsoleHelper::take_capture() {
         news.page_revision = result->page->revision;
         news.comparison = result->page->comparison;
         agent_.send(news);
-        if (result->page->comparison != PageComparison::initial && result->page->comparison != PageComparison::same) hide();
+        ++pages_told_;
+        if (result->page->comparison == PageComparison::initial || result->page->comparison == PageComparison::same) page_ = permit_ ? result->page->revision : 0;
+        else hide();
     }
     if (!result->taken) return;
     if (wanted() && ask_->stamp == ref.stamp && ask_->context == ref.context && !published_ && !attachment_.peer->failed()) publish(ref);
@@ -307,16 +348,37 @@ void ConsoleHelper::account() {
     agent_.send(news);
 }
 
+void ConsoleHelper::follow_display() {
+    if (!display_ || !may_wake_) return;
+    const auto result = display_->finished();
+    if (!result) return;
+    agent_link::Message news;
+    news.op = agent_link::Op::display;
+    news.revision = wake_revision_;
+    news.woken = *result;
+    agent_.send(news);
+}
+
+// Says that no more requests are taken, once nothing is open. The peer then waits for nothing either, and says so.
+void ConsoleHelper::close_peer() {
+    if (!attachment_.peer || peer_closing_ || ask_ || published_) return;
+    peer_link::Message news;
+    news.op = peer_link::Op::closing;
+    peer_closing_ = attachment_.peer->send(news);
+}
+
 void ConsoleHelper::end() {
     if (!finishing_) return;
     if (!std::exchange(stopped_, true)) capture_.stop();
     working_.reset();
+    const bool kept = display_ && display_->keep(false), waking = display_ && !display_->idle();
+    close_peer();
     const bool late = clock_() - finishing_at_ >= settle_us;
     const bool idle = capture_.given_back(0) && !owes_account_;
-    const bool nobody = published_ && attachment_.peer->failed(); // The one who would give it back is gone.
-    if (!late && !(idle && (!published_ || nobody))) return;
+    const bool nobody = !attachment_.peer || attachment_.peer->failed(); // The one who would give it back is gone.
+    if (!late && !(idle && !kept && !waking && (peer_done_ || nobody))) return;
     if (used_) SecureZeroMemory(attachment_.memory.data(), used_); // Also when nobody gave it back. The peer has no business in it any more.
-    if (asked_to_finish_ && !late && !published_ && !owes_account_) {
+    if (asked_to_finish_ && !late && !published_ && !owes_account_ && !kept && !waking) {
         agent_link::Message news;
         news.op = agent_link::Op::finished;
         agent_.send(news);
@@ -329,8 +391,10 @@ std::uint64_t ConsoleHelper::next_wake() {
     if (working_ || owes_account_ || finishing_) return now + 2'000;
     auto wake = now + pace_us;
     if (ask_) wake = std::min(wake, asked_at_ + patience_us);
-    if (allowed()) wake = std::min(wake, began_at_ + pace_us);
-    return std::max(wake, now);
+    // Only the sign-in page is looked at without being asked. Everything else waits for an event.
+    if (allowed() && latest_->facts.desktop == Desktop::winlogon) wake = std::min(wake, began_at_ + pace_us);
+    if (display_ && !display_->idle()) wake = std::min(wake, now + 2'000);
+    return std::max(wake, now + 1'000); // Whatever was due now has just been done.
 }
 
 } // namespace frontera::secure_console

@@ -58,6 +58,7 @@ std::string describe(const control::Message& m) {
     case Op::keys: put("exchange", hex(m.exchange_key)); put("signing", hex(m.signing_key)); break;
     case Op::begun: put("begin", hex(m.begin)); break;
     case Op::evidence: put("kind", static_cast<int>(m.kind)); put("envelope", m.envelope); break;
+    case Op::closing: put("until", m.until); break;
     case Op::granted: put("sequence", m.sequence); put("until", m.until); put("wall", m.wall); put("envelope", m.envelope); put("other", m.other); break;
     case Op::screen: put("version", m.version); put("generation", m.generation); put("mapping", m.mapping); break;
     case Op::account:

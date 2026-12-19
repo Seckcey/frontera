@@ -14,21 +14,21 @@ namespace frontera::staff_peer {
 class SharedHelper final : public HelperPort {
 public:
     SharedHelper(std::unique_ptr<secure_console::PeerPort> link, std::span<const std::uint8_t> memory, std::shared_ptr<void> owner = nullptr)
-        : link_(std::move(link)), memory_(memory), owner_(std::move(owner)) {}
+        : owner_(std::move(owner)), memory_(memory), link_(std::move(link)) {}
 
     bool begin(const CaptureAsk& ask) override;
     std::optional<CaptureAnswer> finished() override;
-    void stop() override { stopped_ = true; }
+    void stop() override;
     bool given_back() override;
 
 private:
     void poll();
 
-    std::unique_ptr<secure_console::PeerPort> link_;
+    std::shared_ptr<void> owner_; // Keeps the memory and the pipe. First, so that it goes last.
     std::span<const std::uint8_t> memory_;
-    std::shared_ptr<void> owner_; // Keeps the memory and the pipe.
+    std::unique_ptr<secure_console::PeerPort> link_;
     std::optional<CaptureAnswer> answer_; // Complete once the helper has wiped the memory.
-    bool busy_ = false, ready_ = false, stopped_ = false, broken_ = false;
+    bool busy_ = false, ready_ = false, stopped_ = false, broken_ = false, closed_ = false;
 };
 
 // Takes over the two handles that the Agent has put into this process. Null when anything about them is wrong. Both are closed

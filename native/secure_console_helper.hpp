@@ -9,6 +9,7 @@
 #include "secure_console_capture.hpp"
 #include "secure_console_link.hpp"
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -81,19 +82,32 @@ private:
     Now now_;
 };
 
+// The display of this PC, for the one thing that a helper may do to it. Every call returns at once.
+class DisplayPort {
+public:
+    virtual ~DisplayPort() = default;
+    // Wakes it with one event that moves nothing, once for each helper at most. `still` is asked right before that, on another
+    // thread, and the input has to be on `desktop`.
+    virtual bool begin_wake(Desktop desktop, std::function<bool()> still) = 0;
+    virtual std::optional<agent_link::Wake> finished() = 0; // Once.
+    virtual bool idle() const = 0;                          // No wake is going on.
+    virtual bool keep(bool on) = 0;                         // Asks Windows to leave it on, or takes that back. Gives what holds now.
+};
+std::unique_ptr<DisplayPort> windows_display();
+
 class ConsoleHelper {
 public:
     static constexpr std::uint64_t fresh_us = 250'000, pace_us = 100'000, patience_us = 500'000, settle_us = 2'400'000;
 
     struct Attachment {                   // What the Agent's Open brings.
+        std::shared_ptr<void> owner;      // Whatever keeps the two below alive. First, so that it goes last.
         std::unique_ptr<PeerPort> peer;   // Null when something about it was wrong.
         std::span<std::uint8_t> memory;   // Writable, and zero.
-        std::shared_ptr<void> owner;      // Whatever keeps the two above alive.
     };
     using Attach = std::function<Attachment(const agent_link::Message& open)>;
     using Clock = std::function<std::uint64_t()>;
 
-    ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock);
+    ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock, std::unique_ptr<DisplayPort> display = nullptr);
     ~ConsoleHelper();
 
     // From the thread that looks, at a steady pace. `at` was read before Windows was asked anything.
@@ -103,6 +117,7 @@ public:
     std::uint64_t next_wake(); // On the shared clock.
     bool started() const { return helper_ != 0; } // Looking may begin.
     bool over() const { return over_; }
+    std::uint64_t pages_told() const { return pages_told_; } // Goes up with each comparison. Worth a look at once, because the Agent judges both together.
 
 private:
     struct Look { SurfaceFacts facts; std::uint64_t at = 0; };
@@ -117,6 +132,8 @@ private:
     void withdraw();
     void hide();
     void account();
+    void follow_display();
+    void close_peer();
     void end();
     bool allowed() const; // The current permission still holds, for comparing at least.
     bool wanted() const;  // It also covers the picture that the peer waits for.
@@ -138,6 +155,8 @@ private:
     std::optional<agent_link::Message> permit_;
     std::uint64_t revision_ = 0;
     std::uint32_t dead_context_ = 0; // The Agent numbers pages upwards. Up to this one they are gone, and none of them is ever shown again.
+    std::uint32_t page_ = 0;         // The page that was compared last and has not changed since. Zero when nobody can say that.
+    std::uint64_t pages_told_ = 0;
 
     std::optional<CaptureAsk> ask_;
     std::uint64_t asked_at_ = 0;
@@ -152,6 +171,11 @@ private:
     std::uint64_t withdrawn_at_ = 0;
     staff_console::Stamp last_stamp_;
     bool finishing_ = false, asked_to_finish_ = false, stopped_ = false, over_ = false;
+    bool peer_closing_ = false, peer_done_ = false;
+
+    std::unique_ptr<DisplayPort> display_;
+    std::shared_ptr<std::atomic<bool>> may_wake_; // For the wake that is going on.
+    std::uint64_t wake_revision_ = 0;
     std::uint64_t finishing_at_ = 0;
 };
 

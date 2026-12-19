@@ -75,7 +75,7 @@ struct Port final : TransportPort {
         connected.push_back((lane == Lane::control ? "control " : "media ") + address.host + ":" + std::to_string(address.port) + " " + std::string(path) + " " + std::string(origin));
         return connects;
     }
-    bool send(Lane lane, bool text, Bytes data) override {
+    bool send(Lane lane, bool text, Bytes data, double) override {
         check(!closed[static_cast<int>(lane)], "nothing is sent on a closed lane");
         if (!sends) return false;
         if (lane == Lane::media || text_of(data).find("stop") == std::string::npos) audit("a message was sent");

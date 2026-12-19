@@ -2,14 +2,19 @@
 // owner fixture. It says how many different colors a picture has and how bright it is. No picture ever leaves this process.
 //   helper <number> <process> <section> <size> <channel> <link>
 //   ask <generation> <mapping> <number> <context> <layout> <width> <height> <desktop> <page>
-//   write      tries to write to the shared memory, which Windows has to refuse
+//   write      tries to write to the shared memory with the handle as it is, and to widen the handle as LocalService, the
+//              account of the real media peer. Windows has to refuse both.
 //   gone
 
 #include "../../../native/staff_shared_helper.hpp"
 
+#include <condition_variable>
+#include <deque>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_set>
 
 using namespace frontera;
@@ -46,7 +51,24 @@ int main() {
     HANDLE section = nullptr;
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
-    for (std::string line; std::getline(std::cin, line);) {
+    std::mutex lock;
+    std::condition_variable changed;
+    std::deque<std::string> lines;
+    bool over = false;
+    std::thread reader([&] {
+        for (std::string line; std::getline(std::cin, line);) { const std::scoped_lock held(lock); lines.push_back(line); changed.notify_one(); }
+        const std::scoped_lock held(lock);
+        over = true;
+        changed.notify_one();
+    });
+    for (;;) {
+        std::string line;
+        {
+            std::unique_lock held(lock);
+            changed.wait_for(held, std::chrono::milliseconds(10), [&] { return over || !lines.empty(); });
+            if (!lines.empty()) { line = lines.front(); lines.pop_front(); } else if (over) break;
+        }
+        if (line.empty()) { if (helper) static_cast<void>(helper->given_back()); continue; } // The helper may want to close.
         std::istringstream in(line);
         std::string word, text;
         in >> word;
@@ -71,15 +93,20 @@ int main() {
             std::cout << (answer ? describe(*answer, ms()) : "late") << std::endl;
         } else if (word == "write" && helper) {
             void* view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4'096);
-            HANDLE more = nullptr;
-            const bool widened = DuplicateHandle(GetCurrentProcess(), section, GetCurrentProcess(), &more, SECTION_MAP_WRITE, FALSE, 0) != 0;
-            std::cout << (view || widened ? "writable" : "readonly") << std::endl;
+            HANDLE more = nullptr, account = nullptr;
+            const bool asked = LogonUserW(L"LocalService", L"NT AUTHORITY", nullptr, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &account) && ImpersonateLoggedOnUser(account);
+            const bool widened = asked && DuplicateHandle(GetCurrentProcess(), section, GetCurrentProcess(), &more, SECTION_MAP_WRITE, FALSE, 0);
+            const DWORD why = asked && !widened ? GetLastError() : 0;
+            if (asked) RevertToSelf();
+            std::cout << (view ? "writable" : !asked ? "unasked" : widened ? "widened" : why == ERROR_ACCESS_DENIED ? "readonly" : "unclear") << std::endl;
             if (view) UnmapViewOfFile(view);
             if (more) CloseHandle(more);
+            if (account) CloseHandle(account);
         } else if (word == "gone") {
             helper.reset();
             std::cout << "gone" << std::endl;
         } else std::cout << "what" << std::endl;
     }
+    reader.join();
     return 0;
 }

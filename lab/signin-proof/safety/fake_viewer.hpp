@@ -53,7 +53,7 @@ struct Port final : TransportPort {
     void asked() { if (jump_at && !--jump_at) pass(jump_to - time.monotonic); }
     Clock now() override { asked(); return time; }
     bool connect(Lane, const SocketAddress&, std::string_view, std::string_view) override { return true; }
-    bool send(Lane lane, bool text, Bytes data) override { if (lane == Lane::media && !text) { media.push_back(std::move(data)); sent_at.push_back(time.monotonic); } else if (lane == Lane::control) last_text.assign(data.begin(), data.end()); return true; }
+    bool send(Lane lane, bool text, Bytes data, double until) override { if (time.monotonic >= until) return false; if (lane == Lane::media && !text) { media.push_back(std::move(data)); sent_at.push_back(time.monotonic); } else if (lane == Lane::control) last_text.assign(data.begin(), data.end()); return true; }
     std::size_t buffered(Lane lane) override { asked(); return lane == Lane::media ? waiting : 0; }
     void close(Lane) override {}
     void pass(double ms) { time.monotonic += ms; time.wall += static_cast<std::int64_t>(ms); }

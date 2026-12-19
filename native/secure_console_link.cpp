@@ -55,8 +55,11 @@ constexpr auto walk = [](auto& f, auto& m) {
                m.channel != m.section;
     case Op::permit:
         return f.number(m.revision) && m.revision && moment(m.look) && moment(m.at) && f.number(m.stamp.generation) && f.number(m.stamp.mapping) && (m.stamp.generation || !m.stamp.mapping) &&
-               f.number(m.context) && f.number(m.layout) && (m.layout || !m.stamp.mapping);
+               f.number(m.context) && f.number(m.layout) && (m.layout || !m.stamp.mapping) && f.number(m.page_revision) && (m.stamp.mapping || !m.page_revision);
     case Op::revoke: return f.number(m.revision) && m.revision != 0;
+    case Op::wake: return f.number(m.revision) && m.revision && moment(m.look) && moment(m.at);
+    case Op::keep: return f.number(m.revision) && m.revision && yes(m.on);
+    case Op::display: return f.number(m.revision) && m.revision && choice(f, m.woken, 6) && yes(m.on);
     case Op::finish:
     case Op::ready:
     case Op::finished: return true;
@@ -87,11 +90,14 @@ bool Order::next(Op op) {
     case Op::open: return once(opened_, true);
     case Op::ready: return once(ready_, opened_);
     case Op::permit:
-    case Op::revoke: return ready_ && !finishing_;
+    case Op::revoke:
+    case Op::keep: return ready_ && !finishing_;
+    case Op::wake: return once(woken_, ready_ && !finishing_);
     case Op::finish: return once(finishing_, opened_);
     case Op::look:
     case Op::page:
-    case Op::account: return ready_;
+    case Op::account:
+    case Op::display: return ready_;
     case Op::finished: return once(finished_, finishing_);
     }
     return false;
@@ -112,6 +118,8 @@ constexpr auto walk = [](auto& f, auto& m) {
     case Op::answer: return walk_ask(m.ask) && f.number(m.publication);
     case Op::give_back:
     case Op::wiped: return f.number(m.publication) && m.publication != 0;
+    case Op::done:
+    case Op::closing: return true;
     }
     return false;
 };
@@ -122,9 +130,11 @@ std::optional<std::vector<std::uint8_t>> encode(const Message& message, const Li
 std::optional<Message> decode(std::span<const std::uint8_t> bytes, const LinkId& link, std::uint32_t sequence) { return read<Message>('P', bytes, link, sequence, walk); }
 
 bool Order::next(const Message& message) {
+    if (done_) return false;
     switch (message.op) {
     case Op::ask:
-        if (phase_ != Phase::idle || message.ask.number <= last_number_) return false;
+        if (phase_ != Phase::idle || message.ask.number <= last_number_ || (closing_ && std::exchange(crossed_, true))) return false;
+        if (closing_) { last_number_ = message.ask.number; return true; } // On its way when the helper closed.
         ask_ = message.ask;
         last_number_ = message.ask.number;
         phase_ = Phase::asked;
@@ -142,6 +152,11 @@ bool Order::next(const Message& message) {
         if (phase_ != Phase::returned || message.publication != publication_) return false;
         phase_ = Phase::idle;
         return true;
+    case Op::closing:
+        if (closing_ || (phase_ != Phase::idle && phase_ != Phase::asked)) return false;
+        phase_ = Phase::idle;
+        return closing_ = true;
+    case Op::done: return closing_ && phase_ == Phase::idle ? done_ = true : false;
     }
     return false;
 }
