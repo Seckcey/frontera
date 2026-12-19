@@ -51,6 +51,7 @@ void SharedHelper::poll() {
         {
             std::memcpy(answer_->picture.pixels().data(), memory_.data() + secure_console::slot_header_bytes, bytes);
             answer_->until = static_cast<double>(message->until) / 1'000;
+            answer_->nonce = message->nonce;
         }
         else if (!stopped_) broken_ = true; // Not what was asked for. It is still given back, and nothing is asked for any more.
         PeerMessage back;

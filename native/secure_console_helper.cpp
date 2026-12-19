@@ -3,7 +3,19 @@
 #include <algorithm>
 #include <cstring>
 
+#include <bcrypt.h>
+
 namespace frontera::secure_console {
+namespace {
+
+// Nobody can know it before the picture is given out. All zero means that there is none.
+std::optional<LinkId> fresh_nonce() {
+    LinkId nonce{};
+    if (BCryptGenRandom(nullptr, nonce.data(), static_cast<ULONG>(nonce.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0 || !records::any(nonce)) return std::nullopt;
+    return nonce;
+}
+
+} // namespace
 
 // ---- the two ends
 
@@ -61,9 +73,10 @@ bool Allowance::fits(const CaptureRef& ref, std::uint64_t at) const {
     return wanted == ref;
 }
 
-ConsoleHelper::ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock, std::unique_ptr<DisplayPort> display)
+ConsoleHelper::ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock, std::unique_ptr<DisplayPort> display, std::unique_ptr<ConsoleInput> input)
     : agent_(agent), attach_(std::move(attach)), clock_(std::move(clock)),
-      capture_(std::move(source), [allowance = allowance_, clock = clock_](const CaptureRef& ref) { return allowance->fits(ref, clock()); }), display_(std::move(display)) {}
+      capture_(std::move(source), [allowance = allowance_, clock = clock_](const CaptureRef& ref) { return allowance->fits(ref, clock()); }), display_(std::move(display)),
+      input_(std::move(input), [this](const peer_link::Message& news) { return attachment_.peer && !peer_closing_ && attachment_.peer->send(news); }) {}
 
 ConsoleHelper::~ConsoleHelper() {
     allowance_->close();
@@ -90,6 +103,9 @@ void ConsoleHelper::refresh() {
     now.until = std::min(permit_->at, latest_->at + fresh_us);
     now.ref = {{}, latest_->facts.session, helper_, latest_->facts.desktop, permit_->stamp, permit_->context, *latest_->facts.layout, 0, 0};
     allowance_->set(now);
+    if (!permit_->stamp.mapping) return; // Only to be compared. Nobody sees it, so nobody types on it.
+    input_.permit({permit_->stamp, permit_->kind, permit_->prelogon, permit_->control, now.ref.session, helper_, permit_->context, permit_->page_revision, now.ref.desktop, now.ref.layout, now.until,
+                   permit_->manifest, permit_->viewer, attachment_.input_cancelled});
 }
 
 void ConsoleHelper::looked(const std::optional<SurfaceFacts>& facts, std::uint64_t at) {
@@ -114,6 +130,7 @@ void ConsoleHelper::step() {
     expire();
     begin_capture();
     follow_display();
+    input_.step(clock_());
     account();
     end();
 }
@@ -205,6 +222,7 @@ void ConsoleHelper::hide() {
     if (!permit_) return;
     dead_context_ = std::max(dead_context_, permit_->context);
     permit_->stamp.mapping = 0;
+    input_.withdraw(clock_());
     capture_.invalidate();
     answer_nothing();
     refresh();
@@ -218,6 +236,7 @@ void ConsoleHelper::withdraw() {
     void_ = true;
     permit_.reset();
     allowance_->close();
+    input_.withdraw(clock_());
     if (may_wake_) *may_wake_ = false; // Whatever was allowed, this too.
     capture_.invalidate();
     answer_nothing();
@@ -257,6 +276,7 @@ void ConsoleHelper::take_looks() {
 void ConsoleHelper::take_peer() {
     if (!attachment_.peer) return;
     while (const auto message = attachment_.peer->next()) {
+        if (input_.heard(*message, clock_())) continue;
         if (message->op == peer_link::Op::ask) {
             if (peer_closing_) continue; // It crossed our last word, which answers it.
             ask_ = message->ask;
@@ -317,6 +337,8 @@ void ConsoleHelper::take_capture() {
 
 // The picture and all that belongs to it go into the memory first. Only then does the peer hear of it.
 void ConsoleHelper::publish(const CaptureRef& ref) {
+    const auto nonce = fresh_nonce();
+    if (!nonce) return capture_.discard(ref);
     const auto picture = capture_.hand_over(ref);
     if (!picture || !*picture || clock_() >= ref.until) return;
     const auto pixels = picture->pixels();
@@ -336,6 +358,8 @@ void ConsoleHelper::publish(const CaptureRef& ref) {
     news.ask = *std::exchange(ask_, std::nullopt);
     news.publication = published_;
     news.until = ref.until;
+    news.nonce = *nonce;
+    input_.published({ref, *nonce, began_at_, permit_->page_revision, std::nullopt, nullptr}); // First, because the viewer can be quick.
     attachment_.peer->send(news); // If it does not arrive, the memory stays taken, and the next account says so.
 }
 
@@ -360,15 +384,21 @@ void ConsoleHelper::account() {
     const bool idle = !working_ && capture_.given_back(0) && (!display_ || display_->idle());
     if (idle && !capture_.page_forgotten()) capture_.page_may_start_again(); // The first picture of the page goes as well.
     const bool wiped = idle && capture_.page_forgotten(), returned = !published_;
-    if (!(wiped && returned) && clock_() - withdrawn_at_ < settle_us) return;
+    const auto input = input_.account();
+    if (!(wiped && returned && input.work_settled && input.inputs_released) && clock_() - withdrawn_at_ < settle_us) return;
     agent_link::Message news;
     news.op = agent_link::Op::account;
     news.revision = *std::exchange(owes_account_, std::nullopt);
     news.stamp = last_stamp_;
     news.capture = number_;
     news.publication = publication_;
-    news.work_settled = idle;
-    news.inputs_released = true; // This helper cannot type, so it holds nothing.
+    news.work_settled = idle && input.work_settled;
+    news.inputs_released = input.inputs_released;
+    news.last_dispatch = input.last_dispatch;
+    news.started = input.started;
+    news.ended = input.finished;
+    news.held = input.held;
+    news.delivery_doubted = input.delivery_doubted;
     news.private_wiped = wiped;
     news.shared_returned = returned;
     agent_.send(news);
@@ -406,7 +436,7 @@ void ConsoleHelper::follow_display() {
 
 // Says that no more requests are taken, once nothing is open. The peer then waits for nothing either, and says so.
 void ConsoleHelper::close_peer() {
-    if (!attachment_.peer || peer_closing_ || ask_ || published_) return;
+    if (!attachment_.peer || peer_closing_ || ask_ || published_ || !input_.settled()) return;
     peer_link::Message news;
     news.op = peer_link::Op::closing;
     peer_closing_ = attachment_.peer->send(news);
@@ -414,7 +444,10 @@ void ConsoleHelper::close_peer() {
 
 void ConsoleHelper::end() {
     if (!finishing_) return;
-    if (!std::exchange(stopped_, true)) capture_.stop();
+    if (!std::exchange(stopped_, true)) {
+        capture_.stop();
+        input_.stop(clock_());
+    }
     working_.reset();
     const bool kept = display_ && display_->keep(false), waking = display_ && !display_->idle();
     close_peer();
@@ -433,7 +466,7 @@ void ConsoleHelper::end() {
 
 std::uint64_t ConsoleHelper::next_wake() {
     const auto now = clock_();
-    if (working_ || owes_account_ || finishing_) return now + 2'000;
+    if (working_ || owes_account_ || finishing_ || input_.busy()) return now + 2'000;
     auto wake = now + pace_us;
     if (ask_) wake = std::min(wake, asked_at_ + patience_us);
     // Only the sign-in page is looked at without being asked. Everything else waits for an event.

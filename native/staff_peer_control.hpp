@@ -70,6 +70,7 @@ struct Message {
     std::uint32_t helper = 0, process = 0, size = 0;  // helper; helper_gone has the first one
     std::uint64_t section = 0, channel = 0;           // helper: handles in the peer
     Id link{};                                        // helper: what both ends put into every record between them
+    bool planned = false;                             // helper_gone: another helper follows for the same person, and this one gave everything back
     std::uint8_t reason = 0;                          // stop: 1 stop, 2 revoked
     Open32 exchange_key{}, signing_key{};             // keys
     std::uint8_t kind = 0;                            // evidence: 1 manifest, 2 stop, 3 ended
