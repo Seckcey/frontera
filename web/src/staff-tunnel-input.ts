@@ -9,8 +9,9 @@ export interface CanvasRect {
 
 export interface StaffCanvasInputOptions {
   readonly canvas: HTMLCanvasElement;
-  readonly canSendInput: () => boolean;
-  readonly sendInput: (input: RemoteInput) => boolean;
+  // `at` is when the technician did it, on the clock of performance.now(). Without it, now.
+  readonly canSendInput: (at?: number) => boolean;
+  readonly sendInput: (input: RemoteInput, at?: number) => boolean;
   readonly fillsStage: () => boolean;
   readonly onInteractionStateChange?: (
     active: boolean,
@@ -194,7 +195,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
     if (!mapped) {
       return false;
     }
-    return sendInput({ type: 'move', x: mapped.x, y: mapped.y });
+    return sendInput({ type: 'move', x: mapped.x, y: mapped.y }, event.timeStamp);
   };
 
   canvas.addEventListener(
@@ -219,7 +220,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       if (disposed || event.button < 0 || event.button > 2) {
         return;
       }
-      if (!isCanvasVisible() || !canSendInput()) {
+      if (!isCanvasVisible() || !canSendInput(event.timeStamp)) {
         return;
       }
       windowFocused = true;
@@ -228,7 +229,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       if (!isInputActive()) {
         return;
       }
-      if (move(event) && sendInput({ type: 'button', button: event.button, down: true })) {
+      if (move(event) && sendInput({ type: 'button', button: event.button, down: true }, event.timeStamp)) {
         lastMoveMonoMs = performance.now();
         buttons.add(event.button);
         try {
@@ -263,7 +264,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
         move(event);
       }
       if (!disposed && canSendInput()) {
-        sendInput({ type: 'button', button: event.button, down: false });
+        sendInput({ type: 'button', button: event.button, down: false }, event.timeStamp);
       }
       event.preventDefault();
     },
@@ -301,7 +302,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       }
       const notches = Math.min(4, Math.max(1, Math.round(Math.abs(event.deltaY) / 120)));
       const delta = -Math.sign(event.deltaY) * notches * 120;
-      if (delta !== 0 && sendInput({ type: 'wheel', delta })) {
+      if (delta !== 0 && sendInput({ type: 'wheel', delta }, event.timeStamp)) {
         event.preventDefault();
       }
     },
@@ -326,7 +327,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       if (key.length === 0 || key.length > 12 || !typingKey(vk)) {
         return;
       }
-      if (sendInput({ type: 'key', key, vk, down: true })) {
+      if (sendInput({ type: 'key', key, vk, down: true }, event.timeStamp)) {
         keys.set(vk, key);
         event.preventDefault();
       }
@@ -344,7 +345,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       }
       keys.delete(vk);
       if (!disposed && canSendInput()) {
-        sendInput({ type: 'key', key, vk, down: false });
+        sendInput({ type: 'key', key, vk, down: false }, event.timeStamp);
       }
       event.preventDefault();
     },

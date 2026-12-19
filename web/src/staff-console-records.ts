@@ -6,8 +6,11 @@
 
 import type { RemoteInput } from './input';
 import {
-  decodeFrameAckPayload, decodeValidatedInput, encodeValidatedInput, FRAME_ID_BYTES, MAX_HOST_MEDIA_BYTES, RECORD_PREFIX_BYTES,
+  decodeFrameAckPayload, decodeValidatedInput, encodeValidatedInput, type ExpectedManifestScope, FRAME_ID_BYTES, MAX_HOST_MEDIA_BYTES,
+  RECORD_PREFIX_BYTES, type VerifiedManifest, verifyManifestPayload,
 } from './tunnel-records';
+
+export const PAYLOAD_CONSOLE = 'frontera_console_v1'; // The page, the bootstrap and the signed manifest all name a session by it.
 
 export type ConsoleDirection = 'host' | 'viewer';
 export type ScreenKind = 'locked' | 'sign_in' | 'ordinary' | 'uac' | 'unknown';
@@ -34,6 +37,18 @@ export const MAX_SCREEN_PIXELS = 16_777_216; // 64 MiB uncompressed, the existin
 export function coverageAllows(kind: ScreenKind, coverage: StopCoverage): boolean {
   if (kind === 'locked' || kind === 'sign_in') return coverage !== 'none';
   return kind !== 'unknown' && coverage === 'local';
+}
+
+// The manifest of such a session has this one more signed field, and is otherwise the same. verifyManifestPayload refuses it, as it
+// refuses every unknown field. This is here so that the pinned host page for the older kind of session stays exactly as it is.
+export function verifyConsoleManifestPayload(
+  bodyBytes: Uint8Array,
+  parsed: Record<string, unknown>,
+  expected: ExpectedManifestScope,
+  nowWallMs: number,
+): VerifiedManifest | null {
+  const { payload, ...plain } = parsed;
+  return payload === PAYLOAD_CONSOLE ? verifyManifestPayload(bodyBytes, plain, expected, nowWallMs) : null;
 }
 
 const uint32 = (value: number, min = 0): boolean => Number.isInteger(value) && value >= min && value <= 0xffff_ffff;
