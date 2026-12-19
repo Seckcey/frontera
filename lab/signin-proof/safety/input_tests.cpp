@@ -545,8 +545,7 @@ void limits() {
     }
     {
         World it(ScreenKind::ordinary);
-        for (int at = 0; at < 300; ++at) { *it.now += 8'400; it.permit(); if (at % 40 == 39) it.show(); check(it.say(World::move(at, at)), "a hundred and nineteen in a second go on for ever"); }
-        check(it.outcome() == InputOutcome::delivered, "and all of them arrive");
+        for (int at = 0; at < 300; ++at) { *it.now += 8'400; it.permit(); if (at % 40 == 39) it.show(); check(it.say(World::move(at, at)) && it.outcome() == InputOutcome::delivered, "a hundred and nineteen in a second go on for ever"); } // Each one arrives first. How busy this PC is says nothing here.
     }
     {
         World it(ScreenKind::ordinary);
