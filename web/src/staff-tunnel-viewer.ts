@@ -547,7 +547,7 @@ function bootStaffTunnelViewer(): void {
     consoleView = createConsoleView({
       canvas,
       live: () => !cleanedUp && tunnelSession?.getSnapshot().state === 'active',
-      send: (message) => !cleanedUp && tunnelSession?.sendConsole?.(message) === true,
+      send: (message, at) => !cleanedUp && tunnelSession?.sendConsole?.(message, at) === true,
       fillsStage: () => fillMode,
       clearCanvas: clearCanvasPixels,
       onStatus: (text) => {

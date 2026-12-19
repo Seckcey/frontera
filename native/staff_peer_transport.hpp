@@ -4,6 +4,7 @@
 // browser viewer and the relay cannot tell the two apart. One owner calls it from one thread and tells it what the sockets did.
 // It keeps every deadline on both clocks. Nothing reconnects, and nothing here shows or controls a screen.
 
+#include "staff_console_proof.hpp"
 #include "staff_console_state.hpp"
 #include "staff_peer_records.hpp"
 
@@ -22,7 +23,8 @@ enum class Evidence { manifest, stop, ended };
 
 // What the encrypted picture, answer and input records carry. Both sides choose it before they connect. Nothing is guessed.
 //   pictures  plain pictures of one desktop, as the browser viewer has always used
-//   console   frontera_console_v1 messages: screens that change, with one picture at a time
+//   console   frontera_console_v1 messages: screens that change, with one picture at a time. Everything that the viewer says is
+//             signed by it as well, so that the helper can check it again without having to believe this process
 enum class Payload { pictures, console };
 
 struct Clock { double monotonic = 0; std::int64_t wall = 0; }; // Milliseconds. The first never goes back.
@@ -89,8 +91,8 @@ public:
     virtual bool painted(std::int64_t picture) = 0; // Pictures only.
     virtual bool input(View payload) = 0;           // Pictures only.
     // Console only: an acknowledgment, a cleared receipt or an input event, already checked against what was sent. Whether it
-    // still counts is for the state machine to say.
-    virtual bool console(const staff_console::Message&) { return false; }
+    // still counts is for the state machine to say. `proof` is exactly what the viewer has signed, and its signature is right.
+    virtual bool console(const staff_console::Message&, View /*proof*/) { return false; }
     virtual void clean_up() = 0; // Once, when media has stopped for good. Answer with cleaned_up, also much later.
     virtual void ended(const TransportEnd& end) = 0;
 };
@@ -135,10 +137,10 @@ public:
     // Console: a switch ends the screen before and its pictures. A screen announces the next one. Then one picture at a time.
     bool send_switch(std::uint32_t generation);
     bool send_screen(const staff_console::Message& screen);
-    // The picture gets its identifier here. Then `accept` decides whether it counts: the exact capture, its age and what is
+    // The picture gets its identifier here, with the random part that the helper has made for it. Then `accept` decides whether it counts: the exact capture, its age and what is
     // allowed now. Only then is it sent, in the same step. Refused or too old, nothing is sent and the attempt goes on. If it
     // cannot be sent after it was accepted, the attempt ends, so that nobody waits for a picture that never left.
-    std::optional<staff_console::FrameRef> send_console_picture(staff_console::Stamp stamp, View jpeg, double fresh_until, const std::function<bool(const staff_console::FrameRef&)>& accept);
+    std::optional<staff_console::FrameRef> send_console_picture(staff_console::Stamp stamp, View jpeg, const std::array<std::uint8_t, 16>& nonce, double fresh_until, const std::function<bool(const staff_console::FrameRef&)>& accept);
 
     TransportPhase phase() const { return phase_; }
     const std::optional<TransportEnd>& end() const { return end_; }
@@ -188,7 +190,7 @@ private:
     void drop_secrets();
     bool upload_busy();
     bool send_message(const staff_console::Message& message);
-    void answered(const PictureId& id, staff_console::Stamp stamp, const staff_console::Message* message);
+    void answered(const PictureId& id, staff_console::Stamp stamp, const staff_console::Message* message, View proof);
     void console_record(const MediaRecord& record);
 
     TransportPort& port_;

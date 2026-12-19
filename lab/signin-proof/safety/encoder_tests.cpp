@@ -157,7 +157,7 @@ struct Owner final : TransportObserver {
     bool granted(const TransportGrant&) override { return true; }
     bool painted(std::int64_t) override { throw std::runtime_error("A console picture was reported as a plain one"); }
     bool input(View) override { throw std::runtime_error("Console input was reported as plain input"); }
-    bool console(const staff_console::Message& message) override { got.push_back(message); return take(message); }
+    bool console(const staff_console::Message& message, View proof) override { check(staff_console::read_proof(proof).has_value(), "what the viewer signed comes along"); got.push_back(message); return take(message); }
     void clean_up() override {}
     void ended(const TransportEnd& end) override { reason = end.reason; }
     std::string reason;
@@ -222,8 +222,11 @@ void records() {
         {"another number", [](Session& s, const auto& ref) { auto id = ref.id; id[20] ^= 1; s.answer(message(Op::ack, ref.stamp, id)); }},
         {"another screen", [](Session& s, const auto& ref) { s.answer(message(Op::ack, {ref.stamp.generation, 9}, ref.id)); }},
         {"a receipt without a switch", [](Session& s, const auto& ref) { s.answer(message(Op::cleared, ref.stamp, ref.id)); }},
-        {"input in an answer record", [](Session& s, const auto& ref) { s.record(RecordKind::frame_ack, *staff_console::encode(message(Op::input, ref.stamp, ref.id), staff_console::Direction::viewer_to_host)); }},
-        {"an answer in an input record", [](Session& s, const auto& ref) { s.record(RecordKind::input, *staff_console::encode(message(Op::ack, ref.stamp, ref.id), staff_console::Direction::viewer_to_host)); }},
+        {"input in an answer record", [](Session& s, const auto& ref) { s.record(RecordKind::frame_ack, s.sign(message(Op::input, ref.stamp, ref.id))); }},
+        {"an answer in an input record", [](Session& s, const auto& ref) { s.record(RecordKind::input, s.sign(message(Op::ack, ref.stamp, ref.id))); }},
+        {"an answer that nobody signed", [](Session& s, const auto& ref) { s.record(RecordKind::frame_ack, *staff_console::encode(message(Op::ack, ref.stamp, ref.id), staff_console::Direction::viewer_to_host)); }},
+        {"an answer that somebody else signed", [](Session& s, const auto& ref) { crypto::SigningPair other; crypto::make(other); s.record(RecordKind::frame_ack, s.sign(message(Op::ack, ref.stamp, ref.id), &other)); }},
+        {"a signature of another answer", [](Session& s, const auto& ref) { auto proof = s.sign(message(Op::ack, ref.stamp, ref.id)); proof.back() ^= 1; s.record(RecordKind::frame_ack, proof); }},
         {"a plain answer", [](Session& s, const auto& ref) { s.record(RecordKind::frame_ack, ref.id); }},
         {"input before a picture was painted", [](Session& s, const auto& ref) { s.answer(message(Op::input, ref.stamp, ref.id)); }},
         {"input for a screen that does not exist yet", [](Session& s, const auto& ref) { s.answer(message(Op::input, {ref.stamp.generation + 1, 1}, ref.id)); }},
@@ -259,19 +262,19 @@ void records() {
         int asked = 0;
         const auto yes = [&](const staff_console::FrameRef&) { ++asked; return true; };
         const auto until = own.port.time.monotonic + 2'000;
-        check(!own.host->send_console_picture({1, 1}, jpeg, until, [&](const staff_console::FrameRef&) { ++asked; return false; }) && asked == 1 && own.messages().empty(), "a refused picture is not sent");
+        check(!own.host->send_console_picture({1, 1}, jpeg, own.nonce_of_picture(), until, [&](const staff_console::FrameRef&) { ++asked; return false; }) && asked == 1 && own.messages().empty(), "a refused picture is not sent");
         own.pass(1'999);
         check(own.host->phase() == TransportPhase::active, "the leases are live");
-        const auto shown = own.host->send_console_picture({1, 1}, jpeg, until, yes);
+        const auto shown = own.host->send_console_picture({1, 1}, jpeg, own.nonce_of_picture(), until, yes);
         check(shown && asked == 2 && own.messages().size() == 1 && *picture_sequence(shown->id) == 1, "a picture counts until it is two seconds old");
         own.answer(message(Op::ack, {1, 1}, shown->id));
         own.port.pass(1);
-        check(!own.host->send_console_picture({1, 1}, jpeg, until, yes) && asked == 2 && own.messages().empty() && own.host->phase() == TransportPhase::active, "and then nobody is even asked");
+        check(!own.host->send_console_picture({1, 1}, jpeg, own.nonce_of_picture(), until, yes) && asked == 2 && own.messages().empty() && own.host->phase() == TransportPhase::active, "and then nobody is even asked");
         Session late;
         late.host->send_switch(1);
         late.host->send_screen(message(Op::screen, {1, 1}));
         late.messages();
-        check(!late.host->send_console_picture({1, 1}, jpeg, late.port.time.monotonic + 5, [&](const staff_console::FrameRef&) { late.port.pass(5); return true; }) && late.messages().empty() &&
+        check(!late.host->send_console_picture({1, 1}, jpeg, late.nonce_of_picture(), late.port.time.monotonic + 5, [&](const staff_console::FrameRef&) { late.port.pass(5); return true; }) && late.messages().empty() &&
               late.host->phase() == TransportPhase::stopping, "a picture that was accepted and could not be sent any more ends the attempt");
         int questions = 0;
         for (int at = 1; at < 200; ++at) { // Two seconds pass at each single point between the acceptance and the send.
@@ -281,7 +284,7 @@ void records() {
             slow.pass(1'000);
             const auto before = slow.port.media.size();
             const auto by = slow.port.time.monotonic + 900;
-            const bool gone = slow.host->send_console_picture({1, 1}, jpeg, by, [&](const staff_console::FrameRef&) { slow.port.jump_at = at; slow.port.jump_to = by; return true; }).has_value();
+            const bool gone = slow.host->send_console_picture({1, 1}, jpeg, slow.nonce_of_picture(), by, [&](const staff_console::FrameRef&) { slow.port.jump_at = at; slow.port.jump_to = by; return true; }).has_value();
             if (slow.port.time.monotonic < by) { check(gone && slow.port.media.size() == before + 1, "nothing was late, so it is sent"); break; }
             // The last question is for the time it was sent at. Before that, nothing may leave any more.
             const bool sent_before = slow.port.media.size() == before + 1;
@@ -294,7 +297,7 @@ void records() {
         stopped.host->send_switch(1);
         stopped.host->send_screen(message(Op::screen, {1, 1}));
         stopped.messages();
-        check(!stopped.host->send_console_picture({1, 1}, jpeg, stopped.port.time.monotonic + 2'000, [&](const staff_console::FrameRef&) { stopped.host->stop(); return true; }) && stopped.messages().empty(), "and a Stop in between wins");
+        check(!stopped.host->send_console_picture({1, 1}, jpeg, stopped.nonce_of_picture(), stopped.port.time.monotonic + 2'000, [&](const staff_console::FrameRef&) { stopped.host->stop(); return true; }) && stopped.messages().empty(), "and a Stop in between wins");
     }
     Session plain(Payload::pictures);
     check(!plain.host->send_switch(1) && plain.host->send_picture(jpeg), "plain pictures work as before, without console messages");
@@ -393,13 +396,13 @@ void attempts() {
                 const auto accept = [&](const staff_console::FrameRef& frame) { return state.frame(now(), scope, capture, frame); };
                 if (aged) {
                     const auto before = it.port.media.size();
-                    check(!it.host->send_console_picture(ref.stamp, done.jpeg.view(), begun + 5'000, [&](const auto& frame) { it.port.pass(begun + 2'000 - it.port.time.monotonic); return accept(frame); }) &&
-                          !it.host->send_console_picture(ref.stamp, done.jpeg.view(), begun + 2'000, accept) && it.port.media.size() == before, "an old picture is refused by its owner and by the connection");
+                    check(!it.host->send_console_picture(ref.stamp, done.jpeg.view(), it.nonce_of_picture(), begun + 5'000, [&](const auto& frame) { it.port.pass(begun + 2'000 - it.port.time.monotonic); return accept(frame); }) &&
+                          !it.host->send_console_picture(ref.stamp, done.jpeg.view(), it.nonce_of_picture(), begun + 2'000, accept) && it.port.media.size() == before, "an old picture is refused by its owner and by the connection");
                     state.return_capture(now(), scope, capture);
                     ++old;
                     continue;
                 }
-                check(it.host->send_console_picture(ref.stamp, done.jpeg.view(), begun + 2'000, accept).has_value(), "the same picture counts on both sides");
+                check(it.host->send_console_picture(ref.stamp, done.jpeg.view(), it.nonce_of_picture(), begun + 2'000, accept).has_value(), "the same picture counts on both sides");
                 if ((round + step) % 2) viewer(true); else ++late; // Otherwise it is still on its way when the screen changes.
             } else { ++dropped; if (done.jpeg) state.return_capture(now(), scope, capture); }
             if (it.port.time.monotonic - it.renewed >= 1'000) { it.renew_host(); it.renew_viewer(); }

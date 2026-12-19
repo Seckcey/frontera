@@ -2,12 +2,17 @@
 
 // What the helper does inside the Windows session, without the Windows calls themselves. It looks only while the Agent says so
 // and only at what that permission names, puts one picture at a time into the memory that it shares with the media peer, and
-// after every withdrawal gives the Agent its own account. It has no network, no keys, no commands and no input. Everything here
-// runs on one thread and never waits.
+// after every withdrawal gives the Agent its own account. It has no network, no keys and no commands. Typing and clicking are
+// secure_console_input.hpp's, and only what the technician's browser has signed. Everything here runs on one thread and never waits.
+//
+// A helper has one of two parts for its whole life. The protected one shows the lock curtain and the sign-in page. The ordinary one
+// shows the open desktop, and only while its own Stop panel there is proven.
 
 #include "record_pipe.hpp"
 #include "secure_console_capture.hpp"
+#include "secure_console_input.hpp"
 #include "secure_console_link.hpp"
+#include "secure_console_panel.hpp"
 
 #include <atomic>
 #include <functional>
@@ -72,12 +77,17 @@ public:
         bool open = false;
         std::uint64_t until = 0; // On the shared clock: the earliest of the permission's end and the age of the last look.
         CaptureRef ref;          // Everything except the number and the time.
+        std::shared_ptr<const PanelPort> panel; // It also has to be proven at the very moment of asking, and without a break since then.
+        std::uint32_t breaks = 0;
     };
     void set(const Now& now) { const std::scoped_lock held(lock_); now_ = now; }
     void close() { const std::scoped_lock held(lock_); now_.open = false; }
     bool fits(const CaptureRef& ref, std::uint64_t at) const;
+    // The Stop panel is proven, and has been ever since these breaks were counted. True for a helper without one.
+    bool panel_fits(std::uint32_t breaks, std::uint64_t at) const { const std::scoped_lock held(lock_); return panel_fits_held(breaks, at); }
 
 private:
+    bool panel_fits_held(std::uint32_t breaks, std::uint64_t at) const;
     mutable std::mutex lock_;
     Now now_;
 };
@@ -111,11 +121,14 @@ public:
         std::unique_ptr<PeerPort> peer;   // Null when something about it was wrong.
         std::span<std::uint8_t> memory;   // Writable, and zero.
         std::function<bool()> cancelled;  // The Agent wants no wake any more. Asked on any thread.
+        std::function<bool()> input_cancelled; // The Agent wants nothing typed or clicked now. Asked on any thread.
+        std::shared_ptr<const PanelPort> panel; // The Stop panel of an ordinary helper. Any other one has none.
     };
     using Attach = std::function<Attachment(const agent_link::Message& open)>;
     using Clock = std::function<std::uint64_t()>;
 
-    ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock, std::unique_ptr<DisplayPort> display = nullptr);
+    ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock, std::unique_ptr<DisplayPort> display = nullptr,
+                  std::unique_ptr<ConsoleInput> input = nullptr); // Without one, nothing can be typed.
     ~ConsoleHelper();
 
     // From the thread that looks, at a steady pace. `at` was read before Windows was asked anything.
@@ -128,10 +141,11 @@ public:
     std::uint64_t pages_told() const { return pages_told_; } // Goes up with each comparison. Worth a look at once, because the Agent judges both together.
 
 private:
-    struct Look { SurfaceFacts facts; std::uint64_t at = 0; };
+    struct Look { SurfaceFacts facts; std::uint64_t at = 0; PanelEvidence panel; };
 
     void take(const agent_link::Message& message);
     void take_looks();
+    void take_panel();
     void take_peer();
     void take_capture();
     void begin_capture();
@@ -146,6 +160,9 @@ private:
     void end();
     bool allowed() const; // The current permission still holds, for comparing at least.
     bool wanted() const;  // It also covers the picture that the peer waits for.
+    bool panel_holds() const; // Proven now, and without a break that has not been dealt with. Always true for a helper without one.
+    std::uint64_t limit() const; // When the first thing ends that the current permission rests on.
+    bool serves(const agent_link::Message& leave) const; // It is this helper's part to show such a screen.
     void refresh();
 
     AgentPort& agent_;
@@ -155,6 +172,9 @@ private:
     ProtectedCapture capture_;
     Attachment attachment_;
     std::uint32_t helper_ = 0;
+    bool ordinary_ = false;
+    std::uint32_t breaks_ = 0; // Of the panel, as far as they have been dealt with.
+    bool panel_told_ = false;
 
     std::mutex looks_lock_;
     std::vector<std::optional<Look>> arrived_;
@@ -189,6 +209,8 @@ private:
     std::shared_ptr<std::atomic<bool>> may_wake_; // For the wake that is going on.
     std::uint64_t wake_revision_ = 0, keep_revision_ = 0, keep_until_ = 0;
     std::uint64_t finishing_at_ = 0;
+
+    InputLane input_;
 };
 
 } // namespace frontera::secure_console

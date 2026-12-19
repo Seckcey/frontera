@@ -7,6 +7,7 @@
 //   gone
 
 #include "../../../native/staff_shared_helper.hpp"
+#include "../../../native/staff_peer_crypto.hpp"
 
 #include <condition_variable>
 #include <deque>
@@ -44,10 +45,61 @@ std::string describe(const CaptureAnswer& answer, double ms, double left) {
     return out.str();
 }
 
+// The technician's browser, as far as the helper can tell: it signs that a picture was painted, and every key. Only harmless keys are
+// ever asked for, and nothing of them is said back.
+struct Technician {
+    crypto::SigningPair signing, stranger;
+    staff_console::Key32 manifest{};
+    staff_console::Stamp stamp;
+    staff_console::FrameId frame{};
+    std::uint32_t sequence = 0, dispatches = 0, elapsed = 0;
+    double painted = 0;
+
+    Technician() {
+        crypto::ready();
+        crypto::make(signing);
+        crypto::make(stranger);
+        crypto::random(manifest);
+    }
+    static std::uint64_t now_us() {
+        LARGE_INTEGER frequency{}, ticks{};
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&ticks);
+        return static_cast<std::uint64_t>(ticks.QuadPart / frequency.QuadPart * 1'000'000 + ticks.QuadPart % frequency.QuadPart * 1'000'000 / frequency.QuadPart);
+    }
+    std::vector<std::uint8_t> sign(staff_console::Op op, const std::string& text, bool forged) {
+        staff_console::Message message;
+        message.op = op;
+        message.generation = stamp.generation;
+        message.mapping = stamp.mapping;
+        message.frame = frame;
+        if (op == staff_console::Op::input) message.input_sequence = ++sequence;
+        message.elapsed_ms = op == staff_console::Op::input ? ++elapsed : 0;
+        message.body.assign(text.begin(), text.end());
+        const auto inner = staff_console::encode(message, staff_console::Direction::viewer_to_host);
+        if (!inner) return {};
+        std::vector<std::uint8_t> proof{'F', 'V', 'I', '1'};
+        staff_console::detail::write32(proof, op == staff_console::Op::input ? static_cast<std::uint32_t>((static_cast<double>(now_us()) - painted) / 1'000) : 0);
+        proof.insert(proof.end(), inner->begin(), inner->end());
+        proof.resize(proof.size() + staff_console::signature_bytes);
+        crypto::Signature signature{};
+        crypto::sign(signature, staff_console::SignedText(manifest, proof).view(), (forged ? stranger : signing).secret);
+        std::copy(signature.begin(), signature.end(), proof.end() - staff_console::signature_bytes);
+        return proof;
+    }
+};
+std::string hex(std::span<const std::uint8_t> bytes) {
+    std::string text;
+    for (const auto byte : bytes) { text += "0123456789abcdef"[byte >> 4]; text += "0123456789abcdef"[byte & 15]; }
+    return text;
+}
+
 } // namespace
 
 int main() {
     std::unique_ptr<HelperPort> helper;
+    Technician technician;
+    CaptureAnswer last; // Of the last picture, without its pixels.
     HANDLE section = nullptr;
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
@@ -90,6 +142,7 @@ int main() {
             if (!helper->begin(ask)) { std::cout << "busy" << std::endl; continue; }
             std::optional<CaptureAnswer> answer;
             while (!(answer = helper->finished()) && ms() < 2'000) Sleep(1);
+            if (answer && answer->picture) { last.ask = answer->ask; last.nonce = answer->nonce; }
             std::cout << (answer ? describe(*answer, ms(), answer->until - static_cast<double>(now.QuadPart) * 1'000 / frequency.QuadPart) : "late") << std::endl;
         } else if (word == "write" && helper) {
             void* view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4'096);
@@ -102,6 +155,28 @@ int main() {
             if (view) UnmapViewOfFile(view);
             if (more) CloseHandle(more);
             if (account) CloseHandle(account);
+        } else if (word == "who") { // What the Agent would find in the manifest of a real connection.
+            std::cout << hex(technician.manifest) << ' ' << hex(technician.signing.open) << std::endl;
+        } else if (word == "paint" && helper) {
+            if (technician.stamp != last.ask.stamp) { technician.sequence = technician.elapsed = 0; technician.stamp = last.ask.stamp; }
+            for (int at = 0; at < 8; ++at) technician.frame[at] = static_cast<std::uint8_t>(std::uint64_t{last.ask.number} >> (56 - 8 * at));
+            std::copy(last.nonce.begin(), last.nonce.end(), technician.frame.begin() + 8);
+            technician.painted = static_cast<double>(Technician::now_us());
+            std::cout << (helper->painted(technician.stamp, technician.sign(staff_console::Op::ack, {}, false)) ? "painted" : "refused") << std::endl;
+        } else if ((word == "type" || word == "forge") && helper) {
+            in >> text;
+            LARGE_INTEGER began{}, now{};
+            QueryPerformanceCounter(&began);
+            const auto ms = [&] { QueryPerformanceCounter(&now); return static_cast<double>(now.QuadPart - began.QuadPart) * 1'000 / frequency.QuadPart; };
+            const auto proof = technician.sign(staff_console::Op::input, text, word == "forge");
+            if (proof.empty() || !helper->dispatch(technician.stamp, ++technician.dispatches, Technician::now_us() + 200'000, proof)) { std::cout << "unsent" << std::endl; continue; }
+            std::optional<InputAnswer> answer;
+            while (!(answer = helper->answered()) && ms() < 3'000) Sleep(1);
+            std::cout << (!answer ? "silent" : answer->delivery == staff_console::Delivery::delivered ? "delivered" : answer->delivery == staff_console::Delivery::refused ? "refused" : "unknown") << " ms=" << ms() << std::endl;
+        } else if (word == "leave" && helper) {
+            helper->leave_input();
+            for (const auto end = GetTickCount64() + 3'000; !helper->input_settled() && GetTickCount64() < end;) Sleep(1);
+            std::cout << (!helper->input_settled() ? "open" : helper->input_lost() ? "lost" : "settled") << std::endl;
         } else if (word == "gone") {
             helper.reset();
             std::cout << "gone" << std::endl;

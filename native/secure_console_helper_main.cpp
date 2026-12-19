@@ -1,5 +1,6 @@
 // The helper program. The Agent's service starts it inside the console session and gives it one number: its private link. It
-// does nothing without the Agent, shows no window, writes no file and opens no connection to anywhere else.
+// does nothing without the Agent, writes no file and opens no connection to anywhere else. Its only window is the Stop panel, when it
+// runs for the person who has signed in.
 
 #include "secure_console_helper.hpp"
 #include "staff_peer_link.hpp"
@@ -28,46 +29,62 @@ std::uint64_t shared_now() { // The same numbers as FronteraSharedClock.
 }
 
 struct Attached {
-    HANDLE section = nullptr, channel = nullptr, cancel = nullptr;
+    HANDLE section = nullptr, channel = nullptr, cancel = nullptr, input_cancel = nullptr;
     void* view = nullptr;
     ~Attached() {
         if (view) UnmapViewOfFile(view);
         if (section) CloseHandle(section);
         if (channel) CloseHandle(channel);
         if (cancel) CloseHandle(cancel);
+        if (input_cancel) CloseHandle(input_cancel);
     }
 };
 
+// This program has to be what the Agent has said, in the session that the Agent has said.
+bool may_serve(const agent_link::Message& open) {
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session || session != open.session) return false;
+    const auto own = read_own_token();
+    return open.role == agent_link::Role::ordinary ? own == OwnToken::ordinary : open.role == agent_link::Role::secure && own == OwnToken::system;
+}
+
 int run(const LinkId& link, const std::wstring& name) {
-    // The pipe exists before this process does, so a missing one is final.
-    const HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    // Looking has a thread of its own, so a call that hangs never holds up a withdrawal. The panel wakes both.
+    const HANDLE looked = CreateEventW(nullptr, FALSE, FALSE, nullptr), again = CreateEventW(nullptr, FALSE, FALSE, nullptr), ended = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!looked || !again || !ended) return 5;
+    // The pipe exists before this process does, so a missing one is final. Reading and writing is all that Windows grants here.
+    constexpr DWORD access = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+    const HANDLE pipe = CreateFileW(name.c_str(), access, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
     if (pipe == INVALID_HANDLE_VALUE) return 2;
     if (!staff_peer::owner_is_service(pipe, owner_name)) return 3;
 
     AgentEnd agent(pipe, link);
     PeerEnd* peer = nullptr;
     std::uint32_t number = 0;
+    bool panel = false;
     ConsoleHelper helper(agent, [&](const agent_link::Message& open) {
         ConsoleHelper::Attachment made;
         const auto owned = std::make_shared<Attached>();
         owned->section = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(open.section));
         owned->channel = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(open.channel));
         owned->cancel = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(open.cancel));
-        if (GetFileType(owned->channel) != FILE_TYPE_PIPE || open.section_bytes < slot_header_bytes || open.section_bytes > slot_bytes) return made;
+        owned->input_cancel = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(open.input_cancel));
+        if (!may_serve(open) || GetFileType(owned->channel) != FILE_TYPE_PIPE || open.section_bytes < slot_header_bytes || open.section_bytes > slot_bytes) return made;
         owned->view = MapViewOfFile(owned->section, FILE_MAP_WRITE, 0, 0, open.section_bytes);
         if (!owned->view) return made;
         auto end = std::make_unique<PeerEnd>(owned->channel, open.peer_link, true);
         peer = end.get();
         number = open.helper;
+        panel = open.role == agent_link::Role::ordinary;
+        if (panel) made.panel = windows_panel({shared_now, [session = open.session] { return ordinary_desktop(session); }, [=] { SetEvent(again); SetEvent(looked); }});
         made.peer = std::move(end);
         made.memory = {static_cast<std::uint8_t*>(owned->view), open.section_bytes};
         made.cancelled = [owned] { return WaitForSingleObject(owned->cancel, 0) != WAIT_TIMEOUT; }; // Also when nobody can tell.
+        made.input_cancelled = [owned] { return WaitForSingleObject(owned->input_cancel, 0) != WAIT_TIMEOUT; };
         made.owner = owned;
         return made;
-    }, windows_screen_source(), shared_now, windows_display());
+    }, windows_screen_source(), shared_now, windows_display(), console_input(windows_input_desk, shared_now, signed_by));
 
-    // Looking has a thread of its own, so a call that hangs never holds up a withdrawal.
-    const HANDLE looked = CreateEventW(nullptr, FALSE, FALSE, nullptr), again = CreateEventW(nullptr, FALSE, FALSE, nullptr), ended = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::uint64_t told = 0;
     std::thread looking;
     while (!helper.over()) {
@@ -81,7 +98,8 @@ int run(const LinkId& link, const std::wstring& name) {
                     helper.looked(observer.read(), at);
                     SetEvent(looked);
                     const HANDLE either[] = {ended, again};
-                    if (WaitForMultipleObjects(2, either, FALSE, 100) == WAIT_OBJECT_0) break;
+                    // With a panel, a look follows each of its proofs, so that both are equally fresh. Without news it goes on by itself.
+                    if (WaitForMultipleObjects(2, either, FALSE, panel ? 150 : 100) == WAIT_OBJECT_0) break;
                 } while (true);
             });
         if (std::exchange(told, helper.pages_told()) != helper.pages_told()) SetEvent(again); // The Agent judges a page together with a look.

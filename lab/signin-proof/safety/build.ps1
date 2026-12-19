@@ -1,6 +1,7 @@
-# Builds the isolated peer fixture. Output goes to the folder given, never into the repository.
-# With -Sodium, the folder of the unpacked libsodium 1.0.22 (msvc), everything that encrypts is built a second time with the real
-# library, and -Test runs the same tests again with it.
+# Builds the isolated fixtures and the tests of everything behind the Windows screen. Output goes to the folder given, never into
+# the repository. With -Sodium, the folder of the unpacked libsodium 1.0.22 (msvc), everything that encrypts or checks signatures is
+# built with the real library as well, the product too, and -Test runs the same tests again with it. Without it a helper can look
+# and never type.
 param([Parameter(Mandatory)][string]$Out, [switch]$Test, [string]$Sodium,
     [string]$VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools')
 $ErrorActionPreference = 'Stop'
@@ -9,89 +10,99 @@ $Out = [IO.Path]::GetFullPath($Out)
 if (($Out + '\').StartsWith($repository, [StringComparison]::OrdinalIgnoreCase)) { throw 'Build outside the repository.' }
 New-Item -ItemType Directory -Force $Out | Out-Null
 & (Join-Path $VisualStudioPath 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
-$link = Join-Path $PSScriptRoot '..\..\..\native\staff_peer_link.cpp'
-$flags = '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/permissive-', '/utf-8', '/O2', '/MT', '/DUNICODE', '/D_UNICODE'
+$native = Join-Path $repository 'native'
+. (Join-Path $native 'console_build.ps1') # What the two products are made of. The fixtures are made of the same.
+$flags = '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/permissive-', '/utf-8', '/O2', '/MT', '/MP', '/DUNICODE', '/D_UNICODE'
+$windows = 'winhttp.lib', 'crypt32.lib', 'bcrypt.lib', 'user32.lib', 'gdi32.lib', 'advapi32.lib', 'shcore.lib', 'ole32.lib', 'oleaut32.lib', 'windowscodecs.lib'
+
+# One program. Sources without a folder are from native, or with -Lab first from here.
+function Build([string]$Name, [string[]]$Lab, [string[]]$Sources, [string[]]$More = @(), [string[]]$Link = @()) {
+    $files = @($Lab | Where-Object { $_ } | ForEach-Object { Join-Path $PSScriptRoot "$_.cpp" }) + @($Sources | Where-Object { $_ } | ForEach-Object { Join-Path $native "$_.cpp" })
+    $work = Join-Path $Out "obj\$Name" # A folder for each, because the same source is built with different defines.
+    New-Item -ItemType Directory -Force $work | Out-Null
+    & cl.exe @flags @More @files "/Fo$work\" "/Fe$Name.exe" /link @Link @windows
+    if ($LASTEXITCODE -ne 0) { throw "$Name did not build." }
+}
+function Run([string]$Name, [string]$Cases) {
+    if ($Cases) { & ".\$Name.exe" (Join-Path $PSScriptRoot $Cases) } else { & ".\$Name.exe" }
+    if ($LASTEXITCODE -ne 0) { throw "$Name failed." }
+}
+
+$page = 'secure_console_page'
+$capture = 'secure_console_capture', 'secure_console_observation', $page
+$transport = 'staff_peer_transport', 'staff_peer_records'
+$attempt = @('staff_console_attempt', 'staff_peer_control', 'staff_console_encoder') + $transport + $capture
+$product = @{}
+foreach ($program in $fronteraConsolePrograms) { $product[$program.Name] = $program }
+$peer = @($product['Frontera.Peer.exe'].Sources | Where-Object { $_ -ne 'staff_peer_crypto' })
+$helper = @($product['Frontera.Console.exe'].Sources | Where-Object { $_ -ne 'secure_console_signature' })
+$ends = @($fronteraShared) + 'staff_shared_helper' # Both ends of the link between helper and peer.
+
 Push-Location $Out
 try {
-    foreach ($name in 'peer_fixture', 'peer_tests') {
-        & cl.exe @flags (Join-Path $PSScriptRoot "$name.cpp") $link "/Fe$name.exe" /link advapi32.lib user32.lib
-        if ($LASTEXITCODE -ne 0) { throw "$name did not build." }
-    }
-    & cl.exe @flags (Join-Path $PSScriptRoot 'observation_tests.cpp') (Join-Path $PSScriptRoot '..\..\..\native\secure_console_observation.cpp') /Feobservation_tests.exe /link advapi32.lib user32.lib shcore.lib
-    if ($LASTEXITCODE -ne 0) { throw 'observation_tests did not build.' }
-    & cl.exe @flags (@('safety_tests', 'safety_race', 'safety_marker', 'safety_results') | ForEach-Object { Join-Path $PSScriptRoot "$_.cpp" }) /Fesafety_tests.exe /link user32.lib
-    if ($LASTEXITCODE -ne 0) { throw 'safety_tests did not build.' }
-    $native = Join-Path $PSScriptRoot '..\..\..\native'
-    $transport = (Join-Path $PSScriptRoot 'transport_tests.cpp'), "$native\staff_peer_transport.cpp", "$native\staff_peer_records.cpp"
-    & cl.exe @flags $transport (Join-Path $PSScriptRoot 'fake_crypto.cpp') /Fetransport_tests.exe /link bcrypt.lib
-    if ($LASTEXITCODE -ne 0) { throw 'transport_tests did not build.' }
-    $page = "$native\secure_console_page.cpp"
-    & cl.exe @flags (Join-Path $PSScriptRoot 'page_tests.cpp') $page /Fepage_tests.exe
-    if ($LASTEXITCODE -ne 0) { throw 'page_tests did not build.' }
-    & cl.exe @flags (Join-Path $PSScriptRoot 'capture_tests.cpp') "$native\secure_console_capture.cpp" "$native\secure_console_observation.cpp" $page /Fecapture_tests.exe /link user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib
-    if ($LASTEXITCODE -ne 0) { throw 'capture_tests did not build.' }
-    & cl.exe @flags (Join-Path $PSScriptRoot 'control_tests.cpp') "$native\staff_peer_control_pipe.cpp" "$native\staff_peer_control.cpp" "$native\staff_peer_link.cpp" /Fecontrol_tests.exe /link advapi32.lib
-    if ($LASTEXITCODE -ne 0) { throw 'control_tests did not build.' }
-    & cl.exe @flags (Join-Path $PSScriptRoot 'encoder_tests.cpp') "$native\staff_console_encoder.cpp" "$native\staff_peer_transport.cpp" "$native\staff_peer_records.cpp" "$native\secure_console_capture.cpp" "$native\secure_console_observation.cpp" $page (Join-Path $PSScriptRoot 'fake_crypto.cpp') /Feencoder_tests.exe /link bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
-    if ($LASTEXITCODE -ne 0) { throw 'encoder_tests did not build.' }
-    & cl.exe @flags (Join-Path $PSScriptRoot 'attempt_tests.cpp') "$native\staff_console_attempt.cpp" "$native\staff_peer_control.cpp" "$native\staff_console_encoder.cpp" "$native\staff_peer_transport.cpp" "$native\staff_peer_records.cpp" "$native\secure_console_capture.cpp" "$native\secure_console_observation.cpp" $page (Join-Path $PSScriptRoot 'fake_crypto.cpp') /Feattempt_tests.exe /link bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
-    if ($LASTEXITCODE -ne 0) { throw 'attempt_tests did not build.' }
-    & cl.exe @flags (Join-Path $PSScriptRoot 'helper_tests.cpp') "$native\secure_console_helper.cpp", "$native\secure_console_display.cpp" "$native\secure_console_link.cpp" "$native\record_pipe.cpp" "$native\staff_shared_helper.cpp" "$native\secure_console_capture.cpp" "$native\secure_console_observation.cpp" $page "$native\staff_peer_link.cpp" /Fehelper_tests.exe /link user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib
-    if ($LASTEXITCODE -ne 0) { throw 'helper_tests did not build.' }
-    # With the test encryption, so this one is for the isolated test machine only. The product needs staff_peer_crypto.cpp.
-    $service = 'staff_peer_main', 'staff_console_attempt', 'staff_console_attempt_run', 'staff_console_encoder', 'staff_peer_control', 'staff_peer_control_pipe', 'staff_peer_link', 'staff_peer_records', 'staff_peer_sockets', 'staff_peer_transport', 'staff_shared_helper', 'secure_console_link', 'secure_console_helper', 'secure_console_display', 'secure_console_capture', 'secure_console_observation', 'record_pipe' | ForEach-Object { "$native\$_.cpp" }
-    & cl.exe @flags /DFRONTERA_PEER_FIXTURE @service $page (Join-Path $PSScriptRoot 'fake_crypto.cpp') /Feconsole_peer_fixture.exe /link winhttp.lib crypt32.lib bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
-    if ($LASTEXITCODE -ne 0) { throw 'console_peer_fixture did not build.' }
-    $helper = "$native\secure_console_helper_main.cpp", "$native\secure_console_helper.cpp", "$native\secure_console_display.cpp", "$native\secure_console_link.cpp", "$native\record_pipe.cpp", "$native\secure_console_capture.cpp", "$native\secure_console_observation.cpp", $page, "$native\staff_peer_link.cpp"
-    $libraries = 'user32.lib', 'gdi32.lib', 'advapi32.lib', 'shcore.lib', 'ole32.lib', 'oleaut32.lib'
-    & cl.exe @flags /DFRONTERA_HELPER_FIXTURE @helper /Fehelper_fixture.exe /link /SUBSYSTEM:WINDOWS @libraries
-    if ($LASTEXITCODE -ne 0) { throw 'helper_fixture did not build.' }
-    $viewer = "$PSScriptRoot\viewer_fixture.cpp", "$native\staff_shared_helper.cpp", "$native\secure_console_helper.cpp", "$native\secure_console_display.cpp", "$native\secure_console_link.cpp", "$native\record_pipe.cpp", "$native\secure_console_capture.cpp", "$native\secure_console_observation.cpp", $page, "$native\staff_peer_link.cpp"
-    & cl.exe @flags @viewer /Feviewer_fixture.exe /link /SUBSYSTEM:CONSOLE @libraries
-    if ($LASTEXITCODE -ne 0) { throw 'viewer_fixture did not build.' }
-    & cl.exe @flags @helper /Fefrontera_console_helper.exe /link /SUBSYSTEM:WINDOWS @libraries # The product. Nothing installs it yet.
-    if ($LASTEXITCODE -ne 0) { throw 'The helper did not build.' }
+    Build peer_fixture peer_fixture staff_peer_link
+    Build peer_tests peer_tests staff_peer_link
+    Build observation_tests observation_tests secure_console_observation
+    Build safety_tests ('safety_tests', 'safety_race', 'safety_marker', 'safety_results') @()
+    Build transport_tests ('transport_tests', 'fake_crypto') $transport
+    Build page_tests page_tests $page
+    Build capture_tests capture_tests $capture
+    Build control_tests control_tests ('staff_peer_control_pipe', 'staff_peer_control', 'staff_peer_link')
+    Build encoder_tests ('encoder_tests', 'fake_crypto') (@('staff_console_encoder') + $transport + $capture)
+    Build attempt_tests ('attempt_tests', 'fake_crypto') $attempt
+    Build helper_tests helper_tests $ends
+    Build handoff_tests handoff_tests $ends
+    Build panel_tests panel_tests ('secure_console_panel', 'secure_console_observation')
+    Build input_tests ('input_tests', 'fake_crypto') (@('secure_console_input', 'secure_console_link') + $capture)
+    Build input_windows_tests input_windows_tests (@('secure_console_input', 'secure_console_input_windows', 'secure_console_link') + $capture)
+    # With the test encryption, so this one is for the isolated test machine only.
+    Build console_peer_fixture fake_crypto $peer '/DFRONTERA_PEER_FIXTURE'
+
+    $resources = @(foreach ($resource in $product['Frontera.Console.exe'].Resources) {
+        & rc.exe /nologo /fo "$resource.res" (Join-Path $native "$resource.rc")
+        if ($LASTEXITCODE -ne 0) { throw "$resource.rc did not compile." }
+        "$resource.res"
+    })
+    $window = @('/SUBSYSTEM:WINDOWS') + $resources
+    $programs = @()
     if ($Sodium) {
-        $library = Join-Path $Sodium 'x64\Release\v143\static\libsodium.lib'
-        if ((Get-FileHash -LiteralPath $library -Algorithm SHA256).Hash -ne '62815491F5EF88E83A14194358D8E9A6CD01B7F43B646FCB59A647BD12C88621') { throw 'Not the reviewed libsodium.' }
-        $real = "$native\staff_peer_crypto.cpp", (Join-Path $PSScriptRoot 'viewer_crypto.cpp')
-        $with = $flags + '/DSODIUM_STATIC' + "/I$(Join-Path $Sodium 'include')"
-        $windows = 'winhttp.lib', 'crypt32.lib', 'bcrypt.lib', 'user32.lib', 'gdi32.lib', 'advapi32.lib', 'shcore.lib', 'ole32.lib', 'oleaut32.lib', 'windowscodecs.lib'
-        & cl.exe @with $transport @real /Fetransport_real.exe /link $library @windows
-        if ($LASTEXITCODE -ne 0) { throw 'transport_real did not build.' }
-        & cl.exe @with (Join-Path $PSScriptRoot 'attempt_tests.cpp') "$native\staff_console_attempt.cpp" "$native\staff_peer_control.cpp" "$native\staff_console_encoder.cpp" "$native\staff_peer_transport.cpp" "$native\staff_peer_records.cpp" "$native\secure_console_capture.cpp" "$native\secure_console_observation.cpp" $page @real /Feattempt_real.exe /link $library @windows
-        if ($LASTEXITCODE -ne 0) { throw 'attempt_real did not build.' }
-        & cl.exe @with /DFRONTERA_PEER_FIXTURE /DFRONTERA_TEST_CERTIFICATE @service $page "$native\staff_peer_crypto.cpp" /Feconsole_peer_real.exe /link $library @windows
-        if ($LASTEXITCODE -ne 0) { throw 'console_peer_real did not build.' }
-        & cl.exe @with @service $page "$native\staff_peer_crypto.cpp" /Fefrontera_console_peer.exe /link $library @windows # The product. Nothing installs it yet.
-        if ($LASTEXITCODE -ne 0) { throw 'The peer did not build.' }
+        $library = Copy-FronteraSodium ([IO.Path]::GetFullPath($Sodium)) $Out
+        $with = '/DSODIUM_STATIC', "/I$(Join-Path $Sodium 'include')"
+        Build transport_real ('transport_tests', 'viewer_crypto') ($transport + 'staff_peer_crypto') $with $library
+        Build attempt_real ('attempt_tests', 'viewer_crypto') ($attempt + 'staff_peer_crypto') $with $library
+        Build input_real ('input_tests', 'viewer_crypto') (@('secure_console_input', 'secure_console_signature', 'secure_console_link', 'staff_peer_crypto') + $capture) ($with + '/DFRONTERA_REAL') $library
+        Build console_peer_real @() ($peer + 'staff_peer_crypto') ($with + '/DFRONTERA_PEER_FIXTURE' + '/DFRONTERA_TEST_CERTIFICATE') $library
+        Build helper_fixture @() ($helper + 'secure_console_signature') ($with + '/DFRONTERA_HELPER_FIXTURE') (@($library) + $window)
+        Build viewer_fixture viewer_fixture ($ends + 'staff_peer_crypto') $with $library
+        $programs += @(New-FronteraConsolePrograms $Sodium @($flags | Where-Object { $_ -ne '/MP' }) $Out | Where-Object { $_ -like '*Frontera.Console.exe' })
+    } else {
+        Build helper_fixture fake_signature $helper '/DFRONTERA_HELPER_FIXTURE' $window
+        Build viewer_fixture ('viewer_fixture', 'fake_crypto') $ends
     }
+    foreach ($program in $programs + (Join-Path $Out 'helper_fixture.exe')) {
+        if ((Get-FronteraConsoleMarker $program) -cne $fronteraConsoleMarker) { throw "$program does not carry the marker that the Agent looks for." }
+    }
+    Write-Output "The marker is in $($programs.Count + 1) helper program(s)."
+
     if ($Test) {
-        & .\page_tests.exe (Join-Path $PSScriptRoot 'page_vectors.txt')
-        if ($LASTEXITCODE -ne 0) { throw 'The page tests failed.' }
-        & .\capture_tests.exe
-        if ($LASTEXITCODE -ne 0) { throw 'The capture tests failed.' }
-        & .\encoder_tests.exe
-        if ($LASTEXITCODE -ne 0) { throw 'The encoder tests failed.' }
-        & .\attempt_tests.exe
-        if ($LASTEXITCODE -ne 0) { throw 'The attempt tests failed.' }
-        & .\helper_tests.exe (Join-Path $PSScriptRoot 'helper_vectors.txt')
-        if ($LASTEXITCODE -ne 0) { throw 'The helper tests failed.' }
-        & .\transport_tests.exe (Join-Path $PSScriptRoot 'transport_vectors.txt')
-        if ($LASTEXITCODE -ne 0) { throw 'The transport tests failed.' }
+        Run page_tests page_vectors.txt
+        Run capture_tests
+        Run encoder_tests
+        Run attempt_tests
+        Run helper_tests helper_vectors.txt
+        Run handoff_tests
+        Run panel_tests
+        Run input_tests proof_vectors.txt
+        Run input_windows_tests # Without its switch it only reads. Nothing is typed and no window appears.
+        Run transport_tests transport_vectors.txt
         if ($Sodium) {
-            & .\transport_real.exe (Join-Path $PSScriptRoot 'transport_vectors.txt')
-            if ($LASTEXITCODE -ne 0) { throw 'The transport tests failed with the real encryption.' }
-            & .\attempt_real.exe
-            if ($LASTEXITCODE -ne 0) { throw 'The attempt tests failed with the real encryption.' }
+            Run transport_real transport_vectors.txt
+            Run attempt_real
+            Run input_real proof_vectors.txt
         }
-        & .\control_tests.exe (Join-Path $PSScriptRoot 'control_vectors.txt')
-        if ($LASTEXITCODE -ne 0) { throw 'The control tests failed.' }
-        & .\peer_tests.exe (Join-Path $PSScriptRoot 'peer_vectors.txt')
-        if ($LASTEXITCODE -ne 0) { throw 'The peer tests failed.' }
-        & .\observation_tests.exe (Join-Path $PSScriptRoot 'observation_vectors.txt')
-        if ($LASTEXITCODE -ne 0) { throw 'The observation tests failed.' }
-        & .\safety_tests.exe
-        if ($LASTEXITCODE -ne 0) { throw 'The safety tests failed.' }
+        Run control_tests control_vectors.txt
+        Run peer_tests peer_vectors.txt
+        Run observation_tests observation_vectors.txt
+        Run safety_tests
     }
 } finally { Pop-Location }

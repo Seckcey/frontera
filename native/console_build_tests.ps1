@@ -17,7 +17,7 @@ Check ((Get-Content -Raw -LiteralPath (Join-Path $console 'libsodium-LICENSE.txt
 
 # Programs, their Windows subsystem, what they answer when started by hand, and the Windows libraries that they may need.
 $system = 'KERNEL32.dll', 'USER32.dll', 'GDI32.dll', 'ADVAPI32.dll', 'api-ms-win-shcore-scaling-l1-1-1.dll', 'ole32.dll', 'OLEAUT32.dll',
-          'POWRPROF.dll', 'WTSAPI32.dll', 'WINHTTP.dll', 'CRYPT32.dll', 'bcrypt.dll'
+          'POWRPROF.dll', 'WTSAPI32.dll', 'WINHTTP.dll', 'CRYPT32.dll', 'bcrypt.dll', 'dwmapi.dll'
 foreach ($case in @('Frontera.Console.exe', 2, 1), @('Frontera.Peer.exe', 3, 2)) {
     $program = Join-Path $console $case[0]
     $bytes = [IO.File]::ReadAllBytes($program)
@@ -30,6 +30,9 @@ foreach ($case in @('Frontera.Console.exe', 2, 1), @('Frontera.Peer.exe', 3, 2))
     if (!$process.WaitForExit(10000)) { $process.Kill(); throw "Console build: $($case[0]) did not end by itself." }
     Check ($process.ExitCode -eq $case[2]) "$($case[0]) refuses to work by itself ($($process.ExitCode))"
 }
+
+Check ((Get-FronteraConsoleMarker (Join-Path $console 'Frontera.Console.exe')) -ceq $fronteraConsoleMarker) 'the helper carries exactly the marker that the Agent looks for'
+Check ($null -eq (Get-FronteraConsoleMarker (Join-Path $console 'Frontera.Peer.exe'))) 'and the peer does not'
 
 $scratch = Join-Path $BuildDirectory ('console-checks-' + [guid]::NewGuid().ToString('N'))
 $fake = Join-Path $scratch 'libsodium'

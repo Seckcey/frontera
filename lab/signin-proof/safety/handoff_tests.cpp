@@ -1,0 +1,436 @@
+// Tests for the two parts of the helper: the protected one for the lock curtain and the sign-in page, and the ordinary one for the
+// open desktop with its Stop panel. Windows and the panel are played, and all pictures are made up. Both links are the real
+// records in the real order.
+
+#include "../../../native/staff_shared_helper.hpp"
+
+#include <atomic>
+#include <deque>
+#include <iostream>
+#include <stdexcept>
+
+using namespace frontera;
+using namespace frontera::secure_console;
+using AgentMessage = agent_link::Message;
+using AgentOp = agent_link::Op;
+using SlotMessage = peer_link::Message;
+using staff_console::ScreenKind;
+
+namespace {
+
+int checks = 0;
+void check(bool passed, const std::string& what) {
+    if (!passed) throw std::runtime_error(what);
+    ++checks;
+}
+
+const LinkId agent_id{1}, peer_id{2};
+constexpr std::uint32_t width = 64, height = 48, helper_number = 5, session = 2;
+
+struct Stage {
+    std::atomic<Desktop> front{Desktop::standard};
+    std::atomic<int> copies{0};
+    std::function<void()> in_copy = [] {};
+};
+
+class Screen final : public ScreenSource {
+public:
+    explicit Screen(std::shared_ptr<Stage> stage) : stage_(std::move(stage)) {}
+    bool enter(const CaptureRef& ref) override { return ref.desktop == stage_->front; }
+    bool steady() override { return true; }
+    std::function<bool()> unbroken() override { return [] { return true; }; }
+    bool copy(const LayoutIdentity& layout, Picture& into) override {
+        ++stage_->copies;
+        if (!into.reserve(layout.width, layout.height)) return false;
+        std::fill(into.pixels().begin(), into.pixels().end(), std::uint8_t{77});
+        stage_->in_copy();
+        return true;
+    }
+    std::optional<FocusShape> focus(const LayoutIdentity&) override { return FocusShape{7, {42}, 50004, true, true, {10, 10, 30, 20}}; }
+
+private:
+    std::shared_ptr<Stage> stage_;
+};
+
+// The panel's thread, played. Its word can change at any moment and from any thread.
+class PlayedPanel final : public PanelPort {
+public:
+    PanelEvidence now() const override { const std::scoped_lock held(lock_); return evidence_; }
+    void beat(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.beat = at; }
+    void prove(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.state = PanelState::visible; evidence_.at = evidence_.beat = at; ++evidence_.sequence; }
+    void doubt() { const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::starting; }
+    void lose(PanelLoss why) { const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::lost; evidence_.loss = why; }
+
+private:
+    mutable std::mutex lock_;
+    PanelEvidence evidence_{PanelState::starting, PanelLoss::none, 0, 0, 0, 0};
+};
+
+struct Display final : DisplayPort {
+    struct Seen { int wakes = 0; bool on = false; };
+    std::shared_ptr<Seen> seen;
+    explicit Display(std::shared_ptr<Seen> it) : seen(std::move(it)) {}
+    bool begin_wake(const WakeFor&, std::function<bool()>) override { ++seen->wakes; return true; }
+    std::optional<agent_link::Wake> finished() override { return std::nullopt; }
+    bool idle() const override { return true; }
+    bool keep(bool on) override { return seen->on = on; }
+};
+
+template <class M> struct End final : LinkPort<M> {
+    std::deque<std::vector<std::uint8_t>>*from = nullptr, *to = nullptr;
+    std::uint32_t sent = 0, received = 0;
+    bool cut = false;
+    std::optional<M> next() override {
+        if (from->empty()) return std::nullopt;
+        const auto bytes = from->front();
+        from->pop_front();
+        std::optional<M> message;
+        if constexpr (std::is_same_v<M, AgentMessage>) message = agent_link::decode(bytes, agent_id, ++received);
+        else message = peer_link::decode(bytes, peer_id, ++received);
+        check(message.has_value(), "only valid records arrive");
+        return message;
+    }
+    bool send(const M& message) override {
+        if (cut) return false;
+        const auto bytes = [&] {
+            if constexpr (std::is_same_v<M, AgentMessage>) return agent_link::encode(message, agent_id, ++sent);
+            else return peer_link::encode(message, peer_id, ++sent);
+        }();
+        check(bytes.has_value(), "only valid records are said: " + std::to_string(static_cast<int>(message.op)));
+        to->emplace_back(bytes->begin(), bytes->end());
+        return true;
+    }
+    bool failed() const override { return cut; }
+};
+
+struct World {
+    std::shared_ptr<Stage> stage = std::make_shared<Stage>();
+    std::shared_ptr<PlayedPanel> panel = std::make_shared<PlayedPanel>();
+    std::shared_ptr<Display::Seen> display = std::make_shared<Display::Seen>();
+    std::shared_ptr<std::atomic<std::uint64_t>> now = std::make_shared<std::atomic<std::uint64_t>>(10'000'000);
+    std::deque<std::vector<std::uint8_t>> agent_out, agent_in, peer_out, peer_in;
+    End<AgentMessage> helper_end, agent;
+    std::vector<std::uint8_t> memory = std::vector<std::uint8_t>(slot_header_bytes + width * height * 4);
+    std::unique_ptr<ConsoleHelper> helper;
+    std::unique_ptr<staff_peer::SharedHelper> peer;
+    bool ordinary = true, gives_panel = true, proving = true, looking = true, permitting = true;
+    std::uint64_t revision = 0, look = 0;
+    staff_console::Stamp stamp{1, 1};
+    std::vector<AgentMessage> heard;
+
+    explicit World(bool is_ordinary = true, bool with_panel = true) : ordinary(is_ordinary), gives_panel(with_panel) {
+        helper_end.from = agent.to = &agent_out;
+        helper_end.to = agent.from = &agent_in;
+        helper = std::make_unique<ConsoleHelper>(helper_end, [this](const AgentMessage& open) {
+            ConsoleHelper::Attachment made;
+            check(open.session == session, "Open names the session");
+            auto end = std::make_unique<End<SlotMessage>>();
+            end->from = &peer_out;
+            end->to = &peer_in;
+            made.peer = std::move(end);
+            made.memory = memory;
+            made.cancelled = made.input_cancelled = [] { return false; };
+            if (gives_panel) made.panel = panel;
+            return made;
+        }, std::make_unique<Screen>(stage), [now = now] { return now->load(); }, std::make_unique<Display>(display));
+        auto end = std::make_unique<End<SlotMessage>>();
+        end->from = &peer_in;
+        end->to = &peer_out;
+        peer = std::make_unique<staff_peer::SharedHelper>(std::move(end), memory);
+        auto open = message(AgentOp::open);
+        open.helper = helper_number;
+        open.peer_link = peer_id;
+        open.section = 1;
+        open.section_bytes = static_cast<std::uint32_t>(memory.size());
+        open.channel = 2;
+        open.cancel = 3;
+        open.input_cancel = 4;
+        open.role = ordinary ? agent_link::Role::ordinary : agent_link::Role::secure;
+        open.session = session;
+        agent.send(open);
+        step();
+    }
+    static AgentMessage message(AgentOp op) { AgentMessage made; made.op = op; return made; }
+    static LayoutIdentity layout() { return {1, 0, 1, L"monitor", 0, 0, width, height, 1, 96}; }
+    void listen() { while (const auto got = agent.next()) heard.push_back(*got); }
+    void step() { helper->step(); listen(); }
+    void see() { helper->looked(SurfaceFacts{++look, 0, session, helper_number, stage->front, stage->front == Desktop::other ? std::nullopt : std::optional(layout()), false}, *now); }
+    const AgentMessage* last(AgentOp op) const { for (auto it = heard.rbegin(); it != heard.rend(); ++it) if (it->op == op) return &*it; return nullptr; }
+    int count(AgentOp op) const { return static_cast<int>(std::count_if(heard.begin(), heard.end(), [&](const auto& it) { return it.op == op; })); }
+    AgentMessage permission(ScreenKind kind = ScreenKind::ordinary) {
+        auto made = message(AgentOp::permit);
+        const auto* seen = last(AgentOp::look);
+        made.revision = ++revision;
+        made.look = seen->look;
+        made.at = *now + 250'000;
+        made.stamp = stamp;
+        made.layout = 1;
+        made.kind = kind;
+        return made;
+    }
+    void revoke() { auto made = message(AgentOp::revoke); made.revision = ++revision; agent.send(made); }
+    // Ten milliseconds for everybody. The capture has a thread of its own, so it gets a real moment as well.
+    void turn() {
+        *now += 10'000;
+        panel->beat(*now);
+        if (*now % 100'000 == 0) {
+            if (proving) panel->prove(*now);
+            if (looking) see();
+            step();
+            const auto* seen = last(AgentOp::look);
+            if (permitting && seen && seen->panel == agent_link::Panel::visible) agent.send(permission());
+        }
+        step();
+        Sleep(1);
+    }
+    bool until(auto&& reached, int turns = 100) { for (int at = 0; at < turns; ++at) { if (reached()) return true; turn(); } return reached(); }
+    void run(std::uint64_t time) { for (const auto end = *now + time; *now < end;) turn(); }
+    CaptureAsk wanted() { return {stamp, ++number, 0, 1, width, height, stage->front, false}; }
+    std::uint32_t number = 0;
+    // One picture, or none.
+    bool picture(int turns = 100) {
+        if (!look && looking) run(200'000); // The first look is a change, and that answers every question with nothing.
+        check(peer->begin(wanted()), "the peer may ask");
+        std::optional<staff_peer::CaptureAnswer> answer;
+        check(until([&] { if (!answer) answer = peer->finished(); return answer.has_value(); }, turns), "every question has an answer");
+        const bool shown = static_cast<bool>(answer->picture);
+        answer.reset();
+        until([&] { return peer->given_back(); }, 20);
+        return shown;
+    }
+    bool empty() const { return std::all_of(memory.begin(), memory.end(), [](auto byte) { return !byte; }); }
+};
+
+void parts() {
+    {
+        World it;
+        check(it.count(AgentOp::ready) == 1, "an ordinary helper with its panel is ready");
+        check(it.picture() && it.empty(), "and shows the open desktop");
+        const auto look = *it.last(AgentOp::look);
+        check(look.panel == agent_link::Panel::visible && look.panel_sequence && look.panel_at, "the Agent hears about the panel with every look");
+        check(it.until([&] { return it.last(AgentOp::look)->panel_sequence > look.panel_sequence + 2; }), "again and again");
+    }
+    for (const bool ordinary : {true, false}) {
+        World it(ordinary, !ordinary);
+        check(!it.count(AgentOp::ready) && !it.helper->started(), ordinary ? "without a panel there is no ordinary helper" : "a protected helper never has one");
+        it.run(50'000);
+        check(it.stage->copies == 0, "and nothing is looked at");
+    }
+    for (const auto kind : {ScreenKind::locked, ScreenKind::sign_in, ScreenKind::unknown}) {
+        World it;
+        it.permitting = false;
+        it.run(200'000);
+        auto leave = it.permission(kind);
+        if (kind == ScreenKind::unknown) leave.stamp = {};
+        it.agent.send(leave);
+        check(!it.picture() && it.stage->copies == 0, "an ordinary helper never looks at anything else");
+    }
+    {
+        World it(false, false);
+        it.permitting = false;
+        it.run(200'000);
+        it.agent.send(it.permission(ScreenKind::ordinary));
+        check(!it.picture() && it.stage->copies == 0, "a protected one never at an open desktop");
+        check(it.last(AgentOp::look)->panel == agent_link::Panel::none && !it.last(AgentOp::look)->panel_sequence, "and it says nothing about a panel");
+        it.agent.send(it.permission(ScreenKind::locked));
+        check(it.picture(), "the lock curtain is on the same desktop, and that one is its part");
+    }
+    {
+        World it;
+        it.run(200'000);
+        auto wake = World::message(AgentOp::wake);
+        wake.revision = ++it.revision;
+        wake.look = it.last(AgentOp::look)->look;
+        wake.at = *it.now + 200'000;
+        wake.session = session;
+        it.agent.send(wake);
+        auto keep = World::message(AgentOp::keep);
+        keep.revision = ++it.revision;
+        keep.on = true;
+        keep.at = *it.now + 200'000;
+        it.agent.send(keep);
+        it.run(50'000);
+        check(!it.display->wakes && !it.display->on, "nobody's open desktop is woken or kept awake");
+    }
+}
+
+// The panel is proven, and then it is not.
+void proofs() {
+    {
+        World it;
+        it.proving = false;
+        it.run(600'000);
+        check(it.last(AgentOp::look)->panel == agent_link::Panel::starting && it.last(AgentOp::look)->panel_sequence == 0, "a panel that was never proven is named so");
+        it.permitting = false;
+        it.agent.send(it.permission());
+        check(!it.picture() && !it.stage->copies, "leave is worth nothing before it is proven");
+        it.proving = it.permitting = true;
+        check(it.picture(), "then it begins");
+    }
+    { // To the microsecond.
+        World it;
+        it.run(300'000);
+        it.proving = it.looking = it.permitting = false;
+        it.panel->prove(*it.now);
+        const auto proven_at = it.now->load();
+        it.see();
+        it.step();
+        auto leave = it.permission();
+        leave.at = *it.now + 900'000;
+        it.agent.send(leave);
+        it.step();
+        *it.now = proven_at + 240'000;
+        it.see(); // A newer look does not make the proof any younger.
+        it.step();
+        *it.now = proven_at + 249'999;
+        const auto copies = it.stage->copies.load();
+        check(it.peer->begin(it.wanted()), "asked");
+        for (int at = 0; at < 10; ++at) { it.helper->step(); Sleep(1); }
+        check(it.stage->copies == copies + 1, "a proof lasts for a quarter of a second");
+        *it.now = proven_at + 250'000;
+        const auto answer = it.peer->finished();
+        check(!answer || !answer->picture || answer->until <= static_cast<double>(proven_at + 250'000) / 1'000, "a picture that began with it ends with it");
+        it.helper->step();
+        check(it.stage->copies == copies + 1, "and nothing begins after that");
+    }
+    { // Away for a moment. Leave from before does not count, also when it arrives late.
+        World it;
+        check(it.picture(), "shown");
+        it.permitting = it.proving = it.looking = false;
+        const auto late = it.permission();
+        it.panel->doubt();
+        it.panel->prove(*it.now);
+        it.agent.send(late);
+        const auto copies = it.stage->copies.load();
+        check(!it.picture() && it.stage->copies == copies, "leave that was given before a break never opens it again");
+        it.proving = it.looking = it.permitting = true;
+        check(it.picture(), "new leave for a new proof does");
+        check(!it.count(AgentOp::panel_end), "and nothing has ended");
+    }
+    { // In the middle of a picture.
+        for (const bool stop : {false, true}) {
+            World it;
+            it.run(300'000);
+            it.stage->in_copy = [&] { if (stop) it.panel->lose(PanelLoss::stop); else it.panel->doubt(); };
+            it.proving = false;
+            it.panel->prove(*it.now);
+            check(!it.picture() && it.empty() && it.stage->copies > 0, stop ? "Stop in the middle of a picture: nobody gets it" : "and neither after a doubt in the middle of one");
+        }
+    }
+    { // After the picture was taken, right before it would be given out. Nobody has told the helper's own thread yet.
+        World it;
+        it.run(300'000);
+        it.proving = it.looking = it.permitting = false;
+        it.panel->prove(*it.now);
+        it.see();
+        it.step();
+        it.agent.send(it.permission());
+        check(it.peer->begin(it.wanted()), "asked");
+        it.helper->step();
+        Sleep(20);
+        it.panel->doubt();
+        it.helper->step();
+        std::optional<staff_peer::CaptureAnswer> answer;
+        it.until([&] { if (!answer) answer = it.peer->finished(); return answer.has_value(); }, 80);
+        check(answer && !answer->picture && it.empty(), "a finished picture is not given out without the panel");
+    }
+}
+
+void ends() {
+    for (const auto why : {PanelLoss::stop, PanelLoss::closed, PanelLoss::covered, PanelLoss::structure, PanelLoss::destroyed}) {
+        World it;
+        check(it.picture(), "shown");
+        it.proving = false;
+        it.panel->lose(why);
+        it.step();
+        const auto* end = it.last(AgentOp::panel_end);
+        check(end && end->panel_end == static_cast<agent_link::PanelEnd>(why) && end->helper == helper_number && end->look == it.last(AgentOp::look)->look && end->at == *it.now, "the Agent hears at once why it ended");
+        const auto copies = it.stage->copies.load();
+        it.permitting = false;
+        it.run(100'000);
+        check(it.last(AgentOp::look)->panel == agent_link::Panel::lost, "every look says so as well");
+        it.agent.send(it.permission());
+        check(!it.picture() && it.stage->copies == copies, "and no leave opens it again");
+        check(it.count(AgentOp::panel_end) == 1, "it is said once");
+        it.revoke();
+        it.run(100'000);
+        const auto* account = it.last(AgentOp::account);
+        check(account && account->work_settled && account->inputs_released && account->private_wiped && account->shared_returned && account->publication == 1, "the account is as complete as after any other end");
+    }
+    { // Lost without ever having been there.
+        World it;
+        it.proving = false;
+        it.panel->lose(PanelLoss::structure);
+        it.run(200'000);
+        check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == agent_link::PanelEnd::broken && it.last(AgentOp::look)->panel != agent_link::Panel::visible, "one that could not be made ends it too");
+    }
+    { // The panel's thread hangs.
+        World it;
+        check(it.picture(), "shown");
+        it.proving = false;
+        it.panel->prove(*it.now);
+        const auto last = it.now->load();
+        const auto quiet = [&](std::uint64_t until) { // Nobody beats.
+            while (*it.now < until) { *it.now += 10'000; if (*it.now % 100'000 == 0) { it.see(); it.step(); if (it.last(AgentOp::look)->panel == agent_link::Panel::visible) it.agent.send(it.permission()); } it.step(); Sleep(0); }
+        };
+        quiet(last + 260'000);
+        const auto copies = it.stage->copies.load();
+        check(it.peer->begin(it.wanted()), "asked");
+        quiet(last + 1'900'000);
+        auto answer = it.peer->finished();
+        check(answer && !answer->picture && it.stage->copies == copies && !it.count(AgentOp::panel_end), "after a quarter of a second nothing is shown, and it may still come back");
+        quiet(last + 2'010'000);
+        check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == agent_link::PanelEnd::hung, "after two seconds it is over");
+        it.proving = true; // It only hung, and goes on as if nothing had happened.
+        ++it.stamp.generation;
+        ++it.stamp.mapping;
+        it.run(300'000);
+        check(!it.picture() && it.stage->copies == copies && it.count(AgentOp::panel_end) == 1, "and it stays over");
+    }
+    { // Somebody presses Stop in the same moment in which the Agent takes everything back or ends the helper.
+        for (const bool finish : {false, true}) {
+            World it;
+            check(it.picture(), "shown");
+            it.permitting = it.proving = false;
+            it.revoke();
+            if (finish) it.agent.send(World::message(AgentOp::finish));
+            it.panel->lose(PanelLoss::stop);
+            it.step();
+            check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == agent_link::PanelEnd::stop, "Stop is heard all the same");
+            if (finish) check(it.until([&] { it.peer->given_back(); return it.helper->over(); }, 150) && it.last(AgentOp::finished), "and the helper still ends in order");
+        }
+    }
+    { // The desktop goes away because the PC is locked or Windows asks for an approval.
+        World it;
+        check(it.picture(), "shown");
+        it.proving = false;
+        it.panel->doubt();
+        it.stage->front = Desktop::other;
+        it.see();
+        it.step();
+        it.permitting = false;
+        it.run(300'000);
+        check(!it.count(AgentOp::panel_end) && it.last(AgentOp::look)->panel == agent_link::Panel::starting && it.last(AgentOp::look)->desktop == Desktop::other, "that is nobody's Stop");
+        it.stage->front = Desktop::standard;
+        it.proving = it.permitting = true;
+        ++it.stamp.generation;
+        ++it.stamp.mapping;
+        it.run(200'000);
+        check(it.picture(), "and it goes on once the desktop and the panel are back");
+    }
+}
+
+} // namespace
+
+int main() {
+    try {
+        parts();
+        proofs();
+        ends();
+        std::cout << checks << " handoff checks passed.\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "Failed after " << checks << " checks: " << error.what() << '\n';
+        return 1;
+    }
+}

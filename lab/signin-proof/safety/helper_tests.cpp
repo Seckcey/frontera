@@ -47,25 +47,29 @@ struct Fields {
 std::string describe(const AgentMessage& m) {
     Fields f;
     switch (m.op) {
-    case AgentOp::open: f("helper", m.helper)("peer", hex(m.peer_link))("section", m.section)("bytes", m.section_bytes)("channel", m.channel)("cancel", m.cancel); break;
-    case AgentOp::permit: f("revision", m.revision)("look", m.look)("at", m.at)("generation", m.stamp.generation)("mapping", m.stamp.mapping)("context", m.context)("layout", m.layout)("page", m.page_revision); break;
+    case AgentOp::open: f("helper", m.helper)("peer", hex(m.peer_link))("section", m.section)("bytes", m.section_bytes)("channel", m.channel)("cancel", m.cancel)("role", static_cast<int>(m.role))("session", m.session)("inputcancel", m.input_cancel); break;
+    case AgentOp::permit: f("revision", m.revision)("look", m.look)("at", m.at)("generation", m.stamp.generation)("mapping", m.stamp.mapping)("context", m.context)("layout", m.layout)("page", m.page_revision)
+            ("kind", static_cast<int>(m.kind))("prelogon", m.prelogon)("control", m.control)("digest", hex(m.manifest))("viewer", hex(m.viewer)); break;
+    case AgentOp::panel_end: f("helper", m.helper)("look", m.look)("at", m.at)("reason", static_cast<int>(m.panel_end)); break;
     case AgentOp::wake: f("revision", m.revision)("look", m.look)("at", m.at)("session", m.session)("prelogon", m.prelogon); break;
     case AgentOp::keep: f("revision", m.revision)("on", m.on)("at", m.at); break;
     case AgentOp::display: f("revision", m.revision)("woken", static_cast<int>(m.woken))("on", m.on); break;
     case AgentOp::revoke: f("revision", m.revision); break;
     case AgentOp::look: {
         f("look", m.look)("at", m.at)("session", m.session)("desktop", static_cast<int>(m.desktop))("uiaccess", m.ui_access);
-        if (!m.display) { f("display", "none"); break; }
+        const auto panel = [&] { f("panel", static_cast<int>(m.panel))("panelsequence", m.panel_sequence)("panelat", m.panel_at); };
+        if (!m.display) { f("display", "none"); panel(); break; }
         std::vector<std::uint8_t> name;
         for (const wchar_t unit : m.display->monitor) { name.push_back(static_cast<std::uint8_t>(unit >> 8)); name.push_back(static_cast<std::uint8_t>(unit)); }
         f("adapter", m.display->adapter)("source", m.display->source)("target", m.display->target)("monitor", hex(name))("left", m.display->left)("top", m.display->top)("width", m.display->width)("height", m.display->height)
             ("rotation", m.display->rotation)("dpi", m.display->dpi);
+        panel();
         break;
     }
     case AgentOp::page: f("sequence", m.sequence)("look", m.look)("at", m.at)("page", m.page_revision)("comparison", static_cast<int>(m.comparison)); break;
     case AgentOp::account:
         f("revision", m.revision)("generation", m.stamp.generation)("mapping", m.stamp.mapping)("capture", m.capture)("publication", m.publication)("work", m.work_settled)("inputs", m.inputs_released)("private", m.private_wiped)
-            ("shared", m.shared_returned); break;
+            ("shared", m.shared_returned)("last", m.last_dispatch)("started", m.started)("finished", m.ended)("held", m.held)("doubted", m.delivery_doubted); break;
     default: return "-";
     }
     return f.out.str();
@@ -73,11 +77,20 @@ std::string describe(const AgentMessage& m) {
 std::string describe(const SlotMessage& m) {
     if (m.op == SlotOp::done || m.op == SlotOp::closing) return "-";
     Fields f;
+    if (m.op == SlotOp::dispatch) f("dispatch", m.dispatch)("until", m.until);
+    if (m.op >= SlotOp::paint && m.op != SlotOp::answer && m.op != SlotOp::wiped) {
+        f("generation", m.stamp.generation)("mapping", m.stamp.mapping);
+        if (m.op == SlotOp::paint || m.op == SlotOp::dispatch) f("proof", hex(m.proof));
+        if (m.op == SlotOp::fence || m.op == SlotOp::released) f("last", m.dispatch);
+        if (m.op == SlotOp::result) f("dispatch", m.dispatch)("outcome", static_cast<int>(m.outcome));
+        if (m.op == SlotOp::released) f("work", m.work_settled)("inputs", m.inputs_released)("doubted", m.delivery_doubted);
+        return f.out.str();
+    }
     if (m.op == SlotOp::ask || m.op == SlotOp::answer)
         f("number", m.ask.number)("generation", m.ask.stamp.generation)("mapping", m.ask.stamp.mapping)("context", m.ask.context)("layout", m.ask.layout)("width", m.ask.width)("height", m.ask.height)
             ("desktop", static_cast<int>(m.ask.desktop))("page", m.ask.page);
     if (m.op != SlotOp::ask) f("publication", m.publication);
-    if (m.op == SlotOp::answer) f("until", m.until);
+    if (m.op == SlotOp::answer) f("until", m.until)("nonce", hex(m.nonce));
     return f.out.str();
 }
 
@@ -110,13 +123,13 @@ void shared(const char* path) {
             if (!read) { ++bad; return; }
             check(describe(*read) == fields && static_cast<int>(read->op) == std::stoi(op), name + " has the agreed fields, not " + describe(*read));
             const auto again = encode(*read, link, number);
-            check(again && *again == bytes, name + " is written the same way");
+            check(again && std::ranges::equal(*again, bytes), name + " is written the same way");
             ++good;
         };
         if (which == "C") compare(agent_link::decode(bytes, link, number), agent_link::encode);
         else compare(peer_link::decode(bytes, link, number), peer_link::encode);
     }
-    check(good >= 25 && bad >= 60 && orders >= 12, "the shared cases were read");
+    check(good == 76 && bad == 189 && orders == 23, "the shared cases were read");
 }
 
 void slot_order() {
@@ -145,6 +158,47 @@ void slot_order() {
     ends_at("nothing is answered after closing", {say(SlotOp::closing, {}, 0), say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 0)}, 2);
     ends_at("closing while a picture is out", {say(SlotOp::ask, first, 0), say(SlotOp::answer, first, 1), say(SlotOp::closing, {}, 0)}, 2);
     ends_at("done before closing", {say(SlotOp::done, {}, 0)}, 0);
+
+    // Input has an order of its own. Every list begins with a picture, because nobody answers a screen without one.
+    const auto put = [](SlotOp op, std::uint32_t generation, std::uint32_t mapping, std::uint32_t dispatch = 0) { SlotMessage m; m.op = op; m.stamp = {generation, mapping}; m.dispatch = dispatch; return m; };
+    const auto lane = [&](const char* what, std::initializer_list<SlotMessage> list, std::size_t at) {
+        peer_link::Order order;
+        check(order.next(say(SlotOp::ask, first, 0)) && order.next(say(SlotOp::answer, first, 1)) && order.next(say(SlotOp::give_back, {}, 1)) && order.next(say(SlotOp::wiped, {}, 1)), "a picture");
+        std::size_t place = 0;
+        for (const auto& message : list) { check(order.next(message) == (place < at), std::string(what) + " at " + std::to_string(place)); if (++place > at) break; }
+    };
+    const auto paint = put(SlotOp::paint, 1, 1), one = put(SlotOp::dispatch, 1, 1, 1), two = put(SlotOp::dispatch, 1, 1, 2), closed = put(SlotOp::input_closed, 1, 1), came = put(SlotOp::result, 1, 1, 1),
+               came_two = put(SlotOp::result, 1, 1, 2), fence = put(SlotOp::fence, 1, 1, 2), back = put(SlotOp::released, 1, 1, 2), end = say(SlotOp::closing, {}, 0);
+    lane("two events on one screen, and then the next one", {paint, one, came, two, paint, came_two, closed, fence, back, put(SlotOp::paint, 2, 2), put(SlotOp::dispatch, 2, 2, 3)}, 11);
+    lane("the peer leaves first", {paint, one, two, fence, came, closed, came_two, back, end}, 9);
+    lane("events that meet a screen that closes", {paint, closed, one, two, came, came_two, fence, back}, 8);
+    lane("a screen that nobody typed on", {closed, put(SlotOp::fence, 1, 1), put(SlotOp::released, 1, 1), put(SlotOp::input_closed, 2, 2)}, 4);
+    lane("a paint that met a closing screen", {closed, paint, put(SlotOp::fence, 1, 1), put(SlotOp::released, 1, 1)}, 4);
+    lane("what was on its way when the helper closed", {end, paint, one, put(SlotOp::fence, 1, 1), say(SlotOp::done, {}, 0)}, 5);
+    lane("an event before any paint", {one}, 0);
+    lane("an event that comes twice", {paint, one, one}, 2);
+    lane("a missing event", {paint, one, put(SlotOp::dispatch, 1, 1, 3)}, 2);
+    lane("an event of another screen", {paint, put(SlotOp::dispatch, 1, 2, 1)}, 1);
+    lane("another screen before this one is settled", {paint, one, came, put(SlotOp::paint, 2, 2)}, 3);
+    lane("another screen while it is closing", {paint, closed, put(SlotOp::paint, 2, 2)}, 2);
+    lane("a result that nobody asked for", {paint, came}, 1);
+    lane("a result that comes twice", {paint, one, came, came}, 3);
+    lane("results in another order", {paint, one, two, came_two}, 3);
+    lane("a result of another screen", {paint, one, put(SlotOp::result, 2, 1, 1)}, 2);
+    lane("an event after the fence", {paint, one, put(SlotOp::fence, 1, 1, 1), two}, 3);
+    lane("a paint after the fence", {paint, put(SlotOp::fence, 1, 1), paint}, 2);
+    lane("a second fence", {paint, put(SlotOp::fence, 1, 1), put(SlotOp::fence, 1, 1)}, 2);
+    lane("a fence that counts wrong", {paint, one, fence}, 2);
+    lane("closed twice", {paint, closed, closed}, 2);
+    lane("released before the fence", {paint, closed, put(SlotOp::released, 1, 1)}, 2);
+    lane("released before it was closed", {paint, put(SlotOp::fence, 1, 1), put(SlotOp::released, 1, 1)}, 2);
+    lane("released without every result", {paint, one, closed, put(SlotOp::fence, 1, 1, 1), put(SlotOp::released, 1, 1, 1)}, 4);
+    lane("released with another number", {paint, one, came, closed, put(SlotOp::fence, 1, 1, 1), back}, 5);
+    lane("the same screen again", {closed, put(SlotOp::fence, 1, 1), put(SlotOp::released, 1, 1), paint}, 3);
+    lane("the same mapping again", {closed, put(SlotOp::fence, 1, 1), put(SlotOp::released, 1, 1), put(SlotOp::paint, 2, 1)}, 3);
+    lane("closing before it is settled", {paint, end}, 1);
+    peer_link::Order without;
+    check(!without.next(paint), "a paint without any picture");
 }
 
 // ---- the helper in a played Windows
@@ -196,7 +250,7 @@ const LinkId agent_id{1}, peer_id{2};
 
 // Both ends in one process, through the real records and the real order.
 template <class M, class Codec> struct Wire {
-    std::deque<std::vector<std::uint8_t>> to_helper, from_helper;
+    std::deque<records::Buffer> to_helper, from_helper;
     bool cut = false;
 };
 struct AgentCodec {
@@ -285,6 +339,9 @@ struct World {
         made.section_bytes = static_cast<std::uint32_t>(memory.size());
         made.channel = 2;
         made.cancel = 3;
+        made.role = agent_link::Role::secure;
+        made.session = 2;
+        made.input_cancel = 4;
         agent.send(made);
         helper->step();
         listen();
@@ -303,6 +360,7 @@ struct World {
         made.stamp = shown ? stamp : staff_console::Stamp{};
         made.context = context;
         made.layout = layout_number;
+        made.kind = stage->winlogon ? staff_console::ScreenKind::sign_in : staff_console::ScreenKind::locked;
         if (const auto* compared = last(AgentOp::page); shown && stage->winlogon && compared) made.page_revision = compared->page_revision;
         return made;
     }
@@ -989,7 +1047,11 @@ void real_agent_end() {
                 made.session = 1;
                 made.channel = 2;
                 made.cancel = 3;
-                agent.send(*agent_link::encode(made, agent_id, ++said));
+                made.role = agent_link::Role::secure;
+                made.input_cancel = 4;
+                auto record = agent_link::encode(made, agent_id, ++said);
+                check(record.has_value(), "a record that may be written: " + std::to_string(static_cast<int>(op)));
+                agent.send(std::move(*record));
             };
             const auto heard = [&](AgentOp op) { return WaitForSingleObject(helper.ready(), 2'000) == WAIT_OBJECT_0 && helper.next().value_or(World::message({})).op == op; };
             say(AgentOp::open);
@@ -1042,6 +1104,7 @@ void real_ends() {
             reply.ask = ask;
             reply.publication = number;
             reply.until = 5'000'000;
+            reply.nonce.fill(static_cast<std::uint8_t>(number));
             check(helper.send(reply), "answered");
             std::optional<staff_peer::CaptureAnswer> answer;
             for (const auto until = GetTickCount64() + 5'000; !answer && GetTickCount64() < until;) {
@@ -1054,6 +1117,7 @@ void real_ends() {
             }
             QueryPerformanceCounter(&ended);
             slowest = std::max<std::uint64_t>(slowest, (ended.QuadPart - began.QuadPart) * 1'000'000 / frequency.QuadPart);
+            check(answer && answer->nonce == reply.nonce, "with the number that only the helper could know");
             check(answer && answer->until == 5'000 && answer->picture && answer->picture.pixels()[0] == number && answer->picture.pixels().back() == number, "the whole picture arrives");
         }
         std::cout << "shared memory: 60 whole pictures of 1920x1080, slowest " << slowest << " us from one process end to the other\n";

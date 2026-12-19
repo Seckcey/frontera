@@ -18,14 +18,14 @@ function Copy-FronteraSodium([string] $SodiumDirectory, [string] $Destination) {
 }
 
 # What each program is made of. A new source, resource or library belongs in the list of its program and nowhere else.
-$fronteraShared = 'secure_console_helper', 'secure_console_display', 'secure_console_link', 'secure_console_capture', 'secure_console_observation',
+$fronteraShared = 'secure_console_helper', 'secure_console_input', 'secure_console_display', 'secure_console_link', 'secure_console_capture', 'secure_console_observation',
                   'secure_console_page', 'record_pipe', 'staff_peer_link'
-$fronteraWindows = 'user32.lib', 'gdi32.lib', 'advapi32.lib', 'shcore.lib', 'ole32.lib', 'oleaut32.lib'
+$fronteraWindows = 'bcrypt.lib', 'user32.lib', 'gdi32.lib', 'advapi32.lib', 'shcore.lib', 'ole32.lib', 'oleaut32.lib'
 $fronteraConsolePrograms = @(
     @{
-        Name = 'Frontera.Console.exe'; Subsystem = 'WINDOWS'; Sodium = $false
-        Sources = @('secure_console_helper_main') + $fronteraShared
-        Resources = @() # Names of .rc files, without the ending.
+        Name = 'Frontera.Console.exe'; Subsystem = 'WINDOWS'; Sodium = $true # Only to check what the technician's browser has signed.
+        Sources = @('secure_console_helper_main', 'secure_console_panel', 'secure_console_input_windows', 'secure_console_signature') + $fronteraShared
+        Resources = @('secure_console_helper') # Names of .rc files, without the ending.
         Libraries = $fronteraWindows
     }
     @{
@@ -34,9 +34,48 @@ $fronteraConsolePrograms = @(
                     'staff_peer_control', 'staff_peer_control_pipe', 'staff_peer_records', 'staff_peer_sockets', 'staff_peer_transport',
                     'staff_shared_helper') + $fronteraShared
         Resources = @()
-        Libraries = @('winhttp.lib', 'crypt32.lib', 'bcrypt.lib', 'windowscodecs.lib') + $fronteraWindows
+        Libraries = @('winhttp.lib', 'crypt32.lib', 'windowscodecs.lib') + $fronteraWindows
     }
 )
+
+# Says what the reviewed helper can do. The Agent reads the same from the file before it starts it, see FronteraPanelMarker.cs.
+$fronteraConsoleMarker = 'FRONTERA-CONSOLE-1 HELPER 1'
+
+# The marker in a program, or nothing. It is read as Windows does it, and the program is never run for that.
+function Get-FronteraConsoleMarker([string] $Program) {
+    if (!('FronteraConsoleResource' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class FronteraConsoleResource
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll")] private static extern bool FreeLibrary(IntPtr module);
+    [DllImport("kernel32.dll", EntryPoint = "FindResourceExW")] private static extern IntPtr FindResource(IntPtr module, IntPtr type, IntPtr name, ushort language);
+    [DllImport("kernel32.dll")] private static extern uint SizeofResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll")] private static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll")] private static extern IntPtr LockResource(IntPtr data);
+    public static byte[] Read(string path, int type, int name)
+    {
+        const uint dataOnly = 0x2 | 0x20;
+        var module = LoadLibraryEx(path, IntPtr.Zero, dataOnly);
+        if (module == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        try
+        {
+            var resource = FindResource(module, new IntPtr(type), new IntPtr(name), 0);
+            if (resource == IntPtr.Zero) return null;
+            var bytes = new byte[SizeofResource(module, resource)];
+            Marshal.Copy(LockResource(LoadResource(module, resource)), bytes, 0, bytes.Length);
+            return bytes;
+        }
+        finally { FreeLibrary(module); }
+    }
+}
+'@
+    }
+    $bytes = [FronteraConsoleResource]::Read([IO.Path]::GetFullPath($Program), 10, 42002) # RT_RCDATA
+    if ($bytes) { return [Text.Encoding]::ASCII.GetString($bytes) }
+}
 
 # Builds both into <Output>\console, next to the license of libsodium, and returns the paths of the programs.
 function New-FronteraConsolePrograms([string] $SodiumDirectory, [string[]] $Flags, [string] $Output) {

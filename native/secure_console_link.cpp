@@ -11,10 +11,10 @@ using namespace records;
 
 constexpr std::uint64_t max_safe = (std::uint64_t{1} << 53) - 1;
 
-template <class M> std::optional<std::vector<std::uint8_t>> write(char kind, const M& message, const LinkId& link, std::uint32_t sequence, auto&& walk) {
+template <class M> std::optional<Buffer> write(char kind, const M& message, const LinkId& link, std::uint32_t sequence, auto&& walk) {
     if (!sequence || !any(link)) return std::nullopt;
-    std::vector<std::uint8_t> bytes{'F', 'H', static_cast<std::uint8_t>(kind), '1', static_cast<std::uint8_t>(message.op), 0, 0, 0};
-    Writer writer{bytes};
+    Buffer bytes{'F', 'H', static_cast<std::uint8_t>(kind), '1', static_cast<std::uint8_t>(message.op), 0, 0, 0};
+    WriterTo<Buffer> writer{bytes};
     writer.number(sequence);
     writer.raw(link);
     if (!walk(writer, message) || bytes.size() > link_max_bytes) return std::nullopt;
@@ -49,13 +49,23 @@ template <class F, class D> bool walk_display(F& f, D& d) {
 constexpr auto walk = [](auto& f, auto& m) {
     const auto yes = [&](auto& value) { return choice(f, value, 1); };
     const auto moment = [&](auto& value) { return f.number(value) && value && value <= max_safe; };
+    const auto maybe = [&](auto& value) { return f.number(value) && value <= max_safe; };
+    const auto walk_panel = [&]() -> bool {
+        if (!choice(f, m.panel, 3) || !maybe(m.panel_sequence) || !maybe(m.panel_at) || !m.panel_sequence != !m.panel_at) return false;
+        return m.panel == Panel::none ? !m.panel_sequence : m.panel == Panel::starting || m.panel_sequence;
+    };
     switch (m.op) {
     case Op::open:
         return f.number(m.helper) && m.helper && f.raw(m.peer_link) && any(m.peer_link) && f.number(m.section) && m.section && f.number(m.section_bytes) && m.section_bytes && f.number(m.channel) && m.channel &&
-               m.channel != m.section && f.number(m.cancel) && m.cancel && m.cancel != m.section && m.cancel != m.channel;
+               m.channel != m.section && f.number(m.cancel) && m.cancel && m.cancel != m.section && m.cancel != m.channel && choice(f, m.role, 2) && m.role != Role::none && f.number(m.session) && m.session &&
+               f.number(m.input_cancel) && m.input_cancel && m.input_cancel != m.section && m.input_cancel != m.channel && m.input_cancel != m.cancel;
     case Op::permit:
         return f.number(m.revision) && m.revision && moment(m.look) && moment(m.at) && f.number(m.stamp.generation) && f.number(m.stamp.mapping) && (m.stamp.generation || !m.stamp.mapping) &&
-               f.number(m.context) && f.number(m.layout) && (m.layout || !m.stamp.mapping) && f.number(m.page_revision) && (m.stamp.mapping || !m.page_revision);
+               f.number(m.context) && f.number(m.layout) && (m.layout || !m.stamp.mapping) && f.number(m.page_revision) && (m.stamp.mapping || !m.page_revision) &&
+               choice(f, m.kind, 4) && yes(m.prelogon) && yes(m.control) &&
+               // What somebody may see is a lock curtain, a sign-in page or a desktop. Control needs a screen that somebody may see.
+               (m.stamp.mapping ? m.kind <= staff_console::ScreenKind::ordinary && (!m.prelogon || m.kind == staff_console::ScreenKind::sign_in) : !m.control) &&
+               f.raw(m.manifest) && f.raw(m.viewer) && any(m.manifest) == any(m.viewer) && (!m.control || any(m.viewer));
     case Op::revoke: return f.number(m.revision) && m.revision != 0;
     case Op::wake: return f.number(m.revision) && m.revision && moment(m.look) && moment(m.at) && f.number(m.session) && m.session && yes(m.prelogon);
     case Op::keep: return f.number(m.revision) && m.revision && yes(m.on) && moment(m.at);
@@ -66,21 +76,22 @@ constexpr auto walk = [](auto& f, auto& m) {
     case Op::look: {
         bool shown = m.display.has_value();
         if (!moment(m.look) || !moment(m.at) || !f.number(m.session) || !choice(f, m.desktop, 2) || !yes(m.ui_access) || !yes(shown)) return false;
-        if (!shown) return true;
+        if (!shown) return walk_panel();
         if constexpr (!std::is_const_v<std::remove_reference_t<decltype(m)>>) if (!m.display) m.display.emplace();
-        return walk_display(f, *m.display);
+        return walk_display(f, *m.display) && walk_panel();
     }
     case Op::page: return moment(m.sequence) && moment(m.look) && moment(m.at) && f.number(m.page_revision) && choice(f, m.comparison, 3);
     case Op::account:
         return f.number(m.revision) && m.revision && f.number(m.stamp.generation) && f.number(m.stamp.mapping) && f.number(m.capture) && f.number(m.publication) && yes(m.work_settled) && yes(m.inputs_released) &&
-               yes(m.private_wiped) && yes(m.shared_returned);
+               yes(m.private_wiped) && yes(m.shared_returned) && f.number(m.last_dispatch) && f.number(m.started) && f.number(m.ended) && f.number(m.held) && yes(m.delivery_doubted);
+    case Op::panel_end: return f.number(m.helper) && m.helper && maybe(m.look) && moment(m.at) && choice(f, m.panel_end, 6) && m.panel_end != PanelEnd::none;
     }
     return false;
 };
 
 } // namespace
 
-std::optional<std::vector<std::uint8_t>> encode(const Message& message, const LinkId& link, std::uint32_t sequence) { return write('C', message, link, sequence, walk); }
+std::optional<Buffer> encode(const Message& message, const LinkId& link, std::uint32_t sequence) { return write('C', message, link, sequence, walk); }
 std::optional<Message> decode(std::span<const std::uint8_t> bytes, const LinkId& link, std::uint32_t sequence) { return read<Message>('C', bytes, link, sequence, walk); }
 
 bool Order::next(Op op) {
@@ -98,6 +109,7 @@ bool Order::next(Op op) {
     case Op::page:
     case Op::account:
     case Op::display: return ready_;
+    case Op::panel_end: return once(panel_ended_, ready_);
     case Op::finished: return once(finished_, finishing_);
     }
     return false;
@@ -113,9 +125,30 @@ constexpr auto walk = [](auto& f, auto& m) {
         return f.number(a.number) && a.number && f.number(a.stamp.generation) && a.stamp.generation && f.number(a.stamp.mapping) && a.stamp.mapping && f.number(a.context) && f.number(a.layout) && a.layout &&
                f.number(a.width) && f.number(a.height) && staff_console::valid_screen(a.width, a.height) && choice(f, a.desktop, 2) && a.desktop != Desktop::other && choice(f, a.page, 1);
     };
+    const auto yes = [&](auto& value) { return choice(f, value, 1); };
+    const auto screen = [&]() -> bool { return f.number(m.stamp.generation) && m.stamp.generation && f.number(m.stamp.mapping) && m.stamp.mapping; };
+    // The proof is complete and says what it has to, and the screen is the one in it. Whether it is signed is for the helper to see.
+    const auto proves = [&](staff_console::Op op) -> bool {
+        const auto read = staff_console::read_proof(m.proof);
+        if (!read || read->message.op != op) return false;
+        const staff_console::Stamp stamp{read->message.generation, read->message.mapping};
+        if constexpr (std::is_const_v<std::remove_reference_t<decltype(m)>>) return m.stamp == stamp;
+        else { m.stamp = stamp; return true; }
+    };
     switch (m.op) {
     case Op::ask: return walk_ask(m.ask);
-    case Op::answer: return walk_ask(m.ask) && f.number(m.publication) && f.number(m.until) && m.until <= max_safe && (m.publication != 0) == (m.until != 0);
+    case Op::answer:
+        return walk_ask(m.ask) && f.number(m.publication) && f.number(m.until) && m.until <= max_safe && (m.publication != 0) == (m.until != 0) && f.raw(m.nonce) && any(m.nonce) == (m.publication != 0);
+    case Op::paint: return f.bytes(m.proof, staff_console::signed_ack_bytes) && proves(staff_console::Op::ack);
+    case Op::dispatch: {
+        auto size = static_cast<std::uint16_t>(m.proof.size());
+        return f.number(m.dispatch) && m.dispatch && f.number(m.until) && m.until && m.until <= max_safe && f.number(size) && size <= staff_console::max_signed_input_bytes && f.bytes(m.proof, size) &&
+               proves(staff_console::Op::input);
+    }
+    case Op::fence: return screen() && f.number(m.dispatch);
+    case Op::result: return screen() && f.number(m.dispatch) && m.dispatch && choice(f, m.outcome, 3) && m.outcome != InputOutcome::none;
+    case Op::input_closed: return screen();
+    case Op::released: return screen() && f.number(m.dispatch) && yes(m.work_settled) && yes(m.inputs_released) && yes(m.delivery_doubted);
     case Op::give_back:
     case Op::wiped: return f.number(m.publication) && m.publication != 0;
     case Op::done:
@@ -126,8 +159,17 @@ constexpr auto walk = [](auto& f, auto& m) {
 
 } // namespace
 
-std::optional<std::vector<std::uint8_t>> encode(const Message& message, const LinkId& link, std::uint32_t sequence) { return write('P', message, link, sequence, walk); }
+std::optional<Buffer> encode(const Message& message, const LinkId& link, std::uint32_t sequence) { return write('P', message, link, sequence, walk); }
 std::optional<Message> decode(std::span<const std::uint8_t> bytes, const LinkId& link, std::uint32_t sequence) { return read<Message>('P', bytes, link, sequence, walk); }
+
+// Whether this screen has input, from now on if it did not yet. Never again one from before.
+bool Order::enters(staff_console::Stamp stamp) {
+    if (!settled_) return stamp == screen_;
+    if (stamp.generation < screen_.generation || stamp.mapping <= screen_.mapping) return false;
+    screen_ = stamp;
+    painted_ = closed_ = fenced_ = settled_ = false;
+    return true;
+}
 
 bool Order::next(const Message& message) {
     if (done_) return false;
@@ -153,10 +195,30 @@ bool Order::next(const Message& message) {
         phase_ = Phase::idle;
         return true;
     case Op::closing:
-        if (closing_ || (phase_ != Phase::idle && phase_ != Phase::asked)) return false;
+        if (closing_ || !settled_ || (phase_ != Phase::idle && phase_ != Phase::asked)) return false;
         phase_ = Phase::idle;
         return closing_ = true;
     case Op::done: return closing_ && phase_ == Phase::idle ? done_ = true : false;
+    case Op::paint:
+        if (closing_) return true; // On its way when the helper closed, like the two below. Nobody hears of them any more.
+        if (!publication_ || !enters(message.stamp) || fenced_) return false;
+        return painted_ = true;
+    case Op::dispatch:
+        if (closing_) return true;
+        if (settled_ || fenced_ || !painted_ || message.stamp != screen_ || (sent_ && message.dispatch != sent_ + 1)) return false;
+        if (!sent_) answered_ = message.dispatch - 1;
+        sent_ = message.dispatch;
+        return true;
+    case Op::fence:
+        if (closing_) return true;
+        if (!enters(message.stamp) || message.dispatch != sent_) return false;
+        return !std::exchange(fenced_, true);
+    case Op::input_closed: return !closing_ && enters(message.stamp) && !std::exchange(closed_, true);
+    case Op::result:
+        if (settled_ || message.stamp != screen_ || answered_ == sent_ || message.dispatch != answered_ + 1) return false;
+        answered_ = message.dispatch;
+        return true;
+    case Op::released: return !settled_ && message.stamp == screen_ && closed_ && fenced_ && answered_ == sent_ && message.dispatch == sent_ ? settled_ = true : false;
     }
     return false;
 }

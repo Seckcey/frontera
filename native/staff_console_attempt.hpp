@@ -6,12 +6,14 @@
 // thread and never waits.
 
 #include "secure_console_link.hpp"
+#include "staff_console_action.hpp"
 #include "staff_console_encoder.hpp"
 #include "staff_peer_control.hpp"
 #include "staff_peer_transport.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -24,6 +26,13 @@ struct CaptureAnswer {
     CaptureAsk ask;
     Picture picture; // Our own copy. The shared memory has been wiped and given back. Empty when there is no picture.
     double until = 0; // On the monotonic clock: when it ends, from the leave that the helper had when it began.
+    secure_console::LinkId nonce{}; // The helper's own number for it. Zero without a picture.
+};
+
+struct InputAnswer { // What became of one event.
+    staff_console::Stamp stamp;
+    std::uint32_t dispatch = 0;
+    staff_console::Delivery delivery = staff_console::Delivery::unknown;
 };
 
 // One verified helper. Calls return at once.
@@ -34,6 +43,16 @@ public:
     virtual std::optional<CaptureAnswer> finished() = 0; // Once for each.
     virtual void stop() = 0;
     virtual bool given_back() = 0; // Nothing of any picture is in the shared memory, on its way there, or still held at this end.
+
+    // Input. One screen after another: it gets input from the first paint that names it until either side leaves it, and the next
+    // one has to wait until the helper has said that everything of this one came back. `proof` is what the viewer has signed.
+    virtual bool painted(staff_console::Stamp /*stamp*/, View /*proof*/) { return false; }
+    virtual bool dispatch(staff_console::Stamp /*stamp*/, std::uint32_t /*number*/, std::uint64_t /*until_us*/, View /*proof*/) { return false; } // False when it certainly never left.
+    virtual std::optional<InputAnswer> answered() { return std::nullopt; } // Once for each event, in their order.
+    virtual void leave_input() {}                  // The screen is gone here. No more events follow for it.
+    virtual bool input_closed() { return false; }  // The helper has closed the screen that has input now, whoever wanted that.
+    virtual bool input_settled() { return true; }  // Nothing of any screen is open.
+    virtual bool input_lost() { return false; }    // Something that was typed or held will never be accounted for.
 };
 
 class ConsoleAttempt final : private TransportObserver {
@@ -41,6 +60,7 @@ public:
     static constexpr double fresh_ms = 250;  // Older facts about Windows allow nothing.
     static constexpr double pace_ms = 100;   // Between two pictures.
     static constexpr double poll_ms = 5;     // While a helper or the encoder is busy.
+    static constexpr std::size_t max_typed = 32, max_under_way = 16; // Events that wait here, and those that the helper has.
 
     using OpenHelper = std::function<std::unique_ptr<HelperPort>(const control::Message&)>;
 
@@ -69,6 +89,10 @@ private:
     void produce();
     void publish(EncodedPicture& made);
     void clean();
+    void type();
+    void hear_input();
+    void leave_screen();
+    void pause_input();
     void answer(bool helpers_clean);
     void stop(staff_console::End why, const char* reason);
     void tell(const control::Message& message);
@@ -77,7 +101,7 @@ private:
     bool granted(const TransportGrant& grant) override;
     bool painted(std::int64_t) override { return false; }
     bool input(View) override { return false; }
-    bool console(const staff_console::Message& message) override;
+    bool console(const staff_console::Message& message, View proof) override;
     void clean_up() override;
     void ended(const TransportEnd& end) override;
 
@@ -89,6 +113,7 @@ private:
     staff_console::Scope scope_;
 
     std::optional<control::Permit> permit_;
+    std::optional<staff_console::Observation> seen_; // The last one that the state was given.
     double seen_at_ = 0, until_ = 0;
     double cutoff() const { return std::min(seen_at_ + fresh_ms, until_); } // Of the permit that holds now.
     std::uint64_t revoked_ = 0, applied_ = 0; // Nothing is applied while it is zero.
@@ -104,6 +129,19 @@ private:
     std::uint32_t capture_ = 0; // The state's number for what is being taken or encoded.
     double begun_ = -1e9;
     double picture_until_ = 0; // Of the picture that is being made, from the permit that it began with. A later permit never extends it.
+    secure_console::LinkId picture_nonce_{};
+
+    struct Typed { // One event that still waits for its turn. It is wiped when it goes.
+        staff_console::FrameRef frame;
+        std::uint32_t sequence = 0, elapsed = 0, slot = 0;
+        staff_console::Effect effect{};
+        staff_console::InputAction action;
+        records::Buffer proof;
+    };
+    std::deque<Typed> typed_;
+    std::deque<std::pair<std::uint32_t, bool>> under_way_; // The helper has them: their number, and whether it matters when one is refused.
+    staff_console::InputRate rate_{24};
+    bool input_lost_ = false;
     std::uint64_t last_picture_ = 0, sent_picture_ = 0; // Fingerprints. They never leave this process.
     std::string reason_;
     bool begun_told_ = false, ended_told_ = false;

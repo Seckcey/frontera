@@ -86,8 +86,7 @@ class WindowsScreen final : public ScreenSource {
 public:
     explicit WindowsScreen(const DrawingCalls& calls) : calls_(calls) {}
     ~WindowsScreen() override {
-        automation_.Reset();
-        if (com_) CoUninitialize();
+        reader_.reset();
         if (before_) SetThreadDesktop(before_);
     }
 
@@ -117,41 +116,17 @@ public:
         return copied && steady() && !anything_protected();
     }
 
-    // The control that has the keyboard: its number, kind and place. Never its name, value or text.
     std::optional<FocusShape> focus(const LayoutIdentity& layout) override {
-        if (!automation_ || !steady()) return std::nullopt;
-        ComPtr<IUIAutomationElement> element;
-        if (FAILED(automation_->GetFocusedElement(&element)) || !element) return std::nullopt;
-        CONTROLTYPEID kind = 0;
-        BOOL masked = FALSE, enabled = FALSE, hidden = TRUE;
-        RECT box{};
-        int process = 0;
-        SAFEARRAY* numbers = nullptr;
-        if (FAILED(element->get_CurrentControlType(&kind)) || FAILED(element->get_CurrentIsPassword(&masked)) || FAILED(element->get_CurrentIsEnabled(&enabled)) ||
-            FAILED(element->get_CurrentIsOffscreen(&hidden)) || FAILED(element->get_CurrentBoundingRectangle(&box)) || FAILED(element->get_CurrentProcessId(&process))) return std::nullopt;
-        FocusShape shape{static_cast<std::uint32_t>(process), {}, kind, kind == UIA_EditControlTypeId, masked != FALSE,
-                         {box.left - layout.left, box.top - layout.top, box.right - layout.left, box.bottom - layout.top}};
-        // Only a text box needs its number, see same_focus.
-        if (SUCCEEDED(element->GetRuntimeId(&numbers)) && numbers) {
-            LONG low = 0, high = -1;
-            bool complete = SUCCEEDED(SafeArrayGetLBound(numbers, 1, &low)) && SUCCEEDED(SafeArrayGetUBound(numbers, 1, &high)) && high - low < 32;
-            for (LONG at = low; complete && at <= high; ++at) {
-                int part = 0;
-                complete = SUCCEEDED(SafeArrayGetElement(numbers, &at, &part));
-                shape.identity.push_back(part);
-            }
-            SafeArrayDestroy(numbers);
-            if (!complete) shape.identity.clear();
-        }
-        if (!enabled || hidden || !steady()) return std::nullopt;
-        return shape;
+        if (!reader_ || !steady()) return std::nullopt;
+        const auto shape = reader_->read(layout);
+        return steady() ? shape : std::nullopt;
     }
 
     // This thread's pictures and focus come from the desktop it is on, also while another one is in front for a moment. So once
     // it is settled, a picture can never be of another desktop.
     bool enter(const CaptureRef& ref) override {
         if (!watch_ || !in_front()) {
-            automation_.Reset();
+            reader_.reset();
             watch_.reset();
             DesktopHandle next(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS | DESKTOP_HOOKCONTROL));
             if (!next) return false;
@@ -165,16 +140,10 @@ public:
         entered_ = *changes;
         wchar_t name[64]{};
         if (!name_of(own_.get(), name) || classify_desktop(name, true) != ref.desktop) return false;
-        if (automation_) return true;
-        // The first connection takes a while. It belongs here, before anything is looked at.
-        if (!com_) com_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-        if (com_ && SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation_)))) {
-            ComPtr<IUIAutomation2> patience;
-            if (SUCCEEDED(automation_.As(&patience))) { patience->put_ConnectionTimeout(200); patience->put_TransactionTimeout(200); }
-            ComPtr<IUIAutomationElement> first;
-            automation_->GetFocusedElement(&first);
-        }
-        return true; // Without it there is no focus, and then no page either. A lock screen needs neither.
+        // The first connection takes a while. It belongs here, before anything is looked at. Without it there is no focus, and then no
+        // page either. A lock screen needs neither.
+        if (!reader_) reader_ = std::make_unique<FocusReader>();
+        return true;
     }
 
     bool steady() override { return watch_ && in_front() && watch_->changes() == entered_; }
@@ -206,15 +175,60 @@ private:
     }
 
     DrawingCalls calls_;
-    ComPtr<IUIAutomation> automation_;
+    std::unique_ptr<FocusReader> reader_;
     DesktopHandle own_;
     std::shared_ptr<DesktopWatch> watch_;
     std::uint32_t entered_ = 0;
     HDESK before_ = nullptr;
-    bool com_ = false;
 };
 
 } // namespace
+
+struct FocusReader::Parts {
+    const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    ComPtr<IUIAutomation> automation;
+    ~Parts() {
+        automation.Reset();
+        if (com) CoUninitialize();
+    }
+};
+
+FocusReader::FocusReader() : parts_(std::make_unique<Parts>()) {
+    if (!parts_->com || FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&parts_->automation)))) return;
+    ComPtr<IUIAutomation2> patience;
+    if (SUCCEEDED(parts_->automation.As(&patience))) { patience->put_ConnectionTimeout(200); patience->put_TransactionTimeout(200); }
+    ComPtr<IUIAutomationElement> first;
+    parts_->automation->GetFocusedElement(&first);
+}
+FocusReader::~FocusReader() = default;
+
+std::optional<FocusShape> FocusReader::read(const LayoutIdentity& layout) {
+    ComPtr<IUIAutomationElement> element;
+    if (!parts_->automation || FAILED(parts_->automation->GetFocusedElement(&element)) || !element) return std::nullopt;
+    CONTROLTYPEID kind = 0;
+    BOOL masked = FALSE, enabled = FALSE, hidden = TRUE;
+    RECT box{};
+    int process = 0;
+    SAFEARRAY* numbers = nullptr;
+    if (FAILED(element->get_CurrentControlType(&kind)) || FAILED(element->get_CurrentIsPassword(&masked)) || FAILED(element->get_CurrentIsEnabled(&enabled)) ||
+        FAILED(element->get_CurrentIsOffscreen(&hidden)) || FAILED(element->get_CurrentBoundingRectangle(&box)) || FAILED(element->get_CurrentProcessId(&process))) return std::nullopt;
+    FocusShape shape{static_cast<std::uint32_t>(process), {}, kind, kind == UIA_EditControlTypeId, masked != FALSE,
+                     {box.left - layout.left, box.top - layout.top, box.right - layout.left, box.bottom - layout.top}};
+    // Only a text box needs its number, see same_focus.
+    if (SUCCEEDED(element->GetRuntimeId(&numbers)) && numbers) {
+        LONG low = 0, high = -1;
+        bool complete = SUCCEEDED(SafeArrayGetLBound(numbers, 1, &low)) && SUCCEEDED(SafeArrayGetUBound(numbers, 1, &high)) && high - low < 32;
+        for (LONG at = low; complete && at <= high; ++at) {
+            int part = 0;
+            complete = SUCCEEDED(SafeArrayGetElement(numbers, &at, &part));
+            shape.identity.push_back(part);
+        }
+        SafeArrayDestroy(numbers);
+        if (!complete) shape.identity.clear();
+    }
+    if (!enabled || hidden) return std::nullopt;
+    return shape;
+}
 
 std::unique_ptr<ScreenSource> windows_screen_source(const DrawingCalls& calls) { return std::make_unique<WindowsScreen>(calls); }
 
@@ -259,7 +273,7 @@ struct ProtectedCapture::Shared {
     bool page_wanted = false, reported = false, start_again = false, stopping = false, thread_over = false, remembers = false; // The last one: a page has been compared.
     CaptureResult result;
     Picture picture;
-    std::function<bool()> unbroken; // Whether the picture's desktop has stayed in front until now.
+    CaptureWitness witness;
     PageComparer pages; // Used on the capture thread only.
 
     bool ask(const CaptureRef& about) {
@@ -272,7 +286,7 @@ struct ProtectedCapture::Shared {
     }
     void give_back() {
         picture.clear();
-        unbroken = nullptr;
+        witness = {};
         result = {};
         ref = {};
         reported = false;
@@ -324,6 +338,7 @@ void ProtectedCapture::run(std::shared_ptr<Shared> shared) {
         // the page's history moves only when all of it still holds.
         CaptureResult result{ref, false, std::nullopt};
         Picture picture;
+        CaptureWitness witness;
         const auto holds = [&] { return !it.cancelled() && it.ask(ref) && !it.cancelled() && it.source->steady() && it.revision == began; };
         if (!it.cancelled() && it.ask(ref) && !it.cancelled() && it.source->enter(ref) && holds()) {
             PageSample sample;
@@ -337,6 +352,7 @@ void ProtectedCapture::run(std::shared_ptr<Shared> shared) {
             good = good && holds();
             if (good && page_wanted) {
                 sample.after = it.source->focus(ref.layout);
+                witness.focus = sample.after;
                 good = holds();
             }
             if (good && page_wanted) {
@@ -348,12 +364,12 @@ void ProtectedCapture::run(std::shared_ptr<Shared> shared) {
             result.taken = good && copied && same_page;
         }
         if (!result.taken) picture.clear();
-        auto unbroken = result.taken ? it.source->unbroken() : nullptr;
+        if (result.taken) witness.unbroken = it.source->unbroken();
 
         const std::scoped_lock held(it.lock);
         if (it.stopping) break;
         it.picture = std::move(picture);
-        it.unbroken = std::move(unbroken);
+        it.witness = result.taken ? std::move(witness) : CaptureWitness{};
         it.result = std::move(result);
         it.phase = Shared::Phase::done;
         it.changed.notify_all();
@@ -385,19 +401,22 @@ std::optional<CaptureResult> ProtectedCapture::finished() {
     return result;
 }
 
-std::optional<Picture> ProtectedCapture::hand_over(const CaptureRef& ref) {
-    std::function<bool()> unbroken;
+std::optional<Picture> ProtectedCapture::hand_over(const CaptureRef& ref, CaptureWitness* witness) {
+    CaptureWitness seen;
     {
         const std::scoped_lock held(shared_->lock);
-        if (shared_->phase == Shared::Phase::done && shared_->ref == ref) unbroken = shared_->unbroken;
+        if (shared_->phase == Shared::Phase::done && shared_->ref == ref) seen = shared_->witness;
     }
     // Without the lock, like every question to Windows. The owner may take its time, so Windows is asked after it, and whatever
     // changed for the owner meanwhile shows in the revision.
-    const bool current = unbroken && shared_->ask(ref) && unbroken();
+    const bool current = seen.unbroken && shared_->ask(ref) && seen.unbroken();
     const std::scoped_lock held(shared_->lock);
     if (shared_->phase != Shared::Phase::done || !shared_->reported || shared_->ref != ref) return std::nullopt;
     std::optional<Picture> picture;
-    if (current && !shared_->stopping && shared_->revision == shared_->began) picture = std::move(shared_->picture);
+    if (current && !shared_->stopping && shared_->revision == shared_->began) {
+        picture = std::move(shared_->picture);
+        if (witness) *witness = std::move(seen);
+    }
     shared_->give_back();
     return picture;
 }
