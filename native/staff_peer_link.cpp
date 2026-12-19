@@ -128,7 +128,7 @@ PeerResult run_peer(const PeerOptions& options) {
     if (!pipe || pipe.get() == INVALID_HANDLE_VALUE) return fail(PeerFailure::connect);
 
     result.phase = PeerPhase::authenticating;
-    if (!options.verify_owner(pipe.get())) return fail(PeerFailure::identity);
+    if (!options.verify_owner(pipe.get()) || (options.confine && !options.confine())) return fail(PeerFailure::identity);
 
     std::optional<Challenge> challenge;
     const auto receive = [&](PeerOp op, ULONGLONG deadline) {
@@ -167,6 +167,29 @@ PeerResult run_peer(const PeerOptions& options) {
     result.phase = PeerPhase::closed;
     result.elapsed_ms = GetTickCount64() - began;
     return result;
+}
+
+bool confine_process() {
+    HANDLE opened = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_ADJUST_DEFAULT, &opened)) return false;
+    const Handle token(opened);
+    alignas(TOKEN_PRIVILEGES) std::array<std::uint8_t, 4'096> room{};
+    auto* held = reinterpret_cast<TOKEN_PRIVILEGES*>(room.data());
+    const auto size = static_cast<DWORD>(room.size());
+    DWORD used = 0;
+    if (!GetTokenInformation(token.get(), TokenPrivileges, held, size, &used)) return false;
+    for (DWORD at = 0; at < held->PrivilegeCount; ++at) held->Privileges[at].Attributes = SE_PRIVILEGE_REMOVED;
+    if (held->PrivilegeCount && !AdjustTokenPrivileges(token.get(), FALSE, held, 0, nullptr, nullptr)) return false;
+
+    alignas(SID) std::array<std::uint8_t, SECURITY_MAX_SID_SIZE> low{};
+    DWORD bytes = static_cast<DWORD>(low.size());
+    if (!CreateWellKnownSid(WinLowLabelSid, nullptr, low.data(), &bytes)) return false;
+    TOKEN_MANDATORY_LABEL label{{low.data(), SE_GROUP_INTEGRITY}};
+    if (!SetTokenInformation(token.get(), TokenIntegrityLevel, &label, sizeof(label) + bytes)) return false;
+
+    if (!GetTokenInformation(token.get(), TokenPrivileges, held, size, &used) || held->PrivilegeCount) return false;
+    const auto* now = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(room.data());
+    return GetTokenInformation(token.get(), TokenIntegrityLevel, room.data(), size, &used) && EqualSid(now->Label.Sid, low.data());
 }
 
 bool owner_is_service(HANDLE pipe, const wchar_t* service) {

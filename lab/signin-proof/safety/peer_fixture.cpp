@@ -54,7 +54,7 @@ void WINAPI service_main(DWORD count, wchar_t** values) {
     status_handle = RegisterServiceCtrlHandlerExW(service_name, control, nullptr);
     if (!status_handle) return;
     stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    report(SERVICE_RUNNING);
+    report(SERVICE_START_PENDING);
 
     PeerOptions options;
     const auto launch = count >= 2 ? parse_launch(values[1]) : std::nullopt;
@@ -72,6 +72,11 @@ void WINAPI service_main(DWORD count, wchar_t** values) {
     options.stop = stop_event;
     options.ready_limit_ms = 60'000;
     options.verify_owner = [](HANDLE pipe) { return owner_is_service(pipe, owner_name); };
+    options.confine = [] {
+        if (!confine_process()) return false;
+        report(SERVICE_RUNNING);
+        return true;
+    };
     options.release = [] { return true; };
     options.outgoing = [&](PeerOp op, std::vector<std::uint8_t>& bytes) {
         if (op == PeerOp::ready) {

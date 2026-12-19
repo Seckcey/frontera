@@ -1,4 +1,4 @@
-// The media peer: a service without any rights of its own, in session 0. The Agent's service starts it for one attempt and tells
+// The media peer: a service without any rights of its own, in session 0. It gives up what Windows gave it before it answers anybody. The Agent's service starts it for one attempt and tells
 // it over their private pipe what it may show. It encrypts and sends what a helper has put into their shared memory. It sees no
 // screen itself, opens no port, writes no file and starts no other program. Service arguments: <launch ID>.
 
@@ -26,6 +26,7 @@ void report(DWORD state, DWORD exit_code = NO_ERROR) {
     SERVICE_STATUS status{};
     status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     status.dwCurrentState = state;
+    status.dwWaitHint = state == SERVICE_START_PENDING ? startup_ms : 0;
     status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
     status.dwWin32ExitCode = exit_code ? ERROR_SERVICE_SPECIFIC_ERROR : NO_ERROR;
     status.dwServiceSpecificExitCode = exit_code;
@@ -70,7 +71,7 @@ void WINAPI service_main(DWORD count, wchar_t** values) {
     status_handle = RegisterServiceCtrlHandlerExW(service_name, control_code, nullptr);
     if (!status_handle) return;
     stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    report(SERVICE_RUNNING);
+    report(SERVICE_START_PENDING); // Until it has given up everything that it does not need.
     const auto launch = count == 2 ? parse_launch(values[1]) : std::nullopt;
     if (!stop_event || !launch || !crypto::ready()) return report(SERVICE_STOPPED, 1);
 
@@ -81,6 +82,11 @@ void WINAPI service_main(DWORD count, wchar_t** values) {
     options.stop = stop_event;
     options.ready_limit_ms = settle_ms; // After the attempt only Close is missing.
     options.verify_owner = [](HANDLE pipe) { return owner_is_service(pipe, owner_name); };
+    options.confine = [] {
+        if (!confine_process()) return false;
+        report(SERVICE_RUNNING);
+        return true;
+    };
     options.during = [&](HANDLE pipe) { return served = serve(pipe, *launch); };
     options.release = [&] { return served; };
     const auto result = run_peer(options);
