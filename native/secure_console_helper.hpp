@@ -110,6 +110,7 @@ public:
         std::shared_ptr<void> owner;      // Whatever keeps the two below alive. First, so that it goes last.
         std::unique_ptr<PeerPort> peer;   // Null when something about it was wrong.
         std::span<std::uint8_t> memory;   // Writable, and zero.
+        std::function<bool()> cancelled;  // The Agent wants no wake any more. Asked on any thread.
     };
     using Attach = std::function<Attachment(const agent_link::Message& open)>;
     using Clock = std::function<std::uint64_t()>;
@@ -174,6 +175,7 @@ private:
     std::uint32_t number_ = 0;
     std::optional<CaptureRef> working_;
     std::uint64_t began_at_ = 0, began_revision_ = 0; // With the leave of this number.
+    bool void_ = false;                               // Leave has ended since then. Whatever comes of it says nothing.
     bool forget_ = false;                             // The page's first picture goes as soon as nothing uses it.
     static constexpr std::uint64_t renewal_us = 60'000; // How long a page waits for newer leave, so that its picture has time left.
 

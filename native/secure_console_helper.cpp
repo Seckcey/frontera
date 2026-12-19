@@ -165,7 +165,9 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         revision_ = std::max(revision_, message.revision);
         wake_revision_ = message.revision;
         may_wake_ = std::make_shared<std::atomic<bool>>(true);
-        const auto still = [open = may_wake_, clock = clock_, until = std::min(message.at, latest_ ? latest_->at + fresh_us : 0)] { return *open && clock() < until; };
+        const auto still = [open = may_wake_, clock = clock_, until = std::min(message.at, latest_ ? latest_->at + fresh_us : 0), cancelled = attachment_.cancelled] {
+            return *open && clock() < until && (!cancelled || !cancelled());
+        };
         if (finishing_ || !first || !known || !display_ || latest_->facts.desktop == Desktop::other || latest_->facts.session != message.session || !still() ||
             !display_->begin_wake({latest_->facts.desktop, message.session, message.prelogon}, still)) {
             agent_link::Message news;
@@ -212,6 +214,7 @@ void ConsoleHelper::withdraw() {
     if (permit_) dead_context_ = std::max(dead_context_, permit_->context); // The next first picture could be of another page.
     page_ = 0;
     if (permit_) forget_ = true; // What the page was compared with goes too, whoever ends this.
+    void_ = true;
     permit_.reset();
     allowance_->close();
     if (may_wake_) *may_wake_ = false; // Whatever was allowed, this too.
@@ -286,6 +289,10 @@ void ConsoleHelper::take_capture() {
     const auto result = capture_.finished();
     if (!result) return;
     const auto ref = *std::exchange(working_, std::nullopt);
+    if (void_) { // It is of a time before the last break. Not even its comparison counts, because the page begins again.
+        if (result->taken) capture_.discard(ref);
+        return;
+    }
     if (result->page) {
         agent_link::Message news;
         news.op = agent_link::Op::page;
@@ -302,7 +309,8 @@ void ConsoleHelper::take_capture() {
     if (!result->taken) return;
     // The page may be compared for as long as leave is renewed, because nobody sees anything of that. Its picture ends with the leave
     // that it was begun with.
-    if (wanted() && clock_() < ref.until && ask_->stamp == ref.stamp && ask_->context == ref.context && !published_ && !attachment_.peer->failed()) publish(ref);
+    const bool named = ref.desktop != Desktop::winlogon || (result->page && permit_ && result->page->revision == permit_->page_revision);
+    if (wanted() && named && clock_() < ref.until && ask_->stamp == ref.stamp && ask_->context == ref.context && !published_ && !attachment_.peer->failed()) publish(ref);
     else capture_.discard(ref);
 }
 
@@ -342,6 +350,7 @@ void ConsoleHelper::begin_capture() {
     working_ = ref;
     began_at_ = now;
     began_revision_ = permit_->revision;
+    void_ = false;
 }
 
 // After a withdrawal, once everything has ended. A part that never ends is named, not left out.

@@ -28,12 +28,13 @@ std::uint64_t shared_now() { // The same numbers as FronteraSharedClock.
 }
 
 struct Attached {
-    HANDLE section = nullptr, channel = nullptr;
+    HANDLE section = nullptr, channel = nullptr, cancel = nullptr;
     void* view = nullptr;
     ~Attached() {
         if (view) UnmapViewOfFile(view);
         if (section) CloseHandle(section);
         if (channel) CloseHandle(channel);
+        if (cancel) CloseHandle(cancel);
     }
 };
 
@@ -51,6 +52,7 @@ int run(const LinkId& link, const std::wstring& name) {
         const auto owned = std::make_shared<Attached>();
         owned->section = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(open.section));
         owned->channel = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(open.channel));
+        owned->cancel = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(open.cancel));
         if (GetFileType(owned->channel) != FILE_TYPE_PIPE || open.section_bytes < slot_header_bytes || open.section_bytes > slot_bytes) return made;
         owned->view = MapViewOfFile(owned->section, FILE_MAP_WRITE, 0, 0, open.section_bytes);
         if (!owned->view) return made;
@@ -59,6 +61,7 @@ int run(const LinkId& link, const std::wstring& name) {
         number = open.helper;
         made.peer = std::move(end);
         made.memory = {static_cast<std::uint8_t*>(owned->view), open.section_bytes};
+        made.cancelled = [owned] { return WaitForSingleObject(owned->cancel, 0) != WAIT_TIMEOUT; }; // Also when nobody can tell.
         made.owner = owned;
         return made;
     }, windows_screen_source(), shared_now, windows_display());

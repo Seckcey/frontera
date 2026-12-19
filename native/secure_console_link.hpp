@@ -62,6 +62,7 @@ struct Message {
     std::uint32_t helper = 0, section_bytes = 0;      // open
     LinkId peer_link{};                               // open
     std::uint64_t section = 0, channel = 0;           // open
+    std::uint64_t cancel = 0;                         // open: an event. Once it is signaled, no display is woken any more, whatever is still on its way
     std::uint64_t revision = 0;                       // permit, revoke, wake, keep; account and display name the one that they answer
     std::uint64_t look = 0;                           // permit, wake: the look that it rests on; look: its own number; page: the display it was of
     std::uint64_t at = 0;                             // permit, wake, keep: its end; look, page: when Windows was asked

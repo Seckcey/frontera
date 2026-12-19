@@ -52,7 +52,7 @@ constexpr auto walk = [](auto& f, auto& m) {
     switch (m.op) {
     case Op::open:
         return f.number(m.helper) && m.helper && f.raw(m.peer_link) && any(m.peer_link) && f.number(m.section) && m.section && f.number(m.section_bytes) && m.section_bytes && f.number(m.channel) && m.channel &&
-               m.channel != m.section;
+               m.channel != m.section && f.number(m.cancel) && m.cancel && m.cancel != m.section && m.cancel != m.channel;
     case Op::permit:
         return f.number(m.revision) && m.revision && moment(m.look) && moment(m.at) && f.number(m.stamp.generation) && f.number(m.stamp.mapping) && (m.stamp.generation || !m.stamp.mapping) &&
                f.number(m.context) && f.number(m.layout) && (m.layout || !m.stamp.mapping) && f.number(m.page_revision) && (m.stamp.mapping || !m.page_revision);

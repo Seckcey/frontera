@@ -47,7 +47,7 @@ struct Fields {
 std::string describe(const AgentMessage& m) {
     Fields f;
     switch (m.op) {
-    case AgentOp::open: f("helper", m.helper)("peer", hex(m.peer_link))("section", m.section)("bytes", m.section_bytes)("channel", m.channel); break;
+    case AgentOp::open: f("helper", m.helper)("peer", hex(m.peer_link))("section", m.section)("bytes", m.section_bytes)("channel", m.channel)("cancel", m.cancel); break;
     case AgentOp::permit: f("revision", m.revision)("look", m.look)("at", m.at)("generation", m.stamp.generation)("mapping", m.stamp.mapping)("context", m.context)("layout", m.layout)("page", m.page_revision); break;
     case AgentOp::wake: f("revision", m.revision)("look", m.look)("at", m.at)("session", m.session)("prelogon", m.prelogon); break;
     case AgentOp::keep: f("revision", m.revision)("on", m.on)("at", m.at); break;
@@ -237,6 +237,7 @@ using SlotWire = Wire<SlotMessage, PeerCodec>;
 struct World {
     std::shared_ptr<Stage> stage = std::make_shared<Stage>();
     std::shared_ptr<PlayedDisplay::Seen> display = std::make_shared<PlayedDisplay::Seen>();
+    std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<std::uint64_t>> now = std::make_shared<std::atomic<std::uint64_t>>(10'000'000);
     std::shared_ptr<AgentWire> agent_wire = std::make_shared<AgentWire>();
     std::shared_ptr<SlotWire> slot_wire = std::make_shared<SlotWire>();
@@ -265,6 +266,7 @@ struct World {
             end->allowed = [order = std::make_shared<peer_link::Order>()](const SlotMessage& m) { return order->next(m); };
             made.peer = std::move(end);
             made.memory = memory;
+            made.cancelled = [flag = cancelled] { return flag->load(); };
             return made;
         }, std::make_unique<Screen>(stage), [this] { if (in_clock && std::this_thread::get_id() == own_thread) in_clock(); return now->load(); }, std::make_unique<PlayedDisplay>(display));
         auto end = std::make_unique<End<SlotMessage, PeerCodec, false>>(slot_wire);
@@ -282,6 +284,7 @@ struct World {
         made.section = 1;
         made.section_bytes = static_cast<std::uint32_t>(memory.size());
         made.channel = 2;
+        made.cancel = 3;
         agent.send(made);
         helper->step();
         listen();
@@ -521,6 +524,33 @@ void permissions() {
         const auto before = initial();
         check(gap.until([&] { return initial() == before + 1; }, 30), "a break that nobody looked at still needs a new first picture: " + gap.pages());
     }
+    { // A comparison is finished but not collected yet, when its leave ends and newer leave arrives with the name of that page.
+        World uncollected;
+        uncollected.viewing = false;
+        uncollected.open().run(400'000);
+        uncollected.permitting = uncollected.looking = false;
+        const auto revision = uncollected.last(AgentOp::page)->page_revision;
+        uncollected.see();
+        uncollected.step();
+        uncollected.agent.send(uncollected.permission(false, 130'000));
+        const auto copies = uncollected.stage->copies.load();
+        for (int at = 0; at < 12 && uncollected.stage->copies == copies; ++at) { *uncollected.now += 10'000; uncollected.helper->step(); Sleep(1); }
+        check(uncollected.stage->copies == copies + 1, "a comparison has begun");
+        Sleep(30); // It is finished now, and nobody has collected it.
+        uncollected.see();
+        auto named = uncollected.permission(true, 250'000);
+        named.page_revision = revision;
+        *uncollected.now += 130'000;
+        uncollected.see();
+        uncollected.agent.send(named);
+        const auto known = uncollected.pages().size();
+        check(uncollected.peer->begin(uncollected.wanted()), "asked");
+        std::optional<staff_peer::CaptureAnswer> answer;
+        uncollected.until([&] { if (!answer) answer = uncollected.peer->finished(); return answer.has_value(); }, 70);
+        check(answer && !answer->picture, "the page of before the break is never shown under its old name");
+        const auto since = uncollected.pages().substr(known);
+        check(since.empty() || since[0] == 'I', "and what was compared before says nothing any more: " + since);
+    }
     { // Windows would not say what is in front, and the Agent has hung. Nothing of the page stays here.
         World blind;
         blind.open().run(400'000);
@@ -736,7 +766,7 @@ void displays() {
         it.step();
         check(!it.display->wakes && it.last(AgentOp::display) && it.last(AgentOp::display)->woken != agent_link::Wake::sent && it.last(AgentOp::display)->woken != agent_link::Wake::none, std::string("refused and said: ") + reason);
     }
-    for (const auto* reason : {"revoke", "finish", "another screen", "Windows would not say", "time", "the look"}) { // It is allowed, and then not any more, right before the event.
+    for (const auto* reason : {"revoke", "finish", "another screen", "Windows would not say", "time", "the look", "the signal"}) { // It is allowed, and then not any more, right before the event.
         const std::string_view why(reason);
         World it;
         it.permitting = it.looking = false;
@@ -746,6 +776,10 @@ void displays() {
         wake(it, why == "the look" ? 900'000 : 200'000);
         check(it.display->wakes == 1 && it.display->still(), "about to wake it");
         if (why == "revoke") it.revoke();
+        if (why == "the signal") { // Before any message, and before the helper's own thread has done anything.
+            *it.cancelled = true;
+            check(!it.display->still(), "the signal counts by itself");
+        }
         if (why == "finish") it.agent.send(World::message(AgentOp::finish));
         if (why == "another screen") { it.stage->winlogon = false; it.see(); }
         if (why == "Windows would not say") it.helper->looked(std::nullopt, *it.now);
@@ -935,6 +969,7 @@ void real_agent_end() {
                 made.section = made.revision = made.look = made.at = made.sequence = 1;
                 made.session = 1;
                 made.channel = 2;
+                made.cancel = 3;
                 agent.send(*agent_link::encode(made, agent_id, ++said));
             };
             const auto heard = [&](AgentOp op) { return WaitForSingleObject(helper.ready(), 2'000) == WAIT_OBJECT_0 && helper.next().value_or(World::message({})).op == op; };
