@@ -226,7 +226,7 @@ test('a prompt that only somebody at the computer can answer takes no input', as
   const now = await look(page);
   expect(now.color).toEqual(red);
   expect(now.sent).toEqual([]);
-  expect(now.status).toBe('Windows is asking for approval. Only somebody at the computer can answer that.');
+  expect(now.status).toBe('Windows needs local approval. Only somebody at the computer can answer it.');
 });
 
 test('a long wait says what can keep the next screen away', async ({ page }) => {
@@ -244,7 +244,7 @@ test('a long wait says what can keep the next screen away', async ({ page }) => 
   for (const [kind, coverage, text] of [
     ['locked', 'milepost', asleep],
     ['ordinary', 'local', 'The Windows desktop cannot be shown here yet, or the display is asleep. Waiting for a screen that can be shown.'],
-    ['sign_in', 'milepost', 'Windows may be asking for approval. Only somebody at the computer can answer that. Waiting for the screen to come back.'],
+    ['sign_in', 'milepost', 'Windows may need local approval. Only somebody at the computer can answer it. Waiting for the screen to come back.'],
   ] as const) {
     turn++;
     await say(page, 'switch', turn);
@@ -319,7 +319,7 @@ test('what was done before a screen could be seen never reaches it', async ({ pa
   expect((await look(page)).sent[2]).toBe('input 2.2 #2 1 move');
 });
 
-test('input is numbered without gaps, its time never goes back, and it stays below the limits of the connection', async ({ page }) => {
+test('input is numbered without gaps, its time never goes back, and it stays below what the host accepts', async ({ page }) => {
   await control(page);
   const seen = await page.evaluate(async () => {
     const canvas = document.querySelector('canvas')!;
@@ -335,7 +335,7 @@ test('input is numbered without gaps, its time never goes back, and it stays bel
     key('keydown');
     const started = performance.now();
     while (performance.now() - started < 1_000) {
-      for (let turn = 0; turn < 20; turn++) wheel();
+      for (let turn = 0; turn < 20; turn++) { wheel(); key('keydown'); }
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     for (let turn = 0; turn < 200; turn++) wheel(); // Nothing is left now.
@@ -344,8 +344,10 @@ test('input is numbered without gaps, its time never goes back, and it stays bel
   });
   expect(seen.inputs.map((it) => it.sequence)).toEqual(seen.inputs.map((_, at) => at + 5));
   expect(seen.inputs.every((it, at) => at === 0 || it.at >= seen.inputs[at - 1]!.at)).toBe(true);
-  expect(seen.inputs.length).toBeGreaterThan(100);
-  expect(seen.inputs.length).toBeLessThanOrEqual(64 + seen.took / 10 + 2);
+  const count = (type?: string) => seen.inputs.filter((it) => !type || it.type === type).length;
+  const within = (perSecond: number) => 24 + seen.took * perSecond / 1_000;
+  expect([count('wheel') <= within(30), count('key') <= within(60), count() <= within(120)], JSON.stringify([count('wheel'), count('key'), seen.took])).toEqual([true, true, true]);
+  expect([count('wheel') > 30, count('key') > 25], 'and it does not stop').toEqual([true, true]);
   expect(seen.inputs.at(-1)!.type, 'letting go is never held back').toBe('key');
 });
 

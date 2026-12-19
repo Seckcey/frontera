@@ -14,10 +14,10 @@ const SCALES = [1, 0.8, 0.75, 0.6, 0.5, 0.4, 0.375, 0.25] as const;
 // Between screens the host says nothing about the reason. After this long the technician reads what it can be.
 const EXPLAIN_MS = 3_000;
 
-// The relay ends a connection above 240 records in a second, and the host takes 64 events at once. Letting go is never held back,
-// and there is at most one of those for each press, so this stays below both.
-const INPUT_BURST = 64;
-const INPUT_PER_SECOND = 100;
+// What the host accepts in a second, counting every press and every letting go. It takes control away from a viewer that sends more.
+// Letting go is never held back, so each press pays for that too.
+const INPUT_BURST = 24;
+const INPUT_PER_SECOND = { all: 120, key: 60, button: 30, wheel: 30 } as const;
 
 // Names that stand for no key and no character. The host would have to guess what was typed.
 const NO_KEY = ['Dead', 'Process', 'Unidentified'];
@@ -44,13 +44,13 @@ export interface ConsoleView {
 const NAMES: Readonly<Record<ScreenKind, string>> = {
   locked: 'Lock screen', sign_in: 'Windows sign-in', ordinary: 'Live session', uac: '', unknown: '',
 };
-const APPROVAL = 'Windows is asking for approval. Only somebody at the computer can answer that.';
+const APPROVAL = 'Windows needs local approval. Only somebody at the computer can answer it.';
 
 // What can keep the next screen away, by the screen before it.
 function explain(before: ScreenKind | null): string {
   if (before === null) return 'Windows display may be asleep. Waiting for the display to wake.';
   if (before === 'locked' || before === 'sign_in') return 'The Windows desktop cannot be shown here yet, or the display is asleep. Waiting for a screen that can be shown.';
-  return 'Windows may be asking for approval. Only somebody at the computer can answer that. Waiting for the screen to come back.';
+  return 'Windows may need local approval. Only somebody at the computer can answer it. Waiting for the screen to come back.';
 }
 
 export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
@@ -67,7 +67,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let began = 0;
   let shownSince = 0; // When this screen's first picture appeared.
   let elapsed = 0;
-  let allowance = INPUT_BURST;
+  const allowance = { all: INPUT_BURST, key: INPUT_BURST, button: INPUT_BURST, wheel: INPUT_BURST };
   let allowedAt = 0;
   let painted = false;
   let waitedLong = false;
@@ -111,10 +111,13 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const withinRate = (event: RemoteInput): boolean => {
     if (event.type === 'release' || ('down' in event && !event.down)) return true;
     const now = performance.now();
-    allowance = Math.min(INPUT_BURST, allowance + (now - allowedAt) * INPUT_PER_SECOND / 1_000);
+    for (const kind of ['all', 'key', 'button', 'wheel'] as const)
+      allowance[kind] = Math.min(INPUT_BURST, allowance[kind] + (now - allowedAt) * INPUT_PER_SECOND[kind] / 1_000);
     allowedAt = now;
-    if (allowance < 1) return false;
-    allowance--;
+    const cost = event.type === 'key' || event.type === 'button' ? 2 : 1;
+    if (allowance.all < cost || (event.type !== 'move' && allowance[event.type] < cost)) return false;
+    allowance.all -= cost;
+    if (event.type !== 'move') allowance[event.type] -= cost;
     return true;
   };
 

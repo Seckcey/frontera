@@ -1862,7 +1862,7 @@ test('Stop can be reached on every screen, and the end says why', async ({ page 
   await reachable();
   await screen('uac', 'local', 2);
   await expect(page.locator('#ft-screen')).toBeVisible();
-  await expect(status).toHaveText('Windows is asking for approval. Only somebody at the computer can answer that.');
+  await expect(status).toHaveText('Windows needs local approval. Only somebody at the computer can answer it.');
   await reachable();
   await harness(page, (h) => h.console({ op: 'switch', generation: 3, mapping: 0 }));
   await expect(status).toHaveText('Switching screens…');
