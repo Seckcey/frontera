@@ -19,6 +19,10 @@ const EXPLAIN_MS = 3_000;
 const INPUT_BURST = 24;
 const INPUT_PER_SECOND = { all: 120, key: 60, button: 30, wheel: 30 } as const;
 
+// The browser needs a moment to hand over a key or a click. What was done just before a new picture appeared still belongs to the
+// picture before it, so the host hears about the new one only after this. Otherwise such a key would be lost.
+const EVENTS_ARRIVE_MS = 8;
+
 // Names that stand for no key and no character. The host would have to guess what was typed.
 const NO_KEY = ['Dead', 'Process', 'Unidentified'];
 
@@ -32,7 +36,7 @@ const PAUSED = 'Input paused. Check the screen before you continue.';
 export interface ConsoleViewOptions {
   readonly canvas: HTMLCanvasElement;
   readonly live: () => boolean; // The connection may carry pictures and input right now.
-  readonly send: (message: ConsoleMessage, at?: number) => boolean; // `at` is when the technician did it.
+  readonly send: (message: ConsoleMessage, at?: number) => boolean; // `at` is when the technician did it, or when the picture was painted.
   readonly fillsStage: () => boolean;
   readonly clearCanvas: (canvas: HTMLCanvasElement) => void;
   readonly onStatus: (text: string) => void;
@@ -159,9 +163,12 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
         if (press && secure) stopTyping(); // Nobody may go on with a password that has a hole in it.
         return false;
       }
+      // Letting go is never too late and never belongs to an earlier picture, so it counts from now. Otherwise a key could stay down.
+      const now = performance.now();
+      const done = event.type === 'release' || ('down' in event && !event.down) ? now : Math.min(at, now);
       // When it happened, counted from the start of this screen. It never goes back.
-      const elapsedMs = Math.min(0xffff_ffff, Math.max(elapsed, Math.floor(Math.min(at, performance.now()) - began)));
-      if (!send({ op: 'input', generation: shown.generation, mapping: shown.mapping, frame: shown.id, sequence: sequence + 1, elapsedMs, input: event }, at)) {
+      const elapsedMs = Math.min(0xffff_ffff, Math.max(elapsed, Math.floor(done - began)));
+      if (!send({ op: 'input', generation: shown.generation, mapping: shown.mapping, frame: shown.id, sequence: sequence + 1, elapsedMs, input: event }, done)) {
         if (press && secure) stopTyping();
         return false;
       }
@@ -189,6 +196,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     const wanted = (): boolean => !closed && own === work && screen.mayPaint(ref) && live();
     let bitmap: ImageBitmap | null = null;
     let done = false;
+    let drawn = 0;
     try {
       const header = readJpegSize(jpeg, MAX_SCREEN_DIMENSION);
       if (header && fits(header.width, header.height)) {
@@ -198,6 +206,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
           if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
           if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
           context.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height);
+          drawn = performance.now();
+          if (input.isInputActive()) await new Promise((resolve) => setTimeout(resolve, EVENTS_ARRIVE_MS));
           done = true;
         }
       }
@@ -208,7 +218,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     }
     if (closed || own !== work || !screen.mayPaint(ref)) return; // A newer screen has already cleared everything.
     const answer = screen.painted(ref, done);
-    if (!answer || !send(answer)) {
+    if (!answer || !send(answer, drawn)) {
       // Nothing that failed, or that the host does not know about, may look like a live picture. The screen is still the same one,
       // so what was held there is let go first.
       input.releaseFocus();
@@ -216,7 +226,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       refreshStatus();
       return;
     }
-    if (!shown) shownSince = performance.now();
+    if (!shown) shownSince = drawn;
     shown = ref;
     canvas.hidden = false;
     if (!painted) {

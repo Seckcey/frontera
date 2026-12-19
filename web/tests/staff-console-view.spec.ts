@@ -22,6 +22,7 @@ interface Harness {
   clears: number;
   firstPaints: number;
   live: boolean;
+  paintedAt: number;
   sendFails: boolean;
   holdDecode: boolean;
   bitmaps: { made: number; closed: number };
@@ -38,7 +39,7 @@ async function open(page: Page): Promise<void> {
       contents: `
         import { createConsoleView } from ${JSON.stringify(SOURCE)};
         const canvas = document.querySelector('canvas');
-        const h = { sent: [], status: '', clears: 0, firstPaints: 0, live: true, sendFails: false, holdDecode: false, bitmaps: { made: 0, closed: 0 } };
+        const h = { sent: [], status: '', clears: 0, firstPaints: 0, live: true, paintedAt: 0, sendFails: false, holdDecode: false, bitmaps: { made: 0, closed: 0 } };
         const decode = window.createImageBitmap.bind(window);
         let held = [];
         window.createImageBitmap = async (blob) => {
@@ -52,7 +53,12 @@ async function open(page: Page): Promise<void> {
         h.releaseDecode = () => { for (const go of held.splice(0)) go(); };
         h.view = createConsoleView({
           canvas, live: () => h.live, fillsStage: () => false, signal: new AbortController().signal,
-          send: (message) => { if (h.sendFails) return false; h.sent.push(message); return true; },
+          send: (message, at = performance.now()) => { // The connection sends nothing that was done before its picture was painted.
+            if (h.sendFails || (message.op === 'input' && at < h.paintedAt)) return false;
+            if (message.op === 'ack') h.paintedAt = at;
+            h.sent.push(message);
+            return true;
+          },
           clearCanvas: (target) => { h.clears++; target.width = 0; target.height = 0; target.hidden = true; },
           onStatus: (text) => { h.status = text; }, onFirstPaint: () => { h.firstPaints++; },
         });
@@ -109,7 +115,8 @@ test('a screen is shown, controlled and replaced, and nothing of the old one sur
 
   // Input always names the newest picture that was acknowledged, and keeps counting on the same screen.
   await picture(page, 1, 1, 2, '#00f', 200, 125);
-  await expect.poll(async () => (await look(page)).color).toEqual(blue);
+  await expect.poll(async () => (await look(page)).sent.at(-1)).toBe('ack 1.1 #2'); // Until then a key belongs to the picture before.
+  expect((await look(page)).color).toEqual(blue);
   await page.keyboard.down('b');
   expect((await look(page)).sent.slice(-2)).toEqual(['ack 1.1 #2', 'input 1.1 #2 7 key']);
 
@@ -308,6 +315,47 @@ test('a picture that fails while a key is down lets go of it on the same screen'
   await picture(page, 1, 1, 2, '#00f', 300, 250);
   await expect.poll(async () => (await look(page)).color).toBeNull();
   expect((await look(page)).sent).toEqual(['input 1.1 #1 5 key', 'input 1.1 #1 6 release']);
+});
+
+test('what was done before a new picture belongs to the one before, or to none, and nothing stays down', async ({ page }) => {
+  for (const kind of ['ordinary', 'sign_in']) {
+    await control(page, kind);
+    // The browser hands them over right after the new picture is on the canvas, and before the host hears of it.
+    const key = `(type, name, code, when) => {
+      const event = new KeyboardEvent(type, { key: name, bubbles: true, cancelable: true });
+      Object.defineProperties(event, { keyCode: { value: code }, timeStamp: { value: when } });
+      document.querySelector('canvas').dispatchEvent(event);
+    }`;
+    await page.evaluate((key) => {
+      const press = (0, eval)(key) as (type: string, name: string, code: number, when: number) => void;
+      const proto = CanvasRenderingContext2D.prototype, draw = proto.drawImage;
+      proto.drawImage = function (this: CanvasRenderingContext2D, ...all: unknown[]) {
+        const before = performance.now();
+        setTimeout(() => { press('keydown', 'b', 66, before); press('keyup', 'b', 66, before); press('keydown', 'ArrowLeft', 37, before); }, 0);
+        (draw as (...all: unknown[]) => void).apply(this, all);
+        proto.drawImage = draw;
+      } as typeof draw;
+    }, key);
+    await picture(page, 1, 1, 2, '#00f');
+    await expect.poll(async () => (await look(page)).sent.includes('ack 1.1 #2')).toBe(true);
+    expect((await look(page)).sent, kind).toEqual(['input 1.1 #1 5 key', 'input 1.1 #1 6 key', 'input 1.1 #1 7 key', 'ack 1.1 #2']);
+
+    // These come even later. A key that goes down then is for no picture at all, but one that goes up is let go now.
+    await page.evaluate((key) => {
+      const press = (0, eval)(key) as (type: string, name: string, code: number, when: number) => void;
+      press('keydown', 'c', 67, window.h.paintedAt - 1);
+    }, key);
+    const lost = await look(page);
+    expect(lost.sent.length, 'nothing of it is sent').toBe(kind === 'ordinary' ? 4 : 5);
+    expect(lost.status.startsWith('Input paused.'), 'a password with a hole in it is not typed on').toBe(kind === 'sign_in');
+    if (kind === 'sign_in') { expect(lost.sent.at(-1), 'and what is down is let go').toBe('input 1.1 #2 8 release'); continue; }
+    await page.evaluate((key) => {
+      const press = (0, eval)(key) as (type: string, name: string, code: number, when: number) => void;
+      press('keyup', 'ArrowLeft', 37, window.h.paintedAt - 1);
+      press('keydown', 'd', 68, performance.now());
+    }, key);
+    expect((await look(page)).sent.slice(4)).toEqual(['input 1.1 #2 8 key', 'input 1.1 #2 9 key']);
+  }
 });
 
 test('what was done before a screen could be seen never reaches it', async ({ page }) => {
@@ -629,13 +677,22 @@ test('every event says how old its picture was when the technician did it', asyn
     const painted = performance.now();
     await new Promise((resolve) => setTimeout(resolve, 120));
     const press = (sequence: number, at?: number) => session.sendConsole!({ op: 'input', ...about, sequence, elapsedMs: sequence, input: { type: 'key', key: 'a', vk: 65, down: true } }, at);
-    expect([press(1), press(2, painted + 40), press(3, painted - 500)]).toEqual([true, true, true]);
-    const [ack, now, then, before] = answers().map((it) => it.paintedMs);
+    expect([press(1), press(2, painted + 40), press(3, painted - 500)], 'what was done before the picture was painted is never sent').toEqual([true, true, false]);
+    const said = answers();
+    expect(said).toHaveLength(3);
+    const [ack, now, then] = said.map((it) => it.paintedMs);
     expect(ack, 'a receipt has no age').toBe(0);
     expect(now).toBeGreaterThanOrEqual(115);
     expect(now).toBeLessThan(2_000);
     expect(Math.abs(then! - 40), 'the moment of the key counts, not the one of sending').toBeLessThanOrEqual(2);
-    expect(before, 'never less than nothing').toBe(0);
+    const second = frame(1, 1, 2) as Extract<ConsoleMessage, { op: 'frame' }>; // This one was painted a little before its receipt is sent.
+    host(second);
+    const drawn = performance.now() - 30;
+    const later = { generation: 1, mapping: 1, frame: second.frame };
+    expect(session.sendConsole!({ op: 'ack', ...later }, drawn)).toBe(true);
+    const send = (at: number) => session.sendConsole!({ op: 'input', ...later, sequence: 3, elapsedMs: 200, input: { type: 'release' } }, at);
+    expect([send(drawn - 1), send(drawn + 10)]).toEqual([false, true]);
+    expect(answers().map((it) => it.paintedMs), 'its time counts from the paint').toEqual([0, 10]);
   });
 });
 
