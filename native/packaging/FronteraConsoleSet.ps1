@@ -7,6 +7,11 @@ function Open-ConsoleFile([string]$Directory, [string]$Name) {
     return $stream
 }
 
+# A file that was opened like that does not know its own name, and Windows needs it: it tells a catalog from a program by its ending.
+function Get-ConsoleEvidence([IO.FileStream]$Stream, [string]$Directory, [string]$Name) {
+    return [Frontera.Packaging.NativeReview]::VerifySignatureEvidenceOffline($Stream, (Join-Path $Directory $Name))
+}
+
 function Get-ConsoleHash([IO.FileStream]$Stream) {
     $Stream.Position = 0
     try { return (Get-FileHash -InputStream $Stream -Algorithm SHA256).Hash.ToLowerInvariant() } finally { $Stream.Position = 0 }
@@ -41,10 +46,10 @@ function Invoke-WithConsoleSet([string]$UnsignedDirectory, [string]$SignedDirect
         try { $manifest = $reader.ReadToEnd() } finally { $reader.Dispose(); $signed['frontera-console.json'].Position = 0 }
         if ($manifest -cne (& $ExpectedManifest $AgentHash $Pins.SignedPeer $Pins.SignedConsole)) { throw 'The console manifest does not name this signed Agent and these signed programs.' }
         foreach ($name in 'Frontera.Peer.exe', 'Frontera.Console.exe', 'frontera-console.cat') {
-            $evidence = [Frontera.Packaging.NativeReview]::VerifySignatureEvidenceOffline($signed[$name], $signed[$name].Name)
+            $evidence = Get-ConsoleEvidence $signed[$name] $SignedDirectory $name
             if ($evidence.PublisherLeafDerSha256 -cne $PublisherLeaf) { throw "$name is signed with another certificate than the Agent." }
         }
-        $vouched = Test-ConsoleCatalog $signed['frontera-console.cat'].Name $signed['frontera-console.json']
+        $vouched = Test-ConsoleCatalog (Join-Path $SignedDirectory 'frontera-console.cat') $signed['frontera-console.json']
         if (!$vouched) { throw 'The catalog does not vouch for exactly this console manifest.' }
         return (& $Then $signed)
     } finally {

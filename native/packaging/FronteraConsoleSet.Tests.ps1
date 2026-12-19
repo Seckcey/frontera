@@ -82,11 +82,12 @@ try {
     [IO.File]::AppendAllText($manifest, ' ')
     $file = [IO.File]::Open($manifest, 'Open', 'Read', 'Read')
     try { Check (!(Test-ConsoleCatalog "$signed\frontera-console.cat" $file)) 'one more space and it does not' } finally { $file.Dispose() }
-    # The kit can read the signature of a catalog at all: one from Windows gets as far as the question who signed it.
+    # The kit can read the signature of a catalog at all, opened the way it opens every file: one from Windows gets as far as the
+    # question who signed it.
     $inbox = Get-ChildItem -LiteralPath "$env:WINDIR\System32\CatRoot\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}" -Filter '*.cat' | Select-Object -First 1
     Copy-Item -LiteralPath $inbox.FullName -Destination "$root\windows.cat"
-    $file = [IO.File]::Open("$root\windows.cat", 'Open', 'Read', 'Read')
-    try { Refuse 'publisher is not 8 West|offline verification' 'a catalog of another publisher is refused' { [Frontera.Packaging.NativeReview]::VerifySignatureEvidenceOffline($file, $file.Name) } }
+    $file = Open-ConsoleFile $root 'windows.cat'
+    try { Refuse 'publisher is not 8 West|offline verification' 'a catalog of another publisher is refused' { Get-ConsoleEvidence $file $root 'windows.cat' } }
     finally { $file.Dispose() }
 } finally { Remove-Item -LiteralPath $root -Recurse -Force }
 Write-Output "PASS $script:passed console set checks."
