@@ -1,20 +1,22 @@
 // Tests for the Stop panel on the ordinary desktop. They open the real panel for a few seconds in the corner of this PC, and other
 // small windows above it. Nothing takes the keyboard or the mouse, and nothing is ever clicked with a real one. Whether the
 // desktop is open is played, so nobody has to lock a PC for it.
+// Usage: panel_tests, or panel_tests --picture <folder> for a picture of it at 100% and at 150%.
 
 #include "../../../native/secure_console_observation.hpp"
 #include "../../../native/secure_console_panel.hpp"
-
-#define NOMINMAX
-#include <windows.h>
+#include "../../../native/secure_console_panel_layout.hpp"
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 
 using namespace frontera::secure_console;
+using frontera::indicator::Rect;
 
 namespace {
 
@@ -101,6 +103,26 @@ struct World {
     }
 };
 
+// Every scaling that Windows offers on a display, with the real font. Nothing is cut off, and nothing lies on something else.
+void layouts() {
+    const HDC dc = GetDC(nullptr);
+    const Rect work{0, 0, 7680, 4280};
+    for (const unsigned dpi : {96u, 120u, 144u, 168u, 192u, 216u, 240u, 288u, 336u, 384u, 432u, 480u}) {
+        const auto at = " at " + std::to_string(dpi * 100 / 96) + "%";
+        const HFONT font = frontera::managed_panel::create_font(dpi);
+        for (const std::uint64_t seconds : {0, 59, 754, 1'800, 5'999}) check(panel::verified_layout(work, dpi, dc, font, panel::title_text(seconds)).has_value(), "every word fits" + at);
+        const auto made = *panel::verified_layout(work, dpi, dc, font, panel::title_text(0));
+        const auto shared = *frontera::managed_panel::verified_layout(work, dpi, false, frontera::managed_panel::Stage::staff_sharing, dc, font, L"Pause", L"Frontera Staff 00:00");
+        check(made.window == shared.window && made.client == shared.client && made.stop == shared.stop, "the panel and Stop are where and as large as they have always been" + at);
+        check(made.title.left == shared.title.left && made.title.right == shared.toggle.right && made.status.right == made.title.right && made.status.right < made.stop.left, "and the words have the rest" + at);
+        check(!panel::verified_layout(work, dpi, dc, font, panel::title_text(0) + L" and some more words that nobody could read").has_value(), "words that would be cut off are refused" + at);
+        check(!panel::verified_layout({0, 0, made.window.width(), made.window.height()}, dpi, dc, font, panel::title_text(0)).has_value(), "and so is a display without room" + at);
+        DeleteObject(font);
+    }
+    ReleaseDC(nullptr, dc);
+    check(panel::title_text(0) == L"IT support connected 00:00" && panel::title_text(754) == L"IT support connected 12:34", "the title says who and for how long");
+}
+
 Blocker::Blocker() {
     const HWND panel = World::window();
     const RECT stop = World::place(104);
@@ -138,8 +160,18 @@ void shows() {
     check(later.sequence >= first.sequence + 12 && later.breaks == 0 && later.at > first.at, "it is looked at again and again");
     check(oldest < panel_fresh_us, "often enough: the oldest proof was " + std::to_string(oldest / 1'000) + " ms old");
     wchar_t title[64]{};
-    check(it.until([&] { GetWindowTextW(GetDlgItem(World::window(), 101), title, ARRAYSIZE(title)); return std::wstring_view(title) == L"Frontera Staff 00:01"; }), "it counts the time");
+    check(it.until([&] { GetWindowTextW(GetDlgItem(World::window(), 101), title, ARRAYSIZE(title)); return std::wstring_view(title) == L"IT support connected 00:01"; }), "it counts the time");
     check(proven(it.now(), clock_us()), "and is proven all the while");
+
+    int parts = 0, buttons = 0;
+    for (HWND child = nullptr; (child = FindWindowExW(World::window(), child, nullptr, nullptr)) != nullptr; ++parts) {
+        wchar_t kind[16]{}, words[64]{};
+        GetClassNameW(child, kind, ARRAYSIZE(kind));
+        GetWindowTextW(child, words, ARRAYSIZE(words));
+        if (_wcsicmp(kind, L"Button") == 0) { ++buttons; check(std::wstring_view(words) == L"Stop", "the only button says Stop"); }
+        if (GetDlgCtrlID(child) == 102) check(std::wstring_view(words) == L"Can see and control this PC", "and the second line says what that means");
+    }
+    check(parts == 3 && buttons == 1, "two lines and one button, and nothing that nobody can see");
 
     const auto at = World::place();
     const Cover beside({at.left - 60, at.top - 60, at.left - 4, at.top - 4});
@@ -239,21 +271,29 @@ void ends() {
         check(it.played->news > news, what + ": whoever waits hears of it");
     };
     one(PanelLoss::stop, "Stop", [&] { press(104); });
-    one(PanelLoss::stop, "Pause", [&] { press(103); });
     one(PanelLoss::closed, "closed", [] { SendMessageW(World::window(), WM_CLOSE, 0, 0); });
     one(PanelLoss::destroyed, "destroyed", [] { SendMessageW(World::window(), WM_DESTROY, 0, 0); });
     one(PanelLoss::structure, "hidden", [] { ShowWindow(World::window(), SW_HIDE); });
     one(PanelLoss::structure, "hidden and shown again", [] { ShowWindow(World::window(), SW_HIDE); Sleep(20); ShowWindow(World::window(), SW_SHOWNOACTIVATE); });
     one(PanelLoss::structure, "a disabled panel", [] { EnableWindow(World::window(), FALSE); });
-    one(PanelLoss::structure, "a disabled Stop", [] { EnableWindow(GetDlgItem(World::window(), 104), FALSE); });
-    one(PanelLoss::structure, "a Stop that is gone", [] { ShowWindow(GetDlgItem(World::window(), 104), SW_HIDE); });
-    one(PanelLoss::structure, "another word on Stop", [] { SetWindowTextW(GetDlgItem(World::window(), 104), L"Help"); });
+    for (const int part : {101, 102, 104}) { // Whatever happens to a single one of its parts.
+        const auto name = " part " + std::to_string(part);
+        const auto it = [part] { return GetDlgItem(World::window(), part); };
+        one(PanelLoss::structure, "a disabled" + name, [&] { EnableWindow(it(), FALSE); });
+        one(PanelLoss::structure, "a hidden" + name, [&] { ShowWindow(it(), SW_HIDE); });
+        one(PanelLoss::structure, "a moved" + name, [&] { SetWindowPos(it(), nullptr, 3, 3, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); });
+        one(PanelLoss::structure, "a smaller" + name, [&] { SetWindowPos(it(), nullptr, 0, 0, 9, 9, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); });
+        one(PanelLoss::structure, "another font on" + name, [&] { SendMessageW(it(), WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(SYSTEM_FONT)), TRUE); });
+        one(PanelLoss::structure, "other words on" + name, [&] { // The panel itself writes its title once a second, so this one insists.
+            for (const auto end = GetTickCount64() + 400; IsWindowVisible(World::window()) && GetTickCount64() < end; Sleep(1)) SetWindowTextW(it(), L"Help");
+        });
+    }
     one(PanelLoss::structure, "moved", [] { SetWindowPos(World::window(), nullptr, 40, 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); });
     one(PanelLoss::structure, "smaller", [] { SetWindowPos(World::window(), nullptr, 0, 0, 60, 40, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); });
     one(PanelLoss::structure, "below the others", [] { SetWindowPos(World::window(), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); });
     one(PanelLoss::structure, "see-through", [] { SetWindowLongPtrW(World::window(), GWL_EXSTYLE, GetWindowLongPtrW(World::window(), GWL_EXSTYLE) | WS_EX_LAYERED); });
 
-    for (const int control : {0, 101, 103, 104}) {
+    for (const int control : {0, 101, 102, 104}) {
         World it;
         it.shown();
         const Cover above(World::place(control));
@@ -324,12 +364,54 @@ void hangs() {
     Sleep(100);
 }
 
+// The same parts, words, font and places as the panel, for a scaling that this display need not have.
+void picture(const std::filesystem::path& folder) {
+    const auto instance = GetModuleHandleW(nullptr);
+    WNDCLASSW type{};
+    type.hInstance = instance;
+    type.lpfnWndProc = DefWindowProcW;
+    type.hbrBackground = GetSysColorBrush(COLOR_INFOBK);
+    type.lpszClassName = L"Frontera.ConsolePanelPicture";
+    check(RegisterClassW(&type) != 0, "a class");
+    RECT area{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+    for (const unsigned dpi : {96u, 144u}) {
+        const HWND window = frontera::request_window::create_host(instance, type.lpszClassName, L"Frontera", true, nullptr);
+        const auto title = panel::title_text(4);
+        const auto controls = panel::make_controls(window, instance, title);
+        const HFONT font = frontera::managed_panel::create_font(dpi);
+        const HDC screen = GetDC(window), memory = CreateCompatibleDC(screen);
+        const auto layout = panel::verified_layout({area.left, area.top, area.right, area.bottom}, dpi, screen, font, title);
+        check(layout && panel::arrange(window, controls, *layout, font), "the parts are in their places");
+        pump();
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), static_cast<LONG>(layout->window.width()), static_cast<LONG>(layout->window.height()), 1, 32, BI_RGB, 0, 0, 0, 0, 0};
+        void* bits = nullptr;
+        const HBITMAP bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        const auto before = SelectObject(memory, bitmap);
+        check(PrintWindow(window, memory, 0) != FALSE, "a picture");
+        GdiFlush();
+        const DWORD bytes = static_cast<DWORD>(layout->window.width() * layout->window.height() * 4), head = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        const BITMAPFILEHEADER file{0x4D42, head + bytes, 0, 0, head};
+        std::ofstream out(folder / ("panel-" + std::to_string(dpi * 100 / 96) + ".bmp"), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&file), sizeof(file)).write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(BITMAPINFOHEADER)).write(static_cast<const char*>(bits), bytes);
+        SelectObject(memory, before);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        ReleaseDC(window, screen);
+        DestroyWindow(window);
+        DeleteObject(font);
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int count, char** arguments) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
+        if (count == 3 && std::string_view(arguments[1]) == "--picture") { picture(arguments[2]); return 0; }
         rules();
+        layouts();
         DWORD session = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &session);
         if (!ordinary_desktop(session)) { // Nobody can see a window now, so none of them can be proven.

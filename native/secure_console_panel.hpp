@@ -22,7 +22,7 @@ enum class PanelState : std::uint8_t {
 
 enum class PanelLoss : std::uint8_t {
     none,
-    stop,      // Somebody pressed one of its buttons.
+    stop,      // Somebody pressed Stop.
     closed,    // Its window was asked to close.
     covered,   // Something was above it, for however short a time.
     structure, // It was hidden, disabled, moved or changed, or it could not be made.
