@@ -58,12 +58,17 @@ struct PeerOptions {
     HANDLE stop = nullptr;                     // Signaled when Windows asks the service to stop.
     DWORD ready_limit_ms = INFINITE;           // How long Ready may wait for Close.
     std::function<bool(HANDLE)> verify_owner;  // Checked before anything is read, before Ready and before Drained.
+    std::function<bool(HANDLE)> during;        // Optional. Everything between Ready and Close. It reads and writes whole records only, see staff_peer_control.hpp.
     std::function<bool()> release;             // Gives back everything the peer holds. Drained is sent only after it succeeds.
     std::function<bool(PeerOp, std::vector<std::uint8_t>&)> outgoing; // Tests only: change or withhold a record.
 };
 
 // Connects once, answers once and closes once. Never reconnects.
 PeerResult run_peer(const PeerOptions& options);
+
+// One bounded transfer of the whole buffer on an overlapped pipe. The deadline is on GetTickCount64. Signaling `stop` ends it
+// within a moment. One read and one write may run at the same time.
+PeerFailure transfer(HANDLE pipe, HANDLE stop, ULONGLONG deadline, std::uint8_t* data, std::size_t size, bool reading);
 
 // True when the other end of this pipe is the fully started service with that name, in session 0, as LocalSystem.
 bool owner_is_service(HANDLE pipe, const wchar_t* service);

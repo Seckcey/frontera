@@ -31,7 +31,22 @@ struct Operation {
     std::array<std::uint8_t, 4'096> bytes{};
 };
 
-// One bounded transfer of the whole buffer.
+// The owner waits for an answer after every record, so anything already queued behind one is wrong.
+PeerFailure nothing_queued(HANDLE pipe) {
+    DWORD waiting = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &waiting, nullptr)) return PeerFailure::disconnected;
+    return waiting ? PeerFailure::protocol : PeerFailure::none;
+}
+
+// The pipe exists before the peer starts, so a missing pipe is final. Nothing here waits for one to appear.
+Handle connect(const std::wstring& name) {
+    constexpr DWORD access = SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    return Handle(CreateFileW(name.c_str(), access, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+}
+
+} // namespace
+
 PeerFailure transfer(HANDLE pipe, HANDLE stop, ULONGLONG deadline, std::uint8_t* data, std::size_t size, bool reading) {
     for (std::size_t done = 0; done < size;) {
         auto operation = std::make_unique<Operation>();
@@ -61,22 +76,6 @@ PeerFailure transfer(HANDLE pipe, HANDLE stop, ULONGLONG deadline, std::uint8_t*
     }
     return PeerFailure::none;
 }
-
-// The owner waits for an answer after every record, so anything already queued behind one is wrong.
-PeerFailure nothing_queued(HANDLE pipe) {
-    DWORD waiting = 0;
-    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &waiting, nullptr)) return PeerFailure::disconnected;
-    return waiting ? PeerFailure::protocol : PeerFailure::none;
-}
-
-// The pipe exists before the peer starts, so a missing pipe is final. Nothing here waits for one to appear.
-Handle connect(const std::wstring& name) {
-    constexpr DWORD access = SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
-    return Handle(CreateFileW(name.c_str(), access, 0, nullptr, OPEN_EXISTING,
-                              FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
-}
-
-} // namespace
 
 Record encode(PeerOp op, const LaunchId& launch, const Challenge& challenge) {
     Record record{'F', 'P', 'L', '1', static_cast<std::uint8_t>(op), 0, 0, static_cast<std::uint8_t>(record_bytes),
@@ -156,7 +155,8 @@ PeerResult run_peer(const PeerOptions& options) {
     result.phase = PeerPhase::ready;
     result.authenticated = true;
 
-    const auto closing = receive(PeerOp::close, after(options.ready_limit_ms));
+    const bool lent = !options.during || options.during(pipe.get());
+    const auto closing = lent ? receive(PeerOp::close, after(options.ready_limit_ms)) : PeerFailure::protocol;
     result.phase = PeerPhase::closing;
     const auto settling = after(settle_ms);
     const bool released = options.release(); // Always, also when the owner has gone.
