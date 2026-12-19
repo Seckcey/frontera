@@ -16,6 +16,7 @@ import (
 
 const (
 	staffTunnelScopeDomain            = "frontera-staff-scope-v2\x00"
+	staffTunnelConsoleScopeDomain     = "frontera-staff-scope-console-v1\x00"
 	staffTunnelRegistrationDomain     = "frontera-staff-host-registration-v2\x00"
 	staffTunnelHostOrigin             = "https://frontera-host.invalid"
 	staffTunnelRegistrationLifetime   = 12 * time.Second
@@ -52,6 +53,16 @@ type staffTunnelScope struct {
 	viewerOrigin     string
 	hostOrigin       string
 	hostSocketTarget string
+
+	// Only of a session that follows the Windows screen.
+	console           bool
+	candidate         [sha256.Size]byte
+	admissionRevision uint64
+}
+
+func (s staffTunnelScope) withConsole(candidate [sha256.Size]byte, admissionRevision uint64) staffTunnelScope {
+	s.console, s.candidate, s.admissionRevision = true, candidate, admissionRevision
+	return s
 }
 
 func newStaffTunnelScope(
@@ -127,6 +138,8 @@ func (s staffTunnelScope) valid() bool {
 		s.attempt != ([milepostAttemptBytes]byte{}) &&
 		s.launchNonce != ([sha256.Size]byte{}) &&
 		s.authorityKey != ([ed25519.PublicKeySize]byte{}) &&
+		s.console == (s.candidate != ([sha256.Size]byte{})) &&
+		s.console == (s.admissionRevision != 0) &&
 		validStaffTunnelOrigins(s.viewerOrigin, s.hostOrigin, s.hostSocketTarget)
 }
 
@@ -137,7 +150,11 @@ func (s staffTunnelScope) bindingBytes() [sha256.Size]byte {
 	}
 	total := staffTunnelScopeFixedBytes + len(s.viewerOrigin) + len(s.hostOrigin) + len(s.hostSocketTarget)
 	buf := make([]byte, 0, total)
-	buf = append(buf, staffTunnelScopeDomain...)
+	if s.console {
+		buf = append(buf, staffTunnelConsoleScopeDomain...)
+	} else {
+		buf = append(buf, staffTunnelScopeDomain...)
+	}
 	for _, field := range [...]uint64{
 		uint64(s.staffID),
 		uint64(s.enrollment.TenantID),
@@ -157,6 +174,12 @@ func (s staffTunnelScope) bindingBytes() [sha256.Size]byte {
 	for _, target := range [...]string{s.viewerOrigin, s.hostOrigin, s.hostSocketTarget} {
 		buf = binary.BigEndian.AppendUint16(buf, uint16(len(target)))
 		buf = append(buf, target...)
+	}
+	if s.console {
+		buf = binary.BigEndian.AppendUint16(buf, uint16(len(staffTunnelConsolePayload)))
+		buf = append(buf, staffTunnelConsolePayload...)
+		buf = append(buf, s.candidate[:]...)
+		buf = binary.BigEndian.AppendUint64(buf, s.admissionRevision)
 	}
 	return sha256.Sum256(buf)
 }

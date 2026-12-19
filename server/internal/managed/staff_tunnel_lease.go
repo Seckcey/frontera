@@ -13,6 +13,8 @@ type staffTunnelAdmission struct {
 	lease      [staffTunnelKeyBytes]byte
 	openNonce  [staffTunnelKeyBytes]byte
 	enrollment Enrollment
+	console    bool
+	candidate  [staffTunnelKeyBytes]byte // The PC's installed parts, as Milepost has approved them.
 }
 
 func (a staffTunnelAdmission) matches(enrollment Enrollment, lease [staffTunnelKeyBytes]byte) bool {
@@ -53,10 +55,11 @@ func (h *StaffTunnelHandler) openRegistrationLocked(req staffTunnelRequest, leas
 	case h.pendingLease != nil:
 		admission = h.pendingLease.staffTunnelAdmission
 	case !h.registrationSettlingLocked() && (h.retiredLease.enrollment != req.enrollment || h.retiredLease.openNonce != req.nonce):
-		admission = staffTunnelAdmission{lease: lease, openNonce: req.nonce, enrollment: req.enrollment}
+		admission = staffTunnelAdmission{lease: lease, openNonce: req.nonce, enrollment: req.enrollment, console: req.console, candidate: req.candidate}
 		h.pendingLease = &staffTunnelPendingLease{staffTunnelAdmission: admission, until: now.Add(staffTunnelPendingLeaseLifetime)}
 	}
-	if admission.enrollment != req.enrollment || admission.openNonce != req.nonce {
+	if admission.enrollment != req.enrollment || admission.openNonce != req.nonce ||
+		admission.console != req.console || admission.candidate != req.candidate {
 		return staffTunnelResponse{State: staffTunnelUnavailableState}
 	}
 	return staffTunnelLeaseResponse(req, "opened", admission.lease)
@@ -111,7 +114,7 @@ func (h *StaffTunnelHandler) registrationSettlingLocked() bool {
 }
 
 func staffTunnelLeaseResponse(req staffTunnelRequest, state string, lease [staffTunnelKeyBytes]byte) staffTunnelResponse {
-	return staffTunnelResponse{
+	resp := staffTunnelResponse{
 		Protocol:          staffTunnelProtocol,
 		State:             state,
 		Lease:             hex.EncodeToString(lease[:]),
@@ -120,6 +123,11 @@ func staffTunnelLeaseResponse(req staffTunnelRequest, state string, lease [staff
 		Generation:        req.enrollment.Generation,
 		RetiredGeneration: req.retiredGeneration,
 	}
+	if req.console {
+		resp.Payload = staffTunnelConsolePayload
+		resp.CandidateSHA256 = hex.EncodeToString(req.candidate[:])
+	}
+	return resp
 }
 
 func sanitizeStaffTunnelLeaseResponse(req staffTunnelRequest, resp, unavailable staffTunnelResponse) staffTunnelResponse {

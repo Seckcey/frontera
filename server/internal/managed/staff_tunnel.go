@@ -51,6 +51,7 @@ type staffTunnelOnline struct {
 	expiresAt    time.Time
 	superseded   bool
 	awaitingPoll bool
+	report       staffTunnelConsoleReport // Only of a console registration.
 }
 
 type staffTunnelOutcome struct {
@@ -93,27 +94,31 @@ func (o *staffTunnelOutcome) isConfirmed() bool {
 }
 
 type staffTunnelAttempt struct {
-	id               [milepostAttemptBytes]byte
-	actor            StaffID
-	role             Role
-	enrollment       Enrollment
-	phase            staffTunnelAttemptPhase
-	cancelled        bool
-	renewing         bool
-	ticket           LaunchTicket
-	scope            staffTunnelScope
-	reg              *staffTunnelRegistration
-	sess             *tunnel.Session
-	outcome          *staffTunnelOutcome
-	sessionID        string
-	grantExpiry      time.Time
-	renewalChallenge DeviceChallenge
+	id                [milepostAttemptBytes]byte
+	actor             StaffID
+	role              Role
+	enrollment        Enrollment
+	phase             staffTunnelAttemptPhase
+	cancelled         bool
+	renewing          bool
+	ticket            LaunchTicket
+	scope             staffTunnelScope
+	reg               *staffTunnelRegistration
+	sess              *tunnel.Session
+	outcome           *staffTunnelOutcome
+	sessionID         string
+	grantExpiry       time.Time
+	renewalChallenge  DeviceChallenge
+	console           bool
+	candidate         [staffTunnelKeyBytes]byte
+	admissionRevision uint64 // The number that it was asked for under.
 }
 
 func (a *staffTunnelAttempt) matchesIdentity(req staffTunnelRequest) bool {
 	return a != nil && a.id == req.attempt && a.actor == req.actor && a.role == req.role &&
 		a.enrollment.Destination == req.enrollment.Destination &&
-		a.enrollment.DeviceKeyHash == req.enrollment.DeviceKeyHash
+		a.enrollment.DeviceKeyHash == req.enrollment.DeviceKeyHash &&
+		(a.console == req.console || req.op == "stop")
 }
 
 func (a *staffTunnelAttempt) hostRegistered() bool {
@@ -631,7 +636,7 @@ func (h *StaffTunnelHandler) applyConsoleLocked(ctx context.Context, req staffTu
 	h.lockedGeneration = req.enrollment.Generation
 	h.lockedUntil = now.Add(consoleLockLifetime)
 	var work staffTunnelRetireWork
-	if h.online != nil && h.online.enrollment.Generation == req.enrollment.Generation {
+	if h.online != nil && !h.online.console && h.online.enrollment.Generation == req.enrollment.Generation {
 		h.online.awaitingPoll = true
 		// A launch requested for the old desktop must not outlive the lock.
 		// Connected sessions retain their ordinary signed cleanup and receipt path.
@@ -645,7 +650,8 @@ func (h *StaffTunnelHandler) applyConsoleLocked(ctx context.Context, req staffTu
 }
 
 func (h *StaffTunnelHandler) consoleLocked(now time.Time, generation uint64) bool {
-	return h.lockedGeneration == generation && now.Before(h.lockedUntil)
+	// A console registration says for itself what may begin, and better. An old report never holds it up.
+	return h.lockedGeneration == generation && now.Before(h.lockedUntil) && (h.online == nil || !h.online.console)
 }
 
 func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelRequest) staffTunnelResponse {
@@ -658,7 +664,7 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 	now := h.now()
 	work := h.expireTimestampsLocked(now)
 	if h.online == nil {
-		if h.pendingLease == nil || !h.pendingLease.matches(req.enrollment, req.lease) || h.registrationSettlingLocked() {
+		if h.pendingLease == nil || !h.pendingLease.matches(req.enrollment, req.lease) || h.pendingLease.console != req.console || h.registrationSettlingLocked() {
 			h.mu.Unlock()
 			h.runRetireWork(work)
 			return unavailable
@@ -666,17 +672,29 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 		h.online = &staffTunnelOnline{
 			staffTunnelAdmission: h.pendingLease.staffTunnelAdmission,
 			expiresAt:            now.Add(milepostOnlineLifetime),
-			awaitingPoll:         h.consoleLocked(now, req.enrollment.Generation),
+			awaitingPoll:         !req.console && h.consoleLocked(now, req.enrollment.Generation),
 		}
 		h.pendingLease = nil
+		if req.console {
+			_, _ = h.acceptConsoleReportLocked(now, req)
+		}
 		h.mu.Unlock()
 		h.runRetireWork(work)
-		return staffTunnelResponse{State: "registered"}
+		return registeredStaffTunnelResponse(req)
 	}
-	if h.online.superseded || !h.online.matches(req.enrollment, req.lease) {
+	if h.online.superseded || !h.online.matches(req.enrollment, req.lease) || h.online.console != req.console {
 		h.mu.Unlock()
 		h.runRetireWork(work)
 		return unavailable
+	}
+	var ended staffTunnelRetireWork
+	if req.console {
+		var inOrder bool
+		if ended, inOrder = h.acceptConsoleReportLocked(now, req); !inOrder {
+			h.mu.Unlock()
+			h.runRetireWork(work)
+			return unavailable
+		}
 	}
 	h.online.expiresAt = now.Add(milepostOnlineLifetime)
 	h.online.awaitingPoll = h.consoleLocked(now, req.enrollment.Generation)
@@ -690,13 +708,25 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 			Role:      cur.role,
 			Challenge: hex.EncodeToString(cur.ticket.Challenge.SigningBytes()),
 		}
+		if req.console {
+			resp.Payload, resp.AdmissionRevision, resp.ReportSeq = staffTunnelConsolePayload, req.admissionRevision, req.reportSeq
+		}
 		h.mu.Unlock()
 		h.runRetireWork(work)
 		return resp
 	}
 	h.mu.Unlock()
 	h.runRetireWork(work)
-	return staffTunnelResponse{State: "registered"}
+	h.runRetireWork(ended)
+	return registeredStaffTunnelResponse(req)
+}
+
+func registeredStaffTunnelResponse(req staffTunnelRequest) staffTunnelResponse {
+	resp := staffTunnelResponse{State: "registered"}
+	if req.console {
+		resp.Payload, resp.AdmissionRevision, resp.ReportSeq = staffTunnelConsolePayload, req.admissionRevision, req.reportSeq
+	}
+	return resp
 }
 
 func (h *StaffTunnelHandler) applyStatus(req staffTunnelRequest) staffTunnelResponse {
@@ -724,6 +754,12 @@ func (h *StaffTunnelHandler) applyStatus(req staffTunnelRequest) staffTunnelResp
 		h.runRetireWork(work)
 		h.runRetireWork(genWork)
 		return unavailable
+	}
+	if h.online.console {
+		resp := h.consoleStatusLocked(now)
+		h.mu.Unlock()
+		h.runRetireWork(work)
+		return resp
 	}
 	bindingHex := hex.EncodeToString(h.online.enrollment.DeviceKeyHash[:])
 	h.mu.Unlock()
@@ -761,9 +797,15 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			return unavailable
 		}
 		if req.enrollment != h.online.enrollment || h.attempt != nil || h.online.awaitingPoll ||
-			h.consoleLocked(now, req.enrollment.Generation) {
+			h.consoleLocked(now, req.enrollment.Generation) || h.online.console != req.console {
 			h.mu.Unlock()
 			return unavailable
+		}
+		if req.console { // Exactly what Milepost has shown, or nothing. Nobody waits for an earlier session to end.
+			if _, ready := h.consoleStateLocked(now); !ready || h.online.report.revision != req.admissionRevision {
+				h.mu.Unlock()
+				return unavailable
+			}
 		}
 		if h.destinationIdle != nil {
 			waitCh := h.destinationIdle
@@ -783,6 +825,10 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			role:       req.role,
 			enrollment: req.enrollment,
 			phase:      attemptPhaseConnecting,
+			console:    req.console,
+			candidate:  h.online.candidate,
+
+			admissionRevision: req.admissionRevision,
 		}
 		h.attempt = pending
 		h.reserveDestinationLocked()
@@ -797,7 +843,8 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 		if h.closed || ctx.Err() != nil || h.attempt != pending || pending.cancelled ||
 			h.online == nil || h.online.superseded || h.online.enrollment != req.enrollment ||
 			h.online.awaitingPoll || h.consoleLocked(now, req.enrollment.Generation) ||
-			!now.Before(h.online.expiresAt) || audit.Outcome != Allowed || !now.Before(ticket.ExpiresAt) {
+			!now.Before(h.online.expiresAt) || audit.Outcome != Allowed || !now.Before(ticket.ExpiresAt) ||
+			h.online.console != pending.console || (pending.console && !h.online.report.fresh(now)) {
 			if h.attempt == pending {
 				h.attempt = nil
 				pending.cancelled = true
@@ -895,6 +942,9 @@ func (h *StaffTunnelHandler) applyProve(ctx context.Context, req staffTunnelRequ
 		h.retireSpecificAttempt(cur)
 		return unavailable
 	}
+	if cur.console {
+		scope = scope.withConsole(cur.candidate, cur.admissionRevision)
+	}
 
 	hardDeadline := time.UnixMilli(scope.hardExpiryMillis()).UTC()
 	minGrant := earlier(earlier(onlineExpiry, grant.ExpiresAt), hardDeadline)
@@ -937,6 +987,7 @@ func (h *StaffTunnelHandler) applyProve(ctx context.Context, req staffTunnelRequ
 		SessionID:    scope.rawSessionID(),
 		Binding:      scope.bindingBytes(),
 		Purpose:      tunnel.PurposeStaff,
+		Payload:      staffTunnelPayload(scope.console),
 		ViewerOrigin: h.viewerOrigin,
 		HostOrigin:   h.hostOrigin,
 		HardExpiry:   hardDeadline,
@@ -999,6 +1050,8 @@ func (h *StaffTunnelHandler) applyProve(ctx context.Context, req staffTunnelRequ
 			ViewerOrigin:       viewerOrigin,
 			HostOrigin:         hostOrigin,
 			HostSocketTarget:   hostSocketTarget,
+			Payload:            staffTunnelPayload(scope.console),
+			AdmissionRevision:  scope.admissionRevision,
 		},
 	}
 }
@@ -1112,6 +1165,7 @@ func (h *StaffTunnelHandler) applyRegisterHost(ctx context.Context, req staffTun
 				Control: tickets.Control,
 				Media:   tickets.Media,
 			},
+			Payload: staffTunnelPayload(scope.console),
 		},
 	}
 }
@@ -1296,6 +1350,7 @@ func (h *StaffTunnelHandler) applyViewer(ctx context.Context, req staffTunnelReq
 				Control: tickets.Control,
 				Media:   tickets.Media,
 			},
+			Payload: staffTunnelPayload(scope.console),
 		},
 	}
 }
@@ -1591,7 +1646,15 @@ func (h *StaffTunnelHandler) sanitizeResponse(req staffTunnelRequest, resp staff
 	if resp.Lease != "" || resp.Nonce != "" || resp.Generation != 0 || resp.RetiredGeneration != 0 {
 		return unavailable
 	}
+	taken, ok := takeConsoleFields(req, &resp)
+	if !ok {
+		return unavailable
+	}
+	return h.sanitizeSharedResponse(req, resp, unavailable).withConsoleFields(taken)
+}
 
+// sanitizeSharedResponse checks everything that both kinds of registration have in common.
+func (h *StaffTunnelHandler) sanitizeSharedResponse(req staffTunnelRequest, resp, unavailable staffTunnelResponse) staffTunnelResponse {
 	switch req.op {
 	case "poll":
 		switch resp.State {

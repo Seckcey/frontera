@@ -19,7 +19,7 @@ const (
 	staffTunnelUnavailableState = "unavailable"
 	staffTunnelBodyLimit        = 4096
 	staffTunnelKeyBytes         = 32
-	staffTunnelMaxFields        = 14
+	staffTunnelMaxFields        = 15
 )
 
 type staffTunnelRequest struct {
@@ -29,6 +29,11 @@ type staffTunnelRequest struct {
 	lease             [staffTunnelKeyBytes]byte
 	nonce             [staffTunnelKeyBytes]byte
 	retiredGeneration uint64
+	console           bool // Asked for with staffTunnelConsolePayload.
+	candidate         [staffTunnelKeyBytes]byte
+	consoleState      string
+	admissionRevision uint64
+	reportSeq         uint64
 }
 
 type staffTunnelResponse struct {
@@ -46,6 +51,11 @@ type staffTunnelResponse struct {
 	Nonce             string                           `json:"nonce,omitempty"`
 	Generation        uint64                           `json:"generation,omitempty"`
 	RetiredGeneration uint64                           `json:"retired_generation,omitempty"`
+	Payload           string                           `json:"payload,omitempty"`
+	CandidateSHA256   string                           `json:"candidate_sha256,omitempty"`
+	ConsoleState      string                           `json:"console_state,omitempty"`
+	AdmissionRevision uint64                           `json:"admission_revision,omitempty"`
+	ReportSeq         uint64                           `json:"report_seq,omitempty"`
 }
 
 func staffTunnelLeaseDeviceOp(op string) bool {
@@ -61,6 +71,8 @@ type staffTunnelRegistrationResponse struct {
 	ViewerOrigin       string `json:"viewerOrigin"`
 	HostOrigin         string `json:"hostOrigin"`
 	HostSocketTarget   string `json:"hostSocketTarget"`
+	Payload            string `json:"payload,omitempty"`
+	AdmissionRevision  uint64 `json:"admissionRevision,omitempty"`
 }
 
 type staffTunnelTickets struct {
@@ -80,6 +92,7 @@ type staffTunnelBootstrap struct {
 	AuthorityPublicKey string             `json:"authorityPublicKey"`
 	HardExpiryMs       int64              `json:"hardExpiryMs"`
 	Tickets            staffTunnelTickets `json:"tickets"`
+	Payload            string             `json:"payload,omitempty"`
 }
 
 type staffTunnelHandler struct {
@@ -277,6 +290,39 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 			return staffTunnelRequest{}, false
 		}
 		fieldCount += 2
+	}
+
+	if raw, present := fields["payload"]; present {
+		var payload string
+		if !unmarshalStaffTunnelString(raw, &payload) || payload != staffTunnelConsolePayload {
+			return staffTunnelRequest{}, false
+		}
+		request.console = true
+		fieldCount++
+		switch request.op {
+		case "registration_open":
+			if !unmarshalStaffTunnelHexNonzero(fields["candidate_sha256"], request.candidate[:]) {
+				return staffTunnelRequest{}, false
+			}
+			fieldCount++
+		case "poll":
+			request.admissionRevision = uint64(positiveMilepostID(fields["admission_revision"]))
+			request.reportSeq = uint64(positiveMilepostID(fields["report_seq"]))
+			if !unmarshalStaffTunnelString(fields["console_state"], &request.consoleState) || !validStaffTunnelConsoleState(request.consoleState) ||
+				request.admissionRevision == 0 || request.reportSeq == 0 {
+				return staffTunnelRequest{}, false
+			}
+			fieldCount += 3
+		case "connect":
+			request.admissionRevision = uint64(positiveMilepostID(fields["admission_revision"]))
+			if request.admissionRevision == 0 {
+				return staffTunnelRequest{}, false
+			}
+			fieldCount++
+		case "prove", "register_host", "challenge_media", "renew_media", "progress", "viewer":
+		default: // The others clean up or ask in general. They mean the same for both kinds.
+			return staffTunnelRequest{}, false
+		}
 	}
 
 	switch request.op {

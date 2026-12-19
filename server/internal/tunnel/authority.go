@@ -13,6 +13,8 @@ import (
 
 const (
 	PurposeStaff = "staff"
+	// PayloadConsole marks a session that follows the Windows screen. Its records are FC01.
+	PayloadConsole = "frontera_console_v1"
 
 	InitialJoinBudget    = 12 * time.Second
 	MaxProgressAllowance = 8 * time.Second
@@ -105,6 +107,7 @@ type Manifest struct {
 	ViewerSign   string `json:"viewerSign"`
 	HostSign     string `json:"hostSign"`
 	HardExpiryMs int64  `json:"hardExpiryMs"`
+	Payload      string `json:"payload,omitempty"` // Only of a session that does not carry plain pictures.
 }
 
 // LeaseChallenge is the client-signed control-lane lease request body.
@@ -163,6 +166,7 @@ type SessionConfig struct {
 	SessionID    [16]byte
 	Binding      [32]byte
 	Purpose      string
+	Payload      string // Empty, or PayloadConsole. Both ends learn it from the signed manifest.
 	ViewerOrigin string
 	HostOrigin   string
 	HardExpiry   time.Time
@@ -280,6 +284,7 @@ type Session struct {
 	idB64         string
 	binding       [32]byte
 	bindingB64    string
+	payload       string
 	viewerOrigin  string
 	hostOrigin    string
 	createdAt     time.Time
@@ -356,7 +361,7 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 	if isZero(cfg.Binding[:]) {
 		return nil, ErrInvalidScope
 	}
-	if cfg.Purpose != PurposeStaff {
+	if cfg.Purpose != PurposeStaff || (cfg.Payload != "" && cfg.Payload != PayloadConsole) {
 		return nil, ErrInvalidScope
 	}
 	viewerOrigin, err := parseHTTPSOrigin(cfg.ViewerOrigin)
@@ -391,6 +396,7 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 		idB64:         encodeB64URL(sid[:]),
 		binding:       cfg.Binding,
 		bindingB64:    encodeB64URL(cfg.Binding[:]),
+		payload:       cfg.Payload,
 		viewerOrigin:  viewerOrigin,
 		hostOrigin:    hostOrigin,
 		createdAt:     callerWall,
@@ -573,6 +579,7 @@ func (s *Session) issueManifestLocked(now time.Time) error {
 		ViewerSign:   encodeB64URL(s.viewer.sign[:]),
 		HostSign:     encodeB64URL(s.host.sign[:]),
 		HardExpiryMs: s.hardExpiry.UnixMilli(),
+		Payload:      s.payload,
 	}
 	signed, bodyBytes, wireBytes, err := s.auth.signJSON(m)
 	if err != nil {
