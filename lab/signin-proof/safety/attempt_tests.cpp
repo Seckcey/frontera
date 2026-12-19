@@ -492,7 +492,7 @@ void permissions() {
         it.talking = false;
         it.port.pass(100);
         it.stage.front = it.believed = 2;
-        it.stage.takes_ms = slow ? 120 : 80;
+        it.stage.takes_ms = slow ? 120 : 65; // With 35 ms left it is still offered, see hand_over_ms.
         it.permit(150); // 100 ms are left of it.
         it.work();
         it.view();
@@ -503,7 +503,7 @@ void permissions() {
         it.permit();
         it.work();
         const auto before = it.pictures;
-        it.port.pass(slow ? 60 : 20);
+        it.port.pass(slow ? 60 : 5);
         it.work();
         it.view();
         check(it.pictures == before + (slow ? 0 : 1), slow ? "too late for its own permit" : "in time for it");

@@ -263,10 +263,10 @@ void records() {
         const auto yes = [&](const staff_console::FrameRef&) { ++asked; return true; };
         const auto until = own.port.time.monotonic + 2'000;
         check(!own.host->send_console_picture({1, 1}, jpeg, own.nonce_of_picture(), until, [&](const staff_console::FrameRef&) { ++asked; return false; }) && asked == 1 && own.messages().empty(), "a refused picture is not sent");
-        own.pass(1'999);
+        own.pass(1'969);
         check(own.host->phase() == TransportPhase::active, "the leases are live");
         const auto shown = own.host->send_console_picture({1, 1}, jpeg, own.nonce_of_picture(), until, yes);
-        check(shown && asked == 2 && own.messages().size() == 1 && *picture_sequence(shown->id) == 1, "a picture counts until it is two seconds old");
+        check(shown && asked == 2 && own.messages().size() == 1 && *picture_sequence(shown->id) == 1, "a picture is offered until thirty milliseconds before its end");
         own.answer(message(Op::ack, {1, 1}, shown->id));
         own.port.pass(1);
         check(!own.host->send_console_picture({1, 1}, jpeg, own.nonce_of_picture(), until, yes) && asked == 2 && own.messages().empty() && own.host->phase() == TransportPhase::active, "and then nobody is even asked");
@@ -274,8 +274,21 @@ void records() {
         late.host->send_switch(1);
         late.host->send_screen(message(Op::screen, {1, 1}));
         late.messages();
-        check(!late.host->send_console_picture({1, 1}, jpeg, late.nonce_of_picture(), late.port.time.monotonic + 5, [&](const staff_console::FrameRef&) { late.port.pass(5); return true; }) && late.messages().empty() &&
+        check(!late.host->send_console_picture({1, 1}, jpeg, late.nonce_of_picture(), late.port.time.monotonic + 40, [&](const staff_console::FrameRef&) { late.port.pass(40); return true; }) && late.messages().empty() &&
               late.host->phase() == TransportPhase::stopping, "a picture that was accepted and could not be sent any more ends the attempt");
+        // The PC is busy just when a picture has been accepted. Whatever was left of its time then, the attempt goes on.
+        int offered = 0;
+        for (int left = 1; left <= 60; ++left) {
+            Session busy;
+            busy.host->send_switch(1);
+            busy.host->send_screen(message(Op::screen, {1, 1}));
+            busy.messages();
+            bool asked_now = false;
+            const bool gone = busy.host->send_console_picture({1, 1}, jpeg, busy.nonce_of_picture(), busy.port.time.monotonic + left, [&](const staff_console::FrameRef&) { busy.port.pass(25); return asked_now = true; }).has_value();
+            check(asked_now == (left > 30) && gone == asked_now && busy.messages().size() == (gone ? 1u : 0u) && busy.host->phase() == TransportPhase::active, "with " + std::to_string(left) + " ms left");
+            offered += asked_now;
+        }
+        check(offered == 30, "half of them were offered");
         int questions = 0;
         for (int at = 1; at < 200; ++at) { // Two seconds pass at each single point between the acceptance and the send.
             Session slow;
