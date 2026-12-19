@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import sodium from 'libsodium-wrappers-sumo';
-import { type ConsoleMessage, decodeConsole, encodeConsole, MAX_SCREEN_DIMENSION } from '../src/staff-console-records';
+import { type ConsoleMessage, decodeConsole, encodeConsole, MAX_SCREEN_DIMENSION, PAYLOAD_CONSOLE } from '../src/staff-console-records';
 import { readJpegSize } from '../src/staff-jpeg';
 import { prepareTunnel, type TunnelEndStatus } from '../src/tunnel-client';
 import {
@@ -23,7 +23,7 @@ interface Harness {
   sendFails: boolean;
   holdDecode: boolean;
   bitmaps: { made: number; closed: number };
-  view: { receive: (message: ConsoleMessage) => void; close: () => void };
+  view: { start: () => void; receive: (message: ConsoleMessage) => void; close: () => void };
   jpeg: (width: number, height: number, color: string) => Promise<Uint8Array>;
   releaseDecode: () => void;
   color: () => number[] | null;
@@ -209,6 +209,167 @@ test('a picture that fails leaves nothing that looks live', async ({ page }) => 
   }
 });
 
+async function control(page: Page, kind = 'locked', coverage = 'milepost'): Promise<void> {
+  await open(page);
+  await say(page, 'switch', 1);
+  await say(page, 'screen', 1, 1, kind, coverage);
+  await picture(page, 1, 1, 1, '#f00');
+  await expect.poll(async () => (await look(page)).color).toEqual(red);
+  await page.locator('canvas').click();
+  await page.evaluate(() => { window.h.sent.length = 0; });
+}
+
+test('a prompt that only somebody at the computer can answer takes no input', async ({ page }) => {
+  await control(page, 'uac', 'local');
+  await page.keyboard.press('a');
+  await page.mouse.wheel(0, 120);
+  const now = await look(page);
+  expect(now.color).toEqual(red);
+  expect(now.sent).toEqual([]);
+  expect(now.status).toBe('Windows needs local approval. Only somebody at the computer can answer it.');
+});
+
+test('a long wait says what can keep the next screen away', async ({ page }) => {
+  await page.clock.install();
+  await open(page);
+  const status = async () => (await look(page)).status;
+  await page.evaluate(() => window.h.view.start());
+  expect(await status()).toBe('Waiting for remote screen…');
+  await page.clock.runFor(2_900);
+  expect(await status()).toBe('Waiting for remote screen…');
+  await page.clock.runFor(200);
+  const asleep = 'Windows display may be asleep. Waiting for the display to wake.';
+  expect(await status()).toBe(asleep);
+  let turn = 0;
+  for (const [kind, coverage, text] of [
+    ['locked', 'milepost', asleep],
+    ['ordinary', 'local', 'The Windows desktop cannot be shown here yet, or the display is asleep. Waiting for a screen that can be shown.'],
+    ['sign_in', 'milepost', 'Windows may need local approval. Only somebody at the computer can answer it. Waiting for the screen to come back.'],
+  ] as const) {
+    turn++;
+    await say(page, 'switch', turn);
+    expect(await status()).toBe('Switching screens…');
+    await page.clock.runFor(3_100);
+    expect(await status()).toBe(text);
+    await say(page, 'screen', turn, turn, kind, coverage);
+    expect(await status()).toBe('Waiting for remote screen…');
+    await page.clock.runFor(3_100);
+    expect(await status(), 'a screen that came ends the wait').toBe('Waiting for remote screen…');
+  }
+  await say(page, 'switch', 9);
+  await page.evaluate(() => { window.h.view.close(); window.h.status = 'ended'; });
+  await page.clock.runFor(3_100);
+  expect(await status(), 'nothing is said after the end').toBe('ended');
+});
+
+test('losing the keyboard lets go of everything, and nothing follows', async ({ page }) => {
+  const ways: [string, () => Promise<unknown>][] = [
+    ['another element', () => page.locator('button').focus()],
+    ['another window', () => page.evaluate(() => { window.dispatchEvent(new Event('blur')); })],
+    ['a hidden tab', () => page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    })],
+  ];
+  for (const [what, act] of ways) {
+    await control(page);
+    await page.keyboard.down('Shift');
+    await page.keyboard.down('A');
+    await page.mouse.down();
+    await act();
+    const before = (await look(page)).sent;
+    expect(before.at(-1), what).toMatch(/ release$/);
+    expect(before.filter((it) => it.endsWith(' release')), what).toHaveLength(1);
+    await page.keyboard.up('A');
+    await page.keyboard.up('Shift');
+    await page.keyboard.press('b');
+    await page.mouse.move(200, 100);
+    await page.mouse.up();
+    await page.mouse.wheel(0, 120);
+    expect((await look(page)).sent, what).toEqual(before);
+  }
+});
+
+test('a picture that fails while a key is down lets go of it on the same screen', async ({ page }) => {
+  await control(page);
+  await page.keyboard.down('a');
+  await picture(page, 1, 1, 2, '#00f', 300, 250);
+  await expect.poll(async () => (await look(page)).color).toBeNull();
+  expect((await look(page)).sent).toEqual(['input 1.1 #1 5 key', 'input 1.1 #1 6 release']);
+});
+
+test('what was done before a screen could be seen never reaches it', async ({ page }) => {
+  await control(page);
+  await say(page, 'switch', 2);
+  const early = await page.evaluate(() => performance.now());
+  await say(page, 'screen', 2, 2);
+  await picture(page, 2, 2, 2, '#00f');
+  await expect.poll(async () => (await look(page)).color).toEqual(blue);
+  const act = (when: number | null) => page.evaluate((when) => {
+    const canvas = document.querySelector('canvas')!;
+    const box = canvas.getBoundingClientRect();
+    const event = new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientX: box.left + 50, clientY: box.top + 50, bubbles: true });
+    if (when !== null) Object.defineProperty(event, 'timeStamp', { value: when });
+    canvas.dispatchEvent(event);
+    return document.activeElement === canvas;
+  }, when);
+  expect(await act(early), 'a late click does not select the new screen').toBe(false);
+  expect((await look(page)).sent).toEqual(['cleared 1.1 #1', 'ack 2.2 #2']);
+  expect(await act(null)).toBe(true);
+  expect((await look(page)).sent[2]).toBe('input 2.2 #2 1 move');
+});
+
+test('input is numbered without gaps, its time never goes back, and it stays below what the host accepts', async ({ page }) => {
+  await control(page);
+  const seen = await page.evaluate(async () => {
+    const canvas = document.querySelector('canvas')!;
+    const wheel = (when?: number) => {
+      const event = new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true });
+      if (when !== undefined) Object.defineProperty(event, 'timeStamp', { value: when });
+      canvas.dispatchEvent(event);
+    };
+    const key = (type: string) => canvas.dispatchEvent(new KeyboardEvent(type, { key: 'a', keyCode: 65, bubbles: true, cancelable: true } as KeyboardEventInit));
+    const base = performance.now();
+    wheel(base);
+    wheel(base - 20); // Handed over out of order.
+    key('keydown');
+    const started = performance.now();
+    while (performance.now() - started < 1_000) {
+      for (let turn = 0; turn < 20; turn++) { wheel(); key('keydown'); }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    for (let turn = 0; turn < 200; turn++) wheel(); // Nothing is left now.
+    key('keyup');
+    return { took: performance.now() - base, inputs: window.h.sent.flatMap((it) => it.op === 'input' ? [{ sequence: it.sequence, at: it.elapsedMs, type: it.input.type }] : []) };
+  });
+  expect(seen.inputs.map((it) => it.sequence)).toEqual(seen.inputs.map((_, at) => at + 5));
+  expect(seen.inputs.every((it, at) => at === 0 || it.at >= seen.inputs[at - 1]!.at)).toBe(true);
+  const count = (type?: string) => seen.inputs.filter((it) => !type || it.type === type).length;
+  const within = (perSecond: number) => 24 + seen.took * perSecond / 1_000;
+  expect([count('wheel') <= within(30), count('key') <= within(60), count() <= within(120)], JSON.stringify([count('wheel'), count('key'), seen.took])).toEqual([true, true, true]);
+  expect([count('wheel') > 30, count('key') > 25], 'and it does not stop').toEqual([true, true]);
+  expect(seen.inputs.at(-1)!.type, 'letting go is never held back').toBe('key');
+});
+
+test('keys without a place in the contract are not sent, and nothing typed stays in the page', async ({ page }) => {
+  await control(page);
+  await page.evaluate(() => {
+    const canvas = document.querySelector('canvas')!;
+    for (const init of [{ key: 'Dead', keyCode: 222 }, { key: 'Process', keyCode: 65 }, { key: 'Unidentified', keyCode: 65 }, { key: '@', keyCode: 81, ctrlKey: true, altKey: true },
+      { key: 'c', keyCode: 67, ctrlKey: true }, { key: 'F1', keyCode: 112 }, { key: 'Meta', keyCode: 91 }, { key: 'x', keyCode: 88, isComposing: true }]) {
+      for (const type of ['keydown', 'keyup']) canvas.dispatchEvent(new KeyboardEvent(type, { ...init, bubbles: true } as KeyboardEventInit));
+    }
+  });
+  expect((await look(page)).sent).toEqual([]);
+  const logs: string[] = [];
+  page.on('console', (message) => logs.push(message.text()));
+  await page.keyboard.type('Zq7!');
+  const typed = await page.evaluate(() => window.h.sent.flatMap((it) => it.op === 'input' && it.input.type === 'key' && it.input.down ? [it.input] : []));
+  expect(typed.filter((it) => it.vk !== 16)).toEqual([{ type: 'key', key: 'Z', vk: 90, down: true }, { type: 'key', key: 'q', vk: 81, down: true }, { type: 'key', key: '7', vk: 55, down: true }, { type: 'key', key: '!', vk: 49, down: true }]);
+  expect(await page.evaluate(() => document.documentElement.outerHTML.includes('Zq7') || /Zq|q7|7!/.test(window.h.status))).toBe(false);
+  expect(logs).toEqual([]);
+});
+
 test('Stop clears at once and nothing follows it', async ({ page }) => {
   await open(page);
   await say(page, 'switch', 1);
@@ -247,21 +408,24 @@ class MemorySocket {
   receive(data: string | ArrayBuffer) { this.onmessage?.({ data }); }
 }
 
-async function connect(run: (world: Awaited<ReturnType<typeof start>>) => void | Promise<void>, console = true): Promise<void> {
+interface Marks { readonly bootstrap?: Record<string, unknown>; readonly manifest?: Record<string, unknown> }
+const CONSOLE: Marks = { bootstrap: { payload: PAYLOAD_CONSOLE }, manifest: { payload: PAYLOAD_CONSOLE } };
+
+async function connect(run: (world: Awaited<ReturnType<typeof start>>) => void | Promise<void>, console = true, marks: Marks = console ? CONSOLE : {}): Promise<void> {
   await sodium.ready;
   const sockets: MemorySocket[] = [];
   const restore = (['WebSocket', 'location'] as const).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
   Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: class extends MemorySocket { constructor() { super(); sockets.push(this); } } });
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'https://viewer.example.com' } });
   try {
-    await run(await start(sockets, console));
+    await run(await start(sockets, console, marks));
   } finally {
     sockets[0]?.onerror?.();
     for (const [key, value] of restore) if (value) Object.defineProperty(globalThis, key, value); else Reflect.deleteProperty(globalThis, key);
   }
 }
 
-async function start(sockets: MemorySocket[], console: boolean) {
+async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   const token = (byte: number, size = 32) => Buffer.alloc(size, byte).toString('base64url');
   const viewer = await prepareTunnel('viewer');
   const hostKx = sodium.crypto_kx_keypair();
@@ -271,13 +435,14 @@ async function start(sockets: MemorySocket[], console: boolean) {
   const sign = (payload: Record<string, unknown>) => signJsonEnvelope(payload, authority.privateKey);
   const messages: ConsoleMessage[] = [];
   let end: TunnelEndStatus | undefined;
-  const session = viewer.start({ role: 'viewer', ...scope, sourceOrigin: scope.viewerOrigin, socketTarget: 'wss://viewer.example.com', authorityPublicKey: toBase64Url(authority.publicKey), tickets: { control: token(3), media: token(4) } },
+  const session = viewer.start({ role: 'viewer', ...scope, sourceOrigin: scope.viewerOrigin, socketTarget: 'wss://viewer.example.com', authorityPublicKey: toBase64Url(authority.publicKey), tickets: { control: token(3), media: token(4) }, ...marks.bootstrap },
     { ...(console ? { staffConsole: { onMessage: (message: ConsoleMessage) => { messages.push(message); } } } : {}), onEnd: (status) => { end = status; } });
   const [control, media] = sockets as [MemorySocket, MemorySocket];
   control.open();
   media.open();
-  const manifest = sign({ type: TYPE_MANIFEST, ...scope, viewerKx: viewer.kx, hostKx: toBase64Url(hostKx.publicKey), viewerSign: viewer.sign, hostSign: toBase64Url(hostSign.publicKey) });
+  const manifest = sign({ type: TYPE_MANIFEST, ...scope, viewerKx: viewer.kx, hostKx: toBase64Url(hostKx.publicKey), viewerSign: viewer.sign, hostSign: toBase64Url(hostSign.publicKey), ...marks.manifest });
   control.receive(manifest);
+  if (session.state !== 'joining') throw new Error('manifest refused');
   const digestBytes = sodium.crypto_hash_sha256(verifySignedEnvelope(manifest, authority.publicKey)!.bodyBytes);
   const digest = toBase64Url(digestBytes);
   const lease = (role: string, seq: number, nonce: string) => sign({ type: TYPE_LEASE, digest, role, seq, nonce, ttlMs: 3_000, expiresMs: Math.min(Date.now() + 3_000, scope.hardExpiryMs) });
@@ -337,6 +502,30 @@ test('the connection carries screens, pictures, answers and input, each in its o
     session.stop();
     expect(session.sendConsole!({ op: 'cleared', ...about }), 'nothing after Stop').toBe(false);
   });
+});
+
+test('the page, the bootstrap and the signed manifest must name the same kind of session', async () => {
+  const good = { payload: PAYLOAD_CONSOLE };
+  const others: (Record<string, unknown> | undefined)[] = [undefined, { payload: '' }, { payload: null }, { payload: 'console' }, { payload: 'frontera_console_v2' }, { payload: [PAYLOAD_CONSOLE] }, { Payload: PAYLOAD_CONSOLE }, { ...good, more: 1 }];
+  const reached = async (console: boolean, marks: Marks): Promise<string> => {
+    let state = '';
+    try {
+      await connect(({ session }) => { state = session.state; }, console, marks);
+    } catch (error) {
+      state = (error as Error).message; // A refused bootstrap throws before any connection is opened.
+    }
+    return state;
+  };
+  expect(await reached(true, { bootstrap: good, manifest: good })).toBe('active');
+  expect(await reached(false, {})).toBe('active');
+  for (const other of others) {
+    expect(await reached(true, { bootstrap: other, manifest: good }), `bootstrap ${JSON.stringify(other)}`).toMatch(/^Not a session that follows the Windows screen$|^Malformed tunnel bootstrap$/);
+    expect(await reached(true, { bootstrap: good, manifest: other }), `manifest ${JSON.stringify(other)}`).toBe('manifest refused');
+  }
+  for (const other of [good, ...others.slice(1)]) {
+    expect(await reached(false, { bootstrap: other }), `older kind, bootstrap ${JSON.stringify(other)}`).toBe('Malformed tunnel bootstrap');
+    expect(await reached(false, { manifest: other }), `older kind, manifest ${JSON.stringify(other)}`).toBe('manifest refused');
+  }
 });
 
 test('the connection itself refuses answers and input that do not belong to the right picture', async () => {

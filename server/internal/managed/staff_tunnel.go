@@ -112,6 +112,7 @@ type staffTunnelAttempt struct {
 	console           bool
 	candidate         [staffTunnelKeyBytes]byte
 	admissionRevision uint64 // The number that it was asked for under.
+	heard             bool   // Console: the PC has named this one as the one it starts.
 	begun             bool   // Console: the PC has said that this one runs. Until then it can be taken back.
 }
 
@@ -457,9 +458,7 @@ func (h *StaffTunnelHandler) detachAttemptLocked(now time.Time, preservePreSessi
 	}
 	h.attempt = nil
 	cur.cancelled = true
-	if cur.console && h.online != nil {
-		h.online.report.at = time.Time{} // Said before this one ended. The next one needs a new word from the PC.
-	}
+	h.voidConsoleReportLocked(cur)
 	if cur.outcome != nil || cur.phase == attemptPhaseCreatingSession {
 		h.receipt = &staffTunnelReceipt{
 			attempt:         cur.id,
@@ -852,6 +851,7 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			if h.attempt == pending {
 				h.attempt = nil
 				pending.cancelled = true
+				h.voidConsoleReportLocked(pending)
 			}
 			h.mu.Unlock()
 			if audit.Outcome == Allowed || ticket.Token != "" {
