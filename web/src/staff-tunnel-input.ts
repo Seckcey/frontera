@@ -7,6 +7,8 @@ export interface CanvasRect {
   readonly height: number;
 }
 
+export type ImpossibleKey = 'escape' | 'shortcut' | 'other';
+
 export interface StaffCanvasInputOptions {
   readonly canvas: HTMLCanvasElement;
   // `at` is when the technician did it, on the clock of performance.now(). Without it, now.
@@ -15,8 +17,8 @@ export interface StaffCanvasInputOptions {
   readonly fillsStage: () => boolean;
   // Whether the pointer may be followed while no button is down. Without it, always.
   readonly followsPointer?: () => boolean;
-  // Somebody pressed a key that can never be sent. Nobody is told which one.
-  readonly onImpossibleKey?: () => void;
+  // Somebody pressed a key that can never be sent. Nobody is told which one. Escape has already let go of the keyboard.
+  readonly onImpossibleKey?: (why: ImpossibleKey) => void;
   readonly onInteractionStateChange?: (
     active: boolean,
     reason: 'active' | 'blurred' | 'hidden',
@@ -35,6 +37,11 @@ const MOVE_PACE_MS = 24;
 
 // These change what other keys do, and are not meant to arrive by themselves.
 const QUIET_KEYS = ['Shift', 'CapsLock', 'NumLock', 'ScrollLock'];
+
+// AltGr makes characters, and Windows reports it as Ctrl and Alt together. That is no shortcut.
+const isShortcut = (event: KeyboardEvent): boolean => !event.isComposing && event.key !== 'AltGraph' &&
+  !(event.ctrlKey && event.altKey && event.key.length === 1) &&
+  (event.ctrlKey || event.altKey || event.metaKey || ['Control', 'Alt', 'Meta'].includes(event.key));
 
 export function mapCanvasPointToRemote(
   bounds: CanvasRect,
@@ -320,8 +327,9 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
     'keydown',
     (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
-        if (isInputActive()) onImpossibleKey?.();
+        const active = isInputActive();
         releaseFocus();
+        if (active) onImpossibleKey?.('escape');
         return;
       }
       if (!isInputActive()) {
@@ -330,7 +338,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       const vk = event.keyCode;
       const key = event.key;
       if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || key.length === 0 || key.length > 12 || !typingKey(vk)) {
-        if (!QUIET_KEYS.includes(key)) onImpossibleKey?.();
+        if (!QUIET_KEYS.includes(key)) onImpossibleKey?.(isShortcut(event) ? 'shortcut' : 'other');
         return;
       }
       if (sendInput({ type: 'key', key, vk, down: true }, event.timeStamp)) {

@@ -60,7 +60,7 @@ body:has(#ft-root) {
 #ft-root > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-start;
   gap: 0.5rem 0.875rem;
   min-width: 0;
   padding: 0.625rem 1rem;
@@ -80,6 +80,7 @@ body:has(#ft-root) {
 #ft-root > header > div:has(#ft-status),
 #ft-root > :first-child:not(#ft-screen):not(:has(#ft-screen)) > div:has(#ft-status) {
   flex: 1 1 16rem;
+  min-height: 2.375rem;
 }
 
 #ft-device {
@@ -107,6 +108,15 @@ body:has(#ft-root) {
 
 #ft-root[data-live] #ft-status {
   color: var(--ft-ink);
+}
+
+/* Clicking the screen or a button changes this text. The room for it is there from the start, so that nothing moves under the
+   pointer while it is down: the click would miss its button, or land on another place of the remote screen. */
+@media (max-width: 80rem) {
+  #ft-root[data-live] #ft-status {
+    min-height: 4.2em;
+    align-content: center;
+  }
 }
 
 #ft-form {
@@ -157,13 +167,13 @@ body:has(#ft-root) {
   background: #336a63;
 }
 
-#ft-stop {
+#ft-root #ft-stop {
   border-color: var(--ft-stop-border);
   color: var(--ft-stop-ink);
   background: var(--ft-stop-bg);
 }
 
-#ft-stop:hover:not(:disabled) {
+#ft-root #ft-stop:hover:not(:disabled) {
   background: var(--ft-stop-hover);
 }
 
@@ -186,6 +196,88 @@ body:has(#ft-root) {
 #ft-back:hover {
   border-color: var(--ft-btn-border);
   background: #203940;
+}
+
+/* The end. Confirmed and not confirmed differ in color, in shape and in their mark. */
+#ft-root #ft-end {
+  align-self: center;
+  justify-self: center;
+  max-width: 38rem;
+  margin: 1rem;
+  padding: 1.25rem 1.5rem;
+  border-radius: 0.5rem;
+  font-size: 1.375rem;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+#ft-root[data-ended="confirmed"] #ft-end,
+#ft-root[data-ended="unconfirmed"] #ft-end {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 1rem;
+  align-items: center;
+  text-align: left;
+}
+
+#ft-root[data-ended="confirmed"] #ft-end {
+  border: 1px solid var(--ft-active-border);
+  color: var(--ft-active-ink);
+  background: #173f3a;
+}
+
+#ft-root[data-ended="unconfirmed"] #ft-end {
+  border: 0.375rem double #211700;
+  color: #211700;
+  background: #f4c95d;
+}
+
+#ft-root[data-ended="confirmed"] #ft-end::before,
+#ft-root[data-ended="unconfirmed"] #ft-end::before {
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  font-size: 1.75rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+#ft-root[data-ended="confirmed"] #ft-end::before {
+  content: "\2713";
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+
+#ft-root[data-ended="unconfirmed"] #ft-end::before {
+  content: "!";
+  color: #f4c95d;
+  background: #211700;
+}
+
+/* The stage shows it now. A screen reader still hears it from here. */
+#ft-root[data-ended] #ft-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+#ft-root[data-ended="confirmed"] #ft-back,
+#ft-root[data-ended="closed"] #ft-back {
+  border-color: #83ddd0;
+  color: #0b2622;
+  background: #83ddd0;
+}
+
+#ft-root[data-ended="confirmed"] #ft-back:hover,
+#ft-root[data-ended="closed"] #ft-back:hover {
+  background: #a8ebe1;
 }
 
 #ft-root :focus-visible {
@@ -273,6 +365,14 @@ body:has(#ft-root) {
   background: #000;
 }
 
+@media (max-width: 64rem) {
+  #ft-root > header > div:has(#ft-status),
+  #ft-root > :first-child:not(#ft-screen):not(:has(#ft-screen)) > div:has(#ft-status),
+  #ft-status {
+    flex-basis: 100%;
+  }
+}
+
 @media (max-width: 44rem) {
   #ft-root > header,
   #ft-root > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
@@ -285,8 +385,8 @@ body:has(#ft-root) {
     overflow-wrap: anywhere;
   }
 
-  #ft-status {
-    flex-basis: 100%;
+  #ft-root[data-live] #ft-status {
+    min-height: 5.6em;
   }
 }
 
