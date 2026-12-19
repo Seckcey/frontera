@@ -146,6 +146,7 @@ private:
     void take(const agent_link::Message& message);
     void take_looks();
     void take_panel();
+    bool panel_settled() const; // The Agent knows the last word of the panel.
     void take_peer();
     void take_capture();
     void begin_capture();
@@ -175,7 +176,7 @@ private:
     bool ordinary_ = false;
     std::uint32_t breaks_ = 0; // Of the panel, as far as they have been dealt with.
     std::uint32_t breaks_told_ = 0; // The Agent knows about these.
-    bool panel_told_ = false;
+    PanelLoss panel_told_ = PanelLoss::none; // How the Agent was told that the panel ended. It can be told once.
 
     std::mutex looks_lock_;
     std::vector<std::optional<Look>> arrived_;
