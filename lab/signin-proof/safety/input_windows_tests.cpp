@@ -313,7 +313,7 @@ void typing(int rounds) {
             const bool letting_go = pass % 2 != 0;
             const auto when = std::string(letting_go ? "letting go, " : "pressing, ") + stages[stage];
             std::map<InputOutcome, int> outcomes;
-            int doubted = 0;
+            int doubted = 0, arrived = 0;
             for (int round = 0; round < rounds; ++round) {
                 check(until([&] { return GetForegroundWindow() == here.handle; }), "our window has the keyboard again");
                 Session one; // A doubt is for good, so each round has a helper of its own.
@@ -340,7 +340,11 @@ void typing(int rounds) {
                 if (letting_go) {
                     check(way == 2 || outcome == InputOutcome::unknown, "nobody vouches for the end of a key, " + when);
                     check(account.held == 1 && !account.inputs_released && account.delivery_doubted, "the key stays in the account, " + when);
-                    check(!here.downs && here.ups == (stage < 4 ? 0 : 1), "Windows was asked once or never, " + when);
+                    // After delivery Windows has it, but the desktop changes before this window has read it. It can still arrive, and it can be lost.
+                    // The account calls it unknown either way. It never comes twice, and never to the other desktop.
+                    if (stage == 4) static_cast<void>(until([&] { return here.ups == 1; }, 100));
+                    check(!here.downs && here.ups <= (stage < 4 ? 0 : 1), "Windows was asked once or never, " + when);
+                    arrived += here.ups;
                 } else if (stage < 4) check(outcome == InputOutcome::refused && here.empty() && account.inputs_released && !account.delivery_doubted, "nothing was typed after a switch, " + when);
                 else check(outcome != InputOutcome::delivered, "nobody vouches for an event, " + when);
                 doubted += account.delivery_doubted;
@@ -357,7 +361,7 @@ void typing(int rounds) {
                     SendInput(1, &up, sizeof(up)); // Only the test cleans up like this. The helper never does.
                 }
             }
-            std::cout << "switch, " << when << ": " << rounds << " rounds, all of them switched and heard over there; " << outcomes[InputOutcome::refused] << " refused, " << outcomes[InputOutcome::unknown] << " unknown, " << outcomes[InputOutcome::delivered] << " delivered, " << doubted << " in doubt, 0 on the other desktop\n";
+            std::cout << "switch, " << when << ": " << rounds << " rounds, all of them switched and heard over there; " << outcomes[InputOutcome::refused] << " refused, " << outcomes[InputOutcome::unknown] << " unknown, " << outcomes[InputOutcome::delivered] << " delivered, " << doubted << " in doubt, " << arrived << " ends of a key arrived here, 0 on the other desktop\n";
         }
     }
     CloseDesktop(away);
