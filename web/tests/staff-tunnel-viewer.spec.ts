@@ -1894,7 +1894,7 @@ test('Stop can be reached on every screen, and the end says why', async ({ page 
   expect(await harness(page, (h) => h.consoleSent())).toEqual(sent);
 
   for (const [trigger, text] of [
-    ['remote_stop', 'The computer or Milepost ended the session'], ['invalid_console_message', 'The computer sent something this viewer cannot show'],
+    ['remote_stop', 'Stop received from the computer or Milepost'], ['invalid_console_message', 'The computer sent something this viewer cannot show'],
     ['invalid_manifest', 'This viewer does not fit this Frontera session'], ['first_frame_timeout', 'The first screen update timed out'],
     ['lane_dropped', 'Connection lost'], ['hard_expiry', 'Session time limit reached'],
   ] as const) {

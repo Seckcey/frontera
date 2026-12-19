@@ -86,7 +86,7 @@ function consoleStopDescription(trigger?: string): string {
   switch (trigger) {
     case 'invalid_manifest': return MISMATCH;
     case 'invalid_console_message': return 'The computer sent something this viewer cannot show';
-    case 'remote_stop': return 'The computer or Milepost ended the session';
+    case 'remote_stop': return 'Stop received from the computer or Milepost';
     default: return stopDescription(trigger);
   }
 }

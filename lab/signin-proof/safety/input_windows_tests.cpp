@@ -318,6 +318,7 @@ void typing(int rounds) {
         check(it.settle().inputs_released, "and nothing is held");
 
         // The desktop changes at every step of an event. Nothing may ever reach the other one, not even the end of a key.
+        here.clear();
         const char* const stages[] = {"queued", "before validation", "after validation", "before delivery", "after delivery"};
         for (int pass = 0; pass < 10; ++pass) {
             const int stage = pass / 2;
