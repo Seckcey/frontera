@@ -283,7 +283,7 @@ void ConsoleAttempt::produce() {
                 const bool worth = room && (print != sent_picture_ || state_->needs_frame());
                 last_picture_ = print;
                 const CaptureRef ref{scope_, 0, helper_id_, answer->ask.desktop, answer->ask.stamp, answer->ask.context, {}, capture_, GetTickCount64()};
-                const auto left = picture_until_ - sockets_.now().monotonic;
+                const auto left = std::min(picture_until_, cutoff()) - sockets_.now().monotonic;
                 if (worth && left > 0 && encoder_.begin(ref, std::move(answer->picture), room, GetTickCount64() + static_cast<std::uint64_t>(left))) encoding_ = true;
                 else state_->return_capture(now(), scope_, capture_);
             }
@@ -303,7 +303,7 @@ void ConsoleAttempt::produce() {
     const CaptureAsk ask{state_->stamp(), number, seen.context, seen.layout, seen.width, seen.height, seen.desktop, staff_console::classify(seen) == staff_console::ScreenKind::sign_in};
     capture_ = number;
     begun_ = sockets_.now().monotonic;
-    picture_until_ = std::min(begun_ + staff_console::ConsoleState::fresh_ms, cutoff());
+    picture_until_ = begun_ + picture_ms;
     if (helper_->begin(ask)) capturing_ = ask;
     else state_->end_capture(now(), scope_, number, false);
 }

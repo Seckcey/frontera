@@ -485,30 +485,33 @@ void permissions() {
         it.run(30);
         check(it.attempt->transport()->phase() == TransportPhase::stopping, "which ends the attempt as well");
     }
-    for (const bool slow : {true, false}) { // A picture lives as long as the permit that it began with. A newer one never extends it.
+    for (const std::string what : {"renewed", "a gap", "old"}) { // A picture lives for half a second, as long as there is leave all the while.
         World it;
         it.start().run(300);
         it.talking = false;
         it.port.pass(100);
         it.stage.front = it.believed = 2;
-        it.stage.takes_ms = slow ? 120 : 65; // With 35 ms left it is still offered, see hand_over_ms.
+        it.stage.takes_ms = what == "renewed" ? 440 : what == "old" ? 480 : 160; // It needs thirty of them when it is offered.
         it.permit(150); // 100 ms are left of it.
         it.work();
         it.view();
         const auto asked = it.stage.asked;
         it.work();
         check(it.stage.asked == asked + 1, "a picture begins");
-        it.port.pass(60);
-        it.permit();
-        it.work();
-        const auto before = it.pictures;
-        it.port.pass(slow ? 60 : 5);
-        it.work();
-        it.view();
-        check(it.pictures == before + (slow ? 0 : 1), slow ? "too late for its own permit" : "in time for it");
+        const auto before = it.pictures, given = it.stage.given;
+        const auto generation = it.viewer_generation;
+        for (double at = 0; at < it.stage.takes_ms; at += 10) {
+            it.port.pass(10);
+            if (what == "a gap" ? at == 100 : static_cast<int>(at) % 50 == 40) it.permit(); // The first leave ended after 100 ms.
+            it.work();
+            it.view();
+        }
+        check(it.stage.given == given + 1 && it.attempt->transport()->phase() == TransportPhase::active, "the helper gave it: " + what);
+        check(it.pictures == before + (what == "renewed"), what == "renewed" ? "newer leave carries it on" : "it is not sent: " + what);
+        check((it.viewer_generation != generation) == (what == "a gap"), "only a gap ends the screen");
         it.talking = true;
         it.stage.takes_ms = 20;
-        it.run(300);
+        it.run(what == "old" ? 600 : 300); // The next one was already asked for, and is as slow.
         check(it.pictures > before && it.received, "the next one is fine");
     }
     { // The helper says how long its picture is good. That can be shorter than anything that is known here.

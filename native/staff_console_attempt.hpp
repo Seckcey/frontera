@@ -26,7 +26,7 @@ using secure_console::CaptureAsk; // The helper compares all of it with what the
 struct CaptureAnswer {
     CaptureAsk ask;
     Picture picture; // Our own copy. The shared memory has been wiped and given back. Empty when there is no picture.
-    double until = 0; // On the monotonic clock: when it ends, from the leave that the helper had when it began.
+    double until = 0; // On the monotonic clock: when it ends, counted from when the helper began it.
     secure_console::LinkId nonce{}; // The helper's own number for it. Zero without a picture.
 };
 
@@ -59,6 +59,7 @@ public:
 class ConsoleAttempt final : private TransportObserver {
 public:
     static constexpr double fresh_ms = 250;  // Older facts about Windows allow nothing.
+    static constexpr double picture_ms = 500; // How old a picture may get. It also needs leave all the while: a gap ends its screen.
     static constexpr double pace_ms = 100;   // Between two pictures.
     static constexpr double poll_ms = 5;     // While a helper or the encoder is busy.
     static constexpr std::size_t max_typed = 32, max_under_way = 16; // Events that wait here, and those that the helper has.
@@ -129,7 +130,7 @@ private:
     bool encoding_ = false;
     std::uint32_t capture_ = 0; // The state's number for what is being taken or encoded.
     double begun_ = -1e9;
-    double picture_until_ = 0; // Of the picture that is being made, from the permit that it began with. A later permit never extends it.
+    double picture_until_ = 0; // Of the picture that is being made. Nothing extends it, and leave can end sooner.
     secure_console::LinkId picture_nonce_{};
 
     struct Typed { // One event that still waits for its turn, or the word that a picture was painted. It is wiped when it goes.

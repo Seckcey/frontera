@@ -115,6 +115,9 @@ std::unique_ptr<DisplayPort> windows_display();
 class ConsoleHelper {
 public:
     static constexpr std::uint64_t fresh_us = 250'000, pace_us = 100'000, patience_us = 500'000, settle_us = 2'400'000;
+    // How old a picture may get, from before it is taken. It also needs leave at every step, without a gap since then. That leave is
+    // never older than `fresh_us`, so what is given out was seen in front within that time.
+    static constexpr std::uint64_t picture_us = 500'000;
 
     struct Attachment {                   // What the Agent's Open brings.
         std::shared_ptr<void> owner;      // Whatever keeps the two below alive. First, so that it goes last.
@@ -163,6 +166,7 @@ private:
     bool wanted() const;  // It also covers the picture that the peer waits for.
     bool panel_holds() const; // Proven now, and without a break that has not been dealt with. Always true for a helper without one.
     std::uint64_t limit() const; // When the first thing ends that the current permission rests on.
+    void follow_leave();
     bool serves(const agent_link::Message& leave) const; // It is this helper's part to show such a screen.
     void refresh();
 
@@ -198,6 +202,8 @@ private:
     std::optional<CaptureRef> working_;
     std::uint64_t began_at_ = 0, began_revision_ = 0; // With the leave of this number.
     bool void_ = false;                               // Leave has ended since then. Whatever comes of it says nothing.
+    std::uint64_t leave_until_ = 0;                   // As of the last look at it.
+    bool gap_ = false;                                // There was a moment without leave since then, also when there is again. The picture is worthless.
     bool forget_ = false;                             // The page's first picture goes as soon as nothing uses it.
     static constexpr std::uint64_t renewal_us = 60'000; // How long a page waits for newer leave, so that its picture has time left.
 
