@@ -6,7 +6,7 @@ import { ConsoleState, ViewerScreen, type ConsoleObservation, type ConsoleScope,
 import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, type ConsoleDirection, type ConsoleMessage, type StopCoverage } from '../src/staff-console-records';
 
 // The Agent keeps a copy of this file and checks the same hash, so the three versions cannot drift apart.
-const SHARED_SHA256 = '2bfddc8bcf18aa2adeeae2e541e6bae7ced2c6618627382208a745ead7e9ece3';
+const SHARED_SHA256 = '8ad35e2ec872028ef2f377e50c177721bd9cd838a523efe575f5a649d1b4b7f3';
 const text = readFileSync(fileURLToPath(new URL('../../native/staff_console_vectors.txt', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 const lines = text.split('\n').filter(line => line && !line.startsWith('#'));
 
@@ -52,7 +52,7 @@ function apply(state: ConsoleState, own: ConsoleScope, line: string): boolean {
   const n = words.map(Number);
   const other = name.startsWith('other:'); // Genuine evidence, but for another attempt.
   const scope = other ? { ...own, attempt: 'attempt-b' } : own;
-  const frame = () => picture(n[0]!, n[1]!, n[2]!, n[3]!);
+  const frame = (at = 0) => picture(n[at]!, n[at + 1]!, n[at + 2]!, n[at + 3]!);
   switch (other ? name.slice(6) : name) {
     case 'observe': {
       const seen: ConsoleObservation = {
@@ -63,11 +63,13 @@ function apply(state: ConsoleState, own: ConsoleScope, line: string): boolean {
       return state.observe(now, scope, seen);
     }
     case 'screen': return state.screen(now);
-    case 'acquired': return state.acquired(now, { generation: n[0]!, mapping: n[1]! });
-    case 'frame': return state.frame(now, frame());
+    case 'capture': return state.beginCapture(now, { generation: n[0]!, mapping: n[1]! }) !== 0;
+    case 'captured': return state.endCapture(now, scope, n[0]!, n[1] === 1);
+    case 'returned': return state.returnCapture(now, scope, n[0]!);
+    case 'frame': return state.frame(now, scope, n[0]!, frame(1));
     case 'ack': return state.ack(now, frame());
     case 'input': return state.beginInput(now, frame(), n[4]!, n[5]!, words[6] as InputEffect, n[7]!) !== 0;
-    case 'done': return state.completeInput(now, n[0]!, words[1] as Delivery);
+    case 'done': return state.completeInput(now, scope, n[0]!, words[1] as Delivery);
     case 'grant': return state.grant(now, scope, n[0]!);
     case 'authority': return state.authority(now, scope, n[0] === 1, n[1] === 1);
     case 'settle': return state.settle(now, scope, n[0]!, words[1] as Owed, n[2] === 1);
@@ -99,7 +101,7 @@ test('the console rules follow every shared trace', () => {
     expect([accepted ? 'ok' : 'no', state!.phase, Number(state!.control), generation, mapping, state!.reason, Number(state!.confirmed)].join(' '),
       trace + ': ' + event).toBe(expected);
   }
-  expect(traces).toBeGreaterThanOrEqual(70);
+  expect(traces).toBeGreaterThanOrEqual(95);
 });
 
 const lockScreen: ConsoleObservation = { console: true, session: 1, lock: 'locked', logon: 1, prelogon: false, desktop: 'default', uac: false,
@@ -111,15 +113,19 @@ test('three quiet minutes stay on one screen without losing control', () => {
   expect(state.authority(0, scope, true, true) && state.observe(0, scope, lockScreen) && state.screen(0)).toBe(true);
   let pictures = 0;
   let captures = 0;
+  let capture = 0;
   for (let now = 100; now <= 180_000; now += 100) {
     let healthy = state.grant(now, scope, now + 3_000);
-    if (state.needsAcquisition) {
+    if (state.needsCapture) {
+      if (capture) healthy &&= state.returnCapture(now, scope, capture);
       captures += 1;
-      healthy &&= state.acquired(now, state.stamp);
+      capture = state.beginCapture(now, state.stamp);
+      healthy &&= state.endCapture(now, scope, capture, true);
     }
-    if (state.needsFrame) {
+    if (state.needsFrame && capture) {
       const frame = picture(state.stamp.generation, state.stamp.mapping, pictures += 1, 1);
-      healthy &&= state.frame(now, frame) && state.ack(now, frame);
+      healthy &&= state.frame(now, scope, capture, frame) && state.ack(now, frame);
+      capture = 0;
     }
     if (!healthy || !state.control) throw new Error('A healthy quiet screen lapsed at ' + now);
   }
@@ -147,17 +153,20 @@ test('the viewer acknowledges only the exact picture it painted on the current s
     ({ op: 'screen', generation, mapping, kind: 'locked', coverage: 'milepost', width: 1280, height: 800 });
   const frame = (ref: FrameRef): ConsoleMessage => ({ op: 'frame', generation: ref.generation, mapping: ref.mapping, frame: ref.id, jpeg: new Uint8Array([255]) });
   const first = picture(1, 1, 1, 1);
-  const second = picture(2, 2, 2, 1);
+  const second = picture(2, 2, 3, 1);
 
   expect(screen.receive(frame(first)).decode, 'no picture before its screen').toBeNull();
   expect(screen.receive({ op: 'switch', generation: 1, mapping: 0 }).clear).toBe(true);
   expect(screen.receive(show(1, 1)).clear).toBe(true);
-  expect(screen.receive(frame(first)).decode).toEqual(first);
+  const decoding = screen.receive(frame(first)).decode!;
+  expect(decoding).toEqual(first);
+  decoding.id.fill(0); // The page cannot change what the viewer remembers.
   expect(screen.receive(frame(picture(1, 1, 2, 1))).decode, 'one picture at a time').toBeNull();
   expect(screen.mayPaint(picture(1, 1, 1, 2)), 'another identifier').toBe(false);
   expect(screen.mayPaint(first)).toBe(true);
   expect(screen.painted(first, true)).toEqual({ op: 'ack', generation: 1, mapping: 1, frame: first.id });
   expect(screen.painted(first, true), 'one acknowledgment').toBeNull();
+  expect(screen.receive(frame(first)).decode, 'a picture that was already shown').toBeNull();
 
   expect(screen.receive(frame(picture(1, 1, 2, 1))).decode).not.toBeNull();
   expect(screen.receive({ op: 'switch', generation: 2, mapping: 0 }).clear).toBe(true);
@@ -166,6 +175,12 @@ test('the viewer acknowledges only the exact picture it painted on the current s
   expect(screen.receive({ op: 'switch', generation: 1, mapping: 0 }).clear, 'an old switch').toBe(false);
   expect(screen.receive(show(1, 1)).clear, 'an old screen').toBe(false);
   expect(screen.receive(show(2, 2)).clear).toBe(true);
+  expect(screen.receive(frame(picture(2, 2, 2, 1))).decode, 'a number used on the last screen').toBeNull();
   expect(screen.receive(frame(second)).decode).toEqual(second);
   expect(screen.painted(second, false), 'a failed paint is never acknowledged').toBeNull();
+  const last = picture(2, 2, 4, 1);
+  expect(screen.receive(frame(last)).decode).toEqual(last);
+  screen.close();
+  expect([screen.mayPaint(last), screen.painted(last, true)], 'nothing after Stop').toEqual([false, null]);
+  expect(screen.receive({ op: 'switch', generation: 9, mapping: 0 }).clear).toBe(false);
 });

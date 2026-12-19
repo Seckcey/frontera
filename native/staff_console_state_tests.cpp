@@ -67,7 +67,11 @@ bool apply(ConsoleState& state, const Scope& own, Time now, std::istringstream& 
         words >> reason;
         return state.stop(now, scope, named(ends, reason));
     }
-    if (event == "frame") return state.frame(now, picture(words));
+    if (event == "frame") {
+        std::uint32_t capture = 0;
+        words >> capture;
+        return state.frame(now, scope, capture, picture(words));
+    }
     if (event == "ack") return state.ack(now, picture(words));
     if (event == "input") {
         const auto frame = picture(words);
@@ -85,7 +89,7 @@ bool apply(ConsoleState& state, const Scope& own, Time now, std::istringstream& 
     if (event == "done") {
         std::string delivery;
         words >> delivery;
-        return state.complete_input(now, first, named(deliveries, delivery));
+        return state.complete_input(now, scope, first, named(deliveries, delivery));
     }
     if (event == "settle") {
         std::string kind;
@@ -93,10 +97,12 @@ bool apply(ConsoleState& state, const Scope& own, Time now, std::istringstream& 
         words >> kind >> complete;
         return state.settle(now, scope, first, named(debts, kind), complete);
     }
+    if (event == "returned") return state.return_capture(now, scope, first);
     std::uint32_t second = 0;
     words >> second;
     if (event == "authority") return state.authority(now, scope, first != 0, second != 0);
-    if (event == "acquired") return state.acquired(now, {first, second});
+    if (event == "captured") return state.end_capture(now, scope, first, second != 0);
+    if (event == "capture") return state.begin_capture(now, {first, second}) != 0;
     throw std::runtime_error("Unknown event in the shared cases: " + event);
 }
 
@@ -118,15 +124,19 @@ void quiet_screen() {
     ConsoleState state(scope, 0, 3'000);
     check(state.authority(0, scope, true, true) && state.observe(0, scope, lock_screen()) && state.screen(0), "a quiet lock screen opens");
     std::uint64_t pictures = 0, captures = 0;
+    std::uint32_t capture = 0;
     for (Time now = 100; now <= three_minutes; now += 100) {
         check(state.grant(now, scope, now + 3'000), "the grant renews");
-        if (state.needs_acquisition()) {
+        if (state.needs_capture()) {
+            if (capture) check(state.return_capture(now, scope, capture), "an unpublished capture is given back");
             ++captures;
-            check(state.acquired(now, state.stamp()), "a genuine capture counts");
+            capture = state.begin_capture(now, state.stamp());
+            check(capture && state.end_capture(now, scope, capture, true), "a genuine capture counts");
         }
-        if (state.needs_frame()) {
+        if (state.needs_frame() && capture) {
             const auto frame = numbered(state.stamp(), ++pictures);
-            check(state.frame(now, frame) && state.ack(now, frame), "a genuine picture keeps it current");
+            check(state.frame(now, scope, capture, frame) && state.ack(now, frame), "a genuine picture keeps it current");
+            capture = 0;
         }
         check(state.control(), "control never lapses on a healthy quiet screen");
     }
@@ -187,7 +197,7 @@ int main(int count, char** values) {
                   state->control() == control && state->stamp() == stamp && state->reason() == named(ends, reason) &&
                   state->confirmed() == confirmed, trace + ": " + line);
         }
-        check(traces >= 70, "the shared traces were read");
+        check(traces >= 95, "the shared traces were read");
         quiet_screen();
         every_scope_field_counts();
     });

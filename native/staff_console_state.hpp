@@ -101,8 +101,10 @@ public:
     Stamp stamp() const { return stamp_; }
 
     // A quiet screen still needs genuine new captures, also while a picture waits for its acknowledgment.
-    bool needs_acquisition() const {
-        return phase_ == Phase::await_frame ||
+    // Give back an unpublished capture before starting the next one.
+    bool needs_capture() const {
+        if (capture_ && !capture_->complete) return false;
+        return (phase_ == Phase::await_frame && !capture_) ||
                ((phase_ == Phase::await_ack || phase_ == Phase::controlling) && now_ - acquired_at_ >= acquire_ms);
     }
     bool needs_frame() const {
@@ -117,7 +119,7 @@ public:
             seen_->coverage == Coverage::local_verified && seen.coverage != Coverage::local_verified) return finish(End::panel_lost, now_);
         if (seen_ && !retire()) return false;
         seen_ = seen;
-        if (anchored_ && seen.session == session_ && seen.helper) session_helpers_.insert(seen.helper);
+        if (anchored_ && !logon_ && seen.session == session_ && seen.helper) prelogon_helpers_.insert(seen.helper);
         return true;
     }
 
@@ -139,7 +141,7 @@ public:
 
     bool screen(Time now) {
         if (!advance(now) || phase_ != Phase::switching || !view_ || owed_ || !seen_ || !anchored_ || seen_->session != session_ ||
-            seen_->logon != logon_ || exited_.contains(seen_->helper) || !coverage_allows(classify(*seen_), seen_->coverage)) return false;
+            seen_->logon != logon_ || !eligible(seen_->helper) || !coverage_allows(classify(*seen_), seen_->coverage)) return false;
         if (stamp_.mapping == last_id) return finish(End::exhausted, now_);
         ++stamp_.mapping;
         phase_ = Phase::await_frame;
@@ -147,20 +149,40 @@ public:
         return true;
     }
 
-    // A genuine capture finished on this exact screen.
-    bool acquired(Time now, Stamp stamp) {
-        if (!advance(now) || stamp != stamp_ || !showing()) return false;
-        acquired_at_ = now_;
-        captured_ = true;
+    // Returns a capture number, or zero. From here the helper owes a buffer. One capture at a time.
+    std::uint32_t begin_capture(Time now, Stamp stamp) {
+        if (!advance(now) || stamp != stamp_ || !showing() || capture_ || next_capture_ == last_id) return 0;
+        capture_ = Capture{++next_capture_, now_, false};
+        return next_capture_;
+    }
+
+    // A genuine capture finished, and the encoder may now hold a copy. Its age counts from when it began.
+    bool end_capture(Time now, const Scope& scope, std::uint32_t capture, bool succeeded) {
+        if (!advance(now) || scope != scope_ || !capture_ || capture_->number != capture || capture_->complete) return false;
+        if (!succeeded) {
+            capture_.reset();
+            return true;
+        }
+        capture_->complete = true;
+        acquired_at_ = capture_->begun;
         return true;
     }
 
-    bool frame(Time now, const FrameRef& frame) {
-        if (!advance(now) || frame.stamp != stamp_ || !captured_ || outstanding_ || !detail::valid_frame(frame.id) ||
-            frame_sequence(frame.id) <= last_frame_ || (phase_ != Phase::await_frame && phase_ != Phase::controlling)) return false;
+    // The helper and the encoder both gave back a capture that was never published.
+    bool return_capture(Time now, const Scope& scope, std::uint32_t capture) {
+        if (!advance(now) || scope != scope_ || !capture_ || capture_->number != capture || !capture_->complete) return false;
+        capture_.reset();
+        return true;
+    }
+
+    // Publishes one recent capture as one picture.
+    bool frame(Time now, const Scope& scope, std::uint32_t capture, const FrameRef& frame) {
+        if (!advance(now) || scope != scope_ || frame.stamp != stamp_ || !capture_ || capture_->number != capture || !capture_->complete ||
+            now_ - capture_->begun >= fresh_ms || outstanding_ || !detail::valid_frame(frame.id) || frame_sequence(frame.id) <= last_frame_ ||
+            (phase_ != Phase::await_frame && phase_ != Phase::controlling)) return false;
         last_frame_ = frame_sequence(frame.id);
         outstanding_ = frame;
-        captured_ = false;
+        capture_.reset();
         sent_at_ = now_;
         if (phase_ == Phase::await_frame) phase_ = Phase::await_ack;
         return true;
@@ -176,6 +198,15 @@ public:
         return true;
     }
 
+    // One key is delivered in order, and release-all waits for every key. An event that has to wait is not used up.
+    bool input_waits(Effect effect, std::uint32_t slot) const {
+        if (effect == Effect::none) return false;
+        return std::any_of(dispatches_.begin(), dispatches_.end(), [&](const auto& item) {
+            const auto& other = item.second;
+            return other.effect != Effect::none && (effect == Effect::release || other.effect == Effect::release || other.slot == slot);
+        });
+    }
+
     // Returns a dispatch number, or zero. The slot stands for a key or button the caller holds. It is not a key code.
     // Events on this screen are numbered from one without gaps. A refused one is used up. A gap needs a new screen.
     std::uint32_t begin_input(Time now, const FrameRef& frame, std::uint32_t sequence, std::uint32_t elapsed, Effect effect, std::uint32_t slot) {
@@ -184,6 +215,7 @@ public:
             retire();
             return 0;
         }
+        if (input_waits(effect, slot)) return 0;
         input_sequence_ = sequence;
         if (!control() || !acknowledged_ || frame != *acknowledged_ || elapsed < input_elapsed_ || dispatches_.size() >= max_dispatches ||
             next_dispatch_ == last_id) return 0;
@@ -193,8 +225,8 @@ public:
     }
 
     // Windows took the event, refused it, or nobody can tell. A key is released only when its release was delivered.
-    bool complete_input(Time now, std::uint32_t dispatch, Delivery delivery) {
-        if (!advance(now)) return false;
+    bool complete_input(Time now, const Scope& scope, std::uint32_t dispatch, Delivery delivery) {
+        if (!advance(now) || scope != scope_) return false;
         const auto found = dispatches_.find(dispatch);
         if (found == dispatches_.end()) return false;
         const Dispatch done = found->second;
@@ -265,6 +297,7 @@ public:
 
 private:
     struct Dispatch { Effect effect; std::uint32_t slot; };
+    struct Capture { std::uint32_t number; Time begun; bool complete; };
 
     static constexpr unsigned bit(Owed kind) { return static_cast<unsigned>(kind); }
     static std::uint64_t frame_sequence(const FrameId& id) {
@@ -272,34 +305,40 @@ private:
         for (std::size_t index = 0; index < 8; ++index) value = value << 8 | id[index];
         return value;
     }
+    // A helper that exited, or that served the sign-in page before the first sign-in, never shows another screen.
+    bool eligible(std::uint32_t helper) const { return !exited_.contains(helper) && !(logon_ && prelogon_helpers_.contains(helper)); }
     bool showing() const { return phase_ == Phase::await_frame || phase_ == Phase::await_ack || phase_ == Phase::controlling; }
 
     End identity(const Observation& seen) {
         if (!seen.console) return End::remote_session;
+        if (!seen.session) return End::none; // Windows names no console session while it switches.
+        const auto replaced_by = [&seen](std::uint32_t session, std::uint32_t logon) {
+            if (seen.session != session) return End::session_replaced;
+            if (!seen.verified() || seen.logon == logon) return End::none;
+            return seen.logon ? End::identity_changed : End::signed_out;
+        };
         if (!anchored_) {
-            if (seen.verified() && seen.session && seen.helper) {
+            if (seen.verified()) {
                 anchored_ = true;
                 session_ = seen.session;
                 logon_ = seen.logon;
             }
             return End::none;
         }
-        if (!seen.session) return End::none; // Windows names no console session while it switches.
-        const bool signed_in = seen.verified() && seen.logon && seen.lock == Lock::unlocked && seen.helper;
-        if (seen.session != session_) {
-            // Windows can give a first sign-in its own session. Follow it once, complete and into a helper that
-            // never served the old session. Until then the new session stays hidden and changes nothing.
-            if (logon_) return End::session_replaced;
-            if (!signed_in) return End::none;
-            if (session_helpers_.contains(seen.helper) || exited_.contains(seen.helper)) return End::session_replaced;
-            session_ = seen.session;
-            logon_ = seen.logon;
-            session_helpers_.clear();
-            return End::none;
-        }
-        if (!seen.verified() || seen.logon == logon_) return End::none;
-        if (logon_) return seen.logon ? End::identity_changed : End::signed_out;
-        if (signed_in) logon_ = seen.logon;
+        if (logon_) return replaced_by(session_, logon_);
+
+        // Nobody was signed in. The first person verified is the only one this attempt can follow, even before
+        // a helper is ready. Windows may give them their own session.
+        if (!first_logon_) {
+            if (!seen.verified() || !seen.logon) return End::none;
+            first_session_ = seen.session;
+            first_logon_ = seen.logon;
+        } else if (const auto end = replaced_by(first_session_, first_logon_); end != End::none) return end;
+        if (!seen.verified() || seen.lock != Lock::unlocked || !seen.helper) return End::none;
+        if (exited_.contains(seen.helper) || prelogon_helpers_.contains(seen.helper))
+            return seen.session == session_ ? End::none : End::session_replaced;
+        session_ = first_session_;
+        logon_ = first_logon_;
         return End::none;
     }
 
@@ -335,15 +374,16 @@ private:
     void leave(Time at) {
         unsigned owed = 0;
         if (!held_.empty() || !dispatches_.empty()) owed |= bit(Owed::input);
-        if (captured_ || outstanding_) owed |= bit(Owed::helper);
-        if (outstanding_) owed |= bit(Owed::peer) | bit(Owed::viewer);
+        if (capture_ || outstanding_) owed |= bit(Owed::helper);
+        if ((capture_ && capture_->complete) || outstanding_) owed |= bit(Owed::peer);
+        if (outstanding_) owed |= bit(Owed::viewer);
         if (!owed_ && owed) {
             owed_ = owed;
             owed_generation_ = stamp_.generation;
             owed_helper_ = seen_ ? seen_->helper : 0;
             owed_by_ = at + settle_ms;
         }
-        captured_ = false;
+        capture_.reset();
         outstanding_.reset();
         acknowledged_.reset();
         held_.clear();
@@ -381,10 +421,11 @@ private:
     bool view_ = false, control_ = false, confirmed_ = false, receipt_ = false, lost_ = false;
     std::optional<Observation> seen_;
     bool anchored_ = false;
-    std::uint32_t session_ = 0, logon_ = 0;
-    std::set<std::uint32_t> session_helpers_, exited_;
+    std::uint32_t session_ = 0, logon_ = 0, first_session_ = 0, first_logon_ = 0;
+    std::set<std::uint32_t> prelogon_helpers_, exited_;
     Time announced_at_ = 0, acquired_at_ = 0, sent_at_ = 0, acknowledged_at_ = 0, stopped_at_ = 0;
-    bool captured_ = false;
+    std::optional<Capture> capture_;
+    std::uint32_t next_capture_ = 0;
     std::optional<FrameRef> outstanding_, acknowledged_;
     std::uint64_t last_frame_ = 0;
     std::uint32_t input_sequence_ = 0, input_elapsed_ = 0, next_dispatch_ = 0;
