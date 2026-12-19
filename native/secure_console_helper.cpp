@@ -139,6 +139,7 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         const bool known = look != looks_.end() && look->second.facts.layout && latest_ && latest_->facts.layout && look->second.facts.desktop == latest_->facts.desktop &&
                            look->second.facts.layout == latest_->facts.layout && look->second.facts.session == latest_->facts.session;
         if (finishing_ || message.revision <= revision_ || !known) return withdraw();
+        if (permit_ && clock_() >= permit_->at) withdraw(); // The one before had already ended. This one never bridges that.
         auto leave = message;
         // It was on its way when the page went. It may still be compared, but nobody gets to see another page under its name.
         // The same goes for leave that names another page than the one that was compared last.
@@ -165,7 +166,8 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         wake_revision_ = message.revision;
         may_wake_ = std::make_shared<std::atomic<bool>>(true);
         const auto still = [open = may_wake_, clock = clock_, until = std::min(message.at, latest_ ? latest_->at + fresh_us : 0)] { return *open && clock() < until; };
-        if (finishing_ || !first || !known || !display_ || latest_->facts.desktop == Desktop::other || !still() || !display_->begin_wake(latest_->facts.desktop, still)) {
+        if (finishing_ || !first || !known || !display_ || latest_->facts.desktop == Desktop::other || latest_->facts.session != message.session || !still() ||
+            !display_->begin_wake({latest_->facts.desktop, message.session, message.prelogon}, still)) {
             agent_link::Message news;
             news.op = Op::display;
             news.revision = message.revision;
@@ -209,6 +211,7 @@ void ConsoleHelper::hide() {
 void ConsoleHelper::withdraw() {
     if (permit_) dead_context_ = std::max(dead_context_, permit_->context); // The next first picture could be of another page.
     page_ = 0;
+    if (permit_) forget_ = true; // What the page was compared with goes too, whoever ends this.
     permit_.reset();
     allowance_->close();
     if (may_wake_) *may_wake_ = false; // Whatever was allowed, this too.
@@ -309,9 +312,14 @@ void ConsoleHelper::publish(const CaptureRef& ref) {
     if (!picture || !*picture || clock_() >= ref.until) return;
     const auto pixels = picture->pixels();
     if (slot_header_bytes + pixels.size() > attachment_.memory.size()) return answer_nothing();
-    const SlotHeader header{slot_magic, ++publication_, ask_->number, picture->width(), picture->height()};
     used_ = slot_header_bytes + pixels.size();
     std::memcpy(attachment_.memory.data() + slot_header_bytes, pixels.data(), pixels.size());
+    if (clock_() >= ref.until) { // Copying took too long. Nobody has heard of it yet.
+        SecureZeroMemory(attachment_.memory.data(), used_);
+        used_ = 0;
+        return;
+    }
+    const SlotHeader header{slot_magic, ++publication_, ask_->number, picture->width(), picture->height()};
     std::memcpy(attachment_.memory.data(), &header, sizeof(header));
     published_ = publication_;
     peer_link::Message news;
@@ -323,7 +331,7 @@ void ConsoleHelper::publish(const CaptureRef& ref) {
 }
 
 void ConsoleHelper::begin_capture() {
-    if (working_ || !allowed()) return;
+    if (working_ || forget_ || !allowed()) return;
     const auto now = clock_();
     const bool page = latest_->facts.desktop == Desktop::winlogon;
     // The sign-in page is compared at a steady pace, because silence is doubt. Any other screen is looked at only when asked.
@@ -360,10 +368,7 @@ void ConsoleHelper::account() {
 // the display to stay on has to say so again and again.
 void ConsoleHelper::expire() {
     const auto now = clock_();
-    if (permit_ && now >= permit_->at) {
-        withdraw();
-        forget_ = true;
-    }
+    if (permit_ && now >= permit_->at) withdraw();
     if (forget_ && !working_ && capture_.given_back(0)) {
         forget_ = false;
         if (!capture_.page_forgotten()) capture_.page_may_start_again();

@@ -47,37 +47,52 @@ private:
     HPOWERNOTIFY registration_ = nullptr;
 };
 
-// Locked, or nobody has signed in. Only an answer that says so counts.
-Wake protected_session() {
-    WTSINFOEXW* info = nullptr;
-    DWORD bytes = 0;
-    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, reinterpret_cast<wchar_t**>(&info), &bytes) || !info) return Wake::unknown;
-    auto result = Wake::unknown;
-    if (bytes >= sizeof(WTSINFOEXW) && info->Level == 1) {
-        const auto& level = info->Data.WTSInfoExLevel1;
-        if (level.SessionFlags == WTS_SESSIONSTATE_LOCK || (!level.UserName[0] && level.SessionState == WTSConnected)) result = Wake::none;
-        else if (level.SessionFlags == WTS_SESSIONSTATE_UNLOCK) result = Wake::unlocked;
-    }
-    WTSFreeMemory(info);
-    return result;
+// Nothing when exactly this session has the physical console, and is as the Agent has described it. The Agent judges the same facts
+// with more behind it. This only makes sure that none of them has changed on the way here.
+Wake another_session(const WakeFor& screen) {
+    const auto value = [](WTS_INFO_CLASS what, DWORD least, auto&& use) {
+        wchar_t* data = nullptr;
+        DWORD bytes = 0;
+        if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, what, &data, &bytes) || !data) return Wake::unknown;
+        const auto result = bytes >= least ? use(data) : Wake::unknown;
+        WTSFreeMemory(data);
+        return result;
+    };
+    DWORD own = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &own)) return Wake::unknown;
+    if (own != screen.session || WTSGetActiveConsoleSessionId() != screen.session) return Wake::other_screen;
+    const auto local = value(WTSClientProtocolType, sizeof(USHORT), [](const wchar_t* data) { return *reinterpret_cast<const USHORT*>(data) == 0 ? Wake::none : Wake::other_screen; });
+    if (local != Wake::none) return local;
+    const auto state = value(WTSSessionInfoEx, sizeof(WTSINFOEXW), [&](const wchar_t* data) {
+        const auto& info = *reinterpret_cast<const WTSINFOEXW*>(data);
+        const auto& level = info.Data.WTSInfoExLevel1;
+        if (info.Level != 1 || level.SessionId != screen.session) return Wake::unknown;
+        const bool somebody = level.UserName[0] != 0;
+        if (screen.prelogon) return !somebody && level.SessionState == WTSConnected ? Wake::none : Wake::other_screen;
+        if (!somebody || level.SessionState != WTSActive) return Wake::other_screen;
+        return level.SessionFlags == WTS_SESSIONSTATE_LOCK ? Wake::none : level.SessionFlags == WTS_SESSIONSTATE_UNLOCK ? Wake::unlocked : Wake::unknown;
+    });
+    if (state != Wake::none) return state;
+    return WTSGetActiveConsoleSessionId() == screen.session ? Wake::none : Wake::other_screen;
 }
 
 // Nothing when the display may be woken right now, and otherwise why not.
-Wake refused(Desktop expected, HDESK input, const DisplayState& display, const std::function<bool()>& still) {
-    wchar_t name[64]{};
-    DWORD bytes = 0;
-    BOOL in_front = FALSE, saver = FALSE;
-    if (!GetUserObjectInformationW(input, UOI_NAME, name, sizeof(name) - sizeof(wchar_t), &bytes) || !GetUserObjectInformationW(input, UOI_IO, &in_front, sizeof(in_front), &bytes)) return Wake::unknown;
-    if (!in_front || classify_desktop(name, true) != expected) return Wake::other_screen;
-    if (const auto session = protected_session(); session != Wake::none) return session;
+Wake refused(const WakeFor& screen, HDESK input, const DisplayState& display, const std::function<bool()>& still) {
+    BOOL saver = FALSE, in_front = FALSE;
+    if (const auto session = another_session(screen); session != Wake::none) return session;
     if (!SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, &saver, 0)) return Wake::unknown;
     if (saver) return Wake::screen_saver;
     if (display.get() != 0) return display.get() < 0 ? Wake::unknown : Wake::display_on;
-    return still() ? Wake::none : Wake::late; // Last, because this one is taken back at once when the Agent changes its mind.
+    // These two last, because they can change in an instant. The Agent takes its word back at once when it changes its mind.
+    wchar_t name[64]{};
+    DWORD bytes = 0;
+    if (!GetUserObjectInformationW(input, UOI_NAME, name, sizeof(name) - sizeof(wchar_t), &bytes) || !GetUserObjectInformationW(input, UOI_IO, &in_front, sizeof(in_front), &bytes)) return Wake::unknown;
+    if (!in_front || classify_desktop(name, true) != screen.desktop) return Wake::other_screen;
+    return still() ? Wake::none : Wake::late;
 }
 
 // On a thread of its own, with a desktop handle that exists only for this. No other thread has the right to send input.
-Wake wake_once(Desktop expected, const std::function<bool()>& still) {
+Wake wake_once(const WakeFor& screen, const std::function<bool()>& still) {
     if (!still()) return Wake::late;
     const DisplayState display;
     const HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_JOURNALPLAYBACK);
@@ -88,7 +103,7 @@ Wake wake_once(Desktop expected, const std::function<bool()>& still) {
         INPUT nothing{};
         nothing.type = INPUT_MOUSE;
         nothing.mi.dwFlags = MOUSEEVENTF_MOVE; // By nothing in both directions. Fixed here, and nobody can ask for another one.
-        if (const auto why = refused(expected, input, display, still); why != Wake::none) { result = why; return; }
+        if (const auto why = refused(screen, input, display, still); why != Wake::none) { result = why; return; }
         if (SendInput(1, &nothing, sizeof(nothing)) == 1) result = Wake::sent;
     }).join();
     CloseDesktop(input);
@@ -102,9 +117,9 @@ public:
         if (!thread_.joinable()) return;
         if (idle()) thread_.join(); else thread_.detach(); // It holds nothing of this object.
     }
-    bool begin_wake(Desktop desktop, std::function<bool()> still) override {
+    bool begin_wake(const WakeFor& screen, std::function<bool()> still) override {
         if (thread_.joinable()) return false;
-        thread_ = std::thread([state = state_, desktop, still = std::move(still)] { *state = static_cast<int>(wake_once(desktop, still)); });
+        thread_ = std::thread([state = state_, screen, still = std::move(still)] { *state = static_cast<int>(wake_once(screen, still)); });
         return true;
     }
     std::optional<Wake> finished() override {

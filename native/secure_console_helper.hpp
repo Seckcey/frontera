@@ -82,13 +82,20 @@ private:
     Now now_;
 };
 
+// The screen that a display is woken for. All of it has to be true right before the event.
+struct WakeFor {
+    Desktop desktop{};
+    std::uint32_t session = 0;
+    bool prelogon = false; // Nobody has signed in. Otherwise somebody has, and the PC is locked.
+};
+
 // The display of this PC, for the one thing that a helper may do to it. Every call returns at once.
 class DisplayPort {
 public:
     virtual ~DisplayPort() = default;
     // Wakes it with one event that moves nothing, once for each helper at most. `still` is asked right before that, on another
-    // thread, and the input has to be on `desktop`.
-    virtual bool begin_wake(Desktop desktop, std::function<bool()> still) = 0;
+    // thread.
+    virtual bool begin_wake(const WakeFor& screen, std::function<bool()> still) = 0;
     virtual std::optional<agent_link::Wake> finished() = 0; // Once.
     virtual bool idle() const = 0;                          // No wake is going on.
     virtual bool keep(bool on) = 0;                         // Asks Windows to leave it on, or takes that back. Gives what holds now.

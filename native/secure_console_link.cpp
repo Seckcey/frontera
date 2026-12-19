@@ -57,7 +57,7 @@ constexpr auto walk = [](auto& f, auto& m) {
         return f.number(m.revision) && m.revision && moment(m.look) && moment(m.at) && f.number(m.stamp.generation) && f.number(m.stamp.mapping) && (m.stamp.generation || !m.stamp.mapping) &&
                f.number(m.context) && f.number(m.layout) && (m.layout || !m.stamp.mapping) && f.number(m.page_revision) && (m.stamp.mapping || !m.page_revision);
     case Op::revoke: return f.number(m.revision) && m.revision != 0;
-    case Op::wake: return f.number(m.revision) && m.revision && moment(m.look) && moment(m.at);
+    case Op::wake: return f.number(m.revision) && m.revision && moment(m.look) && moment(m.at) && f.number(m.session) && m.session && yes(m.prelogon);
     case Op::keep: return f.number(m.revision) && m.revision && yes(m.on) && moment(m.at);
     case Op::display: return f.number(m.revision) && m.revision && choice(f, m.woken, 8) && yes(m.on);
     case Op::finish:

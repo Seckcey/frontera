@@ -67,7 +67,8 @@ struct Message {
     std::uint64_t at = 0;                             // permit, wake, keep: its end; look, page: when Windows was asked
     staff_console::Stamp stamp;                       // permit; account has the last one
     std::uint32_t context = 0, layout = 0;            // permit: the Agent's own numbers
-    std::uint32_t session = 0;                        // look
+    std::uint32_t session = 0;                        // look; wake: the one that it is for
+    bool prelogon = false;                            // wake: nobody has signed in there. Otherwise somebody has, and it is locked
     Desktop desktop{};                                // look
     bool ui_access = false;                           // look
     std::optional<LayoutIdentity> display;            // look

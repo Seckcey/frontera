@@ -49,7 +49,7 @@ std::string describe(const AgentMessage& m) {
     switch (m.op) {
     case AgentOp::open: f("helper", m.helper)("peer", hex(m.peer_link))("section", m.section)("bytes", m.section_bytes)("channel", m.channel); break;
     case AgentOp::permit: f("revision", m.revision)("look", m.look)("at", m.at)("generation", m.stamp.generation)("mapping", m.stamp.mapping)("context", m.context)("layout", m.layout)("page", m.page_revision); break;
-    case AgentOp::wake: f("revision", m.revision)("look", m.look)("at", m.at); break;
+    case AgentOp::wake: f("revision", m.revision)("look", m.look)("at", m.at)("session", m.session)("prelogon", m.prelogon); break;
     case AgentOp::keep: f("revision", m.revision)("on", m.on)("at", m.at); break;
     case AgentOp::display: f("revision", m.revision)("woken", static_cast<int>(m.woken))("on", m.on); break;
     case AgentOp::revoke: f("revision", m.revision); break;
@@ -183,10 +183,10 @@ private:
 
 // A display that does nothing by itself. The test says when the other thread gets its turn.
 struct PlayedDisplay final : DisplayPort {
-    struct Seen { int wakes = 0, kept = 0, given = 0; bool on = false, waking = false, stuck = false; Desktop desktop{}; std::function<bool()> still; std::optional<agent_link::Wake> result; };
+    struct Seen { int wakes = 0, kept = 0, given = 0; bool on = false, waking = false, stuck = false; WakeFor screen{}; std::function<bool()> still; std::optional<agent_link::Wake> result; };
     std::shared_ptr<Seen> seen;
     explicit PlayedDisplay(std::shared_ptr<Seen> it) : seen(std::move(it)) {}
-    bool begin_wake(Desktop desktop, std::function<bool()> still) override { ++seen->wakes; seen->waking = true; seen->desktop = desktop; seen->still = std::move(still); return true; }
+    bool begin_wake(const WakeFor& screen, std::function<bool()> still) override { ++seen->wakes; seen->waking = true; seen->screen = screen; seen->still = std::move(still); return true; }
     std::optional<agent_link::Wake> finished() override { return std::exchange(seen->result, std::nullopt); }
     bool idle() const override { return !seen->waking; }
     bool keep(bool on) override { if (on && !seen->on) ++seen->kept; if (!on && seen->on) ++seen->given; return seen->on = on || (seen->on && seen->stuck); }
@@ -246,6 +246,8 @@ struct World {
     std::vector<std::uint8_t> memory = std::vector<std::uint8_t>(slot_header_bytes + 64 * 48 * 4);
     std::unique_ptr<ConsoleHelper> helper;
     std::unique_ptr<staff_peer::SharedHelper> peer;
+    std::function<void()> in_clock; // Whenever the helper itself asks for the time.
+    std::thread::id own_thread = std::this_thread::get_id();
     bool attaches = true, looking = true, permitting = true;
     std::uint64_t revision = 0, look = 0, last_permit = 0, last_look = 0;
     std::uint32_t width = 64, layout_number = 1, context = 1, number = 0;
@@ -264,7 +266,7 @@ struct World {
             made.peer = std::move(end);
             made.memory = memory;
             return made;
-        }, std::make_unique<Screen>(stage), [now = now] { return now->load(); }, std::make_unique<PlayedDisplay>(display));
+        }, std::make_unique<Screen>(stage), [this] { if (in_clock && std::this_thread::get_id() == own_thread) in_clock(); return now->load(); }, std::make_unique<PlayedDisplay>(display));
         auto end = std::make_unique<End<SlotMessage, PeerCodec, false>>(slot_wire);
         end->allowed = [order = std::make_shared<peer_link::Order>()](const SlotMessage& m) { return order->next(m); };
         peer = std::make_unique<staff_peer::SharedHelper>(std::move(end), memory);
@@ -500,6 +502,55 @@ void permissions() {
         own.run(200'000);
         check(own.pages().substr(1).find('I') != std::string::npos && own.last(AgentOp::page)->page_revision > before, "then the page begins with a new first picture: " + own.pages());
     }
+    { // Leave ran out while newer leave was still in the pipe. That is a break, and the page begins again.
+        World gap;
+        gap.open().run(400'000);
+        gap.permitting = gap.looking = false;
+        gap.see();
+        gap.step();
+        gap.agent.send(gap.permission(true, 100'000));
+        gap.step();
+        *gap.now += 60'000;
+        gap.see();
+        gap.helper->step();
+        gap.listen();
+        const auto next = gap.permission(true, 250'000); // Given in time, but it stays in the pipe for too long.
+        *gap.now += 40'000;
+        gap.agent.send(next);
+        const auto initial = [&] { const auto all = gap.pages(); return std::count(all.begin(), all.end(), 'I'); };
+        const auto before = initial();
+        check(gap.until([&] { return initial() == before + 1; }, 30), "a break that nobody looked at still needs a new first picture: " + gap.pages());
+    }
+    { // Windows would not say what is in front, and the Agent has hung. Nothing of the page stays here.
+        World blind;
+        blind.open().run(400'000);
+        blind.permitting = blind.looking = false;
+        blind.helper->looked(std::nullopt, *blind.now);
+        blind.run(60'000);
+        blind.see();
+        blind.step();
+        blind.agent.send(blind.permission(true));
+        const auto count = blind.count(AgentOp::page);
+        check(blind.until([&] { return blind.count(AgentOp::page) > count; }, 30) && blind.last(AgentOp::page)->comparison == PageComparison::initial, "it was forgotten, although nobody asked for an account");
+    }
+    { // A picture that ends while it is being copied into the memory. Nobody ever hears of it.
+        World slow;
+        slow.open().run(300'000);
+        slow.permitting = slow.looking = false;
+        std::uint64_t jump = 0;
+        slow.in_clock = [&] { if (jump && slow.empty() == false) { *slow.now = jump; jump = 0; } };
+        slow.see();
+        slow.step();
+        slow.agent.send(slow.permission(true, 200'000));
+        jump = *slow.now + 200'000;
+        check(slow.peer->begin(slow.wanted()), "asked");
+        std::optional<staff_peer::CaptureAnswer> answer;
+        check(slow.until([&] { answer = slow.peer->finished(); return answer.has_value(); }, 90) && !jump, "the time ran out in the middle of copying");
+        check(!answer->picture && slow.empty(), "so there is no picture, and the memory is empty");
+        slow.revoke();
+        slow.run(50'000);
+        check(slow.last(AgentOp::account)->publication == 0, "and it does not count as one");
+    }
     { // Without anything to do, nothing is done.
         World lazy;
         lazy.stage->winlogon = false;
@@ -640,6 +691,8 @@ void displays() {
     const auto wake = [](World& it, std::uint64_t lasts = 250'000) {
         auto made = it.permission(false, lasts);
         made.op = AgentOp::wake;
+        made.session = 2;
+        made.prelogon = true;
         it.agent.send(made);
         it.step();
         return made.revision;
@@ -650,7 +703,7 @@ void displays() {
         it.permitting = false;
         it.open().run(100'000);
         const auto revision = wake(it);
-        check(it.display->wakes == 1 && it.display->desktop == Desktop::winlogon && it.display->still() && !it.last(AgentOp::display), "a wake goes to the desktop that the Agent has seen");
+        check(it.display->wakes == 1 && it.display->screen.desktop == Desktop::winlogon && it.display->screen.session == 2 && it.display->screen.prelogon && it.display->still() && !it.last(AgentOp::display), "a wake goes to the desktop that the Agent has seen");
         it.display->waking = false;
         it.display->result = agent_link::Wake::sent;
         it.step();
@@ -667,13 +720,14 @@ void displays() {
         it.agent.send(World::message(AgentOp::finish));
         check(it.until([&] { it.peer->given_back(); return it.helper->over(); }, 60) && it.heard.back().op == AgentOp::finished && !it.display->on && it.display->given == 2, "and so does the end");
     }
-    for (const auto* reason : {"late", "old look", "another display", "older number"}) {
+    for (const auto* reason : {"late", "old look", "another display", "older number", "another session"}) {
         const std::string_view why(reason);
         World it;
         it.permitting = false;
         it.open().run(100'000);
         auto made = it.permission(false, why == "late" ? 1 : 250'000);
         made.op = AgentOp::wake;
+        made.session = why == "another session" ? 3 : 2;
         if (why == "late") *it.now += 10;
         if (why == "old look") made.look += 9;
         if (why == "another display") { it.width = 65; it.see(); it.step(); }
@@ -879,6 +933,7 @@ void real_agent_end() {
                 made.helper = made.section_bytes = 1;
                 made.peer_link = peer_id;
                 made.section = made.revision = made.look = made.at = made.sequence = 1;
+                made.session = 1;
                 made.channel = 2;
                 agent.send(*agent_link::encode(made, agent_id, ++said));
             };

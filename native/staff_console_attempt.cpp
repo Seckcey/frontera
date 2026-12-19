@@ -248,6 +248,7 @@ void ConsoleAttempt::produce() {
             capturing_.reset();
             picture_until_ = std::min(picture_until_, answer->until); // The helper may have begun it before it was asked.
             if (!right) return stop(End::helper_lost, "wrong_picture");
+            if (sockets_.now().monotonic >= picture_until_) answer->picture.clear(); // It ended on its way here, so there is none.
             const auto room = stopping_ ? 0 : transport_->picture_room();
             if (state_->end_capture(now(), scope_, capture_, static_cast<bool>(answer->picture)) && answer->picture) {
                 const auto print = fingerprint(answer->picture);
