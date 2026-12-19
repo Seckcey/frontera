@@ -49,7 +49,7 @@ type staffTunnelResponse struct {
 }
 
 func staffTunnelLeaseDeviceOp(op string) bool {
-	return op == "poll" || op == "registration_open" || op == "registration_status"
+	return op == "poll" || op == "registration_open" || op == "registration_status" || op == "console_locked"
 }
 
 type staffTunnelRegistrationResponse struct {
@@ -280,6 +280,8 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 	}
 
 	switch request.op {
+	case "console_locked":
+		// Only the authenticated device identity and generation. No keys or staff fields.
 	case "poll":
 		if !request.parsePublicKey(fields["public_key"]) ||
 			!unmarshalStaffTunnelHexNonzero(fields["lease"], request.lease[:]) {

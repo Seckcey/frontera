@@ -48,8 +48,9 @@ type StaffTunnelConfig struct {
 
 type staffTunnelOnline struct {
 	staffTunnelAdmission
-	expiresAt  time.Time
-	superseded bool
+	expiresAt    time.Time
+	superseded   bool
+	awaitingPoll bool
 }
 
 type staffTunnelOutcome struct {
@@ -165,16 +166,18 @@ type StaffTunnelHandler struct {
 	outcomeWG        sync.WaitGroup
 	inFlightReceipts sync.WaitGroup
 
-	mu              sync.Mutex
-	closed          bool
-	online          *staffTunnelOnline
-	pendingLease    *staffTunnelPendingLease
-	retiredLease    staffTunnelAdmission
-	pendingOutcomes int
-	attempt         *staffTunnelAttempt
-	receipt         *staffTunnelReceipt
-	reservations    int
-	destinationIdle chan struct{}
+	mu               sync.Mutex
+	closed           bool
+	online           *staffTunnelOnline
+	lockedGeneration uint64
+	lockedUntil      time.Time
+	pendingLease     *staffTunnelPendingLease
+	retiredLease     staffTunnelAdmission
+	pendingOutcomes  int
+	attempt          *staffTunnelAttempt
+	receipt          *staffTunnelReceipt
+	reservations     int
+	destinationIdle  chan struct{}
 }
 
 // NewStaffTunnelHandler validates cfg and creates a dedicated single-scope v2 gateway handler.
@@ -572,6 +575,8 @@ func (h *StaffTunnelHandler) dispatch(ctx context.Context, req staffTunnelReques
 	h.syncAndExpire()
 
 	switch req.op {
+	case "console_locked":
+		return h.applyConsoleLocked(ctx, req)
 	case "poll":
 		return h.applyPoll(ctx, req)
 	case "registration_open":
@@ -612,6 +617,37 @@ func (h *StaffTunnelHandler) checkOnlineGenerationLocked(now time.Time, gen uint
 	return true, staffTunnelRetireWork{}
 }
 
+// This advisory can suspend availability, never grant it. It does not renew or
+// retire leases, acknowledge Stop, or change the lifetime of an active grant.
+const consoleLockLifetime = 15 * time.Second
+
+func (h *StaffTunnelHandler) applyConsoleLocked(ctx context.Context, req staffTunnelRequest) staffTunnelResponse {
+	h.mu.Lock()
+	if h.closed || ctx.Err() != nil || req.enrollment.Generation == 0 {
+		h.mu.Unlock()
+		return staffTunnelResponse{State: staffTunnelUnavailableState}
+	}
+	now := h.now()
+	h.lockedGeneration = req.enrollment.Generation
+	h.lockedUntil = now.Add(consoleLockLifetime)
+	var work staffTunnelRetireWork
+	if h.online != nil && h.online.enrollment.Generation == req.enrollment.Generation {
+		h.online.awaitingPoll = true
+		// A launch requested for the old desktop must not outlive the lock.
+		// Connected sessions retain their ordinary signed cleanup and receipt path.
+		if cur := h.attempt; cur != nil && cur.enrollment == h.online.enrollment && cur.phase != attemptPhaseConnected {
+			work = h.detachAttemptLocked(now, true)
+		}
+	}
+	h.mu.Unlock()
+	h.runRetireWork(work)
+	return staffTunnelResponse{State: "locked"}
+}
+
+func (h *StaffTunnelHandler) consoleLocked(now time.Time, generation uint64) bool {
+	return h.lockedGeneration == generation && now.Before(h.lockedUntil)
+}
+
 func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelRequest) staffTunnelResponse {
 	unavailable := staffTunnelResponse{State: staffTunnelUnavailableState}
 	h.mu.Lock()
@@ -630,6 +666,7 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 		h.online = &staffTunnelOnline{
 			staffTunnelAdmission: h.pendingLease.staffTunnelAdmission,
 			expiresAt:            now.Add(milepostOnlineLifetime),
+			awaitingPoll:         h.consoleLocked(now, req.enrollment.Generation),
 		}
 		h.pendingLease = nil
 		h.mu.Unlock()
@@ -642,8 +679,9 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 		return unavailable
 	}
 	h.online.expiresAt = now.Add(milepostOnlineLifetime)
+	h.online.awaitingPoll = h.consoleLocked(now, req.enrollment.Generation)
 	cur := h.attempt
-	if cur != nil && cur.phase == attemptPhaseLaunch &&
+	if !h.online.awaitingPoll && cur != nil && cur.phase == attemptPhaseLaunch &&
 		cur.enrollment == h.online.enrollment && now.Before(cur.ticket.ExpiresAt) {
 		resp := staffTunnelResponse{
 			State:     "launch",
@@ -670,7 +708,12 @@ func (h *StaffTunnelHandler) applyStatus(req staffTunnelRequest) staffTunnelResp
 	}
 	now := h.now()
 	work := h.expireTimestampsLocked(now)
-	if h.online == nil {
+	if h.consoleLocked(now, req.enrollment.Generation) {
+		h.mu.Unlock()
+		h.runRetireWork(work)
+		return staffTunnelResponse{State: "locked"}
+	}
+	if h.online == nil || (h.online.awaitingPoll && h.online.enrollment.Generation == req.enrollment.Generation) {
 		h.mu.Unlock()
 		h.runRetireWork(work)
 		return staffTunnelResponse{State: "waiting"}
@@ -717,7 +760,8 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			h.runRetireWork(genWork)
 			return unavailable
 		}
-		if req.enrollment != h.online.enrollment || h.attempt != nil {
+		if req.enrollment != h.online.enrollment || h.attempt != nil || h.online.awaitingPoll ||
+			h.consoleLocked(now, req.enrollment.Generation) {
 			h.mu.Unlock()
 			return unavailable
 		}
@@ -752,6 +796,7 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 		now = h.now()
 		if h.closed || ctx.Err() != nil || h.attempt != pending || pending.cancelled ||
 			h.online == nil || h.online.superseded || h.online.enrollment != req.enrollment ||
+			h.online.awaitingPoll || h.consoleLocked(now, req.enrollment.Generation) ||
 			!now.Before(h.online.expiresAt) || audit.Outcome != Allowed || !now.Before(ticket.ExpiresAt) {
 			if h.attempt == pending {
 				h.attempt = nil
@@ -1575,15 +1620,19 @@ func (h *StaffTunnelHandler) sanitizeResponse(req staffTunnelRequest, resp staff
 				Challenge: resp.Challenge,
 			}
 		}
+	case "console_locked":
+		if resp.State == "locked" && hasNoExtraResponseFields(resp) {
+			return staffTunnelResponse{Protocol: staffTunnelProtocol, State: "locked"}
+		}
 	case "status":
 		switch resp.State {
-		case "waiting":
+		case "waiting", "locked":
 			if !hasNoExtraResponseFields(resp) {
 				return unavailable
 			}
 			return staffTunnelResponse{
 				Protocol: staffTunnelProtocol,
-				State:    "waiting",
+				State:    resp.State,
 			}
 		case "ready":
 			if resp.Attempt != "" || resp.StaffID != 0 || resp.Role != "" || resp.Challenge != "" ||
