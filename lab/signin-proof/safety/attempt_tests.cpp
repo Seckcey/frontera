@@ -76,7 +76,7 @@ struct Stage {
     int asked = 0, given = 0, live = 0;
 
     // What the helper does with the technician's keys.
-    struct Key { staff_console::Stamp stamp; std::uint32_t number = 0; std::uint64_t until = 0; std::string text; };
+    struct Key { staff_console::Stamp stamp; std::uint32_t number = 0; std::uint64_t until = 0; std::string text; std::uint32_t painted_ms = 0; };
     std::vector<Key> keys;
     std::vector<staff_console::Stamp> paints;
     std::deque<staff_console::Delivery> outcomes; // For the next ones. Delivered when it is empty.
@@ -122,7 +122,6 @@ struct FakeHelper final : HelperPort {
 
     std::optional<staff_console::Stamp> screen;
     std::deque<std::pair<std::uint32_t, double>> under_way;
-    std::uint32_t late = 0; // This one came after its own end.
     bool left = false;
     double left_at = 0;
     bool painted(staff_console::Stamp stamp, View proof) override {
@@ -139,14 +138,14 @@ struct FakeHelper final : HelperPort {
         const auto read = staff_console::read_proof(proof);
         check(read && read->message.op == staff_console::Op::input, "every event comes with what the viewer signed");
         check(static_cast<double>(until_us) <= (clock.time.monotonic + 250) * 1'000 && (stage.keys.empty() || number == stage.keys.back().number + 1), "each with its own number and an end");
-        stage.keys.push_back({stamp, number, until_us, std::string(read->message.body.begin(), read->message.body.end())});
+        stage.keys.push_back({stamp, number, until_us, std::string(read->message.body.begin(), read->message.body.end()), read->painted_ms});
         under_way.emplace_back(number, clock.time.monotonic + stage.types_ms);
-        if (static_cast<double>(until_us) <= clock.time.monotonic * 1'000) late = number;
+        check(static_cast<double>(until_us) > clock.time.monotonic * 1'000, "and nothing is sent without leave");
         return true;
     }
     std::optional<InputAnswer> answered() override {
         if (under_way.empty() || !stage.types || clock.time.monotonic < under_way.front().second) return std::nullopt;
-        InputAnswer answer{*screen, under_way.front().first, under_way.front().first == late ? staff_console::Delivery::refused : staff_console::Delivery::delivered};
+        InputAnswer answer{*screen, under_way.front().first, staff_console::Delivery::delivered};
         under_way.pop_front();
         if (!stage.outcomes.empty()) { answer.delivery = stage.outcomes.front(); stage.outcomes.pop_front(); }
         return answer;
@@ -928,7 +927,6 @@ void typing() {
         it.say(World::key("Shift", 16));
         it.say(World::key("Shift", 16, false));
         it.turn();
-        const auto said = it.port.time.monotonic;
         const auto paints = it.stage.paints.size();
         const auto shown = it.shown;
         it.stage.shade = 40;
@@ -938,22 +936,27 @@ void typing() {
         it.stage.types = true;
         it.run(40);
         check(it.stage.keys.size() == 3 && it.stage.paints.size() == paints + 1, "then everything goes on, in order");
-        check(it.stage.keys[1].until <= static_cast<std::uint64_t>((said + 250) * 1'000), "the wait has not given the first one any more time");
-        check(it.stage.keys[2].until > static_cast<std::uint64_t>(it.port.time.monotonic * 1'000), "and the one for the new picture has its own");
+        check(it.stage.keys[1].until > static_cast<std::uint64_t>(it.port.time.monotonic * 1'000) && it.stage.keys[1].painted_ms == it.stage.keys[0].painted_ms, "under the leave of now, and with its age as the viewer has signed it");
         it.run(300);
         check(it.viewer_generation == before && !it.stage.left, "so the screen goes on");
     }
-    { // It waited too long.
+    for (const bool gap : {false, true}) { // Leave runs out while a key waits, and new leave is there before anybody has looked at the clock.
         World it;
         it.desktop();
         it.start().run(300);
+        const auto before = it.viewer_generation;
         it.stage.types = false;
         it.say(World::key("Shift", 16));
         it.say(World::key("Shift", 16, false));
-        it.run(260);
+        it.turn();
+        check(it.stage.keys.size() == 1, "the end of a key waits");
+        it.port.pass(gap ? 250 : 100);
+        it.permit();
         it.stage.types = true;
         it.run(40);
-        check(it.stage.keys.size() == 2 && it.stage.left == 1, "the helper refuses it, whatever is allowed by now, and the screen is left");
+        check(it.stage.keys.size() == (gap ? 1u : 2u) && it.stage.left == (gap ? 1 : 0), gap ? "it never goes on after a gap, and the screen is left" : "it goes on when there was none");
+        it.run(400);
+        check(it.viewer_generation == before + (gap ? 1 : 0) && it.may_type(), "and the technician goes on");
     }
     for (const bool lost : {false, true}) { // Nobody knows what became of a key, or a key stayed down.
         World it;

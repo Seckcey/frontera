@@ -61,7 +61,6 @@ public:
     static constexpr double fresh_ms = 250;  // Older facts about Windows allow nothing.
     static constexpr double pace_ms = 100;   // Between two pictures.
     static constexpr double poll_ms = 5;     // While a helper or the encoder is busy.
-    static constexpr double transport_ms = 250; // For a picture on its way to the viewer, and for what is typed on it on its way back.
     static constexpr std::size_t max_typed = 32, max_under_way = 16; // Events that wait here, and those that the helper has.
 
     using OpenHelper = std::function<std::unique_ptr<HelperPort>(const control::Message&)>;
@@ -136,7 +135,6 @@ private:
     struct Typed { // One event that still waits for its turn, or the word that a picture was painted. It is wiped when it goes.
         staff_console::FrameRef frame;
         bool painted = false;
-        double until = 0; // On the monotonic clock, from when it came. No later permit or picture ever extends it.
         std::uint32_t sequence = 0, elapsed = 0, slot = 0;
         staff_console::Effect effect{};
         staff_console::InputAction action;
@@ -152,7 +150,6 @@ private:
     bool leaves_down(const Sent& word) const;
     std::deque<Sent> under_way_;
     std::set<std::uint32_t> held_; // Keys and buttons that are down on this screen.
-    double published_at_ = 0, acknowledged_at_ = 0; // When the last picture and the last one that was painted were taken, by this clock.
     staff_console::InputRate rate_{24};
     bool input_lost_ = false;
     std::uint64_t last_picture_ = 0, sent_picture_ = 0; // Fingerprints. They never leave this process.

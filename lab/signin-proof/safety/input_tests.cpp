@@ -253,7 +253,12 @@ struct World {
         made.body.assign(text.begin(), text.end());
         return sign(made, painted.value_or(static_cast<std::uint32_t>((*now - taken_at) / 1'000)));
     }
-    bool give(const std::vector<std::uint8_t>& proof, std::uint64_t lasts = 200'000) { return input->dispatch({++dispatches, *now + lasts, proof}); }
+    bool give(const std::vector<std::uint8_t>& proof) { return input->dispatch({++dispatches, proof}); }
+    // One whose times cannot be right, so it is refused as soon as it is here: painted before the picture was taken.
+    std::vector<std::uint8_t> untimely(const std::string& text) { return event(text, ++sequence, static_cast<std::uint32_t>((*now - taken_at) / 1'000) + 6); }
+    void pass(std::uint64_t us) { // The Agent renews its leave all the time.
+        for (std::uint64_t step; us; us -= step) { step = std::min<std::uint64_t>(us, 80'000); *now += step; permit(); }
+    }
     bool say(const std::string& text) { return give(event(text, ++sequence)); }
     static std::string key(const std::string& name, int code, bool down = true) { return "{\"type\":\"key\",\"key\":\"" + name + "\",\"vk\":" + std::to_string(code) + ",\"down\":" + (down ? "true}" : "false}"); }
     static std::string button(int number, bool down) { return "{\"type\":\"button\",\"button\":" + std::to_string(number) + ",\"down\":" + (down ? "true}" : "false}"); }
@@ -467,8 +472,8 @@ void refusals() {
     refused("no new picture for two seconds", [](World& it) { *it.now += 2'000'000; it.permit(); });
     // When.
     refused("a permission that has run out", [](World& it) { *it.now += 250'000; });
-    refused("an event that has run out on its way", [](World& it) { it.give(it.event(World::key("a", 65), 1), 0); }, ScreenKind::sign_in, false);
-    refused("an event that took a quarter of a second", [](World& it) { const auto proof = it.event(World::key("a", 65), 1); *it.now += 250'000; it.permit(); it.give(proof); }, ScreenKind::sign_in, false);
+    refused("an event that took a second", [](World& it) { const auto proof = it.event(World::key("a", 65), 1); it.pass(1'000'000); it.give(proof); }, ScreenKind::sign_in, false);
+    refused("a picture and an event that took a second together", [](World& it) { it.pass(1'400'000); it.give(it.event(World::key("a", 65), 1, 400)); }, ScreenKind::sign_in, false);
     refused("a paint before the picture was taken", [](World& it) { it.give(it.event(World::key("a", 65), 1, 6)); }, ScreenKind::sign_in, false);
     refused("time that goes back", [](World& it) { it.elapsed = 500; it.say(World::key("Enter", 13)); check(it.outcome() == InputOutcome::delivered, "the first one"); it.clear(); it.elapsed = 499; });
     // What is allowed.
@@ -666,10 +671,10 @@ void late_releases() {
         it.permit();
     };
     const std::pair<const char*, std::function<void(World&)>> ways[] = {
-        {"an end that took too long", [=](World& it) { const auto late = it.event(shift, ++it.sequence); *it.now += 250'000; it.permit(); it.give(late); }},
-        {"an end whose time was over", [=](World& it) { it.give(it.event(shift, ++it.sequence), 0); }},
+        {"an end that took too long", [=](World& it) { const auto late = it.event(shift, ++it.sequence); it.pass(1'000'000); it.give(late); }},
+        {"an end whose times cannot be right", [=](World& it) { it.give(it.untimely(shift)); }},
         {"an end for a picture from before", [=](World& it) { const auto late = it.event(shift, ++it.sequence); it.show(); it.give(late); }},
-        {"a late word for everything", [=](World& it) { it.give(it.event(word, ++it.sequence), 0); }},
+        {"a late word for everything", [=](World& it) { it.give(it.untimely(word)); }},
         {"something that nobody can read", [](World& it) { it.say(World::key("Dead", 222, false)); }},
     };
     for (const auto& [what, late] : ways) {
@@ -685,7 +690,7 @@ void late_releases() {
         it.say(World::move(0, 0));
         it.say(World::button(0, true));
         check(it.outcome() == InputOutcome::delivered, "a button is down");
-        it.give(it.event(World::button(0, false), ++it.sequence), 0);
+        it.give(it.untimely(World::button(0, false)));
         gone(it, "m0,0 +b0 -b0", "the late end of a click");
     }
     { // The beginning is still under way. Nobody knows yet whether it arrives.
@@ -693,7 +698,7 @@ void late_releases() {
         it.stage->hangs = true;
         it.say(World::key("Shift", 16));
         check(it.until([&] { return it.stage->hung.load(); }), "Windows takes its time");
-        it.give(it.event(shift, ++it.sequence), 0);
+        it.give(it.untimely(shift));
         check(it.input->ended(), "the screen ends all the same");
         it.stage->hangs = false;
         SetEvent(it.stage->go_on);
@@ -702,43 +707,91 @@ void late_releases() {
     { // Nothing of these was ever down.
         World it(ScreenKind::ordinary);
         it.say(World::key("Shift", 16));
-        it.give(it.event(World::key("Enter", 13, false), ++it.sequence), 0);
+        it.give(it.untimely(World::key("Enter", 13, false)));
         it.say(World::key("a", 65));
-        it.give(it.event(World::key("a", 65, false), ++it.sequence), 0);
+        it.give(it.untimely(World::key("a", 65, false)));
         check(it.outcome() == InputOutcome::refused && !it.input->ended() && it.input->account().held == 1, "the end of another key, or of a character, changes nothing");
         it.say(shift);
         check(it.outcome() == InputOutcome::delivered && it.settled().held == 0, "and the desktop goes on");
     }
 }
 
-// An event that waits keeps what it came with: its picture, and the moment at which it is too late.
+// An event that waits keeps what it came with: its picture, and the moment at which it is too late. Leave has to be there without
+// any gap, and then a newer one is as good as the one that it came under.
 void waiting() {
-    for (const bool later_picture : {true, false}) {
-        World it;
+    const auto permit = [](World& it, std::uint64_t lasts) { it.permit(lasts); };
+    const std::tuple<const char*, std::function<void(World&)>, bool, bool> cases[] = { // What happens meanwhile, whether the letter is typed, and whether the screen goes on.
+        {"nothing", [](World&) {}, true, true},
+        {"another box, and the technician sees that", [](World& it) { show_other_box(*it.stage); check(it.show(), "the new picture is painted"); }, false, false},
+        {"almost a quarter of a second, with leave all the time", [](World& it) { it.pass(249'999); }, true, true},
+        {"a quarter of a second, with leave all the time", [](World& it) { it.pass(250'000); }, false, false},
+        {"leave is renewed just before it ends", [=](World& it) { *it.now += 99'999; permit(it, 100'000); *it.now += 99'999; permit(it, 100'000); }, true, true},
+        {"leave ends", [](World& it) { *it.now += 100'000; }, false, false},
+        {"leave ends, and new leave comes at the same moment", [=](World& it) { *it.now += 100'000; permit(it, 100'000); }, false, false},
+        {"a withdrawal, and then leave for the next screen", [=](World& it) { it.input->withdraw(); it.permission.stamp = {2, 2}; permit(it, 250'000); }, false, true},
+    };
+    for (const bool at_the_end : {false, true}) // The letter waits for its turn, or it is the one that is about to be typed.
+        for (const auto& [what, happens, typed, goes_on] : cases) {
+            World it;
+            permit(it, 100'000);
+            std::atomic<bool> there{false}, go{false};
+            it.stage->at = [&, at_the_end, done = false](InputStage here) mutable { if (here == (at_the_end ? InputStage::before_delivery : InputStage::queued) && !std::exchange(done, true)) { there = true; while (!go) Sleep(0); } };
+            if (!at_the_end) it.say(World::move(10, 10)); // Nobody misses this one when it is refused.
+            if (at_the_end) it.say(World::key("a", 65));
+            check(it.until([&] { return there.load(); }), "one is on its way");
+            if (!at_the_end) check(it.say(World::key("a", 65)), "in time when it came");
+            happens(it);
+            go = true;
+            const auto name = std::string(at_the_end ? "at the last moment: " : "in the queue: ") + what;
+            check(it.outcome() == (typed ? InputOutcome::delivered : InputOutcome::refused) && (it.typed().find("+65 -65") != std::string::npos) == typed, name);
+            check(it.input->ended() == !goes_on, "and the technician looks again if something is missing, " + name);
+            check(!it.input->account().delivery_doubted && it.settled().held == 0, "without any doubt, " + name);
+        }
+    { // A gap with only a move in it costs nothing but the move, and one without anything nothing at all.
+        World it(ScreenKind::ordinary);
         std::atomic<bool> there{false}, go{false};
         it.stage->at = [&, done = false](InputStage here) mutable { if (here == InputStage::queued && !std::exchange(done, true)) { there = true; while (!go) Sleep(0); } };
-        it.say(World::move(10, 10)); // Nobody misses this one when it is refused.
-        check(it.until([&] { return there.load(); }), "one is on its way");
-        if (!later_picture) *it.now += 230'000; // Twenty milliseconds are left of the quarter of a second.
+        it.say(World::move(10, 10));
+        check(it.until([&] { return there.load(); }), "a move is on its way");
+        *it.now += 250'000;
         it.permit();
-        it.give(it.event(World::key("a", 65), ++it.sequence, 0));
-        if (later_picture) {
-            show_other_box(*it.stage);
-            check(it.show(), "the page has another box now, and the technician sees that");
-        } else {
-            *it.now += 20'000;
-            it.permit();
-        }
         go = true;
-        check(it.outcome() == InputOutcome::refused && it.typed().empty(), later_picture ? "but the letter was meant for the first one" : "the wait was too long, whatever is allowed now");
-    }
-    { // Up to the last moment.
-        World it;
-        it.stage->at = [&it, done = false](InputStage here) mutable { if (here == InputStage::before_delivery && !std::exchange(done, true)) { *it.now += 20'000; it.permit(); } };
-        *it.now += 230'000;
+        check(it.outcome() == InputOutcome::refused && it.typed().empty() && !it.input->ended(), "it goes nowhere");
+        *it.now += 300'000;
         it.permit();
-        check(it.give(it.event(World::key("a", 65), ++it.sequence, 0)), "in time when it came");
-        check(it.outcome() == InputOutcome::refused && it.typed().empty(), "and too late when it would have been typed");
+        it.say(World::key("a", 65));
+        check(it.outcome() == InputOutcome::delivered, "and the screen goes on");
+    }
+}
+
+// The way of a picture to the technician and of an event back may take a second, for somebody who is far away. The Agent's leave is
+// for a quarter of a second at most and has nothing to do with that.
+void far_away() {
+    const std::tuple<std::uint64_t, std::uint32_t, bool> trips[] = {{0, 0, true}, {222'000, 0, true}, {999'000, 0, true}, {1'000'000, 0, false}, {1'499'000, 500, true}, {1'500'000, 500, false}};
+    for (const auto kind : {ScreenKind::sign_in, ScreenKind::ordinary})
+        for (const auto& [since, painted, good] : trips) {
+            World it(kind);
+            it.pass(since);
+            it.give(it.event(World::key("a", 65), ++it.sequence, painted));
+            check(it.outcome() == (good ? InputOutcome::delivered : InputOutcome::refused) && it.typed().empty() == !good, std::to_string(since / 1'000 - painted) + " ms on the way");
+        }
+    { // All of that was before it came. Here it still has its own quarter of a second.
+        World it;
+        it.stage->at = [&it, done = false](InputStage here) mutable { if (here == InputStage::before_delivery && !std::exchange(done, true)) it.pass(249'000); };
+        it.pass(999'000);
+        it.give(it.event(World::key("a", 65), ++it.sequence, 0));
+        check(it.outcome() == InputOutcome::delivered, "a long way and a wait");
+    }
+    { // A password of twenty letters, one every sixty milliseconds, with the trips that were measured and more.
+        World it;
+        for (int at = 0; at < 20; ++at) {
+            it.pass(60'000);
+            if (at % 3 == 0) check(it.show(), "pictures go on");
+            it.pass(40'000 + at * 5'000);
+            const std::string letter(1, static_cast<char>('a' + at));
+            it.give(it.event(World::key(letter, 65 + at), ++it.sequence, 0));
+            check(it.outcome() == InputOutcome::delivered, "letter " + std::to_string(at + 1));
+        }
     }
 }
 
@@ -808,7 +861,7 @@ void pointing() {
         it.stage->at = [&, done = false](InputStage here) mutable { if (here == InputStage::queued && !std::exchange(done, true)) { there = true; while (!go) Sleep(0); } };
         it.say(World::move(0, 0));
         check(it.until([&] { return there.load(); }), "a move is on its way");
-        check(!it.give(it.event(World::move(32'768, 32'768), ++it.sequence), 0), "the next one comes too late");
+        check(!it.give(it.untimely(World::move(32'768, 32'768))), "the next one is refused");
         it.say(World::button(0, true));
         go = true;
         check(it.outcome() == InputOutcome::refused && it.typed() == "m0,0", "and its click never hits where the first one went");
@@ -975,9 +1028,9 @@ void lanes() {
         it.show();
         it.say(World::key("Shift", 16));
         check(it.until([&] { return it.count(Op::result) == 1; }), "a key is held");
-        auto late = it.made(Op::dispatch, it.it.event(World::key("Shift", 16, false), ++it.it.sequence));
+        auto late = it.made(Op::dispatch, it.it.untimely(World::key("Shift", 16, false)));
         late.dispatch = ++it.dispatched;
-        late.until = *it.it.now;
+        late.until = *it.it.now + 200'000;
         it.hear(std::move(late));
         it.permit();
         check(it.until([&] { return it.lane->account().held == 0; }) && it.it.typed() == "+42 -42", "the key is let go all the same");
@@ -985,6 +1038,16 @@ void lanes() {
         check(it.until([&] { return it.count(Op::input_closed) == 1; }) && it.it.typed() == "+42 -42", "and nothing more is typed on that screen");
         it.fence();
         check(it.until([&] { return it.lane->settled(); }) && last(it).inputs_released && !last(it).delivery_doubted, "which settles like any other");
+    }
+    { // The leave that the peer had when it sent a key has run out. This helper's own has not.
+        Lane it(ScreenKind::sign_in);
+        it.permit();
+        it.show();
+        auto message = it.made(Op::dispatch, it.it.event(World::key("a", 65), ++it.it.sequence));
+        message.dispatch = ++it.dispatched;
+        message.until = *it.it.now - 9'000;
+        it.hear(std::move(message));
+        check(it.until([&] { return it.count(Op::result) == 1; }) && last(it).outcome == InputOutcome::delivered && it.it.typed() == "+65 -65", "only the Agent's own word to this helper counts");
     }
     {
         Lane it(ScreenKind::sign_in);
@@ -1141,6 +1204,7 @@ int main(int count, char** values) {
         releases();
         late_releases();
         waiting();
+        far_away();
         last_character();
         pointing();
         cleanup();

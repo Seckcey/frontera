@@ -314,7 +314,6 @@ void ConsoleAttempt::publish(EncodedPicture& made) {
         transport_->send_console_picture(made.ref.stamp, made.jpeg.view(), picture_nonce_, std::min(picture_until_, cutoff()),
                                          [&](const staff_console::FrameRef& frame) { return allowed(sockets_.now().monotonic) && sockets_.now().monotonic < picture_until_ && state_->frame(now(), scope_, capture_, frame); })) {
         sent_picture_ = last_picture_;
-        published_at_ = begun_;
         return;
     }
     if (!stopping_) state_->return_capture(now(), scope_, made.ref.number);
@@ -347,7 +346,6 @@ bool ConsoleAttempt::console(const staff_console::Message& message, View proof) 
     // Whatever the viewer has typed on the picture before comes first.
     if (message.op == staff_console::Op::ack) {
         if (stopping_) return true;
-        acknowledged_at_ = published_at_; // There is never more than one on its way.
         Typed answer;
         answer.frame = frame;
         answer.painted = true;
@@ -368,10 +366,6 @@ bool ConsoleAttempt::console(const staff_console::Message& message, View proof) 
         event.frame = frame;
         event.sequence = message.input_sequence;
         event.elapsed = message.elapsed_ms;
-        // How long it may take is decided now: a quarter of a second for the picture and the event together, see
-        // secure_console_input.cpp. The helper knows better than this process when the picture was taken, and decides that for itself.
-        const auto read = staff_console::read_proof(proof);
-        event.until = std::min(cutoff(), read ? acknowledged_at_ + read->painted_ms + transport_ms : 0.0);
         // What nobody can name is still sent on, because its number is used up at both ends. The helper refuses it. It can have been
         // meant to let go of something.
         if (const auto action = staff_console::read_action(message.body)) event.action = *action; else event.action.kind = Kind::release;
@@ -412,7 +406,7 @@ void ConsoleAttempt::type() {
         const auto number = state_->begin_input(now(), event.frame, event.sequence, event.elapsed, event.effect, event.slot);
         bool sent = false;
         if (number) {
-            sent = allowed(sockets_.now().monotonic) && permit_->control && helper_ && helper_->dispatch(event.frame.stamp, number, static_cast<std::uint64_t>(event.until * 1'000), event.proof);
+            sent = allowed(sockets_.now().monotonic) && permit_->control && helper_ && helper_->dispatch(event.frame.stamp, number, static_cast<std::uint64_t>(cutoff() * 1'000), event.proof); // How old it may be is for the helper to say, which knows when the picture was taken.
             if (sent) under_way_.push_back({number, word.matters, word.effect, word.slot});
             else state_->complete_input(now(), scope_, number, staff_console::Delivery::refused); // It never left.
         }
