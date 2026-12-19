@@ -314,6 +314,7 @@ void ConsoleAttempt::publish(EncodedPicture& made) {
         transport_->send_console_picture(made.ref.stamp, made.jpeg.view(), picture_nonce_, std::min(picture_until_, cutoff()),
                                          [&](const staff_console::FrameRef& frame) { return allowed(sockets_.now().monotonic) && sockets_.now().monotonic < picture_until_ && state_->frame(now(), scope_, capture_, frame); })) {
         sent_picture_ = last_picture_;
+        published_at_ = begun_;
         return;
     }
     if (!stopping_) state_->return_capture(now(), scope_, made.ref.number);
@@ -343,7 +344,18 @@ bool ConsoleAttempt::granted(const TransportGrant& grant) {
 bool ConsoleAttempt::console(const staff_console::Message& message, View proof) {
     const staff_console::FrameRef frame{{message.generation, message.mapping}, message.frame};
     // The helper checks for itself that the viewer has painted a picture of this screen. Only then does it take events for it.
-    if (message.op == staff_console::Op::ack && state_->ack(now(), frame) && helper_ && permit_ && permit_->control) helper_->painted(frame.stamp, proof);
+    // Whatever the viewer has typed on the picture before comes first.
+    if (message.op == staff_console::Op::ack) {
+        if (stopping_) return true;
+        acknowledged_at_ = published_at_; // There is never more than one on its way.
+        Typed answer;
+        answer.frame = frame;
+        answer.painted = true;
+        answer.proof.assign(proof.begin(), proof.end());
+        typed_.push_back(std::move(answer));
+        type();
+        return true;
+    }
     if (message.op == staff_console::Op::input) {
         if (stopping_ || frame.stamp != state_->stamp()) return true; // Typed for a screen that is gone.
         if (typed_.size() >= max_typed) { // More than anybody can type. The viewer begins again with a screen that it has to look at first.
@@ -356,8 +368,13 @@ bool ConsoleAttempt::console(const staff_console::Message& message, View proof) 
         event.frame = frame;
         event.sequence = message.input_sequence;
         event.elapsed = message.elapsed_ms;
-        // What nobody can name is still sent on, because its number is used up at both ends. The helper refuses it.
-        if (const auto action = staff_console::read_action(message.body)) event.action = *action; else event.action.kind = Kind::key;
+        // How long it may take is decided now: a quarter of a second for the picture and the event together, see
+        // secure_console_input.cpp. The helper knows better than this process when the picture was taken, and decides that for itself.
+        const auto read = staff_console::read_proof(proof);
+        event.until = std::min(cutoff(), read ? acknowledged_at_ + read->painted_ms + transport_ms : 0.0);
+        // What nobody can name is still sent on, because its number is used up at both ends. The helper refuses it. It can have been
+        // meant to let go of something.
+        if (const auto action = staff_console::read_action(message.body)) event.action = *action; else event.action.kind = Kind::release;
         event.slot = event.action.slot();
         const bool holds = event.action.kind == Kind::key || event.action.kind == Kind::button;
         event.effect = event.action.kind == Kind::release ? Effect::release : holds && event.slot ? event.action.down ? Effect::down : Effect::up : Effect::none;
@@ -385,31 +402,48 @@ void ConsoleAttempt::type() {
         auto& event = typed_.front();
         const auto clock = sockets_.now().monotonic;
         if (event.frame.stamp != state_->stamp()) { typed_.pop_front(); continue; }
+        if (event.painted) {
+            if (state_->ack(now(), event.frame) && helper_ && permit_ && permit_->control) helper_->painted(event.frame.stamp, event.proof);
+            typed_.pop_front();
+            continue;
+        }
         if (under_way_.size() >= max_under_way || state_->input_waits(event.effect, event.slot) || !rate_.take(event.action, clock)) return;
-        const bool matters = event.action.kind != staff_console::InputAction::Kind::move;
+        const Sent word{0, event.action.kind != staff_console::InputAction::Kind::move, event.effect, event.slot};
         const auto number = state_->begin_input(now(), event.frame, event.sequence, event.elapsed, event.effect, event.slot);
         bool sent = false;
         if (number) {
-            sent = allowed(sockets_.now().monotonic) && permit_->control && helper_ && helper_->dispatch(event.frame.stamp, number, static_cast<std::uint64_t>(cutoff() * 1'000), event.proof);
-            if (sent) under_way_.emplace_back(number, matters);
+            sent = allowed(sockets_.now().monotonic) && permit_->control && helper_ && helper_->dispatch(event.frame.stamp, number, static_cast<std::uint64_t>(event.until * 1'000), event.proof);
+            if (sent) under_way_.push_back({number, word.matters, word.effect, word.slot});
             else state_->complete_input(now(), scope_, number, staff_console::Delivery::refused); // It never left.
         }
         typed_.pop_front();
-        if (!sent && matters) pause_input();
+        if (!sent && word.matters) pause_input(leaves_down(word));
     }
+}
+
+// Whether a key or a button stays down when this does not arrive.
+bool ConsoleAttempt::leaves_down(const Sent& word) const {
+    return word.effect == staff_console::Effect::release ? !held_.empty() : word.effect == staff_console::Effect::up && held_.contains(word.slot);
 }
 
 void ConsoleAttempt::hear_input() {
     if (!helper_ || !state_) return;
     while (const auto answer = helper_->answered()) {
-        bool matters = true;
-        if (!under_way_.empty() && under_way_.front().first == answer->dispatch) {
-            matters = under_way_.front().second;
+        Sent word;
+        if (!under_way_.empty() && under_way_.front().number == answer->dispatch) {
+            word = under_way_.front();
             under_way_.pop_front();
         }
-        if (answer->stamp == state_->stamp()) state_->complete_input(now(), scope_, answer->dispatch, answer->delivery);
         if (answer->delivery == staff_console::Delivery::unknown) input_lost_ = true;
-        if (answer->delivery == staff_console::Delivery::refused && matters && answer->stamp == state_->stamp()) pause_input();
+        if (answer->stamp != state_->stamp()) continue;
+        state_->complete_input(now(), scope_, answer->dispatch, answer->delivery);
+        if (answer->delivery == staff_console::Delivery::delivered) {
+            using staff_console::Effect;
+            if (word.effect == Effect::down) held_.insert(word.slot);
+            if (word.effect == Effect::up) held_.erase(word.slot);
+            if (word.effect == Effect::release) held_.clear();
+        }
+        if (answer->delivery == staff_console::Delivery::refused && word.matters) pause_input(leaves_down(word));
     }
     if (helper_->input_lost()) input_lost_ = true;
     if (input_lost_ && !stopping_) return stop(End::revoked, "input_unsettled"); // Nobody can say what became of a key, so nobody goes on.
@@ -419,14 +453,16 @@ void ConsoleAttempt::hear_input() {
 // The screen has changed, or it is over. What has not left yet never does.
 void ConsoleAttempt::leave_screen() {
     typed_.clear();
+    held_.clear(); // The helper lets go of everything when it hears this.
     if (helper_) helper_->leave_input();
 }
 
 // A key was lost. On a lock or sign-in screen nobody may go on with half a password, so this screen ends, and the next one begins
-// with a picture that the technician has to look at first. On a desktop the other keys go on.
-void ConsoleAttempt::pause_input() {
+// with a picture that the technician has to look at first. On a desktop the other keys go on, unless one would stay down: then
+// leaving the screen lets go of it.
+void ConsoleAttempt::pause_input(bool leaves_down) {
     if (stopping_ || !permit_ || state_->phase() == Phase::switching) return;
-    if (staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary && typed_.size() < max_typed) return;
+    if (staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary && typed_.size() < max_typed && !leaves_down) return;
     leave_screen();
     state_->authority(now(), scope_, true, false); // The next permit brings control back.
 }

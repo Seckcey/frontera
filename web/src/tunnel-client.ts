@@ -2051,13 +2051,14 @@ function runTunnelSession(
 
   const sendConsole = (message: ConsoleMessage, at = performance.now()): boolean => {
     // Whatever the page believes: only the picture that waits can be acknowledged, only the one that was acknowledged takes
-    // input, and only the last one of the screen before is cleared, once.
+    // input, and only the last one of the screen before is cleared, once. Something done before a picture was painted was meant for
+    // the one before it, and nobody takes it for that one any more.
     const fits = message.op === 'ack' ? consoleReceivedAt !== null && isPicture(message, consoleReceived) :
-      message.op === 'input' ? isPicture(message, consoleShown) : message.op === 'cleared' && isPicture(message, consoleLeft);
+      message.op === 'input' ? isPicture(message, consoleShown) && consolePaintedAt !== null && at >= consolePaintedAt : message.op === 'cleared' && isPicture(message, consoleLeft);
     const bytes = staffConsole && fits && isForwardingLive() ? encodeConsole(message, 'viewer') : null;
     if (!bytes || !manifest || !signSecret) return false;
     // The PC compares this time with its own, so an event that waited somewhere on its way is never typed late.
-    const painted = message.op === 'input' && consolePaintedAt !== null ? Math.max(0, Math.floor(at - consolePaintedAt)) : 0;
+    const painted = message.op === 'input' ? Math.floor(at - consolePaintedAt!) : 0;
     const proof = signConsole(bytes, painted, manifest.digestBytes, signSecret);
     sodium.memzero(bytes); // It can be a key of a password.
     if (!proof) return false;
@@ -2070,7 +2071,7 @@ function runTunnelSession(
     if (message.op === 'cleared') consoleLeft = null;
     if (message.op === 'ack') {
       consoleShown = consoleReceived;
-      consolePaintedAt = performance.now();
+      consolePaintedAt = at;
       consoleReceivedAt = null;
       viewerFirstFramePainted = true;
       scheduleFrameLivenessTimer();

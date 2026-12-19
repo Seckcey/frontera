@@ -4,7 +4,9 @@
 //                                          no window appears. This is part of the normal tests.
 //   input_windows_tests --focus <rounds>   FOR THE ISOLATED TEST MACHINE. Opens two small windows of its own, one of them on a desktop
 //                                          of its own, types harmless letters into them, clicks, and switches the desktop in the middle
-//                                          of every single step, so many times for each. Whoever sits there loses the keyboard meanwhile.
+//                                          of every single step of pressing and of letting go, so many times for each. A round only
+//                                          counts when Windows has really switched and the window over there gets a key of its own.
+//                                          Whoever sits there loses the keyboard meanwhile.
 
 #include "../../../native/secure_console_input.hpp"
 
@@ -243,12 +245,36 @@ std::string key(const std::string& name, int code, bool down = true) { return "{
 
 template <class F> bool until(F done, int limit_ms = 2'000) { for (const auto end = GetTickCount64() + limit_ms; GetTickCount64() < end; Sleep(1)) if (done()) return true; return done(); }
 
+constexpr wchar_t other_desktop[] = L"FronteraInputTest";
+bool in_front(const wchar_t* wanted) {
+    const HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    wchar_t name[64]{};
+    DWORD bytes = 0;
+    const bool same = input && GetUserObjectInformationW(input, UOI_NAME, name, sizeof(name) - 2, &bytes) && CompareStringOrdinal(name, -1, wanted, -1, TRUE) == CSTR_EQUAL;
+    if (input) CloseDesktop(input);
+    return same;
+}
+
+// Whether a key that somebody presses now arrives in this window. Only then does it say anything that nothing else has arrived there.
+bool hears(Window& window) {
+    bool taken = false;
+    std::thread([&] {
+        INPUT keys[2]{};
+        for (auto& key : keys) { key.type = INPUT_KEYBOARD; key.ki.wVk = 'Z'; }
+        keys[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        taken = SetThreadDesktop(window.desktop) && SendInput(2, keys, sizeof(INPUT)) == 2;
+    }).join();
+    const bool heard = taken && until([&] { return window.downs == 1 && window.ups == 1 && window.read().size() == 1; });
+    window.clear();
+    return heard;
+}
+
 void typing(int rounds) {
     const HDESK home = OpenInputDesktop(0, FALSE, GENERIC_ALL);
     wchar_t name[64]{};
     DWORD bytes = 0;
     check(home && GetUserObjectInformationW(home, UOI_NAME, name, sizeof(name) - 2, &bytes) && CompareStringOrdinal(name, -1, L"Default", -1, TRUE) == CSTR_EQUAL, "the ordinary desktop is in front");
-    const HDESK away = CreateDesktopW(L"FronteraInputTest", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    const HDESK away = CreateDesktopW(other_desktop, nullptr, nullptr, 0, GENERIC_ALL, nullptr);
     check(away != nullptr, "a desktop of our own");
     struct Back { HDESK to; ~Back() { SwitchDesktop(to); } } back{home}; // Whatever happens.
     {
@@ -276,28 +302,43 @@ void typing(int rounds) {
 
         // The desktop changes at every step of an event. Nothing may ever reach the other one, not even the end of a key.
         const char* const stages[] = {"queued", "before validation", "after validation", "before delivery", "after delivery"};
-        for (int stage = 0; stage < 5; ++stage) {
+        for (int pass = 0; pass < 10; ++pass) {
+            const int stage = pass / 2;
+            const bool letting_go = pass % 2 != 0;
+            const auto when = std::string(letting_go ? "letting go, " : "pressing, ") + stages[stage];
             std::map<InputOutcome, int> outcomes;
             int doubted = 0;
             for (int round = 0; round < rounds; ++round) {
                 check(until([&] { return GetForegroundWindow() == here.handle; }), "our window has the keyboard again");
                 Session one; // A doubt is for good, so each round has a helper of its own.
                 one.next_screen();
+                if (letting_go) check(one.say(key("Shift", 16)) == InputOutcome::delivered && until([&] { return here.downs == 1; }), "a key is held");
                 here.clear();
                 there.clear();
+                const auto switched = std::make_shared<std::atomic<bool>>(false);
                 {
                     const std::scoped_lock held(one.hooks->lock);
-                    one.hooks->at = [&, done = std::make_shared<bool>(false)](InputStage now) { if (static_cast<int>(now) == stage && !std::exchange(*done, true)) SwitchDesktop(away); };
+                    one.hooks->at = [&, switched, done = std::make_shared<bool>(false)](InputStage now) {
+                        if (static_cast<int>(now) == stage && !std::exchange(*done, true)) *switched = SwitchDesktop(away) && until([] { return in_front(other_desktop); });
+                    };
                 }
-                const auto outcome = one.say(round % 2 ? key("a", 65) : key("Shift", 16));
-                ++outcomes[outcome];
+                // Letting go: its own end, one word for everything, or nothing but the withdrawal, which is no event and passes only the last three.
+                const int way = letting_go ? round % (stage < 2 ? 2 : 3) : -1;
+                const auto outcome = way == 2 ? InputOutcome::none : one.say(way == 0 ? key("Shift", 16, false) : way == 1 ? "{\"type\":\"release\"}" : round % 2 ? key("a", 65) : key("Shift", 16));
+                if (way != 2) ++outcomes[outcome];
                 const auto account = one.settle();
+                check(*switched, "Windows has really switched, " + when);
                 Sleep(5);
-                check(there.empty(), std::string("the other desktop never got anything, with a switch ") + stages[stage]);
-                if (stage < 3) check(outcome == InputOutcome::refused && here.empty() && account.inputs_released, std::string("nothing was typed after a switch ") + stages[stage]);
-                else check(outcome != InputOutcome::delivered, std::string("nobody vouches for an event with a switch ") + stages[stage]);
+                check(there.empty(), "the other desktop never got anything, " + when);
+                check(hears(there) && there.empty(), "and it would have got it, " + when);
+                if (letting_go) {
+                    check(way == 2 || outcome == InputOutcome::unknown, "nobody vouches for the end of a key, " + when);
+                    check(account.held == 1 && !account.inputs_released && account.delivery_doubted, "the key stays in the account, " + when);
+                    check(!here.downs && here.ups == (stage < 4 ? 0 : 1), "Windows was asked once or never, " + when);
+                } else if (stage < 4) check(outcome == InputOutcome::refused && here.empty() && account.inputs_released && !account.delivery_doubted, "nothing was typed after a switch, " + when);
+                else check(outcome != InputOutcome::delivered, "nobody vouches for an event, " + when);
                 doubted += account.delivery_doubted;
-                check(SwitchDesktop(home), "back");
+                check(SwitchDesktop(home) && until([] { return in_front(L"Default"); }), "back");
                 check(until([&] { return GetForegroundWindow() == here.handle; }), "and our window has the keyboard");
                 Sleep(5);
                 check(there.empty(), "also not afterwards");
@@ -310,7 +351,7 @@ void typing(int rounds) {
                     SendInput(1, &up, sizeof(up)); // Only the test cleans up like this. The helper never does.
                 }
             }
-            std::cout << "switch " << stages[stage] << ": " << outcomes[InputOutcome::refused] << " refused, " << outcomes[InputOutcome::unknown] << " unknown, " << outcomes[InputOutcome::delivered] << " delivered, " << doubted << " in doubt, 0 on the other desktop\n";
+            std::cout << "switch, " << when << ": " << rounds << " rounds, all of them switched and heard over there; " << outcomes[InputOutcome::refused] << " refused, " << outcomes[InputOutcome::unknown] << " unknown, " << outcomes[InputOutcome::delivered] << " delivered, " << doubted << " in doubt, 0 on the other desktop\n";
         }
     }
     CloseDesktop(away);

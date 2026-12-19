@@ -75,7 +75,7 @@ public:
         if (!permit.control || (it.allowed && !same)) it.close();
         if (!permit.control) return;
         if (!same) { // A new screen begins with nothing.
-            it.sequence = it.elapsed = 0;
+            it.sequence = it.elapsed = it.last_move = 0;
             it.pointer.reset();
             it.taps.clear();
             it.ended = false;
@@ -98,11 +98,9 @@ public:
         auto& it = *it_;
         if (!read || read->message.op != staff_console::Op::ack || !it.open() || staff_console::Stamp{read->message.generation, read->message.mapping} != it.allowed->stamp ||
             !it.signed_by_viewer(*read, ack.proof)) return false;
-        const auto& allowed = *it.allowed;
         const auto found = std::find_if(it.pictures.begin(), it.pictures.end(), [&](const auto& picture) { return std::equal(picture.nonce.begin(), picture.nonce.end(), read->message.frame.begin() + 8); });
         // Really given out by this helper, not long ago, and of exactly what is allowed now.
-        if (found == it.pictures.end() || it.clock() - found->began_at >= visible_us || found->ref.stamp != allowed.stamp || found->ref.session != allowed.session || found->ref.helper != allowed.helper ||
-            found->ref.desktop != allowed.desktop || found->ref.context != allowed.context || found->ref.layout != allowed.layout || found->page_revision != allowed.page_revision) return false;
+        if (found == it.pictures.end() || it.clock() - found->began_at >= visible_us || !it.allows(*found)) return false;
         it.acknowledged = Acknowledged{*found, read->message.frame, it.clock()};
         it.pictures.erase(it.pictures.begin(), std::next(found)); // Neither this one nor one before it can be answered again.
         return true;
@@ -118,9 +116,13 @@ public:
         if (read) made.stamp = {read->message.generation, read->message.mapping};
         const bool accepted = read && it.accept(made, *read, event);
         if (!accepted) made.outcome = InputOutcome::refused;
-        const bool matters = !made.action || made.action->kind != Kind::move;
+        made.last_move = it.last_move;
+        if (!made.action || made.action->kind == Kind::move) it.last_move = event.dispatch; // Also one that is refused.
+        if (!accepted) {
+            if (it.leaves_down(made.action)) it.end_screen();
+            else if (!made.action || made.action->kind != Kind::move) it.pause();
+        }
         it.events.push_back(std::move(made));
-        if (!accepted && matters) it.pause();
         it.changed.notify_all();
         return accepted;
     }
@@ -168,12 +170,14 @@ private:
     static constexpr int retry_ms = 20, retries = 10;
 
     struct Event {
-        std::uint32_t dispatch = 0;
+        std::uint32_t dispatch = 0, last_move = 0; // The move before it, whatever became of that one.
         staff_console::Stamp stamp;
-        std::uint64_t until = 0; // Decided when it came. No later permit ever extends it.
+        std::uint64_t until = 0; // Decided when it came. No later permit or picture ever extends it.
+        InputPicture picture;    // What the technician saw. No later one ever takes its place.
         std::optional<InputAction> action;
         InputOutcome outcome = InputOutcome::none;
     };
+    struct Pointer { Pixel at; std::uint32_t dispatch = 0; };
     struct Acknowledged { InputPicture picture; staff_console::FrameId frame{}; std::uint64_t at = 0; };
     struct Held { Strokes release; staff_console::Stamp stamp; Desktop desktop{}; std::function<bool()> unbroken; bool given_up = false; };
 
@@ -187,7 +191,7 @@ private:
         std::deque<InputPicture> pictures;
         std::uint64_t last_picture_at = 0;
         std::optional<Acknowledged> acknowledged;
-        std::uint32_t sequence = 0, elapsed = 0;
+        std::uint32_t sequence = 0, elapsed = 0, last_move = 0;
         staff_console::InputRate rate{32}; // The peer lets 24 through at once. The rest is for what comes closer together on its way here.
         std::deque<Event> events;
         Event* running = nullptr; // A deque never moves what is in it, and only finished ones are taken out.
@@ -198,12 +202,17 @@ private:
         // Changed on the typing thread, and by a new screen.
         std::map<std::uint32_t, Held> held;
         std::set<std::uint32_t> taps; // Keys that were pressed and let go in one step. The viewer says later that they were let go, and that is done already.
-        std::optional<Pixel> pointer; // Where our own last move on this screen has put it.
+        std::optional<Pointer> pointer; // Where our own last move on this screen has put it.
 
         // ---- under the lock
 
         bool open() const { return allowed && !stopped && !ended && clock() < allowed->until && !(allowed->cancelled && allowed->cancelled()); }
         std::size_t waiting() const { return static_cast<std::size_t>(std::count_if(events.begin(), events.end(), [](const auto& event) { return event.outcome == InputOutcome::none; })); }
+        bool allows(const InputPicture& picture) const { // It is of exactly what is allowed now.
+            const auto& ref = picture.ref;
+            return allowed && ref.stamp == allowed->stamp && ref.session == allowed->session && ref.helper == allowed->helper && ref.desktop == allowed->desktop && ref.context == allowed->context &&
+                ref.layout == allowed->layout && picture.page_revision == allowed->page_revision;
+        }
 
         bool signed_by_viewer(const staff_console::ViewerProof& read, staff_console::Bytes proof) const {
             const staff_console::SignedText text(allowed->manifest, proof);
@@ -230,6 +239,18 @@ private:
         // technician has to look at it again first. On a desktop a key that is not possible is only not possible.
         void pause() { if (allowed && allowed->kind != ScreenKind::ordinary) end_screen(); }
 
+        // Whether something may stay down because this event is refused. Then nobody waits for another word about it, on any screen:
+        // the screen ends, and everything that is held there is let go. What nobody can read may have been such a word too.
+        bool leaves_down(const std::optional<InputAction>& action) const {
+            const bool one = action && (action->kind == Kind::key || action->kind == Kind::button);
+            if (action && !(one ? !action->down : action->kind == Kind::release)) return false;
+            const auto meant = [&](std::uint32_t slot) { return !one || slot == action->slot(); };
+            return std::any_of(held.begin(), held.end(), [&](const auto& down) { return meant(down.first); }) ||
+                std::any_of(events.begin(), events.end(), [&](const auto& event) { // One that still waits, or is on its way right now. A character is never held.
+                    return event.outcome == InputOutcome::none && event.action && event.action->down && !event.action->character && meant(event.action->slot());
+                });
+        }
+
         bool accept(Event& made, const staff_console::ViewerProof& read, const InputDispatch& event) {
             if (read.message.op != staff_console::Op::input || !open() || made.stamp != allowed->stamp || !signed_by_viewer(read, event.proof)) return false;
             const auto now = clock();
@@ -239,17 +260,18 @@ private:
             }
             ++sequence; // It is used up, whatever becomes of it.
             made.action = staff_console::read_action(read.message.body);
-            if (!made.action || !acknowledged || read.message.frame != acknowledged->frame || read.message.elapsed_ms < elapsed || now - acknowledged->at >= visible_us || now - last_picture_at >= acquired_us) return false;
+            if (!made.action || !acknowledged || read.message.frame != acknowledged->frame || read.message.elapsed_ms < elapsed) return false;
             elapsed = read.message.elapsed_ms;
             // The viewer says how long ago it painted the picture, and this helper knows when it took it. The difference is all the time
             // that the picture and the event have spent on their way together. A viewer alone cannot make an old event look young.
-            const auto since = now - acknowledged->picture.began_at, painted = std::uint64_t{read.painted_ms} * 1'000;
-            if (painted > since + clock_step_us || (painted < since && since - painted >= transport_us)) return false;
+            const auto taken = acknowledged->picture.began_at, painted = std::uint64_t{read.painted_ms} * 1'000;
+            if (painted > now - taken + clock_step_us) return false;
             if (waiting() >= max_waiting || !rate.take(*made.action, static_cast<double>(now) / 1'000)) {
                 end_screen();
                 return false;
             }
-            made.until = std::min(event.until, allowed->until);
+            made.picture = acknowledged->picture;
+            made.until = std::min({event.until, allowed->until, taken + painted + transport_us, acknowledged->at + visible_us, last_picture_at + acquired_us});
             return now < made.until;
         }
 
@@ -278,22 +300,21 @@ private:
                     hold.lock();
                     executing = false;
                     ++tries;
-                    // Its desktop is gone, or Windows will not take it. No other screen may get a key that it never saw going down, so it
-                    // stays in the account for good, and the attempt ends with that.
-                    for (auto& [slot, one] : held) if (owes(one) && (tries >= retries || !desk || !one.unbroken || !one.unbroken())) one.given_up = account.delivery_doubted = true;
+                    // Windows will not take it. Then it stays in the account for good, and the attempt ends with that.
+                    for (auto& [slot, one] : held) if (owes(one) && (tries >= retries || !desk)) one.given_up = account.delivery_doubted = true;
                     changed.notify_all();
                     if (owes()) changed.wait_for(hold, std::chrono::milliseconds(retry_ms)); else tries = 0;
                     continue;
                 }
                 running = &*std::find_if(events.begin(), events.end(), [](const auto& event) { return event.outcome == InputOutcome::none; });
                 executing = true;
-                const auto action = *running->action;
-                const auto until = running->until, began = epoch;
+                const auto event = *running;
+                const auto& action = *event.action;
+                const auto began = epoch;
                 const auto permit = allowed;
-                const auto picture = acknowledged;
                 hold.unlock();
                 if (desk) desk->reached(InputStage::queued);
-                const auto outcome = desk && permit && picture ? deliver(*desk, action, until, began, *permit, picture->picture) : InputOutcome::refused;
+                const auto outcome = desk && permit ? deliver(*desk, event, began, *permit) : InputOutcome::refused;
                 hold.lock();
                 executing = false;
                 running->outcome = outcome;
@@ -312,13 +333,11 @@ private:
 
         // ---- without the lock
 
-        bool live(std::uint64_t until, std::uint64_t began, const InputPermit& permit) {
-            {
-                const std::scoped_lock hold(lock);
-                if (epoch != began || stopped || clock() >= until) return false;
-            }
-            if (permit.cancelled && permit.cancelled()) return false;
-            return permit.kind != ScreenKind::ordinary || (permit.stop_visible && permit.stop_visible());
+        bool live(const Event& event, std::uint64_t began, const InputPermit& permit) {
+            if (!event.picture.unbroken || !event.picture.unbroken() || (permit.cancelled && permit.cancelled())) return false;
+            if (permit.kind == ScreenKind::ordinary && !(permit.stop_visible && permit.stop_visible())) return false;
+            const std::scoped_lock hold(lock);
+            return epoch == began && !stopped && allows(event.picture) && clock() < event.until;
         }
 
         bool holds(std::uint32_t slot) {
@@ -326,22 +345,61 @@ private:
             return held.contains(slot);
         }
 
-        // Lets go of one key or button, on the desktop on which it went down and nowhere else.
+        // Lets go of one key or button, on the desktop on which it went down and nowhere else. That counts only when this desktop was
+        // in front before and after. Otherwise nobody knows where it arrived: it stays in the account for good and is never tried
+        // again, because no other screen may get the end of a key that it never saw going down.
         bool let_go(InputDesk& desk, std::uint32_t slot) {
             Held one;
             {
                 const std::scoped_lock hold(lock);
                 const auto found = held.find(slot);
                 if (found == held.end()) return true;
+                if (found->second.given_up) return false;
                 one = found->second;
             }
-            if (!one.unbroken || !one.unbroken() || !desk.enter(one.desktop) || !one.unbroken() || desk.send(one.release) != one.release.size()) return false;
+            const auto here = [&] { return one.unbroken && one.unbroken(); };
+            const bool entered = here() && desk.enter(one.desktop);
+            desk.reached(InputStage::after_validation);
+            desk.reached(InputStage::before_delivery);
+            const auto taken = entered && here() ? std::min(desk.send(one.release), one.release.size()) : 0;
+            desk.reached(InputStage::after_delivery);
+            const bool still = desk.enter(one.desktop) && here();
             const std::scoped_lock hold(lock);
-            held.erase(slot);
+            const auto found = held.find(slot);
+            if (!still) {
+                found->second.given_up = account.delivery_doubted = true;
+                return false;
+            }
+            auto& left = found->second.release;
+            left.erase(left.begin(), left.begin() + static_cast<std::ptrdiff_t>(taken));
+            if (!left.empty()) return false;
+            held.erase(found);
             return true;
         }
 
-        InputOutcome deliver(InputDesk& desk, const InputAction& action, std::uint64_t until, std::uint64_t began, const InputPermit& permit, const InputPicture& picture) {
+        // What Windows is to be asked for, when everything about the event is right at this moment. Nothing when it is not. The focus
+        // takes the longest to ask for and matters most, so it is the last of what has to be asked, and then only what ends an event
+        // in an instant is looked at once more.
+        std::optional<Strokes> ready(InputDesk& desk, const Event& event, std::uint64_t began, const InputPermit& permit, bool& tap) {
+            const auto& action = *event.action;
+            if (!live(event, began, permit) || !desk.settled(permit)) return std::nullopt;
+            auto strokes = plan(desk, event, permit, tap);
+            if (!strokes || strokes->empty()) return std::nullopt;
+            if (permit.kind == ScreenKind::sign_in) {
+                const auto focus = desk.focus(permit.layout);
+                if (!focus || !event.picture.focus || !same_focus(*focus, *event.picture.focus)) return std::nullopt;
+                // A character goes into a box for passwords or PINs, and into nothing else.
+                if (action.kind == Kind::key && action.character && !(focus->edit && focus->masked)) return std::nullopt;
+            }
+            // What somebody at the computer holds down is not ours to press, and above all not ours to let go.
+            if (!holds(action.slot()))
+                for (const auto& stroke : *strokes)
+                    if (!stroke.up && (stroke.kind == Stroke::Kind::scan || stroke.kind == Stroke::Kind::button) && desk.is_down(stroke)) return std::nullopt;
+            return desk.enter(permit.desktop) && live(event, began, permit) ? std::move(strokes) : std::nullopt;
+        }
+
+        InputOutcome deliver(InputDesk& desk, const Event& event, std::uint64_t began, const InputPermit& permit) {
+            const auto& action = *event.action;
             desk.reached(InputStage::before_validation);
             const auto slot = action.slot();
             if (action.kind == Kind::release) {
@@ -364,37 +422,31 @@ private:
                 return let_go(desk, slot) ? InputOutcome::delivered : InputOutcome::unknown;
             }
 
-            const auto same_screen = [&] { return picture.unbroken && picture.unbroken(); };
-            if (!live(until, began, permit) || !desk.settled(permit) || !same_screen()) return InputOutcome::refused;
-            if (permit.kind == ScreenKind::sign_in) {
-                const auto focus = desk.focus(permit.layout);
-                if (!focus || !picture.focus || !same_focus(*focus, *picture.focus)) return InputOutcome::refused;
-                // A character goes into a box for passwords or PINs, and into nothing else.
-                if (action.kind == Kind::key && action.character && !(focus->edit && focus->masked)) return InputOutcome::refused;
-            }
             bool tap = false;
-            const auto strokes = plan(desk, action, permit, tap);
-            if (!strokes || strokes->empty()) return InputOutcome::refused;
-            // What somebody at the computer holds down is not ours to press, and above all not ours to let go.
-            if (!holds(slot)) for (const auto& stroke : *strokes) if (!stroke.up && (stroke.kind == Stroke::Kind::scan || stroke.kind == Stroke::Kind::button) && desk.is_down(stroke)) return InputOutcome::refused;
+            if (!ready(desk, event, began, permit, tap)) return InputOutcome::refused;
             desk.reached(InputStage::after_validation);
-            // Everything that can change in an instant, once more. After this nothing else happens before Windows is asked.
-            if (!desk.settled(permit) || !same_screen() || !live(until, began, permit)) return InputOutcome::refused;
+            desk.reached(InputStage::before_delivery);
+            // Whatever was true a moment ago counts for nothing. After this nothing else happens before Windows is asked.
+            const auto strokes = ready(desk, event, began, permit, tap);
+            if (!strokes) return InputOutcome::refused;
             {
                 const std::scoped_lock hold(lock);
                 ++account.started;
             }
-            desk.reached(InputStage::before_delivery);
             const auto taken = std::min(desk.send(*strokes), strokes->size());
             desk.reached(InputStage::after_delivery);
-            const bool still = same_screen();
+            bool still = desk.enter(permit.desktop) && event.picture.unbroken(); // The first one knows at once, the second one also knows what is over again.
+            // A character can end a page, for example the last one of a PIN. But when another box has the keyboard now, nobody knows
+            // which of the two has got it.
+            if (still && taken && permit.kind == ScreenKind::sign_in && action.character)
+                if (const auto focus = desk.focus(permit.layout)) still = !focus->edit || same_focus(*focus, *event.picture.focus);
             const std::scoped_lock hold(lock);
             ++account.finished;
             if (!taken) return InputOutcome::refused; // Certainly none of it.
-            keep(*strokes, taken, slot, permit, picture.unbroken);
+            keep(*strokes, taken, slot, permit, event.picture.unbroken);
             if (taken != strokes->size() || !still) return InputOutcome::unknown;
             if (tap) taps.insert(slot);
-            if (action.kind == Kind::move) pointer = Pixel{strokes->front().x, strokes->front().y};
+            if (action.kind == Kind::move && epoch == began) pointer = Pointer{{strokes->front().x, strokes->front().y}, event.dispatch};
             return InputOutcome::delivered;
         }
 
@@ -411,7 +463,8 @@ private:
             held[slot] = Held{std::move(down), permit.stamp, permit.desktop, unbroken};
         }
 
-        std::optional<Strokes> plan(InputDesk& desk, const InputAction& action, const InputPermit& permit, bool& tap) {
+        std::optional<Strokes> plan(InputDesk& desk, const Event& event, const InputPermit& permit, bool& tap) {
+            const auto& action = *event.action;
             const bool ordinary = permit.kind == ScreenKind::ordinary;
             const auto& display = permit.layout;
             const auto inside = [&](const Pixel& at) {
@@ -427,15 +480,16 @@ private:
                 return Strokes{Stroke{Stroke::Kind::wheel, 0, false, false, action.wheel, 0}};
             }
             if (action.kind == Kind::button) {
-                std::optional<Pixel> ours;
+                std::optional<Pointer> ours;
                 {
                     const std::scoped_lock hold(lock);
                     if (held.contains(action.slot())) return std::nullopt;
                     ours = pointer;
                 }
-                // Only where the technician has pointed. Somebody at the computer can have moved it since, and then it would hit something else.
+                // Only where the technician has pointed last. When that move did not arrive, the pointer is still at some place from before.
+                // Somebody at the computer can have moved it since as well, and then the click would hit something else.
                 const auto at = desk.cursor();
-                if (!ours || !at || !inside(*at) || std::abs(at->x - ours->x) > 1 || std::abs(at->y - ours->y) > 1) return std::nullopt;
+                if (!ours || ours->dispatch != event.last_move || !at || !inside(*at) || std::abs(at->x - ours->at.x) > 1 || std::abs(at->y - ours->at.y) > 1) return std::nullopt;
                 return Strokes{Stroke{Stroke::Kind::button, action.button, false, false, 0, 0}};
             }
 
@@ -516,7 +570,7 @@ void InputLane::begin(staff_console::Stamp stamp) {
 // No other screen gets input while the one before is not settled. The Agent says it again a moment later.
 void InputLane::permit(const InputPermit& permit) {
     auto now = permit;
-    if (stopped_ || (open_ ? closing_ || *open_ != now.stamp : now.stamp.mapping <= last_mapping_)) now.control = false;
+    if (stopped_ || (open_ ? closing_ || input_->ended() || *open_ != now.stamp : now.stamp.mapping <= last_mapping_)) now.control = false;
     if (now.control && !open_) begin(now.stamp);
     input_->permit(now);
 }
