@@ -125,8 +125,8 @@ void link() {
         owner.send(PeerOp::close);
         check(owner.receive(PeerOp::drained) && owner.ended(), "Drained is last and the pipe closes");
     });
-    check(done.result.phase == PeerPhase::closed && done.result.authenticated && done.result.drained && done.released == 1 && done.verified == 2,
-          "a complete link closes cleanly and checks its owner twice");
+    check(done.result.phase == PeerPhase::closed && done.result.authenticated && done.result.drained && done.released == 1 && done.verified == 3,
+          "a complete link closes cleanly and checks its owner at every step");
 
     done = play([](Owner& owner) {
         const auto record = encode(PeerOp::challenge, owner.launch, owner.challenge);
@@ -166,6 +166,22 @@ void link() {
     refused(play([](Owner& owner) { owner.send(PeerOp::challenge); check(owner.receive(PeerOp::ready), "Ready"); owner.send(PeerOp::close); check(owner.ended(), "no Drained"); },
                  [](PeerOptions& options) { options.release = [] { return false; }; }),
             PeerFailure::protocol, true, 0, "Drained is never sent after a failed release");
+
+    const auto together = [](Owner& owner, std::initializer_list<PeerOp> ops, int extra = 0) {
+        std::vector<std::uint8_t> bytes;
+        for (const auto op : ops) { const auto record = encode(op, owner.launch, owner.challenge); bytes.insert(bytes.end(), record.begin(), record.end()); }
+        bytes.insert(bytes.end(), static_cast<std::size_t>(extra), std::uint8_t{0});
+        owner.send(bytes);
+    };
+    refused(play([&](Owner& owner) { together(owner, {PeerOp::challenge, PeerOp::close}); check(owner.ended(), "no Ready"); }),
+            PeerFailure::protocol, false, 0, "a Close sent before Ready ends it");
+    refused(play([&](Owner& owner) { owner.send(PeerOp::challenge); check(owner.receive(PeerOp::ready), "Ready"); together(owner, {PeerOp::close}, 1); check(owner.ended(), "no Drained"); }),
+            PeerFailure::protocol, true, 1, "one byte after Close ends it and releases");
+    refused(play([&](Owner& owner) { owner.send(PeerOp::challenge); check(owner.receive(PeerOp::ready), "Ready"); together(owner, {PeerOp::close, PeerOp::close}); check(owner.ended(), "no Drained"); }),
+            PeerFailure::protocol, true, 1, "a second Close ends it and releases");
+    refused(play([](Owner& owner) { owner.send(PeerOp::challenge); check(owner.receive(PeerOp::ready), "Ready"); owner.send(PeerOp::close); check(owner.ended(), "no Drained"); },
+                 [calls = std::make_shared<int>(0)](PeerOptions& options) { options.verify_owner = [calls](HANDLE) { return ++*calls < 3; }; }),
+            PeerFailure::identity, true, 1, "an owner that changes during release gets no Drained");
 
     const auto began = GetTickCount64();
     refused(play([](Owner& owner) { check(owner.ended(), "the peer gives up by itself"); }), PeerFailure::timeout, false, 0, "a silent owner is limited");

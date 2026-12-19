@@ -12,7 +12,7 @@ $flags = '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/permissive-', '/utf-8
 Push-Location $Out
 try {
     foreach ($name in 'peer_fixture', 'peer_tests') {
-        & cl.exe @flags (Join-Path $PSScriptRoot "$name.cpp") $link "/Fe$name.exe" /link advapi32.lib
+        & cl.exe @flags (Join-Path $PSScriptRoot "$name.cpp") $link "/Fe$name.exe" /link advapi32.lib user32.lib
         if ($LASTEXITCODE -ne 0) { throw "$name did not build." }
     }
     if ($Test) {

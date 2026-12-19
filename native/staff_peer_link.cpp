@@ -24,35 +24,48 @@ DWORD left(ULONGLONG deadline) {
 
 ULONGLONG after(DWORD milliseconds) { return milliseconds == INFINITE ? ~0ULL : GetTickCount64() + milliseconds; }
 
-// One bounded transfer of the whole buffer. A pending operation is always finished before its buffer goes away.
+// Windows may write to all of this until the operation finishes, so it outlives a cancellation that hangs.
+struct Operation {
+    OVERLAPPED overlapped{};
+    Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    std::array<std::uint8_t, 4'096> bytes{};
+};
+
+// One bounded transfer of the whole buffer.
 PeerFailure transfer(HANDLE pipe, HANDLE stop, ULONGLONG deadline, std::uint8_t* data, std::size_t size, bool reading) {
-    Handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!event) return PeerFailure::disconnected;
     for (std::size_t done = 0; done < size;) {
+        auto operation = std::make_unique<Operation>();
+        if (!operation->event) return PeerFailure::disconnected;
         if (stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return PeerFailure::cancelled;
         if (!left(deadline)) return PeerFailure::timeout;
-        OVERLAPPED overlapped{};
-        overlapped.hEvent = event.get();
-        ResetEvent(event.get());
-        const auto wanted = static_cast<DWORD>(size - done);
-        const BOOL started = reading ? ReadFile(pipe, data + done, wanted, nullptr, &overlapped)
-                                     : WriteFile(pipe, data + done, wanted, nullptr, &overlapped);
+        operation->overlapped.hEvent = operation->event.get();
+        const auto wanted = static_cast<DWORD>(std::min(size - done, operation->bytes.size()));
+        if (!reading) std::copy_n(data + done, wanted, operation->bytes.begin());
+        const BOOL started = reading ? ReadFile(pipe, operation->bytes.data(), wanted, nullptr, &operation->overlapped)
+                                     : WriteFile(pipe, operation->bytes.data(), wanted, nullptr, &operation->overlapped);
         if (!started && GetLastError() != ERROR_IO_PENDING) return PeerFailure::disconnected;
 
-        const HANDLE waits[] = {event.get(), stop};
+        const HANDLE waits[] = {operation->event.get(), stop};
         const DWORD result = WaitForMultipleObjects(stop ? 2 : 1, waits, FALSE, left(deadline));
         auto failure = PeerFailure::none;
         if (result != WAIT_OBJECT_0) {
             failure = result == WAIT_OBJECT_0 + 1 ? PeerFailure::cancelled : result == WAIT_TIMEOUT ? PeerFailure::timeout : PeerFailure::disconnected;
-            CancelIoEx(pipe, &overlapped);
+            CancelIoEx(pipe, &operation->overlapped);
+            if (WaitForSingleObject(operation->event.get(), cancel_ms) != WAIT_OBJECT_0) static_cast<void>(operation.release());
+            return failure;
         }
         DWORD moved = 0;
-        const BOOL finished = GetOverlappedResult(pipe, &overlapped, &moved, TRUE);
-        if (failure != PeerFailure::none) return failure;
-        if (!finished || !moved) return PeerFailure::disconnected;
+        if (!GetOverlappedResult(pipe, &operation->overlapped, &moved, FALSE) || !moved || moved > wanted) return PeerFailure::disconnected;
+        if (reading) std::copy_n(operation->bytes.begin(), moved, data + done);
         done += moved;
     }
     return PeerFailure::none;
+}
+
+// The owner waits for an answer after every record, so anything already queued behind one is wrong.
+bool more_is_queued(HANDLE pipe) {
+    DWORD waiting = 0;
+    return PeekNamedPipe(pipe, nullptr, 0, nullptr, &waiting, nullptr) && waiting != 0;
 }
 
 // The pipe exists before the peer starts, so a missing pipe is final. Nothing here waits for one to appear.
@@ -123,7 +136,7 @@ PeerResult run_peer(const PeerOptions& options) {
         if (const auto failure = transfer(pipe.get(), options.stop, deadline, record.data(), record.size(), true); failure != PeerFailure::none)
             return failure;
         const auto received = decode(record, op, options.launch, challenge);
-        if (!received) return PeerFailure::protocol;
+        if (!received || more_is_queued(pipe.get())) return PeerFailure::protocol;
         challenge = received;
         return PeerFailure::none;
     };
@@ -145,7 +158,8 @@ PeerResult run_peer(const PeerOptions& options) {
     const auto settling = after(settle_ms);
     const bool released = options.release(); // Always, also when the owner has gone.
     if (closing != PeerFailure::none) return fail(closing);
-    if (!released) return fail(PeerFailure::protocol);
+    if (!released || more_is_queued(pipe.get())) return fail(PeerFailure::protocol);
+    if (!options.verify_owner(pipe.get())) return fail(PeerFailure::identity);
     if (const auto failure = send(PeerOp::drained, settling); failure != PeerFailure::none) return fail(failure);
     result.drained = true;
     result.phase = PeerPhase::closed;
@@ -164,8 +178,8 @@ bool owner_is_service(HANDLE pipe, const wchar_t* service) {
     SERVICE_STATUS_PROCESS status{};
     DWORD needed = 0;
     if (!QueryServiceStatusEx(owner.get(), SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&status), sizeof(status), &needed) ||
-        status.dwProcessId != process || status.dwServiceType != SERVICE_WIN32_OWN_PROCESS ||
-        (status.dwCurrentState != SERVICE_RUNNING && status.dwCurrentState != SERVICE_START_PENDING)) return false;
+        status.dwProcessId != process || status.dwServiceType != SERVICE_WIN32_OWN_PROCESS || status.dwCurrentState != SERVICE_RUNNING)
+        return false; // Windows may report the wrong process until a service is running.
 
     QueryServiceConfigW(owner.get(), nullptr, 0, &needed);
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed > 8'192) return false;

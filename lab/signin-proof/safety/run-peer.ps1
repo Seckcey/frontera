@@ -1,11 +1,12 @@
 # Runs the isolated peer fixture on the test machine, as SYSTEM. Registers two temporary services and removes them.
-#   -Step Install    copies the binaries from -Source and registers the services
+#   -Step Install    copies the reviewed binaries from -Source and registers the services
+#   -Step Refusals   proves that a wrong build or a prepared folder is never registered. Run before Install.
 #   -Step Run        suite, then the two ways of losing the owner
 #   -Step ArmBoot    the owner starts by itself at the next restart
 #   -Step ReadBoot   prints the restart result
 #   -Step Remove     removes everything, also after a failed run
-param([Parameter(Mandatory)][ValidateSet('Install', 'Run', 'ArmBoot', 'ReadBoot', 'Remove')][string]$Step,
-    [string]$Source, [Parameter(Mandatory)][string]$ExpectedComputer)
+param([Parameter(Mandatory)][ValidateSet('Refusals', 'Install', 'Run', 'ArmBoot', 'ReadBoot', 'Remove')][string]$Step,
+    [string]$Source, [string]$PeerHash, [string]$OwnerHash, [Parameter(Mandatory)][string]$ExpectedComputer)
 $ErrorActionPreference = 'Stop'
 if ($env:COMPUTERNAME -ne $ExpectedComputer) { throw "Wrong computer: $env:COMPUTERNAME" }
 if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne 'S-1-5-18') { throw 'Run as SYSTEM.' }
@@ -21,23 +22,75 @@ function Wait-Until([scriptblock]$Condition, [int]$Seconds) {
     while (-not (& $Condition)) { if ([DateTime]::UtcNow -gt $until) { return $false }; Start-Sleep -Milliseconds 100 }
     return $true
 }
+function Assert-Hash([string]$File, [string]$Expected) {
+    if ($Expected -notmatch '^[0-9A-Fa-f]{64}$' -or (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $Expected) { throw "Not the reviewed build: $(Split-Path $File -Leaf)" }
+}
+function Install-Fixture([string]$PeerBuild, [string]$OwnerBuild) {
+    if (Get-Service $peer, $owner -ErrorAction SilentlyContinue) { throw 'The fixture is already registered. Remove it first.' }
+    if (Test-Path -LiteralPath $folder) { throw 'The fixture folder already exists. Remove it first.' }
+    for ($at = Get-Item -LiteralPath $env:ProgramFiles; $at; $at = $at.Parent) { if ($at.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Program Files is redirected.' } }
+    Assert-Hash (Join-Path $Source 'peer_fixture.exe') $PeerBuild
+    Assert-Hash (Join-Path $Source 'FronteraPeerFixtureOwner.exe') $OwnerBuild
+    try {
+        New-Item -ItemType Directory $folder | Out-Null
+        Copy-Item (Join-Path $Source 'peer_fixture.exe'), (Join-Path $Source 'FronteraPeerFixtureOwner.exe') $folder
+        [IO.File]::WriteAllText((Join-Path $folder 'pin.txt'), $PeerBuild)
+        New-Item -ItemType Directory $results | Out-Null
+        # Check the copies that will run, in the folder they will run from.
+        Assert-Hash (Join-Path $folder 'peer_fixture.exe') $PeerBuild
+        Assert-Hash (Join-Path $folder 'FronteraPeerFixtureOwner.exe') $OwnerBuild
+        $trusted = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+        foreach ($item in @(Get-Item -LiteralPath $folder) + @(Get-ChildItem -LiteralPath $folder)) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'The fixture folder is redirected.' }
+            $acl = Get-Acl -LiteralPath $item.FullName
+            $writers = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+                $_.AccessControlType -eq 'Allow' -and -not ($_.PropagationFlags -band 2) -and ([int64]$_.FileSystemRights -band 0x500D0156) -and $trusted -notcontains $_.IdentityReference.Value }
+            if ($writers -or $trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { throw "Others can change $($item.Name)." }
+        }
+        Set-FixtureService $peer "`"$folder\peer_fixture.exe`"" 'NT AUTHORITY\LocalService'
+        Invoke-Sc sidtype $peer restricted
+        Set-FixtureService $owner "`"$folder\FronteraPeerFixtureOwner.exe`"" 'LocalSystem'
+    } catch { Remove-Fixture | Out-Null; throw }
+}
+function Set-FixtureService([string]$Name, [string]$Path, [string]$Account) {
+    $made = Invoke-CimMethod Win32_Service -MethodName Create -Arguments @{ Name = $Name; DisplayName = $Name; PathName = $Path; ServiceType = [byte]16; ErrorControl = [byte]0; StartMode = 'Manual'; DesktopInteract = $false; StartName = $Account; StartPassword = $(if ($Account -eq 'LocalSystem') { $null } else { '' }) }
+    if ($made.ReturnValue -ne 0) { throw "$Name was not registered: $($made.ReturnValue)" }
+    if ((Get-CimInstance Win32_Service -Filter "Name='$Name'").PathName -cne $Path) { throw "$Name has the wrong path." }
+}
+function Remove-Fixture {
+    foreach ($name in $owner, $peer) {
+        $service = Get-Service $name -ErrorAction SilentlyContinue
+        if (-not $service) { continue }
+        if ($service.Status -ne 'Stopped') { Stop-Service $name -Force -ErrorAction SilentlyContinue }
+        Invoke-Sc delete $name
+    }
+    Get-Process peer_fixture, FronteraPeerFixtureOwner -ErrorAction SilentlyContinue | Stop-Process -Force
+    if (Test-Path $folder) { $null = Wait-Until { try { Remove-Item $folder -Recurse -Force -ErrorAction Stop; $true } catch { $false } } 15 }
+    "removed $(if ((Test-Path $folder) -or (Get-Service $peer, $owner -ErrorAction SilentlyContinue)) { 'FAIL' } else { 'pass' })"
+}
+function Test-Refusal([string]$Name, [scriptblock]$Try, [string]$Because) {
+    $said = ''
+    try { & $Try } catch { $said = "$_" }
+    "$Name $(if ($said -like $Because -and -not (Get-Service $peer, $owner -ErrorAction SilentlyContinue)) { 'pass' } else { 'FAIL' }) $said"
+}
 function Start-Plan([string]$Plan) {
     Remove-Item (Join-Path $results "$Plan.txt") -ErrorAction SilentlyContinue
     (Get-Service $owner).Start(@($Plan))
 }
 
 switch ($Step) {
-    'Install' {
-        if (Get-Service $peer, $owner -ErrorAction SilentlyContinue) { throw 'The fixture is already registered. Remove it first.' }
-        New-Item -ItemType Directory -Force $folder | Out-Null
-        Copy-Item (Join-Path $Source 'peer_fixture.exe'), (Join-Path $Source 'FronteraPeerFixtureOwner.exe'), (Join-Path $Source 'pin.txt') $folder
-        $pin = (Get-Content (Join-Path $folder 'pin.txt') -Raw).Trim()
-        if ((Get-FileHash (Join-Path $folder 'peer_fixture.exe')).Hash -ne $pin) { throw 'The peer is not the reviewed build.' }
-        Invoke-Sc create $peer binPath= "`"$folder\peer_fixture.exe`"" type= own start= demand obj= 'NT AUTHORITY\LocalService'
-        Invoke-Sc sidtype $peer restricted
-        Invoke-Sc create $owner binPath= "`"$folder\FronteraPeerFixtureOwner.exe`"" type= own start= demand obj= LocalSystem
-        'installed'
+    'Refusals' {
+        $wrong = '0' * 64
+        Test-Refusal 'wrong-owner-build-refused' { Install-Fixture $PeerHash $wrong } 'Not the reviewed build: FronteraPeerFixtureOwner.exe'
+        Test-Refusal 'wrong-peer-build-refused' { Install-Fixture $wrong $OwnerHash } 'Not the reviewed build: peer_fixture.exe'
+        New-Item -ItemType Directory $folder | Out-Null
+        Test-Refusal 'prepared-folder-refused' { Install-Fixture $PeerHash $OwnerHash } 'The fixture folder already exists*'
+        Remove-Item $folder
+        New-Item -ItemType Junction $folder -Target $env:PUBLIC | Out-Null
+        Test-Refusal 'redirected-folder-refused' { Install-Fixture $PeerHash $OwnerHash } 'The fixture folder already exists*'
+        [IO.Directory]::Delete($folder)
     }
+    'Install' { Install-Fixture $PeerHash $OwnerHash; 'installed' }
     'Run' {
         Start-Plan 'suite'
         if (-not (Wait-Until { (Get-Service $owner).Status -eq 'Stopped' } 180)) { 'suite FAIL did not finish' }
@@ -58,24 +111,20 @@ switch ($Step) {
     }
     'ArmBoot' {
         Remove-Item (Join-Path $results 'boot.txt') -ErrorAction SilentlyContinue
-        Invoke-Sc config $owner binPath= "`"$folder\FronteraPeerFixtureOwner.exe`" boot" start= auto
+        $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks
+        [IO.File]::WriteAllText((Join-Path $results 'armed.txt'), "$([guid]::NewGuid().ToString('N')) $boot")
+        $changed = Invoke-CimMethod (Get-CimInstance Win32_Service -Filter "Name='$owner'") -MethodName Change -Arguments @{ PathName = "`"$folder\FronteraPeerFixtureOwner.exe`" boot"; StartMode = 'Automatic' }
+        $now = Get-CimInstance Win32_Service -Filter "Name='$owner'"
+        if ($changed.ReturnValue -ne 0 -or $now.StartMode -ne 'Auto' -or $now.PathName -notlike '*" boot') { throw "Not armed: $($changed.ReturnValue)" }
         'armed'
     }
     'ReadBoot' {
         $file = Join-Path $results 'boot.txt'
         if (-not (Wait-Until { (Test-Path $file) -and (Get-Content $file -Tail 1) -eq 'end' } 90)) { throw 'No restart result.' }
-        "booted $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('u'))"
-        Get-Content $file
+        $armed = [IO.File]::ReadAllText((Join-Path $results 'armed.txt')).Trim()
+        $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
+        "fresh-restart $(if ((Get-Content $file -TotalCount 1) -ceq "run $armed" -and [math]::Abs($boot.Ticks - [long]$armed.Split(' ')[1]) -gt 300000000) { 'pass' } else { 'FAIL' }) booted $($boot.ToString('u'))"
+        Get-Content $file | Select-Object -Skip 1
     }
-    'Remove' {
-        foreach ($name in $owner, $peer) {
-            $service = Get-Service $name -ErrorAction SilentlyContinue
-            if (-not $service) { continue }
-            if ($service.Status -ne 'Stopped') { Stop-Service $name -Force -ErrorAction SilentlyContinue }
-            Invoke-Sc delete $name
-        }
-        Get-Process peer_fixture, FronteraPeerFixtureOwner -ErrorAction SilentlyContinue | Stop-Process -Force
-        if (Test-Path $folder) { $null = Wait-Until { try { Remove-Item $folder -Recurse -Force -ErrorAction Stop; $true } catch { $false } } 15 }
-        "removed $(if ((Test-Path $folder) -or (Get-Service $peer, $owner -ErrorAction SilentlyContinue)) { 'FAIL' } else { 'pass' })"
-    }
+    'Remove' { Remove-Fixture }
 }

@@ -28,6 +28,7 @@ enum class PeerFailure { none, arguments, connect, identity, timeout, protocol, 
 inline constexpr std::size_t record_bytes = 60;
 inline constexpr DWORD startup_ms = 5'000;
 inline constexpr DWORD settle_ms = 2'500;
+inline constexpr DWORD cancel_ms = 1'000;
 
 using Record = std::array<std::uint8_t, record_bytes>;
 using LaunchId = std::array<std::uint8_t, 16>;
@@ -56,7 +57,7 @@ struct PeerOptions {
     LaunchId launch{};
     HANDLE stop = nullptr;                     // Signaled when Windows asks the service to stop.
     DWORD ready_limit_ms = INFINITE;           // How long Ready may wait for Close.
-    std::function<bool(HANDLE)> verify_owner;  // Checked on the connected pipe before anything is read, and again before Ready.
+    std::function<bool(HANDLE)> verify_owner;  // Checked before anything is read, before Ready and before Drained.
     std::function<bool()> release;             // Gives back everything the peer holds. Drained is sent only after it succeeds.
     std::function<bool(PeerOp, std::vector<std::uint8_t>&)> outgoing; // Tests only: change or withhold a record.
 };
@@ -64,7 +65,7 @@ struct PeerOptions {
 // Connects once, answers once and closes once. Never reconnects.
 PeerResult run_peer(const PeerOptions& options);
 
-// True when the other end of this pipe is the running service with that name, in session 0, as LocalSystem.
+// True when the other end of this pipe is the fully started service with that name, in session 0, as LocalSystem.
 bool owner_is_service(HANDLE pipe, const wchar_t* service);
 
 } // namespace frontera::staff_peer

@@ -33,6 +33,22 @@ DWORD WINAPI control(DWORD code, DWORD, void*, void*) {
                                                                                                                 : ERROR_CALL_NOT_IMPLEMENTED;
 }
 
+// Looks at this process's own desktop. An inspection that fails counts as a window.
+bool has_window() {
+    struct Search { DWORD process; bool found; } search{GetCurrentProcessId(), false};
+    const HDESK desktop = GetThreadDesktop(GetCurrentThreadId());
+    if (!desktop) return true;
+    SetLastError(NO_ERROR);
+    const BOOL complete = EnumDesktopWindows(desktop, [](HWND window, LPARAM data) -> BOOL {
+        auto& looking = *reinterpret_cast<Search*>(data);
+        DWORD process = 0;
+        GetWindowThreadProcessId(window, &process);
+        looking.found |= process == looking.process;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&search));
+    return search.found || (!complete && GetLastError() != NO_ERROR);
+}
+
 void WINAPI service_main(DWORD count, wchar_t** values) {
     status_handle = RegisterServiceCtrlHandlerExW(service_name, control, nullptr);
     if (!status_handle) return;
@@ -44,6 +60,10 @@ void WINAPI service_main(DWORD count, wchar_t** values) {
     const std::wstring fault = count >= 3 ? values[2] : L"";
     if (!stop_event || !launch || count > 3) {
         report(SERVICE_STOPPED, 1);
+        return;
+    }
+    if (has_window()) { // The owner never sees Ready, so this cannot pass by accident.
+        report(SERVICE_STOPPED, 2);
         return;
     }
     options.pipe = std::wstring(L"\\\\.\\pipe\\8West.Frontera.PeerFixture.") + values[1];
