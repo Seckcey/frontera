@@ -410,7 +410,9 @@ void PeerTransport::console_record(const MediaRecord& record) {
     }
     if (record.kind != RecordKind::input) return leave(record.kind == RecordKind::frame_ack ? "invalid_frame_ack" : "forbidden_viewer_record", true);
     if (!message || message->op != Op::input) return leave("invalid_remote_input", true);
-    if (!first_painted_) return leave("input_before_first_frame_ack", true);
+    if (message->generation < stamp_.generation) return; // Typed before the viewer heard of the switch. It belongs to a screen that is gone.
+    if (!painted_at_) return leave("input_before_first_frame_ack", true); // Of this screen.
+    if (staff_console::Stamp{message->generation, message->mapping} != stamp_) return leave("invalid_remote_input", true);
     if (const auto* reason = overdue(port_.now())) return leave(reason, true);
     if (!observer_.console(*message)) leave("callback_error", true);
 }
@@ -447,20 +449,27 @@ bool PeerTransport::send_screen(const staff_console::Message& screen) {
     return true;
 }
 
-std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff_console::Stamp stamp, View jpeg) {
-    if (payload_ != Payload::console || !stamp_.mapping || stamp != stamp_ || jpeg.empty() || jpeg.size() > picture_room()) return std::nullopt;
+std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff_console::Stamp stamp, View jpeg, double fresh_until, const std::function<bool(const staff_console::FrameRef&)>& accept) {
+    const auto timely = [&] { return port_.now().monotonic < fresh_until; };
+    if (payload_ != Payload::console || !stamp_.mapping || stamp != stamp_ || jpeg.empty() || jpeg.size() > picture_room() || !timely()) return std::nullopt;
     staff_console::Message message;
     message.op = staff_console::Op::frame;
     message.generation = stamp.generation;
     message.mapping = stamp.mapping;
     message.frame = make_picture_id(last_sent_ + 1);
     message.body.assign(jpeg.begin(), jpeg.end());
-    const bool sent = send_message(message);
+    const staff_console::FrameRef frame{stamp, message.frame};
+    auto plain = staff_console::encode(message, staff_console::Direction::host_to_viewer);
     crypto::wipe(message.body.data(), message.body.size());
+    if (!plain) return std::nullopt;
+    const bool accepted = forwarding() && accept(frame);
+    const bool sent = accepted && timely() && forwarding() && stamp == stamp_ && send_record(RecordKind::frame, *plain);
+    crypto::wipe(plain->data(), plain->size());
+    if (accepted && !sent && running()) leave("media_send_failed", true);
     if (!sent) return std::nullopt;
     const auto bytes = RecordSender::packet_bytes(staff_console::header_bytes + frame_id_bytes + jpeg.size());
     pictures_.emplace(++last_sent_, Sent{message.frame, port_.now().monotonic, bytes, stamp});
-    last_picture_ = staff_console::FrameRef{stamp, message.frame};
+    last_picture_ = frame;
     return last_picture_;
 }
 

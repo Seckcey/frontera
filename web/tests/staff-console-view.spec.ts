@@ -2,7 +2,8 @@ import { expect, test, type Page } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import sodium from 'libsodium-wrappers-sumo';
-import { type ConsoleMessage, decodeConsole, encodeConsole } from '../src/staff-console-records';
+import { type ConsoleMessage, decodeConsole, encodeConsole, MAX_SCREEN_DIMENSION } from '../src/staff-console-records';
+import { readJpegSize } from '../src/staff-jpeg';
 import { prepareTunnel, type TunnelEndStatus } from '../src/tunnel-client';
 import {
   encodeUtf8, MAX_HOST_MEDIA_BYTES, MAX_VIEWER_MEDIA_BYTES, PURPOSE_STAFF, RecordKind, RecordStreamRx, RecordStreamTx, signJsonEnvelope,
@@ -51,8 +52,6 @@ async function open(page: Page): Promise<void> {
           canvas, live: () => h.live, fillsStage: () => false, signal: new AbortController().signal,
           send: (message) => { if (h.sendFails) return false; h.sent.push(message); return true; },
           clearCanvas: (target) => { h.clears++; target.width = 0; target.height = 0; target.hidden = true; },
-          dimensions: (jpeg) => { for (let at = 2; at < jpeg.length - 9;) { const size = jpeg[at + 2] * 256 + jpeg[at + 3]; const mark = jpeg[at + 1];
-            if (mark >= 0xc0 && mark <= 0xc2) return { height: jpeg[at + 5] * 256 + jpeg[at + 6], width: jpeg[at + 7] * 256 + jpeg[at + 8] }; at += 2 + size; } return null; },
           onStatus: (text) => { h.status = text; }, onFirstPaint: () => { h.firstPaints++; },
         });
         h.jpeg = async (width, height, color) => {
@@ -73,9 +72,9 @@ async function open(page: Page): Promise<void> {
 const id = (sequence: number): number[] => [0, 0, 0, 0, 0, 0, 0, sequence, ...Array<number>(16).fill(sequence)];
 const red = [4, 0, 0], blue = [0, 0, 4];
 
-async function say(page: Page, message: 'switch' | 'screen', generation: number, mapping = 0, kind = 'locked', coverage = 'milepost'): Promise<void> {
-  await page.evaluate(({ message, generation, mapping, kind, coverage }) => window.h.view.receive((message === 'switch' ? { op: 'switch', generation, mapping: 0 }
-    : { op: 'screen', generation, mapping, kind, coverage, width: 400, height: 250 }) as ConsoleMessage), { message, generation, mapping, kind, coverage });
+async function say(page: Page, message: 'switch' | 'screen', generation: number, mapping = 0, kind = 'locked', coverage = 'milepost', width = 400, height = 250): Promise<void> {
+  await page.evaluate(({ message, generation, mapping, kind, coverage, width, height }) => window.h.view.receive((message === 'switch' ? { op: 'switch', generation, mapping: 0 }
+    : { op: 'screen', generation, mapping, kind, coverage, width, height }) as ConsoleMessage), { message, generation, mapping, kind, coverage, width, height });
 }
 async function picture(page: Page, generation: number, mapping: number, sequence: number, color: string, width = 400, height = 250): Promise<void> {
   await page.evaluate(async ({ generation, mapping, frame, color, width, height }) => {
@@ -136,6 +135,28 @@ test('a screen is shown, controlled and replaced, and nothing of the old one sur
   await picture(page, 3, 3, 4, '#00f');
   await expect.poll(async () => (await look(page)).status).toBe('Live session — select screen to control.');
   expect((await look(page)).open).toBe(0);
+});
+
+test('the widest and the tallest screens that the host may announce are shown', async ({ page }) => {
+  await open(page);
+  let turn = 0;
+  for (const [width, height, scale] of [[16_384, 1_024, 1], [1_024, 16_384, 1], [8_193, 2_047, 1], [16_384, 1_024, 0.5]] as const) {
+    turn++;
+    await say(page, 'switch', turn);
+    await say(page, 'screen', turn, turn, 'ordinary', 'local', width, height);
+    await picture(page, turn, turn, turn, '#f00', width * scale, height * scale);
+    await expect.poll(async () => (await look(page)).color, `${width}x${height}`).toEqual(red);
+    expect((await look(page)).sent.at(-1)).toBe(`ack ${turn}.${turn} #${turn}`);
+  }
+});
+
+test('the size of a picture is read within the limits of its own payload', () => {
+  const head = (width: number, height: number) => new Uint8Array([255, 216, 255, 192, 0, 17, 8, height >> 8, height & 255, width >> 8, width & 255, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+  for (const [width, height, plain, console] of [[8_192, 2_048, true, true], [8_193, 1_000, false, true], [16_384, 1_024, false, true], [1_024, 16_384, false, true],
+    [16_385, 10, false, false], [16_384, 1_025, false, false], [0, 10, false, false]] as const) {
+    expect(readJpegSize(head(width, height), 8_192) !== null, `${width}x${height}`).toBe(plain);
+    expect(readJpegSize(head(width, height), MAX_SCREEN_DIMENSION), `${width}x${height}`).toEqual(console ? { width, height } : null);
+  }
 });
 
 test('a slow picture never reaches a newer screen', async ({ page }) => {
@@ -315,6 +336,33 @@ test('the connection carries screens, pictures, answers and input, each in its o
     expect(messages).toHaveLength(4);
     session.stop();
     expect(session.sendConsole!({ op: 'cleared', ...about }), 'nothing after Stop').toBe(false);
+  });
+});
+
+test('the connection itself refuses answers and input that do not belong to the right picture', async () => {
+  await connect(({ session, host, frame, screen, answers }) => {
+    const pictures = [1, 2, 3].map((number) => (frame(1, 1, number) as Extract<ConsoleMessage, { op: 'frame' }>).frame);
+    const about = (number: number, generation = 1, mapping = 1) => ({ generation, mapping, frame: pictures[number - 1]! });
+    const answer = (op: 'ack' | 'cleared', number: number, generation = 1, mapping = 1) => session.sendConsole!({ op, ...about(number, generation, mapping) });
+    let count = 0;
+    const press = (number: number, generation = 1, mapping = 1) => session.sendConsole!({ op: 'input', ...about(number, generation, mapping), sequence: ++count, elapsedMs: 1, input: { type: 'release' } });
+    const ready = () => session.getSnapshot().canSendInput;
+    host({ op: 'switch', generation: 1, mapping: 0 });
+    host(screen(1, 1));
+    expect([ready(), answer('ack', 1), press(1)], 'nothing came yet').toEqual([false, false, false]);
+    host(frame(1, 1, 1));
+    expect([answer('ack', 2), answer('ack', 1, 2), answer('ack', 1, 1, 2), answer('cleared', 1), press(1), ready()], 'another picture').toEqual([false, false, false, false, false, false]);
+    expect([answer('ack', 1), ready(), press(1), answer('ack', 1)], 'an answer counts once').toEqual([true, true, true, false]);
+    host(frame(1, 1, 2));
+    expect([press(1), press(2), answer('ack', 2), press(1), press(2)], 'input names the newest painted picture').toEqual([true, false, true, false, true]);
+    host(frame(1, 1, 3));
+    host({ op: 'switch', generation: 2, mapping: 0 });
+    expect([ready(), answer('ack', 3), press(2), press(3), answer('cleared', 2)], 'all of it ends with the screen').toEqual([false, false, false, false, false]);
+    expect([answer('cleared', 3), answer('cleared', 3)], 'one receipt').toEqual([true, false]);
+    host(screen(2, 2));
+    expect([ready(), answer('ack', 3), press(3, 2, 2)]).toEqual([false, false, false]);
+    expect(answers().map((it) => it.message?.op)).toEqual(['ack', 'input', 'input', 'ack', 'input', 'cleared']);
+    expect(session.state).toBe('active');
   });
 });
 

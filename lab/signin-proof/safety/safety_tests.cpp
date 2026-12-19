@@ -30,7 +30,7 @@ Observation with(Observation seen, const std::function<void(Observation&)>& chan
 struct Attempt {
     ConsoleState state;
     Time now = 1'000;
-    FrameRef shown, sent;
+    FrameRef shown, sent, last;
     std::uint32_t generation = 0;
     std::uint8_t frames = 0;
 
@@ -47,7 +47,7 @@ struct Attempt {
     }
     bool publish(FrameRef& into) {
         const auto capture = state.begin_capture(now, state.stamp());
-        into = frame();
+        last = into = frame();
         return state.end_capture(now, scope, capture, true) && state.frame(now, scope, capture, into);
     }
     bool show() { return state.screen(now) && publish(shown) && state.ack(now, shown) && state.control(); }
@@ -61,7 +61,7 @@ struct Attempt {
     bool give_back(std::uint32_t from, unsigned except = 0, bool complete = true) {
         bool all = true;
         for (const auto kind : {Owed::input, Owed::helper, Owed::peer, Owed::viewer})
-            if (!(except & static_cast<unsigned>(kind))) all = state.settle(now, scope, from, kind, complete) && all;
+            if (!(except & static_cast<unsigned>(kind))) all = (kind == Owed::viewer && complete ? state.cleared(now, last) : state.settle(now, scope, from, kind, complete)) && all;
         return all;
     }
     // Nothing from before the change may still work.

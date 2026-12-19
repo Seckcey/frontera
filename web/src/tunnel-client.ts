@@ -614,6 +614,12 @@ function runTunnelSession(
   let consoleScreenAt: number | null = null;
   let consoleReceivedAt: number | null = null;
   let consolePaintedAt: number | null = null;
+  type ConsolePicture = Pick<Extract<ConsoleMessage, { op: 'ack' }>, 'generation' | 'mapping' | 'frame'>;
+  let consoleReceived: ConsolePicture | null = null; // The last picture of this screen, answered or not.
+  let consoleShown: ConsolePicture | null = null; // The last one that was acknowledged. Input names this one.
+  let consoleLeft: ConsolePicture | null = null; // The last one of the screen before, until it is cleared.
+  const isPicture = (message: ConsolePicture, picture: ConsolePicture | null): boolean => picture !== null &&
+    message.generation === picture.generation && message.mapping === picture.mapping && message.frame.every((byte, at) => byte === picture.frame[at]);
   // Keep the first observation local to the viewer. These values do not
   // participate in any deadline, signed outcome or network message.
   const observeRenewal = (source: RenewalObservation['source'], now: number, start: number, until: number): void => {
@@ -2012,12 +2018,15 @@ function runTunnelSession(
     if (message.op === 'frame') {
       expectedRxFrameSeq++;
       consoleReceivedAt = now;
+      consoleReceived = { generation: message.generation, mapping: message.mapping, frame: new Uint8Array(message.frame) };
     } else {
       consoleGeneration = message.generation;
       if (message.op === 'screen') consoleMapping = message.mapping;
       consoleScreenAt = message.op === 'screen' ? now : null;
       consoleReceivedAt = null;
       consolePaintedAt = null;
+      if (message.op === 'switch') consoleLeft = consoleReceived ?? consoleLeft;
+      consoleReceived = consoleShown = null;
     }
     scheduleFrameLivenessTimer();
     try {
@@ -2028,13 +2037,19 @@ function runTunnelSession(
   };
 
   const sendConsole = (message: ConsoleMessage): boolean => {
-    const bytes = staffConsole && isForwardingLive() ? encodeConsole(message, 'viewer') : null;
+    // Whatever the page believes: only the picture that waits can be acknowledged, only the one that was acknowledged takes
+    // input, and only the last one of the screen before is cleared, once.
+    const fits = message.op === 'ack' ? consoleReceivedAt !== null && isPicture(message, consoleReceived) :
+      message.op === 'input' ? isPicture(message, consoleShown) : message.op === 'cleared' && isPicture(message, consoleLeft);
+    const bytes = staffConsole && fits && isForwardingLive() ? encodeConsole(message, 'viewer') : null;
     if (!bytes) return false;
     if (!sendEncryptedRecord(message.op === 'input' ? RecordKind.Input : RecordKind.FrameAck, bytes)) {
       if (!isStoppingOrTerminal()) enterStopping('media_send_failed', true);
       return false;
     }
+    if (message.op === 'cleared') consoleLeft = null;
     if (message.op === 'ack') {
+      consoleShown = consoleReceived;
       consolePaintedAt = performance.now();
       consoleReceivedAt = null;
       viewerFirstFramePainted = true;
@@ -2940,7 +2955,7 @@ function runTunnelSession(
         ? Math.max(0, remainingPictureBytes() - txStream.encryptedByteLength(FRAME_ID_BYTES))
         : undefined,
       /* production-host:end */
-      canSendInput: role === 'viewer' && live && viewerFirstFramePainted,
+      canSendInput: role === 'viewer' && live && viewerFirstFramePainted/* staff-viewer:begin */ && (!staffConsole || consoleShown !== null)/* staff-viewer:end */,
       end: endStatus,
     });
   };

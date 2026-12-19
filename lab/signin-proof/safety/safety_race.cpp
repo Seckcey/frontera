@@ -200,7 +200,8 @@ private:
         if (state_.begin_input(++now_, old_picture, 1, 1, Effect::down, 10) || state_.ack(++now_, old_picture)) ++result_.stale_answers;
         release_held();
         for (const auto kind : {Owed::input, Owed::helper, Owed::peer, Owed::viewer})
-            state_.settle(++now_, scope_, old_picture.stamp.generation, kind, kind != Owed::input || !doubted_);
+            if (kind == Owed::viewer) state_.cleared(++now_, pending);
+            else state_.settle(++now_, scope_, old_picture.stamp.generation, kind, kind != Owed::input || !doubted_);
 
         if (doubted_) {
             // Nobody can say where an event went, so the attempt is over and is never called clean.

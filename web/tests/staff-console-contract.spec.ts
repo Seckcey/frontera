@@ -6,7 +6,7 @@ import { ConsoleState, ViewerScreen, type ConsoleObservation, type ConsoleScope,
 import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, type ConsoleDirection, type ConsoleMessage, type StopCoverage } from '../src/staff-console-records';
 
 // The Agent keeps a copy of this file and checks the same hash, so the three versions cannot drift apart.
-const SHARED_SHA256 = 'fa36a43177a58f8791508d1f72b5f99876c128d25d53e626601800da6aa3c30f';
+const SHARED_SHA256 = '114c26c799cca8ac0b1e3b54784bae1b742ef8050aec02a04bc41bbb76bfa05b';
 const text = readFileSync(fileURLToPath(new URL('../../native/staff_console_vectors.txt', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 const lines = text.split('\n').filter(line => line && !line.startsWith('#'));
 

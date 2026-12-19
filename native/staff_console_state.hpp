@@ -247,6 +247,9 @@ public:
     bool settle(Time now, const Scope& scope, std::uint32_t generation, Owed kind, bool complete) {
         const bool live = advance(now);
         if (scope != scope_ || phase_ == Phase::ended || !(owed_ & bit(kind)) || generation != owed_generation_) return false;
+        // A picture that was on its way when the screen changed is paid for by the viewer's own receipt, see cleared. Only the end
+        // of the attempt itself, when the lane is gone, can be settled here.
+        if (complete && kind == Owed::viewer && generation != stamp_.generation) return false;
         if (!complete) {
             lost_ = true;
             if (live) finish(End::unsettled, now_);

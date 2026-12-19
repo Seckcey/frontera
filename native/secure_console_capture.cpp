@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <type_traits>
 #include <utility>
 
@@ -14,6 +15,70 @@ using Microsoft::WRL::ComPtr;
 
 struct CloseDesktopLater { void operator()(HDESK desktop) const { if (desktop) CloseDesktop(desktop); } };
 using DesktopHandle = std::unique_ptr<std::remove_pointer_t<HDESK>, CloseDesktopLater>;
+
+// Counts every time the input moves to another desktop, so that one which went away and came back is noticed too. Comparing names
+// would miss that. Windows tells a thread of its own here. A question waits until everything Windows said before it is counted.
+class DesktopWatch {
+public:
+    static std::shared_ptr<DesktopWatch> start(HDESK desktop) {
+        HDESK own = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), desktop, GetCurrentProcess(), reinterpret_cast<HANDLE*>(&own), 0, FALSE, DUPLICATE_SAME_ACCESS)) return nullptr;
+        const auto watch = std::shared_ptr<DesktopWatch>(new DesktopWatch(own));
+        return watch->works_ ? watch : nullptr;
+    }
+    ~DesktopWatch() {
+        if (works_) PostThreadMessageW(id_, WM_QUIT, 0, 0);
+        thread_.join();
+        CloseHandle(heard_);
+    }
+
+    std::optional<std::uint32_t> changes() {
+        const std::scoped_lock held(asking_);
+        const auto question = ++question_;
+        if (!PostThreadMessageW(id_, WM_APP, question, 0)) return std::nullopt;
+        for (const auto until = GetTickCount64() + 200; answer_ != question;) {
+            const auto now = GetTickCount64();
+            if (now >= until || WaitForSingleObject(heard_, static_cast<DWORD>(until - now)) != WAIT_OBJECT_0) return std::nullopt;
+        }
+        return count_.load();
+    }
+
+private:
+    explicit DesktopWatch(HDESK desktop) : desktop_(desktop), thread_([this] { run(); }) { WaitForSingleObject(heard_, INFINITE); }
+
+    void run() {
+        counted_ = &count_;
+        MSG message{};
+        PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE); // Makes the queue.
+        id_ = GetCurrentThreadId();
+        const auto hook = SetThreadDesktop(desktop_.get()) ? SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, &moved, 0, 0, WINEVENT_OUTOFCONTEXT) : nullptr;
+        const bool works = works_ = hook != nullptr;
+        SetEvent(heard_);
+        for (bool over = !works; !over && GetMessageW(&message, nullptr, 0, 0) > 0;) {
+            auto question = message.message == WM_APP ? static_cast<std::uint32_t>(message.wParam) : 0;
+            if (!question) continue;
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) { // What Windows said is delivered in here.
+                if (message.message == WM_APP) question = static_cast<std::uint32_t>(message.wParam);
+                if (message.message == WM_QUIT) over = true;
+            }
+            answer_ = question;
+            SetEvent(heard_);
+        }
+        if (hook) UnhookWinEvent(hook);
+    }
+    static void CALLBACK moved(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) { ++*counted_; }
+
+    static thread_local std::atomic<std::uint32_t>* counted_;
+    DesktopHandle desktop_;
+    HANDLE heard_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::atomic<std::uint32_t> count_{0}, answer_{0};
+    std::atomic<DWORD> id_{0};
+    std::atomic<bool> works_{false};
+    std::mutex asking_;
+    std::uint32_t question_ = 0;
+    std::thread thread_; // Last, so that everything above is there when it begins.
+};
+thread_local std::atomic<std::uint32_t>* DesktopWatch::counted_ = nullptr;
 
 // A copy through GDI is new and whole every time, and it works on every desktop. Desktop duplication would instead report that
 // nothing changed, which looks the same as a source that has frozen.
@@ -85,14 +150,19 @@ public:
     // This thread's pictures and focus come from the desktop it is on, also while another one is in front for a moment. So once
     // it is settled, a picture can never be of another desktop.
     bool enter(const CaptureRef& ref) override {
-        if (!steady()) {
+        if (!watch_ || !in_front()) {
             automation_.Reset();
+            watch_.reset();
             DesktopHandle next(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS | DESKTOP_HOOKCONTROL));
             if (!next) return false;
             if (!before_) before_ = GetThreadDesktop(GetCurrentThreadId());
             if (!SetThreadDesktop(next.get())) return false;
             own_ = std::move(next);
+            watch_ = DesktopWatch::start(own_.get());
         }
+        const auto changes = watch_ ? watch_->changes() : std::nullopt;
+        if (!changes) return false;
+        entered_ = *changes;
         wchar_t name[64]{};
         if (!name_of(own_.get(), name) || classify_desktop(name, true) != ref.desktop) return false;
         if (automation_) return true;
@@ -107,13 +177,18 @@ public:
         return true; // Without it there is no focus, and then no page either. A lock screen needs neither.
     }
 
-    bool steady() override {
+    bool steady() override { return watch_ && in_front() && watch_->changes() == entered_; }
+
+    std::function<bool()> unbroken() override {
+        return [watch = watch_, entered = entered_] { return watch && watch->changes() == entered; };
+    }
+
+private:
+    bool in_front() const {
         const DesktopHandle input(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS));
         wchar_t wanted[64]{}, own[64]{};
         return own_ && name_of(input.get(), wanted) && name_of(own_.get(), own) && CompareStringOrdinal(wanted, -1, own, -1, TRUE) == CSTR_EQUAL;
     }
-
-private:
     static bool name_of(HDESK desktop, wchar_t (&name)[64]) {
         DWORD bytes = 0;
         return desktop && GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name) - sizeof(wchar_t), &bytes);
@@ -133,6 +208,8 @@ private:
     DrawingCalls calls_;
     ComPtr<IUIAutomation> automation_;
     DesktopHandle own_;
+    std::shared_ptr<DesktopWatch> watch_;
+    std::uint32_t entered_ = 0;
     HDESK before_ = nullptr;
     bool com_ = false;
 };
@@ -180,6 +257,7 @@ struct ProtectedCapture::Shared {
     bool page_wanted = false, reported = false, start_again = false, stopping = false, thread_over = false;
     CaptureResult result;
     Picture picture;
+    std::function<bool()> unbroken; // Whether the picture's desktop has stayed in front until now.
     PageComparer pages; // Used on the capture thread only.
 
     bool ask(const CaptureRef& about) {
@@ -192,6 +270,7 @@ struct ProtectedCapture::Shared {
     }
     void give_back() {
         picture.clear();
+        unbroken = nullptr;
         result = {};
         ref = {};
         reported = false;
@@ -258,10 +337,12 @@ void ProtectedCapture::run(std::shared_ptr<Shared> shared) {
             result.taken = good && copied && same_page;
         }
         if (!result.taken) picture.clear();
+        auto unbroken = result.taken ? it.source->unbroken() : nullptr;
 
         const std::scoped_lock held(it.lock);
         if (it.stopping) break;
         it.picture = std::move(picture);
+        it.unbroken = std::move(unbroken);
         it.result = std::move(result);
         it.phase = Shared::Phase::done;
         it.changed.notify_all();
@@ -293,7 +374,12 @@ std::optional<CaptureResult> ProtectedCapture::finished() {
 }
 
 std::optional<Picture> ProtectedCapture::hand_over(const CaptureRef& ref) {
-    const bool current = shared_->ask(ref);
+    std::function<bool()> unbroken;
+    {
+        const std::scoped_lock held(shared_->lock);
+        if (shared_->phase == Shared::Phase::done && shared_->ref == ref) unbroken = shared_->unbroken;
+    }
+    const bool current = unbroken && unbroken() && shared_->ask(ref); // Without the lock, like every question to Windows.
     const std::scoped_lock held(shared_->lock);
     if (shared_->phase != Shared::Phase::done || !shared_->reported || shared_->ref != ref) return std::nullopt;
     std::optional<Picture> picture;

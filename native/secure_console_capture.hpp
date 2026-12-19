@@ -60,7 +60,8 @@ class ScreenSource {
 public:
     virtual ~ScreenSource() = default;
     virtual bool enter(const CaptureRef& ref) = 0; // Settles on the expected desktop for one whole picture. It never moves along within it.
-    virtual bool steady() = 0;                     // That desktop still has the input.
+    virtual bool steady() = 0;                     // That desktop has had the input ever since. Away and back again is not steady.
+    virtual std::function<bool()> unbroken() = 0;  // The same question about this one picture, for later and from any thread.
     virtual bool copy(const LayoutIdentity& layout, Picture& into) = 0; // A new copy of the whole display, each time.
     virtual std::optional<FocusShape> focus(const LayoutIdentity& layout) = 0;
 };

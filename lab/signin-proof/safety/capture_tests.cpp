@@ -39,6 +39,7 @@ public:
     explicit Screen(std::shared_ptr<Stage> stage) : stage_(std::move(stage)) { ++stage_->live; }
     bool enter(const CaptureRef& ref) override { settled_ = stage_->switches; return ref.desktop == Desktop::winlogon; }
     bool steady() override { return settled_ == stage_->switches; }
+    std::function<bool()> unbroken() override { return [stage = stage_, settled = settled_] { return settled == stage->switches; }; }
     ~Screen() override { --stage_->live; }
     bool copy(const LayoutIdentity& wanted, Picture& into) override {
         stage_->at("before copy");
@@ -180,6 +181,14 @@ void there_and_back() {
             const auto after = rig.wait();
             check(after.taken && (!page || after.page->comparison == (first ? PageComparison::initial : PageComparison::same)) && (!page || after.page->revision == 1), "and the page's history never saw it");
         }
+    {
+        Rig rig;
+        const auto ref = rig.next();
+        rig.capture->begin(ref, true);
+        check(rig.wait().taken, "a picture is taken");
+        rig.stage->switches += 2;
+        check(!rig.capture->hand_over(ref) && rig.capture->given_back(0), "a change after the last look still throws it away");
+    }
     Rig rig;
     auto wrong = rig.next();
     wrong.desktop = Desktop::standard;

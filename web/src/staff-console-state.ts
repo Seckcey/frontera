@@ -283,6 +283,9 @@ export class ConsoleState {
   settle(now: number, scope: ConsoleScope, generation: number, kind: Owed, complete: boolean): boolean {
     const live = this.#advance(now);
     if (!this.#owns(scope) || this.#phase === 'ended' || !this.#owed.has(kind) || generation !== this.#owedGeneration) return false;
+    // A picture that was on its way when the screen changed is paid for by the viewer's own receipt, see cleared. Only the end
+    // of the attempt itself, when the lane is gone, can be settled here.
+    if (complete && kind === 'viewer' && generation !== this.#generation) return false;
     if (!complete) {
       this.#lost = true;
       if (live) this.#finish('unsettled', this.#now);

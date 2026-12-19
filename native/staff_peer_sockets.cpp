@@ -72,7 +72,8 @@ struct PeerSockets::Lane_ {
     void end() {
         if (std::exchange(ended, true)) return;
         report(Happened::closed);
-        outgoing.clear(); // Safe: Windows has answered or cancels before the handle closes, see `kept`.
+        // Windows may still be reading the first one. It stays until this lane goes, which is after the handle has really closed.
+        while (outgoing.size() > (sending ? 1u : 0u)) outgoing.pop_back();
         waiting = 0;
         SetEvent(done);
         drop_handles();
@@ -285,14 +286,19 @@ bool PeerSockets::deliver(PeerTransport& transport) {
 }
 
 void run_attempt(PeerTransport& transport, PeerSockets& sockets, HANDLE wake, const std::function<void()>& asked) {
+    const auto look = [&] { if (wake && WaitForSingleObject(wake, 0) == WAIT_OBJECT_0) asked(); };
     while (transport.phase() != TransportPhase::ended) {
-        for (int turn = 0; turn < 64 && sockets.deliver(transport); ++turn) {} // A flood never keeps the limits from being seen.
+        // The owner comes before every message, and the limits after a few. So a flood holds up neither a Stop nor a deadline.
+        for (int turn = 0; turn < 64; ++turn) {
+            look();
+            if (transport.phase() == TransportPhase::ended || !sockets.deliver(transport)) break;
+        }
         transport.tick();
         const auto due = transport.next_wake();
         if (!due) break;
         const auto left = std::clamp(std::ceil(*due - sockets.now().monotonic), 0.0, 1'000.0);
-        const HANDLE waits[] = {sockets.ready(), wake};
-        if (WaitForMultipleObjects(wake ? 2 : 1, waits, FALSE, static_cast<DWORD>(left)) == WAIT_OBJECT_0 + 1) asked();
+        const HANDLE waits[] = {wake ? wake : sockets.ready(), sockets.ready()}; // Windows names the first one that is signaled.
+        if (WaitForMultipleObjects(wake ? 2 : 1, waits, FALSE, static_cast<DWORD>(left)) == WAIT_OBJECT_0 && wake) asked();
     }
     sockets.flushed(1'000);
 }

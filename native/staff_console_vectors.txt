@@ -9,6 +9,7 @@
 # wants_capture asks whether a new capture is due
 # frame <capture> <generation> <mapping> <picture number> <nonce byte>, ack <generation> <mapping> <picture number> <nonce byte>
 # cleared <generation> <mapping> <picture number> <nonce byte> is the viewer saying that it dropped that picture after a switch
+# Nothing else pays for such a picture. settle <generation> viewer 1 counts only for a picture that the end of the attempt cut off.
 # input <generation> <mapping> <picture number> <nonce byte> <sequence> <elapsed> <effect> <slot>, then done <dispatch> <delivery>
 message switch host ok 46433031010000000100000000
 message switch-last-generation host ok 4643303101ffffffff00000000
@@ -465,7 +466,7 @@ trace late-picture-cannot-return 0 100000 50000 1 0
 83 settle 1 helper 1 => no switching 0 2 1 none 0
 84 settle 1 peer 1 => ok switching 0 2 1 none 0
 85 screen => no switching 0 2 1 none 0
-86 settle 1 viewer 1 => ok switching 0 2 1 none 0
+86 cleared 1 1 2 1 => ok switching 0 2 1 none 0
 100 screen => ok await_frame 0 2 2 none 0
 110 capture 2 2 => ok await_frame 0 2 2 none 0
 110 captured 3 1 => ok await_frame 0 2 2 none 0
@@ -783,7 +784,7 @@ trace settlement-fails 0 100000 50000 1 0
 70 settle 1 viewer 0 => no stopping 0 2 1 unsettled 0
 80 settle 1 helper 1 => ok stopping 0 2 1 unsettled 0
 81 settle 1 peer 1 => ok stopping 0 2 1 unsettled 0
-82 settle 1 viewer 1 => ok stopping 0 2 1 unsettled 0
+82 cleared 1 1 2 1 => ok stopping 0 2 1 unsettled 0
 90 receipt 1 => ok stopping 0 2 1 unsettled 0
 8069 tick => ok stopping 0 2 1 unsettled 0
 8070 tick => ok ended 0 2 1 unsettled 0
@@ -868,7 +869,7 @@ trace stop-while-settling 0 100000 50000 1 0
 70 stop stop => ok stopping 0 2 1 stop 0
 80 settle 1 helper 1 => ok stopping 0 2 1 stop 0
 81 settle 1 peer 1 => ok stopping 0 2 1 stop 0
-82 settle 1 viewer 1 => ok stopping 0 2 1 stop 0
+82 cleared 1 1 2 1 => ok stopping 0 2 1 stop 0
 90 receipt 1 => ok ended 0 2 1 stop 1
 trace stop-awaiting-picture 0 100000 50000 1 0
 0 authority 1 1 => ok switching 0 1 0 none 0
@@ -946,7 +947,7 @@ trace revoked-while-settling 0 100000 50000 1 0
 70 stop revoked => ok stopping 0 2 1 revoked 0
 80 settle 1 helper 1 => ok stopping 0 2 1 revoked 0
 81 settle 1 peer 1 => ok stopping 0 2 1 revoked 0
-82 settle 1 viewer 1 => ok stopping 0 2 1 revoked 0
+82 cleared 1 1 2 1 => ok stopping 0 2 1 revoked 0
 90 receipt 1 => ok ended 0 2 1 revoked 1
 trace revoked-awaiting-picture 0 100000 50000 1 0
 0 authority 1 1 => ok switching 0 1 0 none 0
@@ -1041,7 +1042,7 @@ trace lock-screen-helper-is-replaced 0 100000 50000 1 0
 75 screen => no switching 0 2 1 none 0
 76 settle 1 helper 1 => no switching 0 2 1 none 0
 80 settle 1 peer 1 => ok switching 0 2 1 none 0
-81 settle 1 viewer 1 => ok switching 0 2 1 none 0
+81 cleared 1 1 2 1 => ok switching 0 2 1 none 0
 90 screen => ok await_frame 0 2 2 none 0
 100 capture 2 2 => ok await_frame 0 2 2 none 0
 100 captured 3 1 => ok await_frame 0 2 2 none 0
@@ -1062,7 +1063,7 @@ trace an-exit-returns-only-the-helpers-buffers 0 100000 50000 1 0
 80 helper_exited 100 => ok switching 0 2 1 none 0
 85 screen => no switching 0 2 1 none 0
 90 settle 1 peer 1 => ok switching 0 2 1 none 0
-91 settle 1 viewer 1 => ok switching 0 2 1 none 0
+91 cleared 1 1 2 1 => ok switching 0 2 1 none 0
 100 screen => ok await_frame 0 2 2 none 0
 110 capture 2 2 => ok await_frame 0 2 2 none 0
 110 captured 3 1 => ok await_frame 0 2 2 none 0
@@ -1307,7 +1308,7 @@ trace a-refused-sign-in-helper-may-exit 0 100000 50000 1 0
 120 observe 1 1 unlocked 10 0 default 0 0 200 1 1280 800 local => ok switching 0 3 1 none 0
 125 screen => no switching 0 3 1 none 0
 130 settle 1 peer 1 => ok switching 0 3 1 none 0
-131 settle 1 viewer 1 => ok switching 0 3 1 none 0
+131 cleared 1 1 2 1 => ok switching 0 3 1 none 0
 140 screen => ok await_frame 0 3 2 none 0
 150 capture 3 2 => ok await_frame 0 3 2 none 0
 150 captured 3 1 => ok await_frame 0 3 2 none 0
@@ -1434,3 +1435,39 @@ trace cleared-after-a-stop 0 100000 50000 1 0
 52 settle 1 peer 1 => ok stopping 0 1 1 stop 0
 53 cleared 1 1 1 1 => ok ended 0 1 1 stop 1
 54 cleared 1 1 1 1 => no ended 0 1 1 stop 1
+trace a-switched-picture-needs-its-own-receipt 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 capture 1 1 => ok await_frame 0 1 1 none 0
+30 captured 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 capture 1 1 => ok controlling 1 1 1 none 0
+50 captured 2 1 => ok controlling 1 1 1 none 0
+51 frame 2 1 1 2 1 => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+70 settle 1 helper 1 => ok switching 0 2 1 none 0
+71 settle 1 peer 1 => ok switching 0 2 1 none 0
+72 settle 1 viewer 1 => no switching 0 2 1 none 0
+73 screen => no switching 0 2 1 none 0
+74 cleared 1 1 2 1 => ok switching 0 2 1 none 0
+80 screen => ok await_frame 0 2 2 none 0
+trace nor-does-a-stop-settle-it 0 100000 50000 1 0
+0 authority 1 1 => ok switching 0 1 0 none 0
+10 observe 1 1 locked 10 0 default 0 0 100 1 1280 800 milepost => ok switching 0 1 0 none 0
+20 screen => ok await_frame 0 1 1 none 0
+30 capture 1 1 => ok await_frame 0 1 1 none 0
+30 captured 1 1 => ok await_frame 0 1 1 none 0
+31 frame 1 1 1 1 1 => ok await_ack 0 1 1 none 0
+40 ack 1 1 1 1 => ok controlling 1 1 1 none 0
+50 capture 1 1 => ok controlling 1 1 1 none 0
+50 captured 2 1 => ok controlling 1 1 1 none 0
+51 frame 2 1 1 2 1 => ok controlling 1 1 1 none 0
+60 observe 1 1 locked 10 0 winlogon 0 5 100 1 1280 800 milepost => ok switching 0 2 1 none 0
+70 stop stop => ok stopping 0 2 1 stop 0
+71 settle 1 helper 1 => ok stopping 0 2 1 stop 0
+72 settle 1 peer 1 => ok stopping 0 2 1 stop 0
+73 settle 1 viewer 1 => no stopping 0 2 1 stop 0
+80 receipt 1 => ok stopping 0 2 1 stop 0
+90 cleared 1 1 2 1 => ok ended 0 2 1 stop 1

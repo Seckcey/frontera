@@ -8,6 +8,7 @@
 #include "staff_peer_records.hpp"
 
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -130,7 +131,10 @@ public:
     // Console: a switch ends the screen before and its pictures. A screen announces the next one. Then one picture at a time.
     bool send_switch(std::uint32_t generation);
     bool send_screen(const staff_console::Message& screen);
-    std::optional<staff_console::FrameRef> send_console_picture(staff_console::Stamp stamp, View jpeg);
+    // The picture gets its identifier here. Then `accept` decides whether it counts: the exact capture, its age and what is
+    // allowed now. Only then is it sent, in the same step. Refused or too old, nothing is sent and the attempt goes on. If it
+    // cannot be sent after it was accepted, the attempt ends, so that nobody waits for a picture that never left.
+    std::optional<staff_console::FrameRef> send_console_picture(staff_console::Stamp stamp, View jpeg, double fresh_until, const std::function<bool(const staff_console::FrameRef&)>& accept);
 
     TransportPhase phase() const { return phase_; }
     const std::optional<TransportEnd>& end() const { return end_; }

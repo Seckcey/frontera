@@ -488,6 +488,44 @@ int worker(const std::wstring& steps) {
         }
         if (step == "focus") { std::string label; words >> label; if (desktop.attach()) focus_shape(label.c_str()); continue; }
         if (step == "pages") { std::string state; words >> state; if (state == "on") { paging = true; pager = std::thread(pages); } else { paging = false; if (pager.joinable()) pager.join(); } continue; }
+        if (step == "trip") { // Real changes of desktop, away and back, at four moments of a picture. What Windows shows is the same before and after.
+            using namespace frontera;
+            static HDESK home = nullptr, away = nullptr;
+            static std::string_view moment;
+            static int failed = 0;
+            static const auto go = [](std::string_view here) { if (here == moment && (!SwitchDesktop(away) || !SwitchDesktop(home))) ++failed; };
+            secure_console::SurfaceObserver observer(1);
+            const auto seen = observer.read();
+            home = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+            away = CreateDesktopW(L"FronteraAway", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+            if (!seen || !seen->layout || !home || !away) { say("trip: cannot start"); continue; }
+            secure_console::DrawingCalls calls;
+            calls.copy = [](HDC to, int x, int y, int w, int h, HDC from, int fx, int fy, DWORD how) -> BOOL { go("before"); return BitBlt(to, x, y, w, h, from, fx, fy, how); };
+            calls.flush = []() -> BOOL { const BOOL done = GdiFlush(); go("after"); return done; };
+            secure_console::ProtectedCapture capture(secure_console::windows_screen_source(calls), [](const secure_console::CaptureRef&) { return true; });
+            std::uint32_t number = 0;
+            for (const auto* when : {"never", "before", "after", "reported", "between", "never"}) {
+                int taken = 0, handed = 0;
+                failed = 0;
+                for (int round = 0; round < 20; ++round) {
+                    moment = when;
+                    const secure_console::CaptureRef ref{{"a", "c", "b", 1, 1}, seen->session, 1, seen->desktop, {1, 1}, 1, *seen->layout, ++number, GetTickCount64()};
+                    std::optional<secure_console::CaptureResult> result;
+                    if (capture.begin(ref, false)) for (const auto until = GetTickCount64() + 5'000; !(result = capture.finished()) && GetTickCount64() < until;) Sleep(1);
+                    if (!result || !result->taken) { go("between"); continue; }
+                    ++taken;
+                    go("reported");
+                    handed += capture.hand_over(ref).has_value();
+                    go("between"); // Between two pictures it harms neither.
+                }
+                say("trip: %s, %s: %d of 20 taken, %d handed over, %d changes failed", seen->desktop == secure_console::Desktop::winlogon ? "Winlogon" : "Default", when, taken, handed, failed);
+            }
+            moment = "never";
+            SwitchDesktop(home);
+            CloseDesktop(away);
+            CloseDesktop(home);
+            continue;
+        }
         if (step == "fit") { // How large the screen is as a picture for the technician. Sizes only. Nothing is kept.
             using namespace frontera;
             secure_console::SurfaceObserver observer(1);

@@ -9,6 +9,7 @@ import {
 } from './tunnel-client';
 import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-records';
 import { type ConsoleView, createConsoleView } from './staff-console-view';
+import { MAX_FRAME_PIXELS, readJpegSize } from './staff-jpeg';
 import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunnel-input';
 
 const ENDPOINT_PATH = '/frontera-v2.php';
@@ -18,9 +19,7 @@ const PRE_CLAIM_TIMEOUT_MS = 60_000;
 // Leave time for the portal's five-second broker call and the browser round trip.
 const STOP_REQUEST_TIMEOUT_MS = 7_000;
 const MAX_JSON_RESPONSE_BYTES = 16_384;
-const MAX_JPEG_BYTES = 262_144;
 const MAX_FRAME_DIMENSION = 8_192;
-const MAX_FRAME_PIXELS = 16_777_216;
 const HANDLE_RE = /^[0-9a-f]{64}$/;
 const CANONICAL_KEY_32_RE = /^[A-Za-z0-9_-]{43}$/;
 
@@ -100,84 +99,6 @@ function copyToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const buffer = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(buffer).set(bytes);
   return buffer;
-}
-
-function parseBoundedJpegDimensions(
-  jpeg: Uint8Array,
-): { readonly width: number; readonly height: number } | null {
-  const len = jpeg.byteLength;
-  if (len < 4 || len > MAX_JPEG_BYTES) {
-    return null;
-  }
-  if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg[2] !== 0xff) {
-    return null;
-  }
-  let i = 2;
-  while (i < len) {
-    if (jpeg[i] !== 0xff) {
-      return null;
-    }
-    while (i < len && jpeg[i] === 0xff) {
-      i++;
-    }
-    const marker = jpeg[i];
-    if (marker === undefined) {
-      return null;
-    }
-    i++;
-    if (marker === 0xd9 || marker === 0xda) {
-      return null;
-    }
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
-      continue;
-    }
-    const lenHi = jpeg[i];
-    const lenLo = jpeg[i + 1];
-    if (lenHi === undefined || lenLo === undefined) {
-      return null;
-    }
-    const segLen = (lenHi << 8) | lenLo;
-    if (segLen < 2 || i + segLen > len) {
-      return null;
-    }
-    const isSof =
-      marker >= 0xc0 &&
-      marker <= 0xcf &&
-      marker !== 0xc4 &&
-      marker !== 0xc8 &&
-      marker !== 0xcc;
-    if (isSof) {
-      if (segLen < 7) {
-        return null;
-      }
-      const hHi = jpeg[i + 3];
-      const hLo = jpeg[i + 4];
-      const wHi = jpeg[i + 5];
-      const wLo = jpeg[i + 6];
-      if (
-        hHi === undefined ||
-        hLo === undefined ||
-        wHi === undefined ||
-        wLo === undefined
-      ) {
-        return null;
-      }
-      const height = (hHi << 8) | hLo;
-      const width = (wHi << 8) | wLo;
-      if (
-        width < 1 ||
-        height < 1 ||
-        width > MAX_FRAME_DIMENSION ||
-        height > MAX_FRAME_DIMENSION ||
-        width * height > MAX_FRAME_PIXELS
-      ) {
-        return null;
-      }
-      return { width, height };
-    }
-    i += segLen;
-  }
-  return null;
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string | null> {
@@ -605,7 +526,6 @@ function bootStaffTunnelViewer(): void {
       send: (message) => !cleanedUp && tunnelSession?.sendConsole?.(message) === true,
       fillsStage: () => fillMode,
       clearCanvas: clearCanvasPixels,
-      dimensions: parseBoundedJpegDimensions,
       onStatus: (text) => {
         if (!cleanedUp) setStatusText(text);
       },
@@ -816,7 +736,7 @@ function bootStaffTunnelViewer(): void {
     if (cleanedUp || !frame.canPaint()) {
       return;
     }
-    const headerDims = parseBoundedJpegDimensions(frame.jpeg);
+    const headerDims = readJpegSize(frame.jpeg, MAX_FRAME_DIMENSION);
     if (!headerDims) {
       return;
     }

@@ -3,13 +3,13 @@
 // picture on the canvas. A picture of a screen that is gone is never painted, and no key ever belongs to one.
 
 import type { RemoteInput } from './input';
-import { type ConsoleMessage, type ScreenKind, type StopCoverage } from './staff-console-records';
+import { type ConsoleMessage, MAX_SCREEN_DIMENSION, type ScreenKind, type StopCoverage } from './staff-console-records';
 import { type FrameRef, ViewerScreen } from './staff-console-state';
+import { readJpegSize } from './staff-jpeg';
 import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunnel-input';
 
 // The host's own sizes, from native/staff_console_encoder.hpp.
 const SCALES = [1, 0.8, 0.75, 0.6, 0.5, 0.4, 0.375, 0.25] as const;
-const MAX_JPEG_BYTES = 262_144;
 
 export interface ConsoleViewOptions {
   readonly canvas: HTMLCanvasElement;
@@ -17,7 +17,6 @@ export interface ConsoleViewOptions {
   readonly send: (message: ConsoleMessage) => boolean;
   readonly fillsStage: () => boolean;
   readonly clearCanvas: (canvas: HTMLCanvasElement) => void;
-  readonly dimensions: (jpeg: Uint8Array) => { readonly width: number; readonly height: number } | null;
   readonly onStatus: (text: string) => void;
   readonly onFirstPaint: () => void;
   readonly signal: AbortSignal;
@@ -92,7 +91,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     let bitmap: ImageBitmap | null = null;
     let done = false;
     try {
-      const header = jpeg.byteLength <= MAX_JPEG_BYTES ? options.dimensions(jpeg) : null;
+      const header = readJpegSize(jpeg, MAX_SCREEN_DIMENSION);
       if (header && fits(header.width, header.height)) {
         bitmap = await createImageBitmap(new Blob([new Uint8Array(jpeg)], { type: 'image/jpeg' }));
         const context = wanted() && bitmap.width === header.width && bitmap.height === header.height ? canvas.getContext('2d') : null;
