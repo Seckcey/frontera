@@ -261,6 +261,33 @@ test('never relays malformed, wrong-scope, or unsupported signed outcomes', asyn
   }, 'STOP');
 });
 
+test('caps all unpainted picture bytes, including both envelopes, even if a capture finishes late', async () => {
+  await withTransport((fx) => {
+    const wire = fx.activate();
+    const snapshot = () => fx.session.getSnapshot();
+    const overhead = 19 + 17 + 24;
+    const available = snapshot().frameBudgetBytes!;
+    expect(available + overhead).toBe(40 * 1024);
+    const jpeg = new Uint8Array(available);
+    jpeg.set([0xff, 0xd8]);
+    jpeg.set([0xff, 0xd9], available - 2);
+    wire.sendFrame(8192 - overhead);
+    expect(snapshot().canSendFrame).toBe(true);
+    const left = snapshot().frameBudgetBytes!;
+    expect(left + overhead).toBe(32 * 1024);
+    expect(fx.session.sendFrame(jpeg)).toBe(false);
+    jpeg.set([0xff, 0xd9], left - 1);
+    expect(fx.session.sendFrame(jpeg.subarray(0, left + 1))).toBe(false);
+    expect(fx.sent).toEqual([1]);
+    const id = wire.sendFrame(left);
+    expect(snapshot().canSendFrame).toBe(false);
+    expect(snapshot().frameBudgetBytes).toBe(0);
+    wire.ack(id);
+    expect(fx.acknowledged).toEqual([2]);
+    expect(snapshot().canSendFrame).toBe(true);
+  });
+});
+
 test('a laptop with 1636 ms left can receive an idle update and the next renewal on a slow link', async () => {
   let now = 1000;
   const restore = replaceGlobal('performance', { now: () => now });
@@ -269,7 +296,7 @@ test('a laptop with 1636 ms left can receive an idle update and the next renewal
       const wire = fx.activate();
       const snapshot = () => fx.session.getSnapshot();
       const bytes = snapshot().frameBudgetBytes!;
-      expect(bytes).toBe(56 * 1024);
+      expect(bytes).toBe(40 * 1024 - 60);
       const id = wire.sendFrame(bytes);
       expect(snapshot().canSendFrame).toBe(false);
       // At 680 kbit/s, allow for the encrypted headers, a small update
@@ -284,7 +311,7 @@ test('a laptop with 1636 ms left can receive an idle update and the next renewal
       now += deliveryMs - 410;
       wire.ack(id, 2);
       expect(snapshot().canSendFrame).toBe(true);
-      expect(snapshot().frameBudgetBytes).toBe(32 * 1024);
+      expect(snapshot().frameBudgetBytes).toBe(32 * 1024 - 60);
     });
   } finally {
     restore();

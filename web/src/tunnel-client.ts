@@ -2703,7 +2703,15 @@ function runTunnelSession(
   // frame while its slower downstream link queues seconds of stale pictures
   // ahead of the signed lease. Allow one more capture behind a small update,
   // but wait for the viewer's authenticated paint ACK after a large one.
-  // Lease records and Stop never wait for a picture.
+  // Only picture admission uses this limit. Recheck it after async encoding
+  // because a paint ACK or the idle cutoff can change the allowance.
+  const remainingPictureBytes = (): number => {
+    if (!frameBudget) return outboundMaxBytes;
+    let remaining = frameBudget.limit(performance.now());
+    for (const frame of sentFrames.values()) remaining -= frame.wireBytes;
+    return Math.max(0, remaining);
+  };
+
   const hostUploadBusy = (): boolean => {
     if (!callbacks.hostProof) return false;
     if (sentFrames.size >= 2 || (mediaWs && mediaWs.bufferedAmount > MAX_HOST_MEDIA_BYTES)) return true;
@@ -2749,6 +2757,9 @@ function runTunnelSession(
       return false;
     }
     const wireBytes = txStream.encryptedByteLength(plainBytes);
+    /* production-host:begin */
+    if (frameBudget && wireBytes > remainingPictureBytes()) return false;
+    /* production-host:end */
     if (wireBytes > outboundMaxBytes) {
       return false;
     }
@@ -2840,7 +2851,9 @@ function runTunnelSession(
       canSendFrame: role === 'host' && live && sentFrames.size < MAX_UNACKED_HOST_FRAMES
         /* production-host:begin */ && !hostUploadBusy()/* production-host:end */,
       /* production-host:begin */
-      frameBudgetBytes: frameBudget?.limit(performance.now()),
+      frameBudgetBytes: frameBudget && txStream
+        ? Math.max(0, remainingPictureBytes() - txStream.encryptedByteLength(FRAME_ID_BYTES))
+        : undefined,
       /* production-host:end */
       canSendInput: role === 'viewer' && live && viewerFirstFramePainted,
       end: endStatus,

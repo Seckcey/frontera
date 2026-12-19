@@ -4,9 +4,12 @@ const JPEG_ATTEMPTS = [
   { scale: 1, quality: 0.72 },
   { scale: 1, quality: 0.50 },
   { scale: 0.8, quality: 0.50 },
-  { scale: 0.65, quality: 0.46 },
-  { scale: 0.5, quality: 0.42 },
-  { scale: 0.375, quality: 0.37 },
+  // Keep more text pixels before falling back to half resolution or less.
+  { scale: 0.75, quality: 0.32 },
+  { scale: 0.6, quality: 0.28 },
+  { scale: 0.5, quality: 0.31 },
+  { scale: 0.4, quality: 0.35 },
+  { scale: 0.375, quality: 0.30 },
   { scale: 0.25, quality: 0.30 },
 ] as const;
 
@@ -35,6 +38,7 @@ export async function encodeHostFrame(
       if (scale < 1) {
         resized.width = Math.max(1, Math.floor(width * scale));
         resized.height = Math.max(1, Math.floor(height * scale));
+        resizedContext.imageSmoothingQuality = 'medium';
         resizedContext.drawImage(source, 0, 0, resized.width, resized.height);
         target = resized;
       }

@@ -1613,7 +1613,7 @@ test.describe('Tunnel transport unit contracts', () => {
     const frames: TunnelFrame[] = [];
     const sent: number[] = [];
     const painted: number[] = [];
-    const jpeg = new Uint8Array(220_000);
+    const jpeg = new Uint8Array(31_000);
     jpeg.set([0xff, 0xd8, 0xff, 0xe0]);
     jpeg.set([0xff, 0xd9], jpeg.length - 2);
     await withPairedLoopbackHarness({
@@ -2219,9 +2219,12 @@ test.describe('Tunnel transport unit contracts', () => {
     const wall = Object.getOwnPropertyDescriptor(Date, 'now')!;
     const epoch = Date.now();
     const queue: Array<{ arrival: number; deliver: () => void }> = [];
-    const jpeg = new Uint8Array(220_000);
-    jpeg.set([0xff, 0xd8, 0xff, 0xe0]);
-    jpeg.set([0xff, 0xd9], jpeg.length - 2);
+    const picture = (size: number) => {
+      const jpeg = new Uint8Array(size);
+      jpeg.set([0xff, 0xd8, 0xff, 0xe0]);
+      jpeg.set([0xff, 0xd9], jpeg.length - 2);
+      return jpeg;
+    };
     let now = 0;
     let slow = false;
     let sent = 0;
@@ -2235,12 +2238,12 @@ test.describe('Tunnel transport unit contracts', () => {
         initialViewerTtlMs: 2_400,
         initialHostTtlMs: 2_400,
         allowClientStop: true,
-        // Model a 3.2 Mbit/s downstream hop. The relay accepts the whole packet
+        // Model a drop to 240 kbit/s. The relay accepts the whole packet
         // immediately. It forwards the encrypted lease and picture records in order.
         forwardHostMedia: (bytes, deliver) => {
           if (!slow) return deliver();
           const start = Math.max(now, queue.at(-1)?.arrival ?? 0);
-          queue.push({ arrival: start + Math.ceil(bytes / 400), deliver });
+          queue.push({ arrival: start + Math.ceil(bytes / 30), deliver });
         },
         makeCallbacks: () => ({
           viewer: { onFrame: (frame) => { frame.present(() => { painted = frame.sequence; return true; }); } },
@@ -2253,11 +2256,12 @@ test.describe('Tunnel transport unit contracts', () => {
       }, (h) => {
         const host = h.hostSession;
         const viewer = h.viewerSession;
-        expect(host.sendFrame(jpeg)).toBe(true);
+        expect(host.sendFrame(picture(220_000))).toBe(false);
+        expect(host.sendFrame(picture(host.getSnapshot().frameBudgetBytes!))).toBe(true);
         h.drainInboundQueue();
         expect(acknowledged).toBe(1);
         slow = true;
-        for (now = 20; now <= 10_800; now += 20) {
+        for (now = 20; now <= 19_800; now += 20) {
           while (queue.length && queue[0]!.arrival <= now) {
             queue.shift()!.deliver();
             h.drainInboundQueue();
@@ -2268,9 +2272,10 @@ test.describe('Tunnel transport unit contracts', () => {
             h.drainInboundQueue();
           }
           // A menu animation produces fresh full-screen updates at each capture tick.
-          if (now % 120 === 0 && now <= 9_000) {
-            const available = host.getSnapshot().canSendFrame;
-            expect(host.sendFrame(jpeg)).toBe(available);
+          if (now % 120 === 0 && now <= 18_000) {
+            const { canSendFrame, frameBudgetBytes } = host.getSnapshot();
+            expect(host.sendFrame(picture(93 * 1024))).toBe(false);
+            expect(host.sendFrame(picture(canSendFrame ? frameBudgetBytes! : 4))).toBe(canSendFrame);
             peak = Math.max(peak, sent - acknowledged);
           }
           if (viewer.state !== 'active' || host.state !== 'active') break;
@@ -2291,7 +2296,7 @@ test.describe('Tunnel transport unit contracts', () => {
         expect(host.getSnapshot().canSendFrame).toBe(false);
         expect(host.sendFrame(small)).toBe(false);
         host.stop();
-        expect(host.sendFrame(jpeg)).toBe(false);
+        expect(host.sendFrame(small)).toBe(false);
       });
     } finally {
       Object.defineProperty(Date, 'now', wall);

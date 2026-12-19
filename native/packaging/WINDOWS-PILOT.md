@@ -1,5 +1,32 @@
 # Private Windows pilot preparation
 
+## Picture delivery in Helper 0.1.20
+
+On December 18 a computer renewal expired after 2,734 ms with a 93 KiB
+picture still awaiting acknowledgment. Pictures and signed renewals travel
+in order. A relay can accept a picture while delivery to the laptop is
+still slow. The local queue may already be empty. In a lab simulation,
+a drop to 240 kbit/s reproduced this timeout with 90 and 92 KiB pictures.
+The tower does not measure the speed of the laptop connection.
+
+The helper starts with a 40 KiB allowance for pictures awaiting display.
+It adjusts between 32 and 48 KiB using verified display acknowledgments.
+Both pictures count if a small update is still outstanding. The helper
+includes encrypted record overhead, checks the allowance again after
+encoding and skips a picture that no longer fits. It tries full resolution
+first. Busy screens can look softer while the helper reduces image size.
+The signed deadlines, required renewals, cleanup checks and Stop are
+unchanged. A sustained interruption can still end the session.
+
+Keep the signed 0.1.19 installer and its verification records available for
+supervised recovery. Upgrade only the idle pilot tower. Keep Agent 1.33.7,
+Companion 0.1.32, the deployed viewer and the single-device relay unchanged.
+Check the installed signatures and Ready status before the laptop connects.
+During a 15-minute run, read text, open Start, move the pointer, type in a
+scratch window and include three idle minutes. Use Stop and check both
+cleanup on the tower and confirmation in Milepost. Reconnect and repeat
+Stop without restarting the Agent. A timed-out session does not qualify.
+
 ## Viewer timing and capture shutdown in Helper 0.1.19
 
 The laptop lost its own renewal after 12 minutes and 42 seconds on
