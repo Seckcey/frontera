@@ -1,5 +1,7 @@
 # Builds the isolated peer fixture. Output goes to the folder given, never into the repository.
-param([Parameter(Mandatory)][string]$Out, [switch]$Test,
+# With -Sodium, the folder of the unpacked libsodium 1.0.22 (msvc), everything that encrypts is built a second time with the real
+# library, and -Test runs the same tests again with it.
+param([Parameter(Mandatory)][string]$Out, [switch]$Test, [string]$Sodium,
     [string]$VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools')
 $ErrorActionPreference = 'Stop'
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..')).TrimEnd('\') + '\'
@@ -49,6 +51,21 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'viewer_fixture did not build.' }
     & cl.exe @flags @helper /Fefrontera_console_helper.exe /link /SUBSYSTEM:WINDOWS @libraries # The product. Nothing installs it yet.
     if ($LASTEXITCODE -ne 0) { throw 'The helper did not build.' }
+    if ($Sodium) {
+        $library = Join-Path $Sodium 'x64\Release\v143\static\libsodium.lib'
+        if ((Get-FileHash -LiteralPath $library -Algorithm SHA256).Hash -ne '62815491F5EF88E83A14194358D8E9A6CD01B7F43B646FCB59A647BD12C88621') { throw 'Not the reviewed libsodium.' }
+        $real = "$native\staff_peer_crypto.cpp", (Join-Path $PSScriptRoot 'viewer_crypto.cpp')
+        $with = $flags + '/DSODIUM_STATIC' + "/I$(Join-Path $Sodium 'include')"
+        $windows = 'winhttp.lib', 'crypt32.lib', 'bcrypt.lib', 'user32.lib', 'gdi32.lib', 'advapi32.lib', 'shcore.lib', 'ole32.lib', 'oleaut32.lib', 'windowscodecs.lib'
+        & cl.exe @with $transport @real /Fetransport_real.exe /link $library @windows
+        if ($LASTEXITCODE -ne 0) { throw 'transport_real did not build.' }
+        & cl.exe @with (Join-Path $PSScriptRoot 'attempt_tests.cpp') "$native\staff_console_attempt.cpp" "$native\staff_peer_control.cpp" "$native\staff_console_encoder.cpp" "$native\staff_peer_transport.cpp" "$native\staff_peer_records.cpp" "$native\secure_console_capture.cpp" "$native\secure_console_observation.cpp" $page @real /Feattempt_real.exe /link $library @windows
+        if ($LASTEXITCODE -ne 0) { throw 'attempt_real did not build.' }
+        & cl.exe @with /DFRONTERA_PEER_FIXTURE /DFRONTERA_TEST_CERTIFICATE @service $page "$native\staff_peer_crypto.cpp" /Feconsole_peer_real.exe /link $library @windows
+        if ($LASTEXITCODE -ne 0) { throw 'console_peer_real did not build.' }
+        & cl.exe @with @service $page "$native\staff_peer_crypto.cpp" /Fefrontera_console_peer.exe /link $library @windows # The product. Nothing installs it yet.
+        if ($LASTEXITCODE -ne 0) { throw 'The peer did not build.' }
+    }
     if ($Test) {
         & .\page_tests.exe (Join-Path $PSScriptRoot 'page_vectors.txt')
         if ($LASTEXITCODE -ne 0) { throw 'The page tests failed.' }
@@ -62,6 +79,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'The helper tests failed.' }
         & .\transport_tests.exe (Join-Path $PSScriptRoot 'transport_vectors.txt')
         if ($LASTEXITCODE -ne 0) { throw 'The transport tests failed.' }
+        if ($Sodium) {
+            & .\transport_real.exe (Join-Path $PSScriptRoot 'transport_vectors.txt')
+            if ($LASTEXITCODE -ne 0) { throw 'The transport tests failed with the real encryption.' }
+            & .\attempt_real.exe
+            if ($LASTEXITCODE -ne 0) { throw 'The attempt tests failed with the real encryption.' }
+        }
         & .\control_tests.exe (Join-Path $PSScriptRoot 'control_vectors.txt')
         if ($LASTEXITCODE -ne 0) { throw 'The control tests failed.' }
         & .\peer_tests.exe (Join-Path $PSScriptRoot 'peer_vectors.txt')
