@@ -8,6 +8,8 @@
 //
 // Typed text is never written to the log, only its length.
 #define NOMINMAX
+#include "../../native/secure_console_observation.hpp"
+
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -368,7 +370,7 @@ void watch(ULONGLONG duration) {
 bool other_user_showing() {
     Image image;
     if (!gdi_capture(image) || image.width != 1280 || image.height != 800) return false;
-    for (const int x : {600, 612, 625, 640, 655, 668, 680}) {
+    for (const int x : {612, 625, 640, 655, 668}) {
         const auto p = image.at(x, 290);
         if (p[0] < 215 || p[1] < 215 || p[2] < 215) return false;
     }
@@ -404,6 +406,16 @@ int worker(const std::wstring& steps) {
             if (watcher.joinable()) watcher.join();
             watching = true;
             watcher = std::thread(watch, ms);
+            continue;
+        }
+        if (step == "observe") { // What the production observer proves here. Prints no monitor or account name.
+            static frontera::secure_console::SurfaceObserver observer(1);
+            const auto seen = observer.read();
+            if (!seen) { say("observe: FAILED"); continue; }
+            say("observe: session %u, desktop %s, display %s %ux%u rotation %u dpi %u, uiaccess %d", seen->session,
+                seen->desktop == frontera::secure_console::Desktop::standard ? "Default" : seen->desktop == frontera::secure_console::Desktop::winlogon ? "Winlogon" : "Other",
+                seen->layout ? "one" : "NONE", seen->layout ? seen->layout->width : 0, seen->layout ? seen->layout->height : 0,
+                seen->layout ? seen->layout->rotation : 0, seen->layout ? seen->layout->dpi : 0, seen->ui_access);
             continue;
         }
         if (step == "unwatch") { watching = false; continue; }

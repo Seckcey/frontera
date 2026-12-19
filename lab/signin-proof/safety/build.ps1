@@ -15,8 +15,12 @@ try {
         & cl.exe @flags (Join-Path $PSScriptRoot "$name.cpp") $link "/Fe$name.exe" /link advapi32.lib user32.lib
         if ($LASTEXITCODE -ne 0) { throw "$name did not build." }
     }
+    & cl.exe @flags (Join-Path $PSScriptRoot 'observation_tests.cpp') (Join-Path $PSScriptRoot '..\..\..\native\secure_console_observation.cpp') /Feobservation_tests.exe /link advapi32.lib user32.lib shcore.lib
+    if ($LASTEXITCODE -ne 0) { throw 'observation_tests did not build.' }
     if ($Test) {
         & .\peer_tests.exe (Join-Path $PSScriptRoot 'peer_vectors.txt')
         if ($LASTEXITCODE -ne 0) { throw 'The peer tests failed.' }
+        & .\observation_tests.exe (Join-Path $PSScriptRoot 'observation_vectors.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'The observation tests failed.' }
     }
 } finally { Pop-Location }

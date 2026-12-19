@@ -33,7 +33,7 @@ export interface ConsoleObservation {
   readonly prelogon: boolean; // Positively verified that nobody is signed in.
   readonly desktop: 'other' | 'default' | 'winlogon';
   readonly uac: boolean; // A verified UAC prompt, not only the Winlogon desktop.
-  readonly context: number; // The verified account or prompt asking for credentials. Zero is not verified.
+  readonly context: number; // The sign-in page or prompt as one unbroken picture, never whose account is on it. Zero is not verified.
   readonly helper: number;
   readonly layout: number; // The verified monitor, bounds, rotation and scaling. Zero is not verified.
   readonly width: number;

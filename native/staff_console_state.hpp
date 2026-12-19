@@ -59,7 +59,7 @@ struct Observation {
     bool prelogon = false;      // Positively verified that nobody is signed in.
     Desktop desktop = Desktop::other;
     bool uac = false;           // A verified UAC prompt, not only the Winlogon desktop.
-    std::uint32_t context = 0;  // The verified account or prompt asking for credentials. Zero is not verified.
+    std::uint32_t context = 0;  // The sign-in page or prompt as one unbroken picture, never whose account is on it. Zero is not verified.
     std::uint32_t helper = 0;
     std::uint32_t layout = 0;   // The verified monitor, bounds, rotation and scaling. Zero is not verified.
     std::uint32_t width = 0;

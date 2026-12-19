@@ -1,0 +1,25 @@
+# Which Windows screen do agreeing facts describe? Made-up cases, shared by Frontera's native test and the Agent's test.
+# case <name> <lock> <sign-in> <desktop name> <has input> <page> <local Stop> <screen> <result> <reason>
+case lock_screen locked interactive Default yes none no Locked Current None
+case lock_screen_with_panel locked interactive Default yes none yes Locked Current None
+case desktop unlocked interactive Default yes none yes Ordinary Current None
+case desktop_any_case unlocked interactive DEFAULT yes none yes Ordinary Current None
+case desktop_without_stop unlocked interactive Default yes none no Ordinary Suspend LocalStop
+case sign_in_when_locked locked interactive Winlogon yes none no SignIn Current None
+case sign_in_first_picture locked interactive Winlogon yes initial no SignIn Current None
+case sign_in_before_anyone unknown prelogon Winlogon yes none no SignIn Current None
+case sign_in_before_anyone_first_picture locked prelogon Winlogon yes initial no SignIn Current None
+case sign_in_page_unclear locked interactive Winlogon yes unclear no Unknown Suspend Page
+case sign_in_page_unclear_before_anyone unknown prelogon Winlogon yes unclear no Unknown Suspend Page
+case approval_prompt unlocked interactive Winlogon yes none yes Unknown Suspend LocalApproval
+case approval_prompt_with_page unlocked interactive Winlogon yes initial yes Unknown Suspend LocalApproval
+case prelogon_on_default unknown prelogon Default yes none no Unknown Suspend Desktop
+case lock_unknown_default unknown interactive Default yes none yes Unknown Suspend Unverified
+case lock_unknown_winlogon unknown interactive Winlogon yes none no Unknown Suspend Unverified
+case screen_saver locked interactive Screen-saver yes none no Unknown Suspend Desktop
+case another_desktop unlocked interactive Frontera yes none yes Unknown Suspend Desktop
+case name_prefix locked interactive Winlogon2 yes none no Unknown Suspend Desktop
+case default_without_input unlocked interactive Default no none yes Unknown Suspend Desktop
+case winlogon_without_input locked interactive Winlogon no none no Unknown Suspend Desktop
+case nobody_known_default locked unknown Default yes none no Unknown Suspend Unverified
+case nobody_known_winlogon locked unknown Winlogon yes initial no Unknown Suspend Unverified
