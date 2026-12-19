@@ -72,6 +72,7 @@ function syntheticViewerHtml(options?: {
   readonly deviceName?: string;
   readonly csrf?: string;
   readonly handle?: string;
+  readonly payloadMark?: string;
 }): string {
   const device = options?.deviceName ?? 'FINANCE-WS-04';
   const csrf = options?.csrf ?? VALID_CSRF;
@@ -86,7 +87,7 @@ function syntheticViewerHtml(options?: {
   <script src="/frontera-v2-js.php" defer></script>
 </head>
 <body>
-  <div id="ft-root">
+  <div id="ft-root"${options?.payloadMark === undefined ? '' : ` data-payload="${options.payloadMark}"`}>
     <header>
       <h1 id="ft-device">${device}</h1>
       <p id="ft-status" role="status">Initializing…</p>
@@ -162,6 +163,7 @@ async function buildFakeTransportBundle(options?: {
       firstFrameReady: false,
       tunnelState: 'joining',
       sentInputs: [],
+      sentConsole: [],
       bitmapsCreated: 0,
       bitmapsClosed: 0,
       lastPresentSyncDraw: false,
@@ -251,6 +253,11 @@ async function buildFakeTransportBundle(options?: {
                 return false;
               }
               state.sentInputs.push(input);
+              return true;
+            },
+            sendConsole(message) {
+              if (state.tunnelState !== 'active') return false;
+              state.sentConsole.push(message);
               return true;
             },
             present() {
@@ -365,6 +372,11 @@ async function buildFakeTransportBundle(options?: {
         }
         await promise;
       },
+      console(message) {
+        state.callbacks.staffConsole.onMessage(message);
+      },
+      consoleSent: () => state.sentConsole.map((it) => it.op + (it.input ? ' ' + it.input.type : '')),
+      plainPictures: () => typeof state.callbacks.onFrame === 'function',
       emitCleanup(trigger, renewal) {
         if (state.callbacks?.staffViewer) state.callbacks.onCleanup(trigger, renewal);
       },
@@ -1743,4 +1755,139 @@ test('the overall pre-claim deadline cancels an indefinitely pending authorizati
   expect(posts.some((post) => post.action === 'viewer')).toBe(false);
   expect(posts.filter((post) => post.action === 'stop')).toHaveLength(1);
   expect((await getHarnessSummary(page)).disposeCalls).toBe(1);
+});
+
+// ---- a session that follows the Windows screen
+
+const PAYLOAD = 'frontera_console_v1';
+
+interface ConsoleHarness {
+  activate: (allow: boolean) => void;
+  console: (message: unknown) => void;
+  consoleSent: () => string[];
+  plainPictures: () => boolean;
+  makeQuadrantJpeg: (width: number, height: number) => Promise<number[]>;
+  emitCleanup: (trigger: string) => void;
+}
+
+async function openWith(page: Page, payloadMark: string | undefined, bootstrapPayload: unknown): Promise<{ posts: URLSearchParams[] }> {
+  const posts: URLSearchParams[] = [];
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.route('**/*', async (route) => {
+    const req = route.request();
+    if (req.url() === CSS_URL) return route.fulfill({ status: 200, contentType: 'text/css', body: fakeBundleCss });
+    if (req.url() === JS_URL) return route.fulfill({ status: 200, contentType: 'application/javascript', body: fakeBundleJs });
+    if (req.url() !== ENDPOINT_URL) return route.abort();
+    if (req.method() === 'GET') {
+      return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP }, body: syntheticViewerHtml({ payloadMark }) });
+    }
+    const post = new URLSearchParams(req.postData() ?? '');
+    posts.push(post);
+    const [status, body] = ({
+      connect: [202, { state: 'pending' }],
+      progress: [200, { state: 'authorized' }],
+      viewer: [200, { state: 'connected', bootstrap: { ...sampleBootstrap(), ...(bootstrapPayload === undefined ? {} : { payload: bootstrapPayload }) } }],
+      stop: [200, { state: 'stop_confirmed' }],
+    } as Record<string, [number, unknown]>)[post.get('action') ?? '']!;
+    return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  });
+  await page.goto(ENDPOINT_URL);
+  return { posts };
+}
+
+const harness = <T>(page: Page, act: (h: ConsoleHarness) => T | Promise<T>): Promise<T> =>
+  page.evaluate(`(${act.toString()})(globalThis.__ftFakeTransport)`) as Promise<T>;
+
+test('a session that follows the Windows screen starts only when the page and the bootstrap agree', async ({ page }) => {
+  const mismatch = 'Milepost and this viewer do not agree about this session. Refresh the computer page — stop confirmed.';
+  for (const mark of ['', 'Console', 'console ', PAYLOAD, 'pictures']) {
+    const { posts } = await openWith(page, mark, PAYLOAD);
+    await expect(page.locator('#ft-status'), `mark "${mark}"`).toHaveText(mismatch);
+    expect(posts.map((it) => it.get('action')), `mark "${mark}"`).toEqual(['stop']);
+    expect((await getHarnessSummary(page)).prepareCalls).toBe(0);
+  }
+  for (const [mark, payload] of [['console', undefined], ['console', 'frontera_console_v2'], ['console', null], [undefined, PAYLOAD], [undefined, '']] as const) {
+    const { posts } = await openWith(page, mark, payload);
+    await expect(page.locator('#ft-status'), `${mark} ${payload}`).toHaveText(mismatch);
+    expect(posts.map((it) => it.get('action'))).toEqual(['connect', 'progress', 'viewer', 'stop']);
+    const summary = await getHarnessSummary(page);
+    expect([summary.startCalls, summary.disposeCalls], 'nothing was opened').toEqual([0, 1]);
+  }
+});
+
+test('only a session that follows the Windows screen names its payload, and Stop never does', async ({ page }) => {
+  const base = ['csrf', 'handle', 'action'];
+  for (const [mark, payload] of [['console', PAYLOAD], [undefined, undefined]] as const) {
+    const { posts } = await openWith(page, mark, payload);
+    await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+    expect(await harness(page, (h) => h.plainPictures())).toBe(mark === undefined);
+    await page.locator('#ft-stop').click();
+    await expect(page.locator('#ft-status')).toHaveText('Session stop confirmed.');
+    const extra = mark ? ['payload'] : [];
+    expect(posts.map((it) => [...it.keys()])).toEqual([[...base, ...extra], [...base, ...extra], [...base, 'kx', 'sign', ...extra], base]);
+    expect(posts.map((it) => it.get('payload'))).toEqual(mark ? [PAYLOAD, PAYLOAD, PAYLOAD, null] : [null, null, null, null]);
+  }
+});
+
+test('Stop can be reached on every screen, and the end says why', async ({ page }) => {
+  const stop = page.locator('#ft-stop');
+  const status = page.locator('#ft-status');
+  const reachable = async (): Promise<void> => {
+    for (const size of [{ width: 1320, height: 980 }, { width: 480, height: 640 }]) {
+      await page.setViewportSize(size);
+      await expect(stop).toBeEnabled();
+      await stop.click({ trial: true });
+    }
+  };
+  const begin = async (): Promise<void> => {
+    await openWith(page, 'console', PAYLOAD);
+    await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+    await harness(page, (h) => h.activate(true));
+    await expect(status).toHaveText('Waiting for remote screen…');
+  };
+  const screen = (kind: string, coverage: string, turn: number): Promise<void> => page.evaluate(async ({ kind, coverage, turn }) => {
+    const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
+    h.console({ op: 'switch', generation: turn, mapping: 0 });
+    h.console({ op: 'screen', generation: turn, mapping: turn, kind, coverage, width: 400, height: 250 });
+    h.console({ op: 'frame', generation: turn, mapping: turn, frame: new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(turn)]), jpeg: new Uint8Array(await h.makeQuadrantJpeg(400, 250)) });
+  }, { kind, coverage, turn });
+
+  await begin();
+  await reachable();
+  await screen('locked', 'milepost', 1);
+  await expect(status).toHaveText('Lock screen — select screen to control. Stop works only from here on this screen.');
+  await reachable();
+  await page.locator('#ft-screen').click();
+  await expect(status).toHaveText('Lock screen — input active. Stop works only from here on this screen.');
+  await reachable();
+  await screen('uac', 'local', 2);
+  await expect(page.locator('#ft-screen')).toBeVisible();
+  await expect(status).toHaveText('Windows is asking for approval. Only somebody at the computer can answer that.');
+  await reachable();
+  await harness(page, (h) => h.console({ op: 'switch', generation: 3, mapping: 0 }));
+  await expect(status).toHaveText('Switching screens…');
+  await expect(page.locator('#ft-screen')).toBeHidden();
+  await reachable();
+  await screen('sign_in', 'milepost', 4);
+  await page.locator('#ft-screen').click();
+  await page.keyboard.down('a');
+  await stop.click();
+  await expect(status).toHaveText('Session stop confirmed.');
+  await expect(page.locator('#ft-screen')).toBeHidden();
+  const sent = await harness(page, (h) => h.consoleSent());
+  expect(sent.at(-1), 'held keys are let go').toBe('input release');
+  await page.keyboard.up('a');
+  await page.keyboard.press('b');
+  expect(await harness(page, (h) => h.consoleSent())).toEqual(sent);
+
+  for (const [trigger, text] of [
+    ['remote_stop', 'The computer or Milepost ended the session'], ['invalid_console_message', 'The computer sent something this viewer cannot show'],
+    ['invalid_manifest', 'Milepost and this viewer do not agree about this session. Refresh the computer page'], ['first_frame_timeout', 'The first screen update timed out'],
+    ['lane_dropped', 'Connection lost'], ['hard_expiry', 'Session time limit reached'],
+  ] as const) {
+    await begin();
+    await page.evaluate((trigger) => (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport.emitCleanup(trigger), trigger);
+    await expect(status, trigger).toHaveText(`${text} — stop confirmed.`);
+    await expect(stop).toBeEnabled();
+  }
 });
