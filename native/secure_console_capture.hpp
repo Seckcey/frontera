@@ -66,6 +66,22 @@ public:
     virtual bool copy(const LayoutIdentity& layout, Picture& into) = 0; // A new copy of the whole display, each time.
     virtual std::optional<FocusShape> focus(const LayoutIdentity& layout) = 0;
 };
+
+// Which control has the keyboard: its number, its kind and its place. Never its name, its value or any text. It belongs to one
+// thread, and to the desktop that this thread is on when it is made.
+class FocusReader {
+public:
+    FocusReader(); // Connecting takes a while.
+    ~FocusReader();
+    FocusReader(const FocusReader&) = delete;
+    FocusReader& operator=(const FocusReader&) = delete;
+    std::optional<FocusShape> read(const LayoutIdentity& layout); // Nothing when Windows would not say, or when nobody can use it.
+
+private:
+    struct Parts;
+    std::unique_ptr<Parts> parts_;
+};
+
 struct DrawingCalls { // Tests replace one to make it fail.
     decltype(&BitBlt) copy = BitBlt;
     decltype(&GdiFlush) flush = GdiFlush;
@@ -76,6 +92,12 @@ struct CaptureResult {
     CaptureRef ref;
     bool taken = false;                // False also when something changed while it was being taken.
     std::optional<PageReport> page;    // Only for the sign-in page. Empty when the work was no longer current, which says nothing about the page.
+};
+
+// What belongs to a picture that was handed over, for whoever types on it later.
+struct CaptureWitness {
+    std::function<bool()> unbroken;  // Its desktop has had the input ever since. From any thread.
+    std::optional<FocusShape> focus; // Only of the sign-in page: what had the keyboard.
 };
 
 class ProtectedCapture {
@@ -96,7 +118,7 @@ public:
     bool begin(const CaptureRef& ref, bool sign_in_page); // False while another one is in progress or waits to be given back.
     std::optional<CaptureResult> finished(); // Once for each picture.
     // The pixels, if this is still the picture's own screen. Otherwise they are wiped. Either way it is given back.
-    std::optional<Picture> hand_over(const CaptureRef& ref);
+    std::optional<Picture> hand_over(const CaptureRef& ref, CaptureWitness* witness = nullptr);
     void discard(const CaptureRef& ref);
     // Also wipes the first picture of the page, right away on the capture's own thread. page_forgotten says when that is done.
     bool page_forgotten();

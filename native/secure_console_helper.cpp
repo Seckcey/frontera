@@ -105,7 +105,7 @@ void ConsoleHelper::refresh() {
     allowance_->set(now);
     if (!permit_->stamp.mapping) return; // Only to be compared. Nobody sees it, so nobody types on it.
     input_.permit({permit_->stamp, permit_->kind, permit_->prelogon, permit_->control, now.ref.session, helper_, permit_->context, permit_->page_revision, now.ref.desktop, now.ref.layout, now.until,
-                   permit_->manifest, permit_->viewer, attachment_.input_cancelled});
+                   permit_->manifest, permit_->viewer, attachment_.input_cancelled, nullptr}); // The last one is for the desktop's own panel.
 }
 
 void ConsoleHelper::looked(const std::optional<SurfaceFacts>& facts, std::uint64_t at) {
@@ -339,7 +339,8 @@ void ConsoleHelper::take_capture() {
 void ConsoleHelper::publish(const CaptureRef& ref) {
     const auto nonce = fresh_nonce();
     if (!nonce) return capture_.discard(ref);
-    const auto picture = capture_.hand_over(ref);
+    CaptureWitness witness;
+    const auto picture = capture_.hand_over(ref, &witness);
     if (!picture || !*picture || clock_() >= ref.until) return;
     const auto pixels = picture->pixels();
     if (slot_header_bytes + pixels.size() > attachment_.memory.size()) return answer_nothing();
@@ -359,7 +360,7 @@ void ConsoleHelper::publish(const CaptureRef& ref) {
     news.publication = published_;
     news.until = ref.until;
     news.nonce = *nonce;
-    input_.published({ref, *nonce, began_at_, permit_->page_revision, std::nullopt, nullptr}); // First, because the viewer can be quick.
+    input_.published({ref, *nonce, began_at_, permit_->page_revision, std::move(witness.focus), std::move(witness.unbroken)}); // First, because the viewer can be quick.
     attachment_.peer->send(news); // If it does not arrive, the memory stays taken, and the next account says so.
 }
 

@@ -9,11 +9,13 @@
 
 #include "secure_console_capture.hpp"
 #include "secure_console_link.hpp"
+#include "staff_console_action.hpp"
 
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace frontera::secure_console {
 
@@ -28,16 +30,19 @@ struct InputPermit {
     std::uint64_t until = 0;                   // On the shared clock: the earliest end of all that this rests on.
     staff_console::Key32 manifest{}, viewer{}; // Who the technician is.
     std::function<bool()> cancelled;           // The Agent wants nothing typed right now, whatever is still on its way from it. From any thread.
+    // The panel with the local Stop is proven to be visible at this moment. From any thread. Without it nothing is ever typed on an
+    // ordinary desktop. The lock and sign-in screens have no panel, and nobody asks this there.
+    std::function<bool()> stop_visible;
 };
 
 // A picture that this helper has really given out, and all that it was of.
 struct InputPicture {
     CaptureRef ref;
-    LinkId nonce{};                 // The viewer's answer has to name it. Nobody else could know it before.
-    std::uint64_t began_at = 0;     // On the shared clock.
+    LinkId nonce{};                  // The viewer's answer has to name it. Nobody else could know it before.
+    std::uint64_t began_at = 0;      // On the shared clock.
     std::uint32_t page_revision = 0; // Only of a sign-in page.
     std::optional<FocusShape> focus; // Only of a sign-in page: what had the keyboard.
-    std::function<bool()> unbroken; // Its desktop has had the input ever since. From any thread.
+    std::function<bool()> unbroken;  // Its desktop has had the input ever since. From any thread.
 };
 
 struct SignedAck { std::span<const std::uint8_t> proof; };
@@ -64,10 +69,66 @@ public:
     virtual std::optional<InputResult> completed() = 0;    // Once for each event, in their order.
     virtual InputAccount account() const = 0;
     virtual void stop() = 0;                               // Like withdraw, and for good.
+    virtual bool ended() const { return false; }           // It has closed this screen by itself. The technician has to look at it again first.
 };
 
 // Refuses everything. A helper that was given nothing better can never type.
 std::unique_ptr<ConsoleInput> refusing_input();
+
+// ---- the part that asks Windows
+
+// One thing that Windows is asked to do. Wiped like everything else that says what was typed.
+struct Stroke {
+    enum class Kind : std::uint8_t { scan, unicode, move, wheel, button } kind = Kind::scan;
+    std::uint16_t code = 0; // scan: the place of the key. unicode: one unit. button: 0 to 2
+    bool extended = false, up = false;
+    std::int32_t x = 0, y = 0; // move: physical pixels. wheel: how far, in x
+    bool operator==(const Stroke&) const = default;
+};
+using Strokes = std::vector<Stroke, records::Wiping<Stroke>>;
+
+// One keyboard layout, as Windows describes it, and the state of Caps Lock.
+class Keyboard {
+public:
+    struct Place { std::uint16_t key = 0; bool shift = false, others = false; }; // Others: it also needs Ctrl or Alt.
+    virtual ~Keyboard() = default;
+    virtual std::optional<Place> find(wchar_t character) const = 0;
+    virtual std::uint16_t scan(std::uint16_t key) const = 0; // With 0xE0 in the upper half for an extended key. Zero when there is none.
+    virtual std::optional<wchar_t> gives(std::uint16_t key, std::uint16_t scan, bool shift) const = 0; // With Caps Lock as it is. Exactly one character, never a dead key.
+};
+// The whole of pressing and letting go of the keys that make exactly this character. Nothing when there is any doubt.
+std::optional<Strokes> strokes_for(const Keyboard& keyboard, char32_t character);
+
+struct Pixel { std::int32_t x = 0, y = 0; bool operator==(const Pixel&) const = default; };
+
+// Where a test may hold an event up, and change the screen meanwhile.
+enum class InputStage { queued, before_validation, after_validation, before_delivery, after_delivery };
+
+// Windows, as far as input needs it. Made, used and destroyed on the input's own thread.
+class InputDesk {
+public:
+    virtual ~InputDesk() = default;
+    virtual bool enter(Desktop desktop) = 0; // This thread belongs to the desktop that has the input, and it is this one.
+    virtual bool settled(const InputPermit& permit) = 0; // That, and the console, the session, its lock and the display are still as the permit has them.
+    virtual std::optional<FocusShape> focus(const LayoutIdentity& layout) = 0;
+    virtual std::unique_ptr<Keyboard> keyboard() = 0;    // Of the window that has the keyboard. Null when nobody can say.
+    virtual bool reachable(bool pointer) = 0;            // The window in front, or the one under the pointer, takes input from a program like this one.
+    virtual bool modifiers_down(bool shift_too) = 0;     // Ctrl, Alt, the Windows key or Shift are down, whoever holds them.
+    virtual bool is_down(const Stroke& stroke) = 0;      // This key or button is down already.
+    virtual std::optional<Pixel> cursor() = 0;
+    virtual std::size_t send(std::span<const Stroke> strokes) = 0; // How many Windows took.
+    virtual void reached(InputStage) {}
+};
+
+using Verify = std::function<bool(const staff_console::Key32& signer, staff_console::Bytes text, const std::array<std::uint8_t, staff_console::signature_bytes>& signature)>;
+// The real check, with libsodium. It is the only thing in the helper that needs the library.
+bool signed_by(const staff_console::Key32& signer, staff_console::Bytes text, const std::array<std::uint8_t, staff_console::signature_bytes>& signature);
+
+using MakeDesk = std::function<std::unique_ptr<InputDesk>()>;
+std::unique_ptr<ConsoleInput> console_input(MakeDesk make, std::function<std::uint64_t()> clock, Verify verify);
+std::unique_ptr<InputDesk> windows_input_desk();
+
+// ---- behind the link to the media peer
 
 class InputLane {
 public:
@@ -92,6 +153,7 @@ private:
     std::unique_ptr<ConsoleInput> input_;
     Say say_;
     std::optional<staff_console::Stamp> open_; // The screen that has input, or that still has to be settled.
+    std::uint32_t last_mapping_ = 0;           // Up to this one no screen ever gets input again.
     bool closing_ = false, closed_told_ = false, fenced_ = false, stopped_ = false;
     std::uint32_t last_ = 0;
     std::uint64_t closing_at_ = 0;

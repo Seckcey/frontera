@@ -74,6 +74,15 @@ struct Stage {
     bool hangs = false, refuses = false, wrong = false;
     double takes_ms = 20, lasts_ms = 1e9; // How long a picture is good, from when it was asked for.
     int asked = 0, given = 0, live = 0;
+
+    // What the helper does with the technician's keys.
+    struct Key { staff_console::Stamp stamp; std::uint32_t number = 0; std::uint64_t until = 0; std::string text; };
+    std::vector<Key> keys;
+    std::vector<staff_console::Stamp> paints;
+    std::deque<staff_console::Delivery> outcomes; // For the next ones. Delivered when it is empty.
+    double types_ms = 5, settles_ms = 0;
+    bool types = true, settles = true, loses = false, shuts = false;
+    int left = 0;
 };
 
 // Looks only at the screen that it was asked for, and gives nothing when Windows has moved on.
@@ -97,7 +106,8 @@ struct FakeHelper final : HelperPort {
     }
     std::optional<CaptureAnswer> finished() override {
         if (!work || stage.hangs || (!stopped && clock.time.monotonic < ready)) return std::nullopt;
-        CaptureAnswer answer{*std::exchange(work, std::nullopt), {}, until};
+        CaptureAnswer answer{*std::exchange(work, std::nullopt), {}, until, {}};
+        answer.nonce.fill(static_cast<std::uint8_t>(stage.asked % 255 + 1));
         if (static_cast<int>(answer.ask.context) == stage.front && !stopped) {
             answer.picture.reserve(answer.ask.width, answer.ask.height);
             const auto pixels = answer.picture.pixels();
@@ -107,8 +117,45 @@ struct FakeHelper final : HelperPort {
         if (stage.wrong) answer.ask.number += 1;
         return answer;
     }
-    void stop() override { stopped = true; }
+    void stop() override { stopped = true; leave_input(); }
     bool given_back() override { return !work || (stopped && !stage.hangs); }
+
+    std::optional<staff_console::Stamp> screen;
+    std::deque<std::pair<std::uint32_t, double>> under_way;
+    bool left = false;
+    double left_at = 0;
+    bool painted(staff_console::Stamp stamp, View proof) override {
+        const auto read = staff_console::read_proof(proof);
+        check(read && read->message.op == staff_console::Op::ack && read->message.generation == stamp.generation, "the helper gets exactly what the viewer signed");
+        check(input_settled() || screen == stamp, "no other screen before the last one is settled");
+        if (stopped || left) return false;
+        screen = stamp;
+        stage.paints.push_back(stamp);
+        return true;
+    }
+    bool dispatch(staff_console::Stamp stamp, std::uint32_t number, std::uint64_t until_us, View proof) override {
+        if (stopped || screen != stamp || left || stage.shuts) return false;
+        const auto read = staff_console::read_proof(proof);
+        check(read && read->message.op == staff_console::Op::input, "every event comes with what the viewer signed");
+        check(static_cast<double>(until_us) <= (clock.time.monotonic + 250) * 1'000 && (stage.keys.empty() || number == stage.keys.back().number + 1), "each with its own number and an end");
+        stage.keys.push_back({stamp, number, until_us, std::string(read->message.body.begin(), read->message.body.end())});
+        under_way.emplace_back(number, clock.time.monotonic + stage.types_ms);
+        return true;
+    }
+    std::optional<InputAnswer> answered() override {
+        if (under_way.empty() || !stage.types || clock.time.monotonic < under_way.front().second) return std::nullopt;
+        InputAnswer answer{*screen, under_way.front().first, staff_console::Delivery::delivered};
+        under_way.pop_front();
+        if (!stage.outcomes.empty()) { answer.delivery = stage.outcomes.front(); stage.outcomes.pop_front(); }
+        return answer;
+    }
+    void leave_input() override { if (screen && !std::exchange(left, true)) { left_at = clock.time.monotonic; ++stage.left; } }
+    bool input_closed() override { if (screen && stage.shuts) leave_input(); return screen && stage.shuts; }
+    bool input_settled() override {
+        if (screen && left && under_way.empty() && stage.settles && clock.time.monotonic >= left_at + stage.settles_ms) { screen.reset(); left = stage.shuts = false; }
+        return !screen;
+    }
+    bool input_lost() override { return stage.loses; }
 };
 
 struct World {
@@ -120,7 +167,8 @@ struct World {
     int believed = 1;             // The screen that the Agent has noticed.
     std::uint64_t version = 0;
     std::uint32_t helper = 5;
-    bool talking = true, renewing = true, reading = true, painting = true, clearing = true;
+    bool talking = true, renewing = true, reading = true, painting = true, clearing = true, controls = true;
+    std::uint32_t typed = 0; // The viewer's own count on this screen.
     double last_permit = -1e9, renewed = 0;
     std::int64_t valid = 20'000;
     std::map<std::uint64_t, int> permits;        // What each version said is in front.
@@ -144,7 +192,7 @@ struct World {
     }
     void permit(double age = 0, bool view = true) {
         auto made = message(Op::permit);
-        made.permit = {++version, static_cast<std::uint64_t>((port.time.monotonic - age) * 1'000), static_cast<std::uint64_t>((port.time.monotonic + static_cast<double>(valid)) * 1'000), view, view, seen()};
+        made.permit = {++version, static_cast<std::uint64_t>((port.time.monotonic - age) * 1'000), static_cast<std::uint64_t>((port.time.monotonic + static_cast<double>(valid)) * 1'000), view, view && controls, seen()};
         permits[version] = believed;
         last_permit = port.time.monotonic;
         agent.say(made);
@@ -230,6 +278,7 @@ struct World {
             } else if (got.op == staff_console::Op::screen) {
                 check(got.generation == viewer_generation && !viewer_mapping, "a screen follows its switch");
                 viewer_mapping = got.mapping;
+                typed = 0;
             } else {
                 check(stamp == staff_console::Stamp{viewer_generation, viewer_mapping}, "a picture only ever belongs to the screen that was announced last");
                 const auto picture = testing::decode_jpeg(got.body);
@@ -249,6 +298,22 @@ struct World {
         made.frame = frame.id;
         relay.answer(made);
     }
+    bool may_type() const { return received && received->stamp == staff_console::Stamp{viewer_generation, viewer_mapping}; }
+    void say(const std::string& text, std::uint32_t skip = 0) { // For the picture that the viewer has painted last.
+        check(may_type(), "the viewer has a picture to type on");
+        staff_console::Message made;
+        made.op = staff_console::Op::input;
+        made.generation = received->stamp.generation;
+        made.mapping = received->stamp.mapping;
+        made.frame = received->id;
+        made.input_sequence = typed += 1 + skip;
+        made.elapsed_ms = made.input_sequence;
+        made.body.assign(text.begin(), text.end());
+        relay.answer(made);
+    }
+    static std::string key(const std::string& name, int code, bool down = true) { return "{\"type\":\"key\",\"key\":\"" + name + "\",\"vk\":" + std::to_string(code) + ",\"down\":" + (down ? "true}" : "false}"); }
+    static std::string move(int x) { return "{\"type\":\"move\",\"x\":" + std::to_string(x) + ",\"y\":2}"; }
+    void desktop() { sees = Observation{true, 2, Lock::unlocked, 1, false, Desktop::standard, false, 0, helper, 3, 64, 48, Coverage::local_verified}; stage.front = 0; believed = 0; }
     // Every picture showed exactly what its screen was announced as.
     void right_pictures() {
         for (const auto& [generation, color] : colors) check(screens.contains(generation) && std::abs(color - (screens[generation] % 12 * 20 + 10)) < 6, "a picture shows the screen it was announced for");
@@ -737,26 +802,218 @@ void stops() {
         check(it.wait_for([&] { return it.agent.last(Op::ended).has_value(); }) && it.agent.last(Op::ended)->why == "bootstrap", "a wrong bootstrap is told");
         it.finish();
     }
-    { // Input is not delivered yet, and says nothing about itself.
+}
+
+// What the technician types goes to the helper, one event after another, and every screen is settled before the next one opens.
+void typing() {
+    using staff_console::Delivery;
+    const auto screens_of = [](World& it) { return it.agent.last(Op::screen)->generation; };
+    {
         World it;
         it.start().run(300);
-        staff_console::Message key;
-        key.op = staff_console::Op::input;
-        key.generation = it.received->stamp.generation;
-        key.mapping = it.received->stamp.mapping;
-        key.frame = it.received->id;
-        key.input_sequence = 1;
-        const std::string_view text = "{\"type\":\"release\"}";
-        key.body.assign(text.begin(), text.end());
-        it.relay.answer(key);
+        check(!it.stage.paints.empty() && it.stage.paints[0] == it.received->stamp, "the helper hears that the picture was painted");
+        for (const auto& [name, code] : {std::pair<const char*, int>{"a", 65}, {"b", 66}, {"c", 67}}) it.say(World::key(name, code));
+        it.run(50);
+        check(it.stage.keys.size() == 3 && it.stage.keys[0].text == World::key("a", 65) && it.stage.keys[2].text == World::key("c", 67), "three keys, in order and as they were signed");
+        check(it.stage.keys[2].until <= static_cast<std::uint64_t>((it.last_permit + 250) * 1'000), "none of them lasts longer than the leave that it was sent under");
+        it.run(4'000);
+        check(it.attempt->transport()->phase() == TransportPhase::active && screens_of(it) == it.received->stamp.generation, "and the screen goes on");
+        it.say(World::key("a", 65, false));
+        it.say(World::key("b", 66, false));
+        it.say(World::key("c", 67, false));
+        it.run(50);
+        it.stop();
+        it.turn();
+        check(it.relay_stops() && it.agent.last(Op::account)->complete && it.agent.last(Op::ended)->confirmed, "a session with typing ends clean");
+        check(it.stage.left == 1, "after the last screen was left");
+        it.finish();
+    }
+    { // One key is one key, and letting go of everything waits for everything.
+        World it;
+        it.start().run(300);
+        it.stage.types = false;
+        it.say(World::key("a", 65));
+        it.say(World::key("b", 66));
+        it.say(World::key("a", 65, false));
+        it.say(World::key("c", 67));
+        it.run(30);
+        check(it.stage.keys.size() == 2, "the end of a key waits for its beginning, and everything behind it waits as well");
+        it.stage.types = true;
+        it.run(50);
+        check(it.stage.keys.size() == 4, "then both go on");
+        it.stage.types = false;
+        it.say("{\"type\":\"release\"}");
+        it.run(30);
+        check(it.stage.keys.size() == 5, "with nothing under way it goes at once");
+        it.say(World::key("d", 68));
+        it.run(30);
+        check(it.stage.keys.size() == 5, "and what comes after it waits for it");
+        it.stage.types = true;
+        it.run(50);
+        check(it.stage.keys.size() == 6 && it.stage.keys[4].text == "{\"type\":\"release\"}", "in order");
+    }
+    { // Only looking.
+        World it;
+        it.controls = false;
+        it.start().run(300);
+        it.say(World::key("a", 65));
+        it.run(300);
+        check(it.stage.keys.empty() && it.stage.paints.empty() && it.attempt->transport()->phase() == TransportPhase::active, "a technician who may only look reaches no keyboard");
+    }
+    for (const bool desk : {false, true}) { // A key that could not be typed.
+        World it;
+        if (desk) it.desktop();
+        it.start().run(300);
+        const auto before = it.viewer_generation;
+        it.stage.outcomes = {Delivery::delivered, Delivery::refused};
+        it.stage.types_ms = 20;
+        for (const int code : {65, 66, 67, 68}) it.say(World::key(std::string(1, static_cast<char>(code + 32)), code));
+        it.run(40);
+        if (desk) {
+            it.run(200);
+            check(it.stage.keys.size() == 4 && it.viewer_generation == before, "on a desktop the other keys go on");
+            continue;
+        }
+        it.run(400);
+        check(it.viewer_generation == before + 1 && it.may_type(), "on a sign-in page a new screen begins, which the technician has to look at first");
+        const auto typed = it.stage.keys.size();
+        it.say(World::key("e", 69));
+        it.run(50);
+        check(it.stage.keys.size() == typed + 1 && it.stage.keys.back().stamp.generation == before + 1, "and typing works there again");
+        check(it.attempt->transport()->phase() == TransportPhase::active, "without a new connection");
+    }
+    for (const bool lost : {false, true}) { // Nobody knows what became of a key, or a key stayed down.
+        World it;
+        it.start().run(300);
+        if (lost) it.stage.loses = true; else it.stage.outcomes = {Delivery::unknown};
+        it.say(World::key("a", 65));
+        it.run(50);
+        check(it.attempt->transport()->phase() != TransportPhase::active && it.agent.last(Op::closing), "that ends the attempt");
+        check(it.wait_for([&] { return it.attempt->accounted(); }) && !it.agent.last(Op::account)->complete, "and the account never calls it clean");
+        it.finish();
+        check(!it.agent.last(Op::ended) || !it.agent.last(Op::ended)->confirmed, "nor does anybody else");
+    }
+    { // The screen changes while a key is on its way.
+        World it;
+        it.start().run(300);
+        it.stage.types = it.stage.settles = false;
+        it.say(World::key("a", 65));
+        it.run(20);
+        check(it.stage.keys.size() == 1, "a key is under way");
+        const auto before = it.viewer_generation;
+        it.stage.front = it.believed = 2;
+        it.run(400);
+        check(it.viewer_generation == before + 1 && !it.viewer_mapping && it.stage.left == 1, "the viewer hears of the switch at once, and no new screen opens");
+        it.stage.types = true;
+        it.run(200);
+        check(!it.viewer_mapping, "also not when the key has ended");
+        it.stage.settles = true;
+        it.run(300);
+        const auto settled = it.agent.last(Op::settled);
+        check(it.viewer_mapping && settled.has_value() && it.attempt->transport()->phase() == TransportPhase::active, "only when the helper has let go of everything");
+        bool input = false;
+        for (const auto& news : it.agent.heard) if (news.op == Op::settled && (news.kinds & 1) && news.complete) input = true;
+        check(input, "and the Agent hears that input came back");
+    }
+    { // It never comes back.
+        World it;
+        it.start().run(300);
+        it.stage.settles = false;
+        it.say(World::key("a", 65));
+        it.run(30);
+        it.stage.front = it.believed = 2;
+        it.run(2'400);
+        check(it.attempt->transport()->phase() == TransportPhase::active, "two and a half seconds are allowed");
+        it.run(300);
+        check(it.attempt->transport()->phase() != TransportPhase::active, "and not more");
+        it.stage.settles = true;
+        it.turn();
+        check(!it.agent.last(Op::account) || !it.agent.last(Op::account)->complete, "what came back too late is not clean");
+        it.finish();
+    }
+    { // The helper closes the screen by itself.
+        World it;
+        it.start().run(300);
+        const auto before = it.viewer_generation;
+        it.stage.shuts = true;
+        it.run(400);
+        check(it.viewer_generation == before + 1 && it.may_type() && it.attempt->transport()->phase() == TransportPhase::active, "then another one opens, and the technician looks again");
+        it.say(World::key("a", 65));
+        it.run(50);
+        check(it.stage.keys.size() == 1, "and types there");
+    }
+    for (const bool planned : {true, false}) // The desktop's own helper goes, because the PC is being locked, or just like that.
+        for (const bool holding : {false, true}) {
+            World it;
+            it.desktop();
+            it.start().run(300);
+            if (holding) {
+                it.stage.types = false;
+                it.say(World::key("Shift", 16));
+                it.run(20);
+            }
+            it.talking = false;
+            auto gone = World::message(Op::helper_gone);
+            gone.helper = 5;
+            gone.planned = planned;
+            it.agent.say(gone);
+            it.turn();
+            const bool alive = it.attempt->transport()->phase() == TransportPhase::active;
+            check(alive == (planned && !holding), planned ? "another one follows, unless something was still under way" : "nobody follows, so the attempt ends");
+            if (!alive) continue;
+            it.sees.reset();
+            it.stage.front = it.believed = 2;
+            it.give_helper(6);
+            it.talking = true;
+            it.run(400);
+            check(it.attempt->transport()->phase() == TransportPhase::active && it.may_type() && it.stage.live == 1, "the lock screen comes over the same connection");
+            it.say(World::key("Enter", 13));
+            it.run(50);
+            check(it.stage.keys.size() == 1 && it.stage.keys[0].stamp == it.received->stamp, "and takes keys through the new helper");
+        }
+    { // A flood, and a number that is missing.
+        World it;
+        it.start().run(300);
+        it.stage.types_ms = 0;
+        const auto before = it.viewer_generation;
+        for (int at = 0; at < 24; ++at) it.say(World::move(at));
+        it.turn(1);
+        check(it.stage.keys.size() >= 16, "a burst goes through");
+        it.run(500);
+        const auto at_rest = it.stage.keys.size();
+        check(at_rest == 24, "all of it");
+        for (int at = 0; at < 40 && it.viewer_generation == before; ++at) { for (int each = 0; each < 4; ++each) it.say(World::move(at)); it.turn(); }
+        check(it.viewer_generation == before + 1, "three times as much as anybody may send begins a new screen");
+        check(it.stage.keys.size() - at_rest <= 24 + 48, "and not more than the limit got through: " + std::to_string(it.stage.keys.size() - at_rest));
+        it.run(400);
+        const auto now = it.viewer_generation;
+        const auto keys = it.stage.keys.size();
+        check(it.may_type(), "the new screen is there");
+        it.say(World::key("a", 65), 1);
+        it.say(World::key("b", 66));
+        it.run(400);
+        check(it.viewer_generation == now + 1 && it.stage.keys.size() == keys, "after a missing number nothing is typed on this screen");
+    }
+    { // A Stop while keys are on their way.
+        World it;
+        it.start().run(300);
+        it.stage.types_ms = 100;
+        it.stage.settles_ms = 300;
+        for (const int code : {65, 66}) it.say(World::key(std::string(1, static_cast<char>(code + 32)), code));
+        it.run(10);
+        it.stop();
         it.run(100);
-        check(it.attempt->transport()->phase() == TransportPhase::active, "a key changes nothing");
+        check(it.agent.last(Op::closing) && !it.agent.last(Op::account), "the account waits until the helper has let go");
+        it.run(500);
+        check(it.agent.last(Op::account) && it.agent.last(Op::account)->complete && it.relay_stops() && it.agent.last(Op::ended)->confirmed, "and then it is clean");
+        it.finish();
     }
 }
 
 // Screens change, permits come late or not at all, pictures take any time, and the viewer is sometimes slow.
 void chaos() {
-    int pictures = 0, switches = 0, confirmed = 0;
+    using staff_console::Delivery;
+    int pictures = 0, switches = 0, confirmed = 0, keys = 0;
     for (unsigned seed = 1; seed <= 60; ++seed) {
         std::mt19937 random(seed);
         const auto roll = [&](unsigned sides) { return random() % sides; };
@@ -769,6 +1026,10 @@ void chaos() {
             if (!roll(25)) it.stage.takes_ms = roll(150);
             if (!roll(30)) it.painting = !it.painting;
             if (it.talking && !roll(5)) it.permit(roll(120));
+            if (it.may_type() && it.viewer_mapping && !roll(3)) { it.say(roll(2) ? World::move(static_cast<int>(roll(60'000))) : World::key("a", 65, roll(2) == 0)); ++keys; }
+            if (!roll(60)) it.stage.shuts = true;
+            if (!roll(40)) it.stage.settles_ms = roll(400);
+            if (!roll(60)) it.stage.outcomes.push_back(Delivery::refused);
             it.turn(1 + roll(25));
             if (it.attempt->transport()->phase() != TransportPhase::active) break;
         }
@@ -776,11 +1037,12 @@ void chaos() {
         pictures += it.pictures;
         switches += static_cast<int>(it.viewer_generation);
         const bool alive = it.attempt->transport()->phase() == TransportPhase::active;
+        it.stage.settles_ms = it.stage.types_ms = 0;
         if (alive) { it.stop(); it.turn(); }
         if (it.attempt->transport()->phase() == TransportPhase::stopping) confirmed += it.relay_stops() && it.agent.last(Op::ended)->confirmed;
         it.finish();
     }
-    check(pictures > 500 && switches > 500 && confirmed > 20, "everything happened often: " + std::to_string(pictures) + ", " + std::to_string(switches) + ", " + std::to_string(confirmed));
+    check(pictures > 500 && switches > 500 && confirmed > 20 && keys > 2'000, "everything happened often: " + std::to_string(keys) + ", " + std::to_string(pictures) + ", " + std::to_string(switches) + ", " + std::to_string(confirmed));
 }
 
 } // namespace
@@ -792,11 +1054,12 @@ int main() {
         permissions();
         helpers();
         stops();
+        typing();
         chaos();
         std::cout << "Frontera console attempt (native) passed " << checks << " checks\n";
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "Frontera console attempt (native) failed: " << error.what() << '\n';
+        std::cerr << "Frontera console attempt (native) failed after " << checks << " checks: " << error.what() << '\n';
         return 1;
     }
 }

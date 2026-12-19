@@ -75,9 +75,9 @@ void FrameBudget::painted(double now, double elapsed, std::size_t bytes) {
     if (!(elapsed > 0)) return;
     const auto previous = limit(now - elapsed);
     const auto target = static_cast<std::size_t>(std::min(std::floor(static_cast<double>(bytes) * 400 / elapsed), 1e9));
-    const bool small = bytes * 2 < previous; // A small, cheap picture says little about a much larger one.
-    const auto ceiling = small ? previous : std::min<std::size_t>(48 * 1024, previous + 8 * 1024);
-    bytes_ = elapsed <= 400 && small ? previous : std::max<std::size_t>(32 * 1024, std::min(ceiling, target));
+    const bool low_rate = bytes * 2 < previous; // A low_rate, cheap picture says little about a much larger one.
+    const auto ceiling = low_rate ? previous : std::min<std::size_t>(48 * 1024, previous + 8 * 1024);
+    bytes_ = elapsed <= 400 && low_rate ? previous : std::max<std::size_t>(32 * 1024, std::min(ceiling, target));
     last_ = now;
 }
 
@@ -368,7 +368,7 @@ void PeerTransport::received(View packet) {
         if (!sequence || *sequence <= last_painted_ || *sequence > last_sent_) return leave("invalid_frame_ack", true);
         const auto found = pictures_.find(*sequence);
         if (found == pictures_.end() || !crypto::same(found->second.id, record->payload)) return leave("forged_frame_ack", true);
-        return answered(found->second.id, {}, nullptr);
+        return answered(found->second.id, {}, nullptr, {});
     }
     if (record->kind != RecordKind::input) return leave("forbidden_viewer_record", true);
     if (!first_painted_) return leave("input_before_first_frame_ack", true);
@@ -377,7 +377,7 @@ void PeerTransport::received(View packet) {
     if (!observer_.input(record->payload)) leave("callback_error", true);
 }
 
-void PeerTransport::answered(const PictureId& id, staff_console::Stamp stamp, const staff_console::Message* message) {
+void PeerTransport::answered(const PictureId& id, staff_console::Stamp stamp, const staff_console::Message* message, View proof) {
     const auto read = port_.now();
     if (const auto* reason = overdue(read)) return leave(reason, true); // Before the answer can settle anything.
     const auto sequence = *picture_sequence(id);
@@ -390,12 +390,15 @@ void PeerTransport::answered(const PictureId& id, staff_console::Stamp stamp, co
     painted_at_ = now;
     if (!first_painted_) first_painted_ = now;
     budget_.painted(now, now - shown.at, shown.bytes);
-    if (!(message ? observer_.console(*message) : observer_.painted(sequence))) refused();
+    if (!(message ? observer_.console(*message, proof) : observer_.painted(sequence))) refused();
 }
 
 void PeerTransport::console_record(const MediaRecord& record) {
     using staff_console::Op;
-    const auto message = staff_console::decode(record.payload, staff_console::Direction::viewer_to_host);
+    // Opening the record says that it came through this connection. Only the signature says that the technician's browser wrote it.
+    const auto read = staff_console::read_proof(record.payload);
+    if (read && !crypto::verify(read->signature, staff_console::SignedText(manifest_->digest, record.payload).view(), manifest_->viewer_signing)) return leave("invalid_viewer_signature", true);
+    const auto* message = read ? &read->message : nullptr;
     const bool answer = message && (message->op == Op::ack || message->op == Op::cleared);
     if (record.kind == RecordKind::frame_ack && answer) {
         const staff_console::FrameRef frame{{message->generation, message->mapping}, message->frame};
@@ -404,13 +407,13 @@ void PeerTransport::console_record(const MediaRecord& record) {
             if (before == retired_.end()) return leave("invalid_cleared_receipt", true);
             retired_.erase(before);
             if (const auto* reason = overdue(port_.now())) return leave(reason, true);
-            if (!observer_.console(*message)) refused();
+            if (!observer_.console(*message, record.payload)) refused();
             return;
         }
         if (before != retired_.end()) return; // It crossed the switch on its way. It settles and proves nothing.
         const auto found = pictures_.find(picture_sequence(message->frame).value_or(0));
         if (found == pictures_.end() || !crypto::same(found->second.id, message->frame)) return leave("forged_frame_ack", true);
-        return answered(found->second.id, frame.stamp, &*message);
+        return answered(found->second.id, frame.stamp, message, record.payload);
     }
     if (record.kind != RecordKind::input) return leave(record.kind == RecordKind::frame_ack ? "invalid_frame_ack" : "forbidden_viewer_record", true);
     if (!message || message->op != Op::input) return leave("invalid_remote_input", true);
@@ -418,7 +421,7 @@ void PeerTransport::console_record(const MediaRecord& record) {
     if (!painted_at_) return leave("input_before_first_frame_ack", true); // Of this screen.
     if (staff_console::Stamp{message->generation, message->mapping} != stamp_) return leave("invalid_remote_input", true);
     if (const auto* reason = overdue(port_.now())) return leave(reason, true);
-    if (!observer_.console(*message)) leave("callback_error", true);
+    if (!observer_.console(*message, record.payload)) leave("callback_error", true);
 }
 
 bool PeerTransport::send_message(const staff_console::Message& message) {
@@ -453,7 +456,7 @@ bool PeerTransport::send_screen(const staff_console::Message& screen) {
     return true;
 }
 
-std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff_console::Stamp stamp, View jpeg, double fresh_until, const std::function<bool(const staff_console::FrameRef&)>& accept) {
+std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff_console::Stamp stamp, View jpeg, const std::array<std::uint8_t, 16>& nonce, double fresh_until, const std::function<bool(const staff_console::FrameRef&)>& accept) {
     const auto timely = [&] { return port_.now().monotonic < fresh_until; };
     if (payload_ != Payload::console || !stamp_.mapping || stamp != stamp_ || jpeg.empty() || jpeg.size() > picture_room() || !timely()) return std::nullopt;
     if (port_.buffered(Lane::media)) return std::nullopt; // It would wait behind something else, and it has no time for that.
@@ -461,7 +464,9 @@ std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff
     message.op = staff_console::Op::frame;
     message.generation = stamp.generation;
     message.mapping = stamp.mapping;
-    message.frame = make_picture_id(last_sent_ + 1);
+    const auto id = picture_id_of(last_sent_ + 1, nonce);
+    if (!id) return std::nullopt;
+    message.frame = *id;
     message.body.assign(jpeg.begin(), jpeg.end());
     const staff_console::FrameRef frame{stamp, message.frame};
     auto plain = staff_console::encode(message, staff_console::Direction::host_to_viewer);

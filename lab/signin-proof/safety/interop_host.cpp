@@ -53,7 +53,8 @@ struct Helper final : HelperPort {
     std::optional<CaptureAnswer> finished() override {
         const auto now = clock.now().monotonic;
         if (!work || (!stopped && now < ready)) return std::nullopt;
-        CaptureAnswer answer{*std::exchange(work, std::nullopt), {}, now + 200};
+        CaptureAnswer answer{*std::exchange(work, std::nullopt), {}, now + 200, {}};
+        answer.nonce.fill(static_cast<std::uint8_t>(answer.ask.number % 255 + 1));
         if (!stopped && answer.ask.context == front && answer.picture.reserve(answer.ask.width, answer.ask.height)) {
             auto pixels = answer.picture.pixels();
             for (std::size_t at = 0; at < pixels.size(); ++at) pixels[at] = at % 4 == 3 ? 255 : color_of(front, static_cast<int>(at % 4));

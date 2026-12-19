@@ -95,7 +95,16 @@ std::optional<EndedNotice> read_ended(const JsonObject& fields, std::string_view
 enum class RecordKind : std::uint8_t { ready = 1, lease = 2, frame = 3, frame_ack = 4, input = 5 };
 enum class StreamDirection : std::uint8_t { viewer_to_host = 1, host_to_viewer = 2 };
 
-struct MediaRecord { RecordKind kind{}; std::int64_t index = 0, lease = 0; Bytes payload; };
+struct MediaRecord { // Wiped, because what a viewer sends can be a password.
+    RecordKind kind{};
+    std::int64_t index = 0, lease = 0;
+    Bytes payload;
+    MediaRecord() = default;
+    MediaRecord(RecordKind of, std::int64_t at, std::int64_t under) : kind(of), index(at), lease(under) {}
+    ~MediaRecord() { if (!payload.empty()) crypto::wipe(payload.data(), payload.size()); }
+    MediaRecord(MediaRecord&&) = default;
+    MediaRecord& operator=(MediaRecord&&) = default;
+};
 
 class RecordSender {
 public:
@@ -126,6 +135,7 @@ private:
 
 using PictureId = std::array<std::uint8_t, frame_id_bytes>; // A number, then 16 random bytes that are not all zero.
 PictureId make_picture_id(std::int64_t sequence);
+std::optional<PictureId> picture_id_of(std::int64_t sequence, const std::array<std::uint8_t, 16>& nonce); // With random bytes that somebody else has made.
 std::optional<std::int64_t> picture_sequence(View id);
 
 } // namespace frontera::staff_peer
