@@ -284,7 +284,7 @@ void ConsoleHelper::take_panel() {
     if (!ordinary_) return;
     auto panel = attachment_.panel->now();
     const auto now = clock_();
-    if (panel.state != PanelState::lost && now > panel.beat && now - panel.beat >= panel_silent_us) panel.loss = PanelLoss::silent;
+    if (!panel.closed && panel.state != PanelState::lost && now > panel.beat && now - panel.beat >= panel_silent_us) panel.loss = PanelLoss::silent;
     if (permit_ && (!proven(panel, now) || panel.breaks != breaks_)) withdraw();
     breaks_ = panel.breaks;
     if (panel.loss == PanelLoss::none || std::exchange(panel_told_, true)) return;
@@ -304,13 +304,16 @@ void ConsoleHelper::take_looks() {
         arrived.swap(arrived_);
     }
     if (!helper_) return; // Nobody has asked this helper for anything yet.
-    for (const auto& look : arrived) {
+    for (auto& look : arrived) {
         if (!look) { // Windows would not say. Nothing is known until it does.
             latest_.reset();
             withdraw();
             continue;
         }
         const bool same = latest_ && latest_->facts.desktop == look->facts.desktop && latest_->facts.layout == look->facts.layout && latest_->facts.session == look->facts.session;
+        // The panel can have been away and back between two looks, for example when the task bar moves. The Agent has to hear of every
+        // such break, so the first look after one never names the panel as proven. It then starts over with new proofs and a new screen.
+        if (ordinary_ && std::exchange(breaks_told_, look->panel.breaks) != look->panel.breaks && look->panel.state == PanelState::visible) look->panel.state = PanelState::starting;
         latest_ = look;
         looks_[look->facts.sequence] = *look;
         while (looks_.size() > 16) looks_.erase(looks_.begin());
@@ -517,6 +520,12 @@ void ConsoleHelper::end() {
     const bool idle = capture_.given_back(0) && !owes_account_;
     const bool nobody = !attachment_.peer || attachment_.peer->failed(); // The one who would give it back is gone.
     if (!late && !(idle && !kept && !waking && (peer_done_ || nobody))) return;
+    if (ordinary_) {
+        // Stop can be pressed until the very end. So the panel goes last, and its last word comes before ours.
+        attachment_.panel->close();
+        if (!late && !attachment_.panel->now().closed) return;
+        take_panel();
+    }
     if (used_) SecureZeroMemory(attachment_.memory.data(), used_); // Also when nobody gave it back. The peer has no business in it any more.
     if (asked_to_finish_ && !late && !published_ && !owes_account_ && !kept && !waking) {
         agent_link::Message news;

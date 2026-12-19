@@ -51,6 +51,19 @@ private:
     HWND window_ = nullptr;
 };
 
+// A part of somebody else's on the panel itself, right above Stop. No window covers it, but a click would not reach it.
+class Blocker {
+public:
+    Blocker();
+    ~Blocker() { remove(); }
+    void remove() { if (window_) DestroyWindow(std::exchange(window_, nullptr)); }
+    Blocker(const Blocker&) = delete;
+    Blocker& operator=(const Blocker&) = delete;
+
+private:
+    HWND window_ = nullptr;
+};
+
 struct World {
     struct Played { std::atomic<bool> open{true}, hangs{false}; std::atomic<int> news{0}; };
     std::shared_ptr<Played> played = std::make_shared<Played>();
@@ -87,6 +100,15 @@ struct World {
         check(now().state == PanelState::lost && !proven(now(), clock_us()), what + ": for good");
     }
 };
+
+Blocker::Blocker() {
+    const HWND panel = World::window();
+    const RECT stop = World::place(104);
+    POINT corner{stop.left, stop.top};
+    ScreenToClient(panel, &corner);
+    window_ = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"BUTTON", L"", WS_CHILD | WS_VISIBLE, corner.x, corner.y, stop.right - stop.left, stop.bottom - stop.top, panel, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
 
 void rules() {
     PanelEvidence it{PanelState::visible, PanelLoss::none, 1, 1'000'000, 1'000'000, 0};
@@ -148,11 +170,62 @@ void comes_and_goes() {
     }
     it.played->open = true;
     it.shown();
-    { // Something that is gone again after a moment.
-        Cover brief(World::place());
-        check(it.until([&] { return it.now().state == PanelState::starting; }, 250), "covered for a moment counts too");
+    for (int round = 0; round < 3; ++round) { // Nothing is above it, and still a click on Stop would not reach it. That is a doubt, and it may be looked at once more.
+        Blocker brief;
+        check(it.until([&] { return it.now().state == PanelState::starting; }, 250), "a missed button counts at once");
+        brief.remove();
+        check(it.until([&] { return it.now().state != PanelState::starting; }, 600) && it.now().state == PanelState::visible, "and one that is there again at the second look goes on");
     }
-    it.shown();
+    {
+        const Blocker stays;
+        it.ends(PanelLoss::covered, "a Stop that cannot be reached");
+    }
+}
+
+// What was certain once is never forgiven.
+void brief_covers() {
+    for (int round = 0; round < 3; ++round) {
+        World it;
+        it.shown();
+        {
+            const Cover brief(World::place(104));
+            check(it.until([&] { return it.now().state != PanelState::visible; }, 250), "covered counts at once");
+        }
+        check(it.until([&] { return it.now().state != PanelState::starting; }, 600) && it.now().state == PanelState::lost && it.now().loss == PanelLoss::covered, "a window that was above Stop for a moment ends it, also when it is gone again");
+    }
+}
+
+// The helper takes the panel down at the very end.
+void closing() {
+    {
+        World it;
+        it.shown();
+        it.panel->close();
+        check(it.until([&] { return it.now().closed; }, 500) && it.now().loss == PanelLoss::none, "a panel that is taken down has not been lost");
+        const auto last = it.now();
+        Sleep(250);
+        check(it.now() == last, "and says nothing more");
+    }
+    for (const bool stop : {true, false}) {
+        World it;
+        it.shown();
+        const HWND panel = World::window();
+        if (stop) PostMessageW(panel, WM_COMMAND, MAKEWPARAM(104, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(panel, 104)));
+        else PostMessageW(panel, WM_CLOSE, 0, 0);
+        it.panel->close();
+        check(it.until([&] { return it.now().closed; }, 500) && it.now().loss == (stop ? PanelLoss::stop : PanelLoss::closed), "what was pressed before that is still heard");
+    }
+    {
+        World it;
+        it.shown();
+        it.played->hangs = true;
+        Sleep(150);
+        it.panel->close();
+        Sleep(200);
+        check(!it.now().closed, "one that hangs never says that it is down");
+        it.played->hangs = false;
+        check(it.until([&] { return it.now().closed; }, 500), "until it goes on");
+    }
 }
 
 void ends() {
@@ -255,6 +328,8 @@ int main() {
         }
         shows();
         comes_and_goes();
+        brief_covers();
+        closing();
         ends();
         hangs();
         std::cout << checks << " panel checks passed.\n";
