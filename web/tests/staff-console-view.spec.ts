@@ -265,7 +265,7 @@ test('a long wait says what can keep the next screen away', async ({ page }) => 
   let turn = 0;
   for (const [kind, coverage, text] of [
     ['locked', 'milepost', asleep],
-    ['ordinary', 'local', 'The Windows desktop cannot be shown here yet, or the display is asleep. Waiting for a screen that can be shown.'],
+    ['ordinary', 'local', 'Windows is still getting the next screen ready, or the display is asleep. Waiting for it.'],
     ['sign_in', 'milepost', 'Windows may be showing an administrator prompt, which only somebody at the computer can answer. Waiting for the screen to come back.'],
   ] as const) {
     turn++;

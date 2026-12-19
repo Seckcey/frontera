@@ -75,7 +75,7 @@ const touchOnly = (): boolean => navigator.maxTouchPoints > 0 && !matchMedia('(a
 // What can keep the next screen away, by the screen before it.
 function explain(before: ScreenKind | null): string {
   if (before === null) return 'Windows display may be asleep. Waiting for the display to wake.';
-  if (before === 'locked' || before === 'sign_in') return 'The Windows desktop cannot be shown here yet, or the display is asleep. Waiting for a screen that can be shown.';
+  if (before === 'locked' || before === 'sign_in') return 'Windows is still getting the next screen ready, or the display is asleep. Waiting for it.';
   return 'Windows may be showing an administrator prompt, which only somebody at the computer can answer. Waiting for the screen to come back.';
 }
 
