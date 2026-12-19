@@ -26,7 +26,7 @@ const LayoutIdentity layout{1, 0, 1, L"monitor", 0, 0, 320, 200, 1, 96};
 
 // What is in front, and the hook that changes it in the middle of something.
 struct Stage {
-    std::atomic<int> front{1};
+    std::atomic<int> front{1}, switches{0}; // What is in front, and how often that changed.
     std::atomic<bool> allowed{true}, fails{false}, hangs{false};
     std::function<void(const char*)> at = [](const char*) {}; // Called on the capture thread.
     HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr), hanging = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -37,6 +37,8 @@ struct Stage {
 class Screen final : public ScreenSource {
 public:
     explicit Screen(std::shared_ptr<Stage> stage) : stage_(std::move(stage)) { ++stage_->live; }
+    bool enter(const CaptureRef& ref) override { settled_ = stage_->switches; return ref.desktop == Desktop::winlogon; }
+    bool steady() override { return settled_ == stage_->switches; }
     ~Screen() override { --stage_->live; }
     bool copy(const LayoutIdentity& wanted, Picture& into) override {
         stage_->at("before copy");
@@ -55,6 +57,7 @@ public:
 
 private:
     std::shared_ptr<Stage> stage_;
+    int settled_ = -1;
 };
 
 struct Rig {
@@ -66,7 +69,7 @@ struct Rig {
     Rig() {
         capture = std::make_unique<ProtectedCapture>(std::make_unique<Screen>(stage), [this](const CaptureRef& ref) { return stage->allowed && ref.stamp.generation == generation; });
     }
-    CaptureRef next() { return {scope, 2, 5, {generation, 1}, 1, layout, ++number, GetTickCount64()}; }
+    CaptureRef next() { return {scope, 2, 5, Desktop::winlogon, {generation, 1}, 1, layout, ++number, GetTickCount64()}; }
     CaptureResult wait() {
         for (const auto until = GetTickCount64() + 5'000; GetTickCount64() < until; Sleep(0)) if (auto result = capture->finished()) return *result;
         throw std::runtime_error("A picture never finished");
@@ -127,7 +130,7 @@ void races() {
         for (int round = 0; round < 100; ++round) {
             Rig rig;
             const bool page = round % 2 == 0, noticed = round % 4 < 2; // Whether the Agent has already told us, or only Windows knows.
-            const auto change = [&] { rig.stage->front = 2; if (noticed || std::string_view(moment) == "handing over") ++rig.generation; };
+            const auto change = [&] { rig.stage->front = 2; ++rig.stage->switches; if (noticed || std::string_view(moment) == "handing over") ++rig.generation; };
             rig.stage->at = [&](const char* here) { if (std::string_view(here) == moment) change(); };
             if (round % 3 == 0) { // Somewhere in the middle of an attempt.
                 rig.stage->at = [](const char*) {};
@@ -159,6 +162,32 @@ void races() {
     check(thrown_away >= 300, "the races were run");
 }
 
+// Another desktop comes and goes while the Agent has noticed nothing. A picture that spans it is never used, also a first one.
+void there_and_back() {
+    for (const bool page : {true, false}) for (const bool first : {true, false})
+        for (const auto* moment : {"before copy", "during copy", "after copy"}) {
+            Rig rig;
+            if (!first) { rig.capture->begin(rig.next(), page); rig.capture->discard(rig.wait().ref); }
+            rig.stage->at = [&](const char* here) {
+                if (std::string_view(here) != moment) return;
+                rig.stage->front = 2; ++rig.stage->switches; rig.stage->front = 1; ++rig.stage->switches;
+            };
+            check(rig.capture->begin(rig.next(), page), "a picture begins");
+            const auto spanning = rig.wait();
+            check(!spanning.taken && !spanning.page && rig.capture->given_back(0), std::string("a picture that spans two changes is thrown away: ") + moment);
+            rig.stage->at = [](const char*) {};
+            check(rig.capture->begin(rig.next(), page), "the next begins");
+            const auto after = rig.wait();
+            check(after.taken && (!page || after.page->comparison == (first ? PageComparison::initial : PageComparison::same)) && (!page || after.page->revision == 1), "and the page's history never saw it");
+        }
+    Rig rig;
+    auto wrong = rig.next();
+    wrong.desktop = Desktop::standard;
+    rig.capture->begin(wrong, true);
+    const auto refused = rig.wait();
+    check(!refused.taken && !refused.page, "another desktop than the allowed one is not looked at");
+}
+
 void stops() {
     for (const auto* moment : {"idle", "queued", "before copy", "during copy", "after copy", "finished", "reported"}) {
         Rig rig;
@@ -176,9 +205,13 @@ void stops() {
     // Windows hangs. The Stop returns at once and says honestly that something is still out.
     for (const bool late : {true, false}) {
         auto stage = std::shared_ptr<Stage>();
+        const auto gone = std::make_shared<std::atomic<bool>>(false);
+        const auto asked_late = std::make_shared<std::atomic<int>>(0);
         {
             Rig rig;
             stage = rig.stage;
+            // An owner that writes down when it is asked after it has gone.
+            rig.capture = std::make_unique<ProtectedCapture>(std::make_unique<Screen>(stage), [gone, asked_late](const CaptureRef&) { if (*gone) ++*asked_late; return true; });
             stage->hangs = true;
             check(rig.capture->begin(rig.next(), true) && WaitForSingleObject(stage->hanging, 5'000) == WAIT_OBJECT_0, "a copy hangs");
             const auto began = GetTickCount64();
@@ -187,11 +220,12 @@ void stops() {
             if (late) { SetEvent(stage->release); check(rig.capture->given_back(2'000) && !rig.capture->finished(), "a copy that ends late is thrown away"); }
             const auto closing = GetTickCount64();
             rig.capture.reset();
+            *gone = true;
             check(GetTickCount64() - closing < 1'000, "nor does closing");
         }
         SetEvent(stage->release);
         for (int wait = 0; wait < 400 && stage->live; ++wait) Sleep(5);
-        check(!stage->live, "and the thread ends by itself when Windows answers");
+        check(!stage->live && !*asked_late, "and the thread ends by itself when Windows answers, without asking anyone");
     }
 }
 
@@ -214,7 +248,7 @@ void live() {
     std::atomic<bool> allowed{true};
     ProtectedCapture capture(windows_screen_source(), [&](const CaptureRef&) { return allowed.load(); });
     const auto once = [&](std::uint32_t number) {
-        check(capture.begin({scope, seen->session, 1, {1, 1}, 1, *seen->layout, number, GetTickCount64()}, true), "a real picture begins");
+        check(capture.begin({scope, seen->session, 1, seen->desktop, {1, 1}, 1, *seen->layout, number, GetTickCount64()}, true), "a real picture begins");
         for (const auto until = GetTickCount64() + 10'000; GetTickCount64() < until; Sleep(1)) if (const auto result = capture.finished()) { if (result->taken) capture.discard(result->ref); return *result; }
         throw std::runtime_error("A real picture never finished");
     };
@@ -235,6 +269,17 @@ void live() {
     std::cout << "live capture: " << taken << " of 100 whole pictures of " << seen->layout->width << "x" << seen->layout->height << ", slowest " << slowest << " ms\n";
     capture.stop();
     check(capture.given_back(2'000), "and give everything back");
+
+    // Windows draws in batches. A copy or a flush that fails is no picture.
+    for (const int which : {0, 1, 2}) {
+        DrawingCalls calls;
+        if (which == 1) calls.copy = [](HDC, int, int, int, int, HDC, int, int, DWORD) -> BOOL { return FALSE; };
+        if (which == 2) calls.flush = []() -> BOOL { return FALSE; };
+        const auto source = windows_screen_source(calls);
+        CaptureRef ref{scope, seen->session, 1, seen->desktop, {1, 1}, 1, *seen->layout, 1, GetTickCount64()};
+        Picture picture;
+        if (source->enter(ref)) check(source->copy(*seen->layout, picture) == (which == 0 && taken > 0), "a failed copy or flush is no picture");
+    }
 }
 
 } // namespace
@@ -244,6 +289,7 @@ int main() {
         pictures();
         one_at_a_time();
         races();
+        there_and_back();
         stops();
         live();
         std::cout << "Frontera protected capture (native) passed " << checks << " checks\n";

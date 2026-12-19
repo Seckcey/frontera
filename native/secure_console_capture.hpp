@@ -8,6 +8,9 @@
 #include "secure_console_observation.hpp"
 #include "secure_console_page.hpp"
 
+#define NOMINMAX
+#include <windows.h>
+
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -20,6 +23,7 @@ namespace frontera::secure_console {
 struct CaptureRef {
     staff_console::Scope scope;
     std::uint32_t session = 0, helper = 0;
+    Desktop desktop = Desktop::other; // Where it was allowed. Windows moving on to another one ends it.
     staff_console::Stamp stamp;
     std::uint32_t context = 0;
     LayoutIdentity layout;
@@ -55,21 +59,28 @@ private:
 class ScreenSource {
 public:
     virtual ~ScreenSource() = default;
+    virtual bool enter(const CaptureRef& ref) = 0; // Settles on the expected desktop for one whole picture. It never moves along within it.
+    virtual bool steady() = 0;                     // That desktop still has the input.
     virtual bool copy(const LayoutIdentity& layout, Picture& into) = 0; // A new copy of the whole display, each time.
     virtual std::optional<FocusShape> focus(const LayoutIdentity& layout) = 0;
 };
-std::unique_ptr<ScreenSource> windows_screen_source();
+struct DrawingCalls { // Tests replace one to make it fail.
+    decltype(&BitBlt) copy = BitBlt;
+    decltype(&GdiFlush) flush = GdiFlush;
+};
+std::unique_ptr<ScreenSource> windows_screen_source(const DrawingCalls& calls = {});
 
 struct CaptureResult {
     CaptureRef ref;
     bool taken = false;                // False also when something changed while it was being taken.
-    std::optional<PageReport> page;    // Only for the sign-in page.
+    std::optional<PageReport> page;    // Only for the sign-in page. Empty when the work was no longer current, which says nothing about the page.
 };
 
 class ProtectedCapture {
 public:
     // Says whether this work still belongs to the current screen: viewing allowed, Stop covered, facts fresh. Asked from both
-    // threads, before and after each copy and again when the picture is handed over.
+    // threads, before and after each thing Windows does and again when the picture is handed over. Never asked again once this
+    // object is gone, even if a hung call comes back much later.
     using Current = std::function<bool(const CaptureRef&)>;
 
     ProtectedCapture(std::unique_ptr<ScreenSource> source, Current current);

@@ -184,6 +184,17 @@ void shapes() {
     auto moved = tile;
     moved.box.top += 60;
     moved.box.bottom += 60;
+    for (const bool before : {true, false}) { // A control that is not a text box may have no number at all, on either side.
+        for (const auto* name : {"tile", "field"}) {
+            PageComparer comparer;
+            Drawing page;
+            page.focus = name;
+            comparer.compare(page.sample(1'000));
+            auto sample = page.sample(1'100);
+            (before ? sample.before : sample.after)->identity.clear();
+            check(comparer.compare(sample).comparison == (std::string_view(name) == "tile" ? PageComparison::same : PageComparison::indeterminate), "only a text box needs its number");
+        }
+    }
     check(tile.identity != drawing.shape("tile")->identity && same_focus(tile, *drawing.shape("tile")) && !same_focus(tile, moved) && !same_focus(tile, field), "a tile is known by its kind and place");
 
     // Every part of the focus counts, with exactly the same pixels.

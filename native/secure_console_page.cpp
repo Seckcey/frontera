@@ -72,7 +72,7 @@ PageReport PageComparer::compare(const PageSample& sample) {
     PageReport report{++sequence_, sample.time_ms, revision_, PageComparison::indeterminate};
     const auto last = std::exchange(last_ms_, sample.time_ms);
     const bool complete = staff_console::valid_screen(sample.width, sample.height) && sample.pixels.size() == std::size_t{sample.width} * sample.height * 4 && sample.dpi &&
-                          sample.before && sample.after && same_focus(*sample.before, *sample.after) && sample.before->process && !sample.before->identity.empty();
+                          sample.before && sample.after && same_focus(*sample.before, *sample.after) && sample.before->process && (!sample.before->edit || !sample.before->identity.empty());
     if (!complete) return doubt(report);
 
     const auto take = [&](PageComparison comparison) {
