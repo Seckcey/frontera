@@ -59,7 +59,7 @@ namespace Frontera.Packaging
             internal long Checksum, SecurityDirectory, Certificate;
         }
 
-        private enum ImageKind { Frontera, MilepostAgent, WestyDesktop }
+        private enum ImageKind { Frontera, MilepostAgent, WestyDesktop, FronteraPeer }
 
         private struct Section
         {
@@ -150,7 +150,7 @@ namespace Frontera.Packaging
                     long headers = reader.ReadUInt32();
                     stream.Position = optional + 68;
                     Require((entry != 0 || companion) && headers >= sectionTable + 40L * sections && headers <= length
-                        && reader.ReadUInt16() == (agent ? 3 : 2), image);
+                        && reader.ReadUInt16() == (agent || image == ImageKind.FronteraPeer ? 3 : 2), image);
                     stream.Position = optional + directories - 4;
                     uint directoryCount = reader.ReadUInt32();
                     Require(directoryCount >= requiredDirectories, image);
@@ -433,6 +433,8 @@ namespace Frontera.Packaging
                     ? "Expected a valid PE32 i386 console managed Milepost agent with the required embedded signature state."
                     : image == ImageKind.WestyDesktop
                         ? "Expected a valid PE32+ x64 Windows GUI managed WestyDesktop with the required embedded signature state."
+                    : image == ImageKind.FronteraPeer
+                        ? "Expected a valid x64 console PE image for the native Frontera media peer with the required embedded signature state."
                         : "Expected a valid x64 Windows GUI PE image for the native Frontera helper with the required embedded signature state.");
         }
 
@@ -449,6 +451,11 @@ namespace Frontera.Packaging
         public static void RequireCompanionSigningOnlyChanges(FileStream reviewed, FileStream signed)
         {
             RequireSigningOnlyChanges(reviewed, signed, ImageKind.WestyDesktop);
+        }
+
+        public static void RequirePeerSigningOnlyChanges(FileStream reviewed, FileStream signed)
+        {
+            RequireSigningOnlyChanges(reviewed, signed, ImageKind.FronteraPeer);
         }
 
         private static void RequireSigningOnlyChanges(FileStream reviewed, FileStream signed, ImageKind image)

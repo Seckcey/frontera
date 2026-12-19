@@ -2,7 +2,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$PriorSignedMsi,
-    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedPriorSignedMsiSha256
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedPriorSignedMsiSha256,
+    # An unsigned pilot that carries the programs for the Windows screen, from Milepost's Build-FronteraPilot.ps1.
+    [string]$ConsoleMsi
 )
 
 Set-StrictMode -Version Latest
@@ -218,6 +220,21 @@ try {
     try { $sizeFixture.SetLength(30000000) } finally { $sizeFixture.Dispose() }
     $bad.SignedMsiPath = $large
     Refuse 'below 30,000,000 bytes' 'The configured size boundary is exclusive.' { & $audit @bad }
+    if ($ConsoleMsi) {
+        $pilot = Copy-Fixture 'console-unsigned' $ConsoleMsi
+        $trailer = Copy-Fixture 'console-signed' $ConsoleMsi
+        foreach ($name in $signature, $signatureEx) {
+            [CoreMsiTestStorage]::Edit($trailer, 'extra', $name, 0)
+            [CoreMsiTestStorage]::Edit($trailer, 'fake', $name, 0)
+        }
+        $console = @{
+            MsiPath = $pilot; ExpectedMsiSha256 = Get-Hash $pilot
+            SignedMsiPath = $trailer; ExpectedSignedMsiSha256 = Get-Hash $trailer
+        }
+        Refuse 'Strict offline publisher and timestamp' 'The pilot with the console programs fits in everything but its signature.' { & $audit @console -Console }
+        Refuse 'below 30,000,000 bytes|12 Milepost core members|File table|class or element' 'The console programs are refused in an ordinary package.' { & $audit @console }
+        Refuse 'with the 17 Milepost core members' 'An ordinary package is refused as a pilot with console programs.' { & $audit @inputs -Console }
+    }
     Check ((Get-Hash $PriorSignedMsi) -ceq $sourceHash) 'The genuine predecessor stayed byte-for-byte unchanged.'
     Write-Output "Frontera core MSI offline audit: $script:checks checks passed ($streamCount unchanged storage streams)."
 } finally {

@@ -15,6 +15,7 @@ const (
 	staffTunnelConsoleChecking  = "checking"
 	staffTunnelConsolePrelogon  = "prelogon"
 	staffTunnelConsoleLocked    = "locked"
+	staffTunnelConsoleDesktop   = "desktop" // Open, and it may be shown. One that may not is "ordinary".
 	staffTunnelConsoleStarting  = "starting"
 	staffTunnelConsoleActive    = "active"
 	staffTunnelConsoleCleanup   = "cleanup"
@@ -28,8 +29,10 @@ type staffTunnelConsoleReport struct {
 	at       time.Time
 }
 
-func (r staffTunnelConsoleReport) admits() bool {
-	return r.state == staffTunnelConsolePrelogon || r.state == staffTunnelConsoleLocked
+func (r staffTunnelConsoleReport) admits() bool { return staffTunnelConsoleAdmits(r.state) }
+
+func staffTunnelConsoleAdmits(state string) bool {
+	return state == staffTunnelConsolePrelogon || state == staffTunnelConsoleLocked || state == staffTunnelConsoleDesktop
 }
 
 func (r staffTunnelConsoleReport) fresh(now time.Time) bool {
@@ -38,7 +41,7 @@ func (r staffTunnelConsoleReport) fresh(now time.Time) bool {
 
 func validStaffTunnelConsoleState(state string) bool {
 	switch state {
-	case staffTunnelConsoleChecking, "paused", staffTunnelConsolePrelogon, staffTunnelConsoleLocked, "ordinary", "unverified",
+	case staffTunnelConsoleChecking, "paused", staffTunnelConsolePrelogon, staffTunnelConsoleLocked, staffTunnelConsoleDesktop, "ordinary", "unverified",
 		"remote", "multiple", "unsupported", staffTunnelConsoleStarting, staffTunnelConsoleActive, staffTunnelConsoleCleanup, "unavailable":
 		return true
 	default:
@@ -141,7 +144,7 @@ func takeConsoleFields(req staffTunnelRequest, resp *staffTunnelResponse) (staff
 		return taken, taken.Payload == staffTunnelConsolePayload && taken.ConsoleState == "" &&
 			taken.AdmissionRevision == req.admissionRevision && taken.ReportSeq == req.reportSeq
 	case req.op == "status" && !none:
-		ready := taken.ConsoleState == staffTunnelConsolePrelogon || taken.ConsoleState == staffTunnelConsoleLocked
+		ready := staffTunnelConsoleAdmits(taken.ConsoleState)
 		return taken, taken.Payload == staffTunnelConsolePayload && taken.ReportSeq == 0 && validStaffTunnelConsoleState(taken.ConsoleState) &&
 			(resp.State == "waiting" || resp.State == "ready") && ready == (resp.State == "ready") && (!ready || taken.AdmissionRevision != 0)
 	default:

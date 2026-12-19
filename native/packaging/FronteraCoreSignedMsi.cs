@@ -10,7 +10,7 @@ namespace Frontera.Packaging
 {
     public static class CoreSignedMsi
     {
-        private const int FileLimit = 30000000, StreamLimit = 256, ReadBlock = 65536;
+        private const int FileLimit = 30000000, ConsoleFileLimit = 60000000, StreamLimit = 256, ReadBlock = 65536;
         private const int ReadDenyWrite = 0x20, ReadExclusive = 0x10;
         private const string Summary = "\u0005SummaryInformation", Signature = "\u0005DigitalSignature",
             SignatureEx = "\u0005MsiDigitalSignatureEx";
@@ -21,6 +21,11 @@ namespace Frontera.Packaging
             "EightWestAgentExe", "SharpSnmpLibDll", "RustDeskSetup", "CuaRuntimeLicense", "CuaRuntimeNotice",
             "CodexRuntimeLicense", "CodexRuntimeNotice", "WestyWebViewCore", "WestyWebViewForms",
             "WestyWebViewLoader", "WestyDesktopExe", "WestyDesktopConfig"
+        };
+        // Only in the private pilot with the programs for the Windows screen. It goes to no Agent that has the lower size limit.
+        private static readonly string[] ConsoleFiles =
+        {
+            "FronteraPeerExe", "FronteraConsoleExe", "FronteraConsoleManifest", "FronteraConsoleCatalog", "FronteraSodiumLicense"
         };
 
         [ComImport, Guid("0000000b-0000-0000-c000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -58,7 +63,7 @@ namespace Frontera.Packaging
             IntPtr exclude, int zero, out IStorage storage);
 
         // The caller pins and holds both files and their directory chains throughout these read-only opens.
-        public static int Compare(string unsignedPath, long unsignedLength, string signedPath, long signedLength)
+        public static int Compare(string unsignedPath, long unsignedLength, string signedPath, long signedLength, bool console = false)
         {
             IStorage original = null, signed = null;
             IntPtr transferred = Marshal.AllocHGlobal(sizeof(int));
@@ -67,8 +72,8 @@ namespace Frontera.Packaging
                 Require(StgOpenStorage(unsignedPath, IntPtr.Zero, ReadDenyWrite, IntPtr.Zero, 0, out original) == 0
                     && StgOpenStorage(signedPath, IntPtr.Zero, ReadDenyWrite, IntPtr.Zero, 0, out signed) == 0,
                     "Could not open read-only MSI compound storage.");
-                var baseline = Inventory(original, unsignedLength);
-                var candidate = Inventory(signed, signedLength);
+                var baseline = Inventory(original, unsignedLength, console);
+                var candidate = Inventory(signed, signedLength, console);
                 Require(!HasSignatureName(baseline.Keys), "The pinned unsigned MSI contains signature streams.");
                 Require(candidate.ContainsKey(Signature) && candidate[Signature] > 0
                     && candidate.ContainsKey(SignatureEx) && candidate[SignatureEx] > 0,
@@ -76,7 +81,7 @@ namespace Frontera.Packaging
                 Require(candidate.Count == baseline.Count + 2 && baseline.ContainsKey(Summary) && baseline[Summary] > 0
                     && baseline.ContainsKey(Cabinet) && baseline[Cabinet] > 0,
                     "Unexpected MSI logical stream inventory.");
-                RequireCoreCabinet(original, baseline[Cabinet], transferred);
+                RequireCoreCabinet(original, baseline[Cabinet], transferred, console);
 
                 var left = new byte[ReadBlock];
                 var right = new byte[ReadBlock];
@@ -97,10 +102,10 @@ namespace Frontera.Packaging
             }
         }
 
-        private static Dictionary<string, long> Inventory(IStorage storage, long fileLength)
+        private static Dictionary<string, long> Inventory(IStorage storage, long fileLength, bool console)
         {
             const string badStorage = "Unexpected MSI compound storage class or element inventory.";
-            Require(storage != null && fileLength > 0 && fileLength < FileLimit, badStorage);
+            Require(storage != null && fileLength > 0 && fileLength < (console ? ConsoleFileLimit : FileLimit), badStorage);
             STATSTG root;
             storage.Stat(out root, 1);
             Require(root.type == 1 && root.clsid == DatabaseClass, badStorage);
@@ -162,9 +167,11 @@ namespace Frontera.Packaging
             }
         }
 
-        private static void RequireCoreCabinet(IStorage storage, long length, IntPtr transferred)
+        private static void RequireCoreCabinet(IStorage storage, long length, IntPtr transferred, bool console)
         {
-            const string invalid = "Expected one embedded cabinet with the 12 Milepost core members.";
+            var expected = new List<string>(CoreFiles);
+            if (console) expected.AddRange(ConsoleFiles);
+            string invalid = "Expected one embedded cabinet with the " + expected.Count + " Milepost core members.";
             Require(length >= 36, invalid);
             var prefix = new byte[(int)Math.Min(4096, length)];
             IStream stream = null;
@@ -178,11 +185,11 @@ namespace Frontera.Packaging
             int offset = 36 + 8 * folders;
             Require(BitConverter.ToUInt32(prefix, 0) == 0x4643534d
                 && BitConverter.ToUInt32(prefix, 8) == length && BitConverter.ToUInt32(prefix, 16) == offset
-                && prefix[24] == 3 && prefix[25] == 1 && folders > 0 && folders <= CoreFiles.Length
-                && BitConverter.ToUInt16(prefix, 28) == CoreFiles.Length && BitConverter.ToUInt16(prefix, 30) == 0
+                && prefix[24] == 3 && prefix[25] == 1 && folders > 0 && folders <= expected.Count
+                && BitConverter.ToUInt16(prefix, 28) == expected.Count && BitConverter.ToUInt16(prefix, 30) == 0
                 && BitConverter.ToUInt16(prefix, 34) == 0, invalid);
-            var remaining = new HashSet<string>(CoreFiles, StringComparer.Ordinal);
-            for (int i = 0; i < CoreFiles.Length; i++)
+            var remaining = new HashSet<string>(expected, StringComparer.Ordinal);
+            for (int i = 0; i < expected.Count; i++)
             {
                 Require(offset <= prefix.Length - 17 && BitConverter.ToUInt32(prefix, offset) > 0
                     && BitConverter.ToUInt16(prefix, offset + 8) < folders, invalid);

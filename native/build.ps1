@@ -14,6 +14,8 @@ param(
     [string] $StaffHostReviewedSha256,
     [switch] $StaffHostWebAssembly,
     [switch] $StaffMedia,
+    # The folder `libsodium` of the reviewed package. With it, the two programs for the Windows screen are built as well.
+    [string] $SodiumDirectory,
     [string] $VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools'
 )
 
@@ -31,6 +33,10 @@ if ($fronteraHasStaff -and $fronteraStaffInputs.Count -ne 4) {
 if ($fronteraHasStaff) {
     $StaffHostBundleDirectory = [IO.Path]::GetFullPath($StaffHostBundleDirectory)
     . (Join-Path $PSScriptRoot 'staff_web_build.ps1')
+}
+if ($SodiumDirectory) {
+    $SodiumDirectory = [IO.Path]::GetFullPath($SodiumDirectory)
+    . (Join-Path $PSScriptRoot 'console_build.ps1')
 }
 
 if (($Smoke -or $SmokeLoopback -or $SmokeManagedPanel) -and $CompileOnly) {
@@ -91,17 +97,16 @@ if (!$CompileOnly) {
 }
 
 # Managed panel fixture markers exist only in its separate executable and renderer driver.
-function Assert-FronteraReleaseUnmarked([string[]] $Paths) {
+function Assert-FronteraReleaseUnmarked([string[]] $Paths, [string[]] $Markers = @(
+        'frontera-panel-smoke', 'probe frame', 'probe draw ', 'Frontera.ManagedPanelSmoke', 'FronteraWebViewSmoke', '--isolated-stall')) {
     $latin1 = [Text.Encoding]::GetEncoding(28591)
-    $markers = @('frontera-panel-smoke', 'probe frame', 'probe draw ', 'Frontera.ManagedPanelSmoke',
-                 'FronteraWebViewSmoke', '--isolated-stall')
     foreach ($path in $Paths) {
         # Latin-1 maps each byte to one character, so both ASCII and UTF-16LE text can be found.
         $text = $latin1.GetString([IO.File]::ReadAllBytes($path))
-        foreach ($marker in $markers) {
+        foreach ($marker in $Markers) {
             $wide = -join ($marker.ToCharArray() | ForEach-Object { [string]$_ + [char]0 })
             if ($text.Contains($marker) -or $text.Contains($wide)) {
-                throw "Release output $([IO.Path]::GetFileName($path)) contains a managed panel fixture marker."
+                throw "Release output $([IO.Path]::GetFileName($path)) contains a fixture marker."
             }
         }
     }
@@ -217,6 +222,12 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
         $fronteraReleaseOutputs += $fronteraAssets | ForEach-Object { Join-Path $fronteraUi $_ }
     }
     Assert-FronteraReleaseUnmarked $fronteraReleaseOutputs
+    if ($SodiumDirectory) {
+        $fronteraConsole = New-FronteraConsolePrograms $SodiumDirectory $fronteraFlags $fronteraBuild
+        # Every name that belongs to the isolated test machine has this word in it.
+        Assert-FronteraReleaseUnmarked $fronteraConsole @('Fixture')
+        if ($Test) { & (Join-Path $PSScriptRoot 'console_build_tests.ps1') -BuildDirectory $fronteraBuild -SodiumDirectory $SodiumDirectory }
+    }
 
     if ($Test) {
         & (Join-Path $PSScriptRoot 'staff_web_build_tests.ps1') -BuildDirectory $fronteraBuild
