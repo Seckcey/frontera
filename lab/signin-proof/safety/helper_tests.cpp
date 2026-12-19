@@ -50,7 +50,7 @@ std::string describe(const AgentMessage& m) {
     case AgentOp::open: f("helper", m.helper)("peer", hex(m.peer_link))("section", m.section)("bytes", m.section_bytes)("channel", m.channel); break;
     case AgentOp::permit: f("revision", m.revision)("look", m.look)("at", m.at)("generation", m.stamp.generation)("mapping", m.stamp.mapping)("context", m.context)("layout", m.layout)("page", m.page_revision); break;
     case AgentOp::wake: f("revision", m.revision)("look", m.look)("at", m.at); break;
-    case AgentOp::keep: f("revision", m.revision)("on", m.on); break;
+    case AgentOp::keep: f("revision", m.revision)("on", m.on)("at", m.at); break;
     case AgentOp::display: f("revision", m.revision)("woken", static_cast<int>(m.woken))("on", m.on); break;
     case AgentOp::revoke: f("revision", m.revision); break;
     case AgentOp::look: {
@@ -77,6 +77,7 @@ std::string describe(const SlotMessage& m) {
         f("number", m.ask.number)("generation", m.ask.stamp.generation)("mapping", m.ask.stamp.mapping)("context", m.ask.context)("layout", m.ask.layout)("width", m.ask.width)("height", m.ask.height)
             ("desktop", static_cast<int>(m.ask.desktop))("page", m.ask.page);
     if (m.op != SlotOp::ask) f("publication", m.publication);
+    if (m.op == SlotOp::answer) f("until", m.until);
     return f.out.str();
 }
 
@@ -454,6 +455,51 @@ void permissions() {
         const auto none = late.picture();
         check(none && !none->picture, "a sign-in page is never shown without its name");
     }
+    for (const bool in_time : {false, true}) { // A page is being compared when newer leave and a request arrive. Its picture still ends with the leave that it was begun with.
+        World own;
+        own.open().run(300'000);
+        own.permitting = own.looking = false;
+        own.run(40'000);
+        own.see();
+        own.step();
+        own.agent.send(own.permission(true, 100'000));
+        own.stage->hangs = true;
+        const auto copies = own.stage->copies.load();
+        const auto first_end = *own.now + 100'000;
+        const auto pages = own.count(AgentOp::page);
+        check(own.until([&] { return own.stage->copies > copies; }, 30), "a page is being compared");
+        own.see();
+        own.step();
+        const auto second = own.permission(true, 250'000);
+        own.agent.send(second);
+        check(own.peer->begin(own.wanted()), "asked under the newer leave");
+        own.step();
+        *own.now = in_time ? first_end - 5'000 : first_end;
+        own.stage->hangs = false;
+        SetEvent(own.stage->release);
+        std::optional<staff_peer::CaptureAnswer> answer;
+        for (const auto real = GetTickCount64() + (in_time ? 300 : 50); !answer && GetTickCount64() < real;) { own.step(); answer = own.peer->finished(); SwitchToThread(); }
+        if (in_time) check(shows(answer, 1) && answer->until <= static_cast<double>(first_end) / 1'000 && answer->until > static_cast<double>(first_end) / 1'000 - 60, "in time it is given out, with its own end");
+        else {
+            check(!answer, "after that it is not given out for the newer one");
+            check(own.count(AgentOp::page) == pages + 1 && own.last(AgentOp::page)->comparison == PageComparison::same, "but the page was watched all the while");
+            const bool came = own.until([&] { answer = own.peer->finished(); return answer.has_value(); }, 60);
+            check(came && shows(answer, 1) && answer->until > static_cast<double>(first_end) / 1'000 && answer->until <= static_cast<double>(second.at) / 1'000, "the next one is, with the end of the newer leave: pages " + own.pages() + ", answer " + (answer ? answer->picture ? "picture" : "none" : "nothing") + " until " + std::to_string(answer ? answer->until : 0) + " of " + std::to_string(first_end / 1'000) + " and " + std::to_string(second.at / 1'000) + ", now " + std::to_string(*own.now / 1'000));
+        }
+    }
+    { // Leave runs out without a word. What the page was compared with goes as well.
+        World own;
+        own.open().run(400'000);
+        const auto before = own.last(AgentOp::page)->page_revision;
+        own.permitting = false;
+        own.run(400'000);
+        const auto pages = own.count(AgentOp::page);
+        own.run(300'000);
+        check(own.count(AgentOp::page) == pages && !own.count(AgentOp::account), "nothing is compared any more, and nobody asked for an account");
+        own.permitting = true;
+        own.run(200'000);
+        check(own.pages().substr(1).find('I') != std::string::npos && own.last(AgentOp::page)->page_revision > before, "then the page begins with a new first picture: " + own.pages());
+    }
     { // Without anything to do, nothing is done.
         World lazy;
         lazy.stage->winlogon = false;
@@ -598,7 +644,7 @@ void displays() {
         it.step();
         return made.revision;
     };
-    const auto keep = [](World& it, bool on) { auto made = World::message(AgentOp::keep); made.revision = ++it.revision; made.on = on; it.agent.send(made); it.step(); };
+    const auto keep = [](World& it, bool on) { auto made = World::message(AgentOp::keep); made.revision = ++it.revision; made.on = on; made.at = *it.now + 1'000'000; it.agent.send(made); it.step(); };
     {
         World it;
         it.permitting = false;
@@ -653,6 +699,38 @@ void displays() {
         if (why == "the look") *it.now += 250'000;
         it.step();
         check(!it.display->still(), std::string("not after ") + reason);
+    }
+    { // Keeping it on ends by itself, unless it is asked for again and again.
+        World it;
+        it.permitting = false;
+        it.open().run(100'000);
+        keep(it, true);
+        it.run(900'000);
+        keep(it, true);
+        it.run(900'000);
+        check(it.display->on && it.display->kept == 1, "asked for again, it goes on");
+        it.run(120'000);
+        check(!it.display->on && it.display->given == 1 && !it.last(AgentOp::display)->on && it.last(AgentOp::display)->revision == it.revision, "not asked for, it ends, and the Agent hears that");
+        auto old = World::message(AgentOp::keep);
+        old.revision = ++it.revision;
+        old.on = true;
+        old.at = *it.now;
+        it.agent.send(old);
+        it.step();
+        check(!it.display->on && it.display->kept == 1, "one that is too late does nothing");
+    }
+    { // No account is complete while a wake is still going on.
+        World it;
+        it.permitting = false;
+        it.open().run(100'000);
+        wake(it);
+        it.revoke();
+        it.run(200'000);
+        check(!it.last(AgentOp::account) && !it.display->still(), "a withdrawal takes the wake back and waits for it");
+        it.display->waking = false;
+        it.display->result = agent_link::Wake::late;
+        it.run(50'000);
+        check(it.last(AgentOp::account) && it.last(AgentOp::account)->work_settled && it.last(AgentOp::display)->woken == agent_link::Wake::late, "then both are answered");
     }
     { // Something about it hangs, or Windows does not let go. That is never called finished.
         for (const bool hangs : {true, false}) {
@@ -854,6 +932,7 @@ void real_ends() {
             reply.op = SlotOp::answer;
             reply.ask = ask;
             reply.publication = number;
+            reply.until = 5'000'000;
             check(helper.send(reply), "answered");
             std::optional<staff_peer::CaptureAnswer> answer;
             for (const auto until = GetTickCount64() + 5'000; !answer && GetTickCount64() < until;) {
@@ -866,7 +945,7 @@ void real_ends() {
             }
             QueryPerformanceCounter(&ended);
             slowest = std::max<std::uint64_t>(slowest, (ended.QuadPart - began.QuadPart) * 1'000'000 / frequency.QuadPart);
-            check(answer && answer->picture && answer->picture.pixels()[0] == number && answer->picture.pixels().back() == number, "the whole picture arrives");
+            check(answer && answer->until == 5'000 && answer->picture && answer->picture.pixels()[0] == number && answer->picture.pixels().back() == number, "the whole picture arrives");
         }
         std::cout << "shared memory: 60 whole pictures of 1920x1080, slowest " << slowest << " us from one process end to the other\n";
         SlotMessage wrong;

@@ -55,7 +55,7 @@ enum class Op : std::uint8_t {
 };
 
 // What became of the one event that wakes a display.
-enum class Wake : std::uint8_t { none, sent, late, other_screen, screen_saver, unknown, refused };
+enum class Wake : std::uint8_t { none, sent, late, other_screen, screen_saver, unknown, refused, display_on, unlocked };
 
 struct Message {
     Op op{};
@@ -64,7 +64,7 @@ struct Message {
     std::uint64_t section = 0, channel = 0;           // open
     std::uint64_t revision = 0;                       // permit, revoke, wake, keep; account and display name the one that they answer
     std::uint64_t look = 0;                           // permit, wake: the look that it rests on; look: its own number; page: the display it was of
-    std::uint64_t at = 0;                             // permit, wake: its end; look, page: when Windows was asked
+    std::uint64_t at = 0;                             // permit, wake, keep: its end; look, page: when Windows was asked
     staff_console::Stamp stamp;                       // permit; account has the last one
     std::uint32_t context = 0, layout = 0;            // permit: the Agent's own numbers
     std::uint32_t session = 0;                        // look
@@ -109,6 +109,7 @@ struct Message {
     Op op{};
     CaptureAsk ask;                // ask; answer has the same one
     std::uint32_t publication = 0; // give_back, wiped; answer: zero without a picture
+    std::uint64_t until = 0;       // answer: when this picture ends, from the leave that it was begun with. Zero without one.
     bool operator==(const Message&) const = default;
 };
 

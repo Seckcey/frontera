@@ -23,6 +23,7 @@ using secure_console::CaptureAsk; // The helper compares all of it with what the
 struct CaptureAnswer {
     CaptureAsk ask;
     Picture picture; // Our own copy. The shared memory has been wiped and given back. Empty when there is no picture.
+    double until = 0; // On the monotonic clock: when it ends, from the leave that the helper had when it began.
 };
 
 // One verified helper. Calls return at once.

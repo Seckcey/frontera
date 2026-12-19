@@ -57,6 +57,7 @@ bool Allowance::fits(const CaptureRef& ref, std::uint64_t at) const {
     auto wanted = now_.ref;
     wanted.number = ref.number;
     wanted.began_ms = ref.began_ms;
+    wanted.until = ref.until;
     return wanted == ref;
 }
 
@@ -109,6 +110,7 @@ void ConsoleHelper::step() {
     take_looks();
     take_peer();
     take_capture();
+    expire();
     begin_capture();
     follow_display();
     account();
@@ -178,7 +180,9 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         agent_link::Message news;
         news.op = Op::display;
         news.revision = message.revision;
-        news.on = display_ && display_->keep(message.on);
+        keep_revision_ = message.revision;
+        keep_until_ = message.on && display_ ? message.at : 0;
+        news.on = display_ && display_->keep(message.on && clock_() < message.at);
         agent_.send(news);
         return;
     }
@@ -293,14 +297,16 @@ void ConsoleHelper::take_capture() {
         else hide();
     }
     if (!result->taken) return;
-    if (wanted() && ask_->stamp == ref.stamp && ask_->context == ref.context && !published_ && !attachment_.peer->failed()) publish(ref);
+    // The page may be compared for as long as leave is renewed, because nobody sees anything of that. Its picture ends with the leave
+    // that it was begun with.
+    if (wanted() && clock_() < ref.until && ask_->stamp == ref.stamp && ask_->context == ref.context && !published_ && !attachment_.peer->failed()) publish(ref);
     else capture_.discard(ref);
 }
 
 // The picture and all that belongs to it go into the memory first. Only then does the peer hear of it.
 void ConsoleHelper::publish(const CaptureRef& ref) {
     const auto picture = capture_.hand_over(ref);
-    if (!picture || !*picture) return;
+    if (!picture || !*picture || clock_() >= ref.until) return;
     const auto pixels = picture->pixels();
     if (slot_header_bytes + pixels.size() > attachment_.memory.size()) return answer_nothing();
     const SlotHeader header{slot_magic, ++publication_, ask_->number, picture->width(), picture->height()};
@@ -312,6 +318,7 @@ void ConsoleHelper::publish(const CaptureRef& ref) {
     news.op = peer_link::Op::answer;
     news.ask = *std::exchange(ask_, std::nullopt);
     news.publication = published_;
+    news.until = ref.until;
     attachment_.peer->send(news); // If it does not arrive, the memory stays taken, and the next account says so.
 }
 
@@ -320,18 +327,19 @@ void ConsoleHelper::begin_capture() {
     const auto now = clock_();
     const bool page = latest_->facts.desktop == Desktop::winlogon;
     // The sign-in page is compared at a steady pace, because silence is doubt. Any other screen is looked at only when asked.
-    if (page ? now - began_at_ < pace_us : !wanted()) return;
-    CaptureRef ref{{}, latest_->facts.session, helper_, latest_->facts.desktop, permit_->stamp, permit_->context, *latest_->facts.layout, number_ + 1, GetTickCount64()};
+    if (page ? now - began_at_ < pace_us || (permit_->revision == began_revision_ && now - began_at_ < pace_us + renewal_us) : !wanted()) return;
+    const CaptureRef ref{{}, latest_->facts.session, helper_, latest_->facts.desktop, permit_->stamp, permit_->context, *latest_->facts.layout, number_ + 1, GetTickCount64(), std::min(permit_->at, latest_->at + fresh_us)};
     if (!capture_.begin(ref, page)) return;
     ++number_;
     working_ = ref;
     began_at_ = now;
+    began_revision_ = permit_->revision;
 }
 
 // After a withdrawal, once everything has ended. A part that never ends is named, not left out.
 void ConsoleHelper::account() {
     if (!owes_account_) return;
-    const bool idle = !working_ && capture_.given_back(0);
+    const bool idle = !working_ && capture_.given_back(0) && (!display_ || display_->idle());
     if (idle && !capture_.page_forgotten()) capture_.page_may_start_again(); // The first picture of the page goes as well.
     const bool wiped = idle && capture_.page_forgotten(), returned = !published_;
     if (!(wiped && returned) && clock_() - withdrawn_at_ < settle_us) return;
@@ -346,6 +354,28 @@ void ConsoleHelper::account() {
     news.private_wiped = wiped;
     news.shared_returned = returned;
     agent_.send(news);
+}
+
+// Leave that ran out ends as completely as leave that was taken back, only that nobody has asked for an account. And whoever wanted
+// the display to stay on has to say so again and again.
+void ConsoleHelper::expire() {
+    const auto now = clock_();
+    if (permit_ && now >= permit_->at) {
+        withdraw();
+        forget_ = true;
+    }
+    if (forget_ && !working_ && capture_.given_back(0)) {
+        forget_ = false;
+        if (!capture_.page_forgotten()) capture_.page_may_start_again();
+    }
+    if (keep_until_ && now >= keep_until_) {
+        keep_until_ = 0;
+        agent_link::Message news;
+        news.op = agent_link::Op::display;
+        news.revision = keep_revision_;
+        news.on = display_->keep(false);
+        agent_.send(news);
+    }
 }
 
 void ConsoleHelper::follow_display() {
@@ -392,7 +422,9 @@ std::uint64_t ConsoleHelper::next_wake() {
     auto wake = now + pace_us;
     if (ask_) wake = std::min(wake, asked_at_ + patience_us);
     // Only the sign-in page is looked at without being asked. Everything else waits for an event.
-    if (allowed() && latest_->facts.desktop == Desktop::winlogon) wake = std::min(wake, began_at_ + pace_us);
+    if (allowed() && latest_->facts.desktop == Desktop::winlogon) wake = std::min(wake, began_at_ + pace_us + (permit_->revision == began_revision_ ? renewal_us : 0));
+    if (permit_) wake = std::min(wake, permit_->at);
+    if (keep_until_) wake = std::min(wake, keep_until_);
     if (display_ && !display_->idle()) wake = std::min(wake, now + 2'000);
     return std::max(wake, now + 1'000); // Whatever was due now has just been done.
 }

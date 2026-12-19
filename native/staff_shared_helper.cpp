@@ -48,7 +48,10 @@ void SharedHelper::poll() {
         const SlotHeader wanted{secure_console::slot_magic, message->publication, ask.number, ask.width, ask.height};
         const auto bytes = std::size_t{ask.width} * ask.height * 4;
         if (header == wanted && memory_.size() >= secure_console::slot_header_bytes + bytes && !stopped_ && answer_->picture.reserve(ask.width, ask.height))
+        {
             std::memcpy(answer_->picture.pixels().data(), memory_.data() + secure_console::slot_header_bytes, bytes);
+            answer_->until = static_cast<double>(message->until) / 1'000;
+        }
         else if (!stopped_) broken_ = true; // Not what was asked for. It is still given back, and nothing is asked for any more.
         PeerMessage back;
         back.op = SlotOp::give_back;

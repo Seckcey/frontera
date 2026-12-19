@@ -72,7 +72,7 @@ struct FakeAgent final : control::Port {
 struct Stage {
     int front = 1;
     bool hangs = false, refuses = false, wrong = false;
-    double takes_ms = 20;
+    double takes_ms = 20, lasts_ms = 1e9; // How long a picture is good, from when it was asked for.
     int asked = 0, given = 0, live = 0;
 };
 
@@ -81,7 +81,7 @@ struct FakeHelper final : HelperPort {
     Stage& stage;
     TestPort& clock;
     std::optional<CaptureAsk> work;
-    double ready = 0;
+    double ready = 0, until = 0;
     bool stopped = false;
 
     FakeHelper(Stage& on, TestPort& time) : stage(on), clock(time) { ++stage.live; }
@@ -92,11 +92,12 @@ struct FakeHelper final : HelperPort {
         if (stage.refuses) return false;
         work = ask;
         ready = clock.time.monotonic + stage.takes_ms;
+        until = clock.time.monotonic + stage.lasts_ms;
         return true;
     }
     std::optional<CaptureAnswer> finished() override {
         if (!work || stage.hangs || (!stopped && clock.time.monotonic < ready)) return std::nullopt;
-        CaptureAnswer answer{*std::exchange(work, std::nullopt), {}};
+        CaptureAnswer answer{*std::exchange(work, std::nullopt), {}, until};
         if (static_cast<int>(answer.ask.context) == stage.front && !stopped) {
             answer.picture.reserve(answer.ask.width, answer.ask.height);
             const auto pixels = answer.picture.pixels();
@@ -135,7 +136,9 @@ struct World {
     }
     static control::Message message(Op op) { control::Message made; made.op = op; return made; }
 
+    std::optional<Observation> sees; // Instead of the usual one.
     Observation seen() const {
+        if (sees) return *sees;
         Observation made{true, 2, Lock::locked, 1, false, Desktop::winlogon, false, static_cast<std::uint32_t>(believed), helper, 3, 64, 48, Coverage::milepost_only};
         return made;
     }
@@ -437,6 +440,50 @@ void permissions() {
         it.stage.takes_ms = 20;
         it.run(300);
         check(it.pictures > before && it.received, "the next one is fine");
+    }
+    { // The helper says how long its picture is good. That can be shorter than anything that is known here.
+        World it;
+        it.stage.lasts_ms = 15;
+        it.start().run(400);
+        check(it.viewer_mapping && it.stage.given > 2 && !it.pictures, "a picture that has ended in the helper is never sent");
+        it.stage.lasts_ms = 200;
+        it.run(300);
+        check(it.pictures == 1, "one that has not is");
+    }
+    { // Nobody has signed in yet. Then somebody does, which is told while nothing may be seen, and locks the PC again.
+        for (const bool told : {true, false}) {
+            World it;
+            const auto page = [&](std::uint32_t logon, Lock lock, Desktop desktop, std::uint32_t context, std::uint32_t helper, Coverage coverage) {
+                return Observation{true, 2, lock, logon, logon == 0, desktop, false, context, helper, 3, 64, 48, coverage};
+            };
+            it.sees = page(0, Lock::locked, Desktop::winlogon, 1, 5, Coverage::milepost_only);
+            it.start().run(300);
+            check(it.received && it.pictures == 1, "the page before anybody has signed in");
+            it.talking = false;
+            it.sees = page(1, Lock::unlocked, Desktop::other, 0, 0, Coverage::none);
+            it.permit(0, false);
+            it.run(60);
+            auto gone = World::message(Op::helper_gone);
+            gone.helper = 5;
+            it.agent.say(gone);
+            it.give_helper(6);
+            it.sees = page(1, Lock::unlocked, Desktop::standard, 0, 6, Coverage::none);
+            if (told) it.permit(0, false);
+            it.run(60);
+            check(!it.viewer_mapping && it.attempt->transport()->phase() == TransportPhase::active, "an open desktop is not shown");
+            it.sees = page(1, Lock::locked, Desktop::standard, 0, 6, Coverage::milepost_only);
+            it.stage.front = 0;
+            it.talking = true;
+            it.run(400);
+            check((it.viewer_mapping != 0) == told, told ? "the lock screen of the one who signed in is shown" : "without having heard who it is, nothing is");
+            if (!told) continue;
+            check(it.received && it.received->stamp.generation == it.viewer_generation, "with its own picture");
+            it.sees = page(2, Lock::locked, Desktop::standard, 0, 6, Coverage::milepost_only);
+            it.talking = false;
+            it.permit(0, false);
+            it.run(20);
+            check(it.attempt->transport()->phase() == TransportPhase::stopping, "somebody else ends the attempt, also while nothing may be seen");
+        }
     }
     { // The time of the authority itself.
         World it;

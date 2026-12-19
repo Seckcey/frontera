@@ -133,6 +133,7 @@ private:
     void hide();
     void account();
     void follow_display();
+    void expire();
     void close_peer();
     void end();
     bool allowed() const; // The current permission still holds, for comparing at least.
@@ -165,7 +166,9 @@ private:
 
     std::uint32_t number_ = 0;
     std::optional<CaptureRef> working_;
-    std::uint64_t began_at_ = 0;
+    std::uint64_t began_at_ = 0, began_revision_ = 0; // With the leave of this number.
+    bool forget_ = false;                             // The page's first picture goes as soon as nothing uses it.
+    static constexpr std::uint64_t renewal_us = 60'000; // How long a page waits for newer leave, so that its picture has time left.
 
     std::optional<std::uint64_t> owes_account_; // For this withdrawal.
     std::uint64_t withdrawn_at_ = 0;
@@ -175,7 +178,7 @@ private:
 
     std::unique_ptr<DisplayPort> display_;
     std::shared_ptr<std::atomic<bool>> may_wake_; // For the wake that is going on.
-    std::uint64_t wake_revision_ = 0;
+    std::uint64_t wake_revision_ = 0, keep_revision_ = 0, keep_until_ = 0;
     std::uint64_t finishing_at_ = 0;
 };
 

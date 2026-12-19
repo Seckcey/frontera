@@ -164,6 +164,9 @@ void ConsoleAttempt::apply() {
     if (permit_ && clock.monotonic >= until_) return stop(End::expired, "authority_expired");
     if (!allowed(clock.monotonic)) {
         if (std::exchange(applied_, 0)) state_->authority(now(), scope_, false, false);
+        // Nobody may see anything, but who is signed in can be known all the same. The first person to sign in is followed from then on.
+        const auto& seen = permit_ ? permit_->seen : staff_console::Observation{};
+        if (permit_ && !permit_->view && permit_->version > revoked_ && clock.monotonic < seen_at_ + fresh_ms && seen.console && seen.session && seen.verified()) state_->observe(now(), scope_, seen);
         return;
     }
     if (applied_ == permit_->version) return;
@@ -243,6 +246,7 @@ void ConsoleAttempt::produce() {
         if (auto answer = helper_->finished()) {
             const bool right = answer->ask == *capturing_;
             capturing_.reset();
+            picture_until_ = std::min(picture_until_, answer->until); // The helper may have begun it before it was asked.
             if (!right) return stop(End::helper_lost, "wrong_picture");
             const auto room = stopping_ ? 0 : transport_->picture_room();
             if (state_->end_capture(now(), scope_, capture_, static_cast<bool>(answer->picture)) && answer->picture) {

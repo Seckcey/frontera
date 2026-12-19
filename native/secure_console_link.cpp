@@ -58,8 +58,8 @@ constexpr auto walk = [](auto& f, auto& m) {
                f.number(m.context) && f.number(m.layout) && (m.layout || !m.stamp.mapping) && f.number(m.page_revision) && (m.stamp.mapping || !m.page_revision);
     case Op::revoke: return f.number(m.revision) && m.revision != 0;
     case Op::wake: return f.number(m.revision) && m.revision && moment(m.look) && moment(m.at);
-    case Op::keep: return f.number(m.revision) && m.revision && yes(m.on);
-    case Op::display: return f.number(m.revision) && m.revision && choice(f, m.woken, 6) && yes(m.on);
+    case Op::keep: return f.number(m.revision) && m.revision && yes(m.on) && moment(m.at);
+    case Op::display: return f.number(m.revision) && m.revision && choice(f, m.woken, 8) && yes(m.on);
     case Op::finish:
     case Op::ready:
     case Op::finished: return true;
@@ -115,7 +115,7 @@ constexpr auto walk = [](auto& f, auto& m) {
     };
     switch (m.op) {
     case Op::ask: return walk_ask(m.ask);
-    case Op::answer: return walk_ask(m.ask) && f.number(m.publication);
+    case Op::answer: return walk_ask(m.ask) && f.number(m.publication) && f.number(m.until) && m.until <= max_safe && (m.publication != 0) == (m.until != 0);
     case Op::give_back:
     case Op::wiped: return f.number(m.publication) && m.publication != 0;
     case Op::done:

@@ -28,7 +28,7 @@ bool link_of(const std::string& text, secure_console::LinkId& link) {
     return true;
 }
 
-std::string describe(const CaptureAnswer& answer, double ms) {
+std::string describe(const CaptureAnswer& answer, double ms, double left) {
     std::ostringstream out;
     if (!answer.picture) { out << "none ms=" << ms; return out.str(); }
     std::unordered_set<std::uint32_t> colors;
@@ -40,7 +40,7 @@ std::string describe(const CaptureAnswer& answer, double ms) {
         sum += pixels[at] + pixels[at + 1] + pixels[at + 2];
         hash = (hash ^ color) * 1099511628211ull;
     }
-    out << "picture ms=" << ms << " size=" << answer.picture.width() << "x" << answer.picture.height() << " colors=" << colors.size() << " mean=" << sum * 4 / 3 / pixels.size() << " hash=" << hash % 100'000;
+    out << "picture ms=" << ms << " size=" << answer.picture.width() << "x" << answer.picture.height() << " colors=" << colors.size() << " mean=" << sum * 4 / 3 / pixels.size() << " hash=" << hash % 100'000 << " left=" << left;
     return out.str();
 }
 
@@ -90,7 +90,7 @@ int main() {
             if (!helper->begin(ask)) { std::cout << "busy" << std::endl; continue; }
             std::optional<CaptureAnswer> answer;
             while (!(answer = helper->finished()) && ms() < 2'000) Sleep(1);
-            std::cout << (answer ? describe(*answer, ms()) : "late") << std::endl;
+            std::cout << (answer ? describe(*answer, ms(), answer->until - static_cast<double>(now.QuadPart) * 1'000 / frequency.QuadPart) : "late") << std::endl;
         } else if (word == "write" && helper) {
             void* view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4'096);
             HANDLE more = nullptr, account = nullptr;

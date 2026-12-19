@@ -29,6 +29,7 @@ struct CaptureRef {
     LayoutIdentity layout;
     std::uint32_t number = 0;
     std::uint64_t began_ms = 0;
+    std::uint64_t until = 0; // For whoever gave leave: when this one picture ends, on its own clock. A newer leave never changes it.
     bool operator==(const CaptureRef&) const = default;
 };
 
