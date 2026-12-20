@@ -275,8 +275,14 @@ bool PeerSockets::deliver(PeerTransport& transport) {
         const std::scoped_lock held(queue_->lock);
         for (;;) {
             if (queue_->events.empty()) { ResetEvent(ready_); return false; }
-            event = std::move(queue_->events.front());
-            queue_->events.pop_front();
+            auto at = queue_->events.begin();
+            if (transport.v3()) {
+                // Do not overtake earlier records on either mandatory lane.
+                const auto priority = std::find_if(at, queue_->events.end(), [](const auto& e) { return e.lane == Lane::control; });
+                if (priority != queue_->events.end()) at = priority;
+            }
+            event = std::move(*at);
+            queue_->events.erase(at);
             queue_->bytes -= event.data.size();
             const auto& it = lanes_[static_cast<std::size_t>(event.lane)];
             if (it && !it->silent) break; // Written and read on the owner's thread only, apart from the failed connect.

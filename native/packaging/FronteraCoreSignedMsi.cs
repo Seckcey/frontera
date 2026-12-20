@@ -10,7 +10,7 @@ namespace Frontera.Packaging
 {
     public static class CoreSignedMsi
     {
-        private const int FileLimit = 30000000, ConsoleFileLimit = 60000000, StreamLimit = 256, ReadBlock = 65536;
+        private const int FileLimit = 30000000, StreamLimit = 256, ReadBlock = 65536;
         private const int ReadDenyWrite = 0x20, ReadExclusive = 0x10;
         private const string Summary = "\u0005SummaryInformation", Signature = "\u0005DigitalSignature",
             SignatureEx = "\u0005MsiDigitalSignatureEx";
@@ -22,10 +22,10 @@ namespace Frontera.Packaging
             "CodexRuntimeLicense", "CodexRuntimeNotice", "WestyWebViewCore", "WestyWebViewForms",
             "WestyWebViewLoader", "WestyDesktopExe", "WestyDesktopConfig"
         };
-        // Only in the private pilot with the programs for the Windows screen. It goes to no Agent that has the lower size limit.
+        // Only the forward pilot adds the peer, helper, catalog and both notices.
         private static readonly string[] ConsoleFiles =
         {
-            "FronteraPeerExe", "FronteraConsoleExe", "FronteraConsoleManifest", "FronteraConsoleCatalog", "FronteraSodiumLicense"
+            "FronteraPeerExe", "FronteraConsoleExe", "FronteraConsoleManifest", "FronteraConsoleCatalog", "FronteraSodiumLicense", "FronteraRtcNotices"
         };
 
         [ComImport, Guid("0000000b-0000-0000-c000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -72,8 +72,8 @@ namespace Frontera.Packaging
                 Require(StgOpenStorage(unsignedPath, IntPtr.Zero, ReadDenyWrite, IntPtr.Zero, 0, out original) == 0
                     && StgOpenStorage(signedPath, IntPtr.Zero, ReadDenyWrite, IntPtr.Zero, 0, out signed) == 0,
                     "Could not open read-only MSI compound storage.");
-                var baseline = Inventory(original, unsignedLength, console);
-                var candidate = Inventory(signed, signedLength, console);
+                var baseline = Inventory(original, unsignedLength);
+                var candidate = Inventory(signed, signedLength);
                 Require(!HasSignatureName(baseline.Keys), "The pinned unsigned MSI contains signature streams.");
                 Require(candidate.ContainsKey(Signature) && candidate[Signature] > 0
                     && candidate.ContainsKey(SignatureEx) && candidate[SignatureEx] > 0,
@@ -102,10 +102,10 @@ namespace Frontera.Packaging
             }
         }
 
-        private static Dictionary<string, long> Inventory(IStorage storage, long fileLength, bool console)
+        private static Dictionary<string, long> Inventory(IStorage storage, long fileLength)
         {
             const string badStorage = "Unexpected MSI compound storage class or element inventory.";
-            Require(storage != null && fileLength > 0 && fileLength < (console ? ConsoleFileLimit : FileLimit), badStorage);
+            Require(storage != null && fileLength > 0 && fileLength < FileLimit, badStorage);
             STATSTG root;
             storage.Stat(out root, 1);
             Require(root.type == 1 && root.clsid == DatabaseClass, badStorage);

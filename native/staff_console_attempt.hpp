@@ -85,7 +85,7 @@ public:
 
     using OpenHelper = std::function<std::unique_ptr<HelperPort>(const control::Message&)>;
 
-    ConsoleAttempt(control::Port& agent, TransportPort& sockets, OpenHelper open_helper, Encode encode = windows_encoder());
+    ConsoleAttempt(control::Port& agent, TransportPort& sockets, OpenHelper open_helper, Encode encode = windows_encoder(), Payload payload = Payload::console, RtcOptions rtc = {});
     ~ConsoleAttempt() override;
 
     void step();        // Does whatever can be done now.
@@ -95,7 +95,7 @@ public:
     bool accounted() const { return accounted_; } // After a Stop: the Agent was told what came back here.
     bool over() const { return over_; } // The last word is said, or nobody is left to say it to. Nothing is held any more.
     PeerTransport* transport() { return transport_.get(); } // For the sockets. Null before Open.
-    bool suspended() const { return line_.suspended(); } // Nothing is typed, because the line is silent.
+    bool suspended() const { return transport_ && transport_->v3() ? transport_->paused() || transport_->frozen() : line_.suspended(); } // Nothing is typed, because the line is silent.
 
 private:
     using Time = staff_console::Time;
@@ -132,9 +132,18 @@ private:
     bool painted(std::int64_t) override { return false; }
     bool input(View) override { return false; }
     bool console(const staff_console::Message& message, View proof) override;
+    void freeze(bool switching) override;
+    bool released() override;
+    bool cleared(std::uint32_t generation) override;
+    bool resumable() override;
+    void reopened() override;
     void clean_up() override;
     void ended(const TransportEnd& end) override;
 
+    Payload payload_;
+    RtcOptions rtc_;
+    std::uint64_t tenure_ = 0;
+    bool ordinary_ = false;
     control::Port& agent_;
     TransportPort& sockets_;
     OpenHelper open_helper_;
@@ -193,7 +202,7 @@ private:
         staff_console::Effect effect{};
         staff_console::InputAction action;
         records::Buffer proof;
-        double at = 0; // When it came.
+        double at = 0, limit = 0; // Arrival and the immutable permission cutoff.
     };
     void painted(const Typed& word);
     std::deque<Typed> typed_;

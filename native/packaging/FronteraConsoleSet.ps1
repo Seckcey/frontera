@@ -1,5 +1,5 @@
 # The signed programs for the Windows screen, as they go into the Agent's installer: both programs, their manifest, its catalog
-# and the license of libsodium. Uses FronteraNativeReview.cs, which the caller has loaded.
+# and the upstream notices. Uses FronteraNativeReview.cs, which the caller has loaded.
 
 function Open-ConsoleFile([string]$Directory, [string]$Name) {
     $stream = [Frontera.Packaging.NativeReview]::OpenPublisherEvidenceFile((Join-Path $Directory $Name))
@@ -25,13 +25,18 @@ function Invoke-WithConsoleSet([string]$UnsignedDirectory, [string]$SignedDirect
     if (!$Pins -or (Compare-Object -CaseSensitive $pinNames @($Pins.Keys)) -or @($Pins.Values | Where-Object { $_ -cnotmatch '\A[0-9a-f]{64}\z' }).Count) {
         throw 'Supply the five approved lowercase console digests.'
     }
-    $names = 'Frontera.Peer.exe', 'Frontera.Console.exe', 'frontera-console.json', 'frontera-console.cat', 'libsodium-LICENSE.txt'
+    $names = 'Frontera.Peer.exe', 'Frontera.Console.exe', 'frontera-console.json', 'frontera-console.cat', 'libsodium-LICENSE.txt', 'Frontera-RTC-NOTICES.txt'
     $present = @(Get-ChildItem -LiteralPath $SignedDirectory -Force | ForEach-Object { $_.Name })
-    if (Compare-Object -CaseSensitive $names $present) { throw 'The signed console folder must hold exactly the two programs, the manifest, its catalog and the license.' }
+    if (Compare-Object -CaseSensitive $names $present) { throw 'The signed console folder must hold exactly the two programs, the manifest, its catalog and both notices.' }
     $held = [Collections.Generic.List[IDisposable]]::new()
     try {
         $signed = [ordered]@{}
         foreach ($name in $names) { $signed[$name] = Open-ConsoleFile $SignedDirectory $name; $held.Add($signed[$name]) }
+        foreach ($notice in 'libsodium-LICENSE.txt','Frontera-RTC-NOTICES.txt') {
+            $original = Open-ConsoleFile $UnsignedDirectory $notice
+            $held.Add($original)
+            if (!$original.Length -or (Get-ConsoleHash $original) -cne (Get-ConsoleHash $signed[$notice])) { throw "Mismatched $notice." }
+        }
         foreach ($program in @('Frontera.Peer.exe', 'Peer', 'RequirePeerSigningOnlyChanges'), @('Frontera.Console.exe', 'Console', 'RequireSigningOnlyChanges')) {
             $name, $pin, $compare = $program
             $unsigned = Open-ConsoleFile $UnsignedDirectory $name

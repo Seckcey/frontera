@@ -221,7 +221,7 @@ public:
         if (result.outcome != Encoding::none) return result;
         const double until = calls_.clock() + static_cast<double>(task.until_ms - tick);
         const auto& picture = task.picture;
-        const std::size_t count = task.tiles ? staff_console::tile_count(picture.width(), picture.height()) : 0;
+        const std::size_t count = task.tiles && !task.independent ? staff_console::tile_count(picture.width(), picture.height()) : 0;
 
         const auto after = std::make_shared<Shown>();
         after->width = picture.width();
@@ -237,7 +237,7 @@ public:
         if (shown && !count && !task.due && shown->digests == after->digests) result.outcome = Encoding::unchanged;
         if (shown && count) tiles(task, *shown, room, until, wanted, *after, result);
         if (result.outcome == Encoding::none) {
-            const bool offer = task.offer_quality && !shown;
+            const bool offer = !task.independent && task.offer_quality && !shown;
             const auto comments = offer ? quality_offer.size() + (task.offer_move ? move_offer.size() : 0) : 0;
             const auto overhead = whole_overhead_bytes + comments;
             whole(picture, room > overhead ? room - overhead : 0, until, wanted, result, task.quality, comments);

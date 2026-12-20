@@ -57,6 +57,10 @@ inline constexpr std::uint32_t tile_width = 512, tile_height = 64, max_tiled_wid
 inline constexpr std::size_t max_tiles = 272;
 // The host keeps the encrypted record of every picture within this, also of a whole one. Tiles above it are refused. Tiles take 99
 // bytes of it, and 7 more for each one.
+// FC03 wraps the unchanged FC02 whole JPEG. The mandatory secretstream
+// adds record_overhead_bytes outside that wrapper. No FC02 feature comments.
+inline constexpr std::size_t wss_frame_overhead = 78;
+inline constexpr unsigned direct_refresh_ms = 500;
 inline constexpr std::size_t max_picture_record_bytes = 245'760, tiles_overhead_bytes = 99, tile_overhead_bytes = 7;
 static_assert(tiles_overhead_bytes == record_overhead_bytes + header_bytes + 2 * sizeof(FrameId) + 2);
 

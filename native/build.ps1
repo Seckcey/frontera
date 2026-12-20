@@ -16,6 +16,8 @@ param(
     [switch] $StaffMedia,
     # The folder `libsodium` of the reviewed package. With it, the two programs for the Windows screen are built as well.
     [string] $SodiumDirectory,
+    [string] $RtcDirectory,
+    [string] $RtcInventorySha256,
     [string] $VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools'
 )
 
@@ -36,6 +38,8 @@ if ($fronteraHasStaff) {
 }
 if ($SodiumDirectory) {
     $SodiumDirectory = [IO.Path]::GetFullPath($SodiumDirectory)
+    if (!$RtcDirectory -or !$RtcInventorySha256) { throw "A product console build requires the pinned RTC kit and inventory hash." }
+    $RtcDirectory = [IO.Path]::GetFullPath($RtcDirectory)
     . (Join-Path $PSScriptRoot 'console_build.ps1')
 }
 
@@ -223,10 +227,13 @@ inline constexpr wchar_t compiled_relay[] = L"$fronteraRelay";
     }
     Assert-FronteraReleaseUnmarked $fronteraReleaseOutputs
     if ($SodiumDirectory) {
-        $fronteraConsole = New-FronteraConsolePrograms $SodiumDirectory $fronteraFlags $fronteraBuild
+        $fronteraConsole = New-FronteraConsolePrograms $SodiumDirectory $fronteraFlags $fronteraBuild $RtcDirectory $RtcInventorySha256
         # Every name that belongs to the isolated test machine has this word in it.
         Assert-FronteraReleaseUnmarked $fronteraConsole @('Fixture')
-        if ($Test) { & (Join-Path $PSScriptRoot 'console_build_tests.ps1') -BuildDirectory $fronteraBuild -SodiumDirectory $SodiumDirectory }
+        if ($Test) {
+            & (Join-Path $PSScriptRoot 'Test-FronteraDirect.ps1') -SodiumDirectory $SodiumDirectory -OutputDirectory (Join-Path $fronteraBuild ('offline-' + [guid]::NewGuid().ToString('N')))
+            & (Join-Path $PSScriptRoot 'console_build_tests.ps1') -BuildDirectory $fronteraBuild -SodiumDirectory $SodiumDirectory
+        }
     }
 
     if ($Test) {

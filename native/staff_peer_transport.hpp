@@ -7,6 +7,7 @@
 #include "staff_console_proof.hpp"
 #include "staff_console_state.hpp"
 #include "staff_peer_records.hpp"
+#include "staff_direct_session.hpp"
 
 #include <deque>
 #include <functional>
@@ -25,7 +26,7 @@ enum class Evidence { manifest, stop, ended };
 //   pictures  plain pictures of one desktop, as the browser viewer has always used
 //   console   frontera_console_v2 messages: screens that change, with one picture at a time. Everything that the viewer says is
 //             signed by it as well, so that the helper can check it again without having to believe this process
-enum class Payload { pictures, console };
+enum class Payload { pictures, console, console_v3 };
 
 struct Clock { double monotonic = 0; std::int64_t wall = 0; }; // Milliseconds. The first never goes back.
 
@@ -98,6 +99,13 @@ public:
     // Console only: an acknowledgment, a cleared receipt or an input event, already checked against what was sent. Whether it
     // still counts is for the state machine to say. `proof` is exactly what the viewer has signed, and its signature is right.
     virtual bool console(const staff_console::Message&, View /*proof*/) { return false; }
+    // FC03 callbacks. The owner revokes local work before a route change and
+    // reports release independently from the viewer's signed Clear.
+    virtual void freeze(bool /*switching*/) {}
+    virtual bool released() { return false; }
+    virtual void reopened() {}
+    virtual bool cleared(std::uint32_t) { return false; }
+    virtual bool resumable() { return false; }
     virtual void clean_up() = 0; // Once, when media has stopped for good. Answer with cleaned_up, also much later.
     virtual void ended(const TransportEnd& end) = 0;
 };
@@ -130,7 +138,7 @@ private:
 
 class PeerTransport {
 public:
-    PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer, Payload payload = Payload::pictures);
+    PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer, Payload payload = Payload::pictures, RtcOptions rtc = {});
     ~PeerTransport();
     PeerTransport(const PeerTransport&) = delete;
     PeerTransport& operator=(const PeerTransport&) = delete;
@@ -168,6 +176,18 @@ public:
     // Parts of the ordinary desktop, over the picture `base`. That has to be the one that the viewer has acknowledged last.
     std::optional<staff_console::FrameRef> send_console_tiles(staff_console::Stamp stamp, std::vector<staff_console::Tile> tiles, const staff_console::FrameId& base, const std::array<std::uint8_t, 16>& nonce, double fresh_until, const Accept& accept);
 
+    bool v3() const { return !!v_; }
+    bool frozen() const { return v_ && (v_->barrier || !v_->epoch); }
+    bool needs_whole() const { return v_ && v_->need_whole; }
+    bool paused() const { return v_ && v_->pause; }
+    bool settling(double at) const { return v_ && v_->closing && at < v_->stop_at + 2500 && phase_ == TransportPhase::stopping; }
+    bool unsettled() const { return v_ && (v_->barrier || v_->unclean || v_->closing); }
+    double input_cutoff() const { return v_ ? v_->input_by : 0; }
+    void tenure(std::uint64_t id) { if (v_) v_->tenure = id; }
+    bool reserve_capture();
+    void source_acquired();
+    void abort_capture();
+    void pause_direct(std::uint32_t request = 0);
     TransportPhase phase() const { return phase_; }
     const std::string& reason() const { return reason_; } // Why it ends, as soon as it does. The first reason stays.
     bool ended_by_relay() const { return by_relay_; }     // The relay has said so, before anything here wanted it.
@@ -189,7 +209,7 @@ private:
     bool peer_live(const Clock& now) const { return peer_ && within(hard_, now) && within(*peer_, now); }
     struct Deadline { double at = 0; const char* reason = ""; };
     std::optional<Deadline> progress_deadline() const;
-    std::int64_t longest_lease() const { return payload_ == Payload::console ? staff_console::timing::lease_ms : max_lease_ms; }
+    std::int64_t longest_lease() const { return payload_ != Payload::pictures ? staff_console::timing::lease_ms : max_lease_ms; }
     const char* overdue(const Clock& now) const; // The limit that has passed, or null.
 
     void check();
@@ -203,7 +223,30 @@ private:
     void shake_hands();
     void activate();
     void grant();
-    void received(View packet);
+    void received(View packet, bool copy = false);
+    direct::Record make_record(direct::Op op, std::uint32_t epoch = 0) const;
+    bool direct_send(direct::Record record, double until = std::numeric_limits<double>::infinity());
+    void direct_record(const MediaRecord& record);
+    void direct_tick();
+    void direct_control(View packet);
+    void direct_confirm();
+    void direct_leave();
+    void direct_open(std::uint32_t epoch, bool rtc);
+    void direct_switch(bool screen, bool rtc);
+    void direct_settle();
+    void direct_setup();
+    void direct_event(RtcEvent event);
+    void direct_signal(const direct::Record& record);
+    void direct_abandon(std::uint8_t reason, bool notify = true);
+    void direct_close();
+    void direct_probe(View packet);
+    void direct_ack(const direct::Record& record);
+    void direct_action(const MediaRecord& record);
+    void direct_flush();
+    std::optional<staff_console::FrameRef> direct_picture(View jpeg, const std::array<std::uint8_t, 16>& nonce, double until, const Accept& accept);
+    bool direct_verify(direct::Role sender, View message, View signature) const;
+    std::optional<Bytes> direct_sign(direct::Record record) const;
+    std::unique_ptr<DirectSession> v_;
     bool accept_peer_lease(const Bytes& payload, std::int64_t sequence, bool first);
     void signed_message(std::string_view raw);
     void on_manifest(const Envelope& envelope, std::string_view raw);

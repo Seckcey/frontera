@@ -81,8 +81,8 @@ std::shared_ptr<const Shown> marked(const Shown& from, std::vector<std::uint8_t>
 
 } // namespace
 
-ConsoleAttempt::ConsoleAttempt(control::Port& agent, TransportPort& sockets, OpenHelper open_helper, Encode encode)
-    : agent_(agent), sockets_(sockets), open_helper_(std::move(open_helper)), encoder_([this](const CaptureRef& ref) { return ref.stamp.generation == generation_; }, std::move(encode)) {}
+ConsoleAttempt::ConsoleAttempt(control::Port& agent, TransportPort& sockets, OpenHelper open_helper, Encode encode, Payload payload, RtcOptions rtc)
+    : payload_(payload), rtc_(std::move(rtc)), agent_(agent), sockets_(sockets), open_helper_(std::move(open_helper)), encoder_([this](const CaptureRef& ref) { return ref.stamp.generation == generation_; }, std::move(encode)) {}
 
 ConsoleAttempt::~ConsoleAttempt() { generation_ = 0; }
 
@@ -126,6 +126,7 @@ void ConsoleAttempt::take(const control::Message& message) {
         typed_.clear();
         if (capturing_) {
             capturing_.reset();
+            if (transport_) transport_->abort_capture();
             if (state_) state_->end_capture(now(), scope_, capture_, false);
         }
         // The desktop's own helper is missed, and that ends the attempt. Not when the Agent has said that another one follows: then the
@@ -194,7 +195,7 @@ void ConsoleAttempt::open(const control::Message& message) {
     scope_.attempt = hex(*agent_.attempt());
     scope_.connection = hex(message.connection);
     scope_.enrollment = message.enrollment;
-    transport_ = std::make_unique<PeerTransport>(std::move(*keys), sockets_, static_cast<TransportObserver&>(*this), Payload::console);
+    transport_ = std::make_unique<PeerTransport>(std::move(*keys), sockets_, static_cast<TransportObserver&>(*this), payload_, std::move(rtc_));
     control::Message reply;
     reply.op = Op::keys;
     reply.exchange_key = key_of(transport_->exchange_key());
@@ -251,6 +252,7 @@ void ConsoleAttempt::step() {
     if (over_) return;
     while (const auto message = agent_.next()) take(*message);
     if (agent_.failed()) stop(End::revoked, "agent_lost", "agent");
+    if (transport_ && transport_->v3()) apply(); // A permit lapse invalidates any queued tail first.
     if (transport_) transport_->tick();
     finish_helper();
     if (helper_ && !capturing_) static_cast<void>(helper_->given_back()); // It may want to close, also while nobody asks it for anything.
@@ -302,6 +304,14 @@ void ConsoleAttempt::follow() {
     screen.control = staff_console::takes_input(screen.kind, permit_->control);
     announced_control_ = permit_->control;
     kind_ = screen.kind;
+    if (transport_->v3()) {
+        // Only an actual Windows desktop transition buys a new trial. A new
+        // mapping, observer restart, helper or route on that desktop does not.
+        const bool ordinary = screen.kind == staff_console::ScreenKind::ordinary;
+        if (ordinary && !ordinary_) ++tenure_;
+        ordinary_ = ordinary;
+        transport_->tenure(tenure_);
+    }
     if (!transport_->send_screen(screen)) return stop(End::revoked, "screen_not_sent");
     published_quality_ = quality_ = staff_console::Quality::automatic; // The new screen gets its own choice after its first ACK.
     line_.announced(now());
@@ -312,7 +322,40 @@ void ConsoleAttempt::follow() {
 
 // The viewer sees for itself when no picture comes. When only its renewals are missing, nobody else can tell it that nothing is typed. On a
 // lock or sign-in screen the new screen says so.
+void ConsoleAttempt::freeze(bool switching) {
+    if (!state_ || stopping_) return;
+    if (!switching && kind_ != staff_console::ScreenKind::ordinary) return begin_anew();
+    state_->route_freeze(switching);
+    for (auto& event : typed_) event.limit = 0;
+    if (helper_knows_ && let_go_ && state_->showing()) {
+        hold_input();
+        if (let_go_) { input_lost_ = true; stop(End::revoked, "input_unsettled"); }
+    }
+}
+bool ConsoleAttempt::released() {
+    return !stopping_ && let_go_ && !input_lost_ && under_way_.empty() && typed_.empty() &&
+        (!transport_->frozen() || (!capturing_ && !encoding_)) && (!helper_ || (helper_->given_back() && (!left_by_ || helper_->input_settled())));
+}
+bool ConsoleAttempt::cleared(std::uint32_t generation) {
+    if (!state_ || generation != told_ || stopping_) return false;
+    control::Message news;
+    news.op = Op::settled;
+    news.generation = generation;
+    news.kinds = static_cast<std::uint8_t>(Owed::viewer);
+    news.complete = true;
+    return agent_.send(news);
+}
+bool ConsoleAttempt::resumable() {
+    return state_ && state_->showing() && allowed(sockets_.now().monotonic) && permit_->view && helper_ && helper_id_ == permit_->seen.helper;
+}
+void ConsoleAttempt::reopened() {
+    if (state_ && !stopping_) state_->route_open(now());
+    pending_.reset();
+    shown_ = {};
+}
+
 void ConsoleAttempt::tell_pause() {
+    if (transport_ && transport_->v3()) return;
     if (stopping_ || !state_->showing() || kind_ != staff_console::ScreenKind::ordinary || !announced_control_ || line_.suspended() == told_paused_) return;
     if (transport_->send_paused(!told_paused_)) told_paused_ = !told_paused_;
 }
@@ -346,8 +389,9 @@ void ConsoleAttempt::produce() {
             if (judged >= picture_until_) answer->picture.clear(); // It ended on its way here, so there is none.
             if (state_->end_capture(static_cast<Time>(std::floor(judged)), scope_, capture_, static_cast<bool>(answer->picture)) && answer->picture) {
                 captured_at_ = begun_;
+                transport_->source_acquired();
                 encode(*answer, judged);
-            }
+            } else transport_->abort_capture();
         }
     if (encoding_)
         if (auto made = encoder_.finished()) {
@@ -356,32 +400,34 @@ void ConsoleAttempt::produce() {
         }
     if (stopping_ || capturing_ || encoding_ || !allowed(sockets_.now().monotonic) || !helper_ || helper_id_ != permit_->seen.helper) return;
     if (!state_->showing() || sockets_.now().monotonic - begun_ < pace_ms || ((pending_ || !transport_->record_room()) && !state_->needs_capture())) return;
+    if (!transport_->reserve_capture()) return;
     const auto number = state_->begin_capture(now(), state_->stamp());
-    if (!number) return;
+    if (!number) { transport_->abort_capture(); return; }
     const auto& seen = permit_->seen;
     const CaptureAsk ask{state_->stamp(), number, seen.context, seen.layout, seen.width, seen.height, seen.desktop, staff_console::classify(seen) == staff_console::ScreenKind::sign_in};
     capture_ = number;
     begun_ = sockets_.now().monotonic;
     picture_until_ = begun_ + picture_ms;
     if (helper_->begin(ask)) capturing_ = ask;
-    else state_->end_capture(now(), scope_, number, false);
+    else { transport_->abort_capture(); state_->end_capture(now(), scope_, number, false); }
 }
 
 // A genuine capture. The encoder compares it with what the viewer shows and makes whatever is missing. When nothing may be sent now, the
 // capture has still proven that the screen is live.
 void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     // The next picture is never one from before the last acknowledgment came. The viewer relies on that after a silence.
-    const bool later = capture_ != capture_at_receipt_ && static_cast<Time>(std::floor(begun_)) >= line_.heard();
+    const bool later = transport_->v3() || (capture_ != capture_at_receipt_ && static_cast<Time>(std::floor(begun_)) >= line_.heard());
     auto room = stopping_ || pending_ || !later ? 0 : transport_->record_room();
     const bool ordinary = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary;
-    const bool recovers = line_.recovering();
+    const bool recovers = transport_->v3() ? transport_->paused() : line_.recovering();
     if (recovers) room = std::min(room, line_.failed() ? small_recovery_room : recovery_room);
     // The next capture would be as slow as this one. When that would be too late for a resting screen, this one goes out.
     const bool late = judged + std::max(pace_ms, judged - begun_) >= published_at_ + staff_console::timing::refresh_ms;
     const auto left = picture_until_ - sockets_.now().monotonic; // Leave can end sooner. Then its screen ends as well, and the encoder hears that.
     EncodeTask task;
-    task.tiles = ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
-    task.offer_quality = ordinary && !shown_.shown;
+    task.independent = transport_->v3();
+    task.tiles = !transport_->v3() && ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
+    task.offer_quality = !transport_->v3() && ordinary && !shown_.shown;
     task.offer_move = task.offer_quality && announced_control_;
     if (ordinary && !recovers) task.quality = quality_;
     if (task.quality == staff_console::Quality::faster) room = std::min(room, faster_bytes);
@@ -393,7 +439,8 @@ void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     task.picture = std::move(answer.picture);
     task.room = room;
     task.until_ms = GetTickCount64() + static_cast<std::uint64_t>(std::max(left, 0.0));
-    task.due = due;
+    task.due = transport_->v3() ? transport_->needs_whole() || transport_->paused() || state_->needs_frame() ||
+        judged >= published_at_ + staff_console::direct_refresh_ms || quality_ != published_quality_ : due;
     // Until typing is back nothing is made sharper, because that would make this picture larger. So the encoder is told that all of it is.
     task.shown = recovers && shown_.shown ? marked(*shown_.shown, std::vector<std::uint8_t>(shown_.shown->sharp.size(), 1)) : shown_.shown;
     encoding_changes_ = recovers;
@@ -402,7 +449,7 @@ void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
         encoding_ = true;
         encoding_over_ = shown_.id;
         encoding_room_ = room;
-    } else state_->return_capture(now(), scope_, capture_);
+    } else { transport_->abort_capture(); state_->return_capture(now(), scope_, capture_); }
 }
 
 // Every outcome has its place here. What could not be made this time is simply tried again with the next capture. Only an encoder that
@@ -434,13 +481,14 @@ void ConsoleAttempt::publish(EncodedPicture& made) {
         }
         std::size_t bytes = whole ? whole_overhead_bytes + made.jpeg.size() : staff_console::tiles_overhead_bytes;
         for (const auto& tile : made.tiles) bytes += staff_console::tile_overhead_bytes + tile.data.size();
-        const auto accept = [&](const staff_console::FrameRef& frame) { return allowed(sockets_.now().monotonic) && sockets_.now().monotonic < picture_until_ && state_->frame(now(), scope_, capture_, frame); };
+        const auto accept = [&](const staff_console::FrameRef& frame) { return allowed(sockets_.now().monotonic) && sockets_.now().monotonic < picture_until_ && (transport_->v3() ? state_->publish_direct(now(), scope_, capture_, frame) : state_->frame(now(), scope_, capture_, frame)); };
         const auto until = std::min(picture_until_, cutoff());
         const auto frame = whole ? transport_->send_console_picture(made.ref.stamp, made.jpeg.view(), picture_nonce_, until, accept)
                                  : transport_->send_console_tiles(made.ref.stamp, std::exchange(made.tiles, {}), encoding_over_, picture_nonce_, until, accept);
         if (frame) {
             published_quality_ = encoding_quality_; // The choice may have changed while this picture was being made.
-            pending_ = Pending{*frame, after};
+            if (!transport_->v3()) pending_ = Pending{*frame, after};
+            else shown_.shown = after; // Source comparison only. This never authorizes input or a delta.
             published_at_ = sockets_.now().monotonic;
             line_.published(now(), static_cast<Time>(std::floor(begun_)));
             if (whole) whole_room_ = encoding_room_;
@@ -451,11 +499,23 @@ void ConsoleAttempt::publish(EncodedPicture& made) {
         }
         ++counts_.unsent;
     }
+    transport_->abort_capture();
     if (!stopping_) state_->return_capture(now(), scope_, made.ref.number);
 }
 
 // The viewer has painted this picture. So from now on it is the one that tiles go over, also when the line was silent in between.
 void ConsoleAttempt::painted(const Typed& word) {
+    if (transport_->v3()) {
+        if (transport_->frozen() || !state_->painted_direct(now(), word.frame, transport_->paused())) return;
+        shown_.id = word.frame.id;
+        painted_at_ = word.at;
+        if (transport_->paused() || !announced_control_ || !staff_console::takes_input(kind_, announced_control_)) return;
+        if (!helper_ || !helper_->painted(word.frame.stamp, word.proof)) return stop(End::revoked, "input_unsettled");
+        input_.helper = helper_id_;
+        input_.stamp = word.frame.stamp;
+        helper_knows_ = interactive_ = true;
+        return;
+    }
     if (!state_->ack(now(), word.frame)) return;
     capture_at_receipt_ = capture_; // A capture and its preceding receipt can fall in the same clock tick.
     if (pending_ && pending_->frame == word.frame) shown_ = {pending_->frame.id, pending_->after};
@@ -492,7 +552,7 @@ void ConsoleAttempt::mind_line() {
     if (stopping_ || !transport_) return;
     line_.renewed(static_cast<Time>(std::floor(transport_->peer_renewed_at()))); // Also between two screens, or the next one would begin with a gap.
     if (!state_->showing()) return;
-    if (line_.suspend(now())) {
+    if (!transport_->v3() && line_.suspend(now())) {
         ++counts_.silence;
         // Nobody goes on with half a password, whoever has noticed the silence. A page on which nobody could have typed yet may stay.
         if (interactive_ && kind_ != staff_console::ScreenKind::ordinary) return begin_anew();
@@ -538,7 +598,7 @@ bool ConsoleAttempt::console(const staff_console::Message& message, View proof) 
     if (message.op == staff_console::Op::move_tab) {
         mind_line();
         if (allowed(sockets_.now().monotonic) && permit_->control && kind_ == staff_console::ScreenKind::ordinary &&
-            state_->control() && frame.stamp == state_->stamp() && frame.id == shown_.id && !line_.suspended() &&
+            state_->control() && frame.stamp == state_->stamp() && frame.id == shown_.id && !suspended() &&
             helper_knows_ && helper_) {
             line_.tab_requested();
             if (typed_.empty() && under_way_.empty()) helper_->move_tab(frame.stamp, proof);
@@ -575,6 +635,8 @@ bool ConsoleAttempt::console(const staff_console::Message& message, View proof) 
         using staff_console::Effect;
         Typed event;
         event.frame = frame;
+        event.at = sockets_.now().monotonic;
+        event.limit = transport_->v3() ? std::min(cutoff(), transport_->input_cutoff()) : 0;
         event.sequence = message.input_sequence;
         event.elapsed = message.elapsed_ms;
         // What nobody can name is still sent on, because its number is used up at both ends. The helper refuses it. It can have been
@@ -619,15 +681,20 @@ void ConsoleAttempt::type() {
             continue;
         }
         // While the line is silent nothing is typed, so nothing waits for its turn either. The helper refuses it all.
-        const bool silent = line_.suspended();
+        const bool silent = suspended();
         if (under_way_.size() >= max_under_way || (!silent && (state_->input_waits(event.effect, event.slot) || !rate_.take(event.action, clock)))) return;
         const Sent word{0, event.action.kind != staff_console::InputAction::Kind::move, event.effect, event.slot, name_of(event.action.kind)};
         auto number = state_->begin_input(now(), event.frame, event.sequence, event.elapsed, event.effect, event.slot);
         // What is refused here still goes to the helper, because it counts them as well, and ends the screen when one is missing.
+        const bool accepted = number != 0;
         if (!number && event.frame.stamp == state_->stamp()) number = state_->pass_input(event.effect, event.slot);
         bool sent = false;
         if (number) {
-            sent = allowed(sockets_.now().monotonic) && permit_->control && helper_ && helper_->dispatch(event.frame.stamp, number, static_cast<std::uint64_t>(cutoff() * 1'000), event.proof); // How old it may be is for the helper to say, which knows when the picture was taken.
+            // A refused number must reach the helper for accounting. A cutoff
+            // already in the past makes that signed event non-executable.
+            const double until = !transport_->v3() ? cutoff() :
+                accepted && !silent && clock < event.limit ? std::min(event.limit, cutoff()) : 0.001;
+            sent = allowed(sockets_.now().monotonic) && permit_->control && helper_ && helper_->dispatch(event.frame.stamp, number, static_cast<std::uint64_t>(until * 1'000), event.proof); // How old it may be is for the helper to say, which knows when the picture was taken.
             if (sent) {
                 under_way_.push_back({number, word.matters, word.effect, word.slot, word.kind});
                 input_.released.reset(); // What was let go of before says nothing about this one.
@@ -689,6 +756,7 @@ void ConsoleAttempt::hear_input() {
 
 // The screen has changed, or it is over. What has not left yet never does.
 void ConsoleAttempt::leave_screen() {
+    if (transport_) transport_->abort_capture();
     typed_.clear();
     held_.clear(); // The helper lets go of everything when it hears this.
     shown_ = {};
@@ -714,6 +782,10 @@ void ConsoleAttempt::begin_anew() {
 // leaving the screen lets go of it.
 void ConsoleAttempt::pause_input(bool leaves_down) {
     if (stopping_ || !permit_ || !permit_->control || !state_->showing()) return; // Without control there was nothing to lose.
+    if (transport_->v3() && !leaves_down && typed_.size() < max_typed && kind_ == staff_console::ScreenKind::ordinary) {
+        if (!suspended()) transport_->pause_direct();
+        return;
+    }
     if (staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary && typed_.size() < max_typed && !leaves_down) return;
     begin_anew();
 }
@@ -806,12 +878,12 @@ void ConsoleAttempt::clean() {
     const bool released = !capturing_ && encoder_.given_back(0) && (!helper_ || (helper_->given_back() && helper_->input_settled()));
     if (released) encoding_ = false;
     if (state_) settle();
-    if (released && !accounted_ && begun_told_) {
+    if (released && !accounted_ && begun_told_ && (!transport_ || !transport_->settling(sockets_.now().monotonic))) {
         // A picture that was on its way when its screen ended is paid for by the viewer's own receipt only. Media is closed now,
         // so a missing receipt never comes, and then this Stop is not called clean.
         const auto owed = state_ ? state_->owed() : 0;
         const bool receipt_lost = (owed & bit(Owed::viewer)) && state_->owed_generation() != state_->stamp().generation;
-        clean_ = !receipt_lost && !(owed & ~bit(Owed::viewer)) && !(state_ && state_->lost()) && !input_lost_ && under_way_.empty();
+        clean_ = (!transport_ || !transport_->unsettled()) && !receipt_lost && !(owed & ~bit(Owed::viewer)) && !(state_ && state_->lost()) && !input_lost_ && under_way_.empty();
         accounted_ = true;
         control::Message news;
         news.op = Op::account;
@@ -838,7 +910,7 @@ void ConsoleAttempt::ended(const TransportEnd& end) {
     bool confirmed = false;
     if (state_) {
         // The relay has closed the viewer's side as well, and signed that. This is what settles a picture that Stop itself cut off.
-        if (end.signed_end) state_->settle(now(), scope_, state_->stamp().generation, Owed::viewer, true);
+        if (end.signed_end && (!transport_ || !transport_->v3() || end.confirmed)) state_->settle(now(), scope_, state_->stamp().generation, Owed::viewer, true);
         confirmed = state_->receipt(now(), scope_, end.confirmed) && state_->confirmed();
     }
     control::Message news;
@@ -861,7 +933,7 @@ double ConsoleAttempt::next_wake() {
         (helper_ && (!line_.suspended() || left_by_) && !helper_->input_settled()) || (state_ && state_->owed()))
         wake = std::min(wake, at + poll_ms);
     if (helper_) wake = std::min(wake, at + pace_ms);
-    if (state_ && !stopping_) wake = std::min(wake, static_cast<double>(line_.silent_at()));
+    if (state_ && !stopping_ && !transport_->v3()) wake = std::min(wake, static_cast<double>(line_.silent_at()));
     if (permit_ && !stopping_) {
         wake = std::min(wake, until_);
         if (applied_) wake = std::min({wake, seen_at_ + fresh_ms, begun_ + pace_ms > at ? begun_ + pace_ms : at + pace_ms});
