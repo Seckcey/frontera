@@ -337,7 +337,7 @@ struct World {
     World() {
         helper_end.allowed = [this](const AgentMessage& m) { return order_helper.next(m.op); };
         agent.allowed = [this](const AgentMessage& m) { return order_agent.next(m.op); };
-        helper = std::make_unique<ConsoleHelper>(helper_end, [this](const AgentMessage& open) {
+        helper = std::make_unique<ConsoleHelper>(helper_end, [this](const AgentMessage& open, const std::function<bool()>&) {
             ConsoleHelper::Attachment made;
             check(open.peer_link == peer_id && open.section_bytes == memory.size(), "Open arrives as it was said");
             if (!attaches) return made;

@@ -274,19 +274,34 @@ private:
 
 class WindowsKeys final : public KeyWatch {
 public:
-    // Windows says the same about a key that is up and about one that it will not speak of: to a thread on another desktop, without
-    // the right to watch keys, or while a program in front stands higher than this one. All of that is looked at before and after.
     agent_link::Keys read(Desktop desktop) override {
-        if (desktop == Desktop::other || (!seat_.in_front() && !seat_.move())) return agent_link::Keys::unknown;
-        return keys_held([&] { return seat_.in_front() && seat_.is(desktop) && takes_our_input(GetForegroundWindow()); }, [](int key) -> std::optional<bool> {
-            SetLastError(ERROR_SUCCESS);
-            const bool down = (GetAsyncKeyState(key) & 0x8000) != 0;
-            return down || GetLastError() == ERROR_SUCCESS ? std::optional(down) : std::nullopt;
-        });
+        if (desktop == Desktop::other) return agent_link::Keys::unknown;
+        if (!seat_.in_front()) {
+            interruptions_ = nullptr;
+            if (!seat_.move()) return agent_link::Keys::unknown; // For example while the PC is locked. Then the desktop from before comes back without another move.
+        }
+        if (!interruptions_) interruptions_ = watch_interruptions(seat_.desktop());
+        return keys_held([&] { return access(desktop); }, [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; });
     }
 
 private:
-    InputSeat seat_{DESKTOP_READOBJECTS | DESKTOP_HOOKCONTROL};
+    KeyAccess access(Desktop desktop) const {
+        KeyAccess now;
+        const DesktopHandle input(OpenInputDesktop(0, FALSE, rights)); // Windows gives all of these rights or no handle.
+        now.granted = input != nullptr;
+        const auto front = GetForegroundWindow();
+        DWORD process = 0;
+        now.thread = front ? GetWindowThreadProcessId(front, &process) : 0;
+        now.process = process;
+        now.beneath = takes_our_input(front);
+        now.here = seat_.in_front() && seat_.is(desktop);
+        now.interruptions = interruptions_ ? interruptions_() : std::nullopt; // Last, so that it counts everything above as well.
+        return now;
+    }
+
+    static constexpr ACCESS_MASK rights = DESKTOP_READOBJECTS | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS | DESKTOP_HOOKCONTROL;
+    InputSeat seat_{rights};
+    std::function<std::optional<std::uint32_t>()> interruptions_; // On that very desktop.
 };
 
 } // namespace

@@ -455,6 +455,68 @@ struct Page {
     }
 };
 
+// A key is down all the while, and the desktop changes at any moment. Whoever looks at the keyboard may say that it is down, or that
+// nobody can say it. Never that nothing is down, although Windows itself gives no sign when it refuses.
+void watched(int rounds) {
+    const HDESK home = OpenInputDesktop(0, FALSE, GENERIC_ALL), away = CreateDesktopW(other_desktop, nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    check(home && away, "two desktops");
+    struct Back { HDESK to; ~Back() { SwitchDesktop(to); } } back{home};
+    INPUT shift{};
+    shift.type = INPUT_KEYBOARD;
+    shift.ki.wScan = 0x2A;
+    shift.ki.dwFlags = KEYEVENTF_SCANCODE;
+    int down = 0, unknown = 0, clear = 0;
+    {
+        Window here(home, 100), there(away, 500);
+        check(until([&] { return GetForegroundWindow() == here.handle; }) && SendInput(1, &shift, sizeof(shift)) == 1 && until([] { return (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0; }), "a key is down");
+        std::atomic<bool> over{false};
+        std::thread switching([&] { for (int at = 0; !over; ++at) { SwitchDesktop(at % 2 ? home : away); Sleep(static_cast<DWORD>(at % 7)); } SwitchDesktop(home); });
+        std::thread([&] {
+            const auto keyboard = windows_keys();
+            for (int round = 0; round < rounds * 20; ++round) {
+                const auto keys = keyboard->read(Desktop::standard);
+                ++(keys == agent_link::Keys::down ? down : keys == agent_link::Keys::clear ? clear : unknown);
+            }
+        }).join();
+        over = true;
+        switching.join();
+        check(until([] { return in_front(L"Default"); }), "back");
+        shift.ki.dwFlags |= KEYEVENTF_KEYUP;
+        SendInput(1, &shift, sizeof(shift));
+        check(until([] { return !(GetAsyncKeyState(VK_LSHIFT) & 0x8000); }), "and the key is up again");
+    }
+    CloseDesktop(away);
+    CloseDesktop(home);
+    std::cout << "a key that is down while the desktop changes: " << down << " times seen, " << unknown << " times nobody could say\n";
+    check(!clear && down && unknown, "never called clear: " + std::to_string(clear));
+}
+
+// A desktop that this program may not open, as while the PC is locked or asks for an approval. Nobody can say anything then, and once the
+// ordinary one is back, it can be watched as before.
+void watched_again() {
+    const HDESK home = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+    SECURITY_DESCRIPTOR nobody{};
+    ACL empty{};
+    check(home && InitializeAcl(&empty, sizeof(empty), ACL_REVISION) && InitializeSecurityDescriptor(&nobody, SECURITY_DESCRIPTOR_REVISION) && SetSecurityDescriptorDacl(&nobody, TRUE, &empty, FALSE), "nobody may open it");
+    SECURITY_ATTRIBUTES closed{sizeof(closed), &nobody, FALSE};
+    const HDESK shut = CreateDesktopW(L"FronteraInputShut", nullptr, nullptr, 0, GENERIC_ALL, &closed);
+    check(shut != nullptr, "a desktop that is shut");
+    struct Back { HDESK to; ~Back() { SwitchDesktop(to); } } back{home};
+    bool before = false, meanwhile = true, after = false;
+    std::thread([&] {
+        const auto keyboard = windows_keys();
+        const auto told = [&] { return keyboard->read(Desktop::standard) != agent_link::Keys::unknown; };
+        before = until(told);
+        meanwhile = !SwitchDesktop(shut) || !until([] { return !in_front(L"Default"); }) || told() || told();
+        SwitchDesktop(home);
+        after = until(told);
+    }).join();
+    CloseDesktop(shut);
+    CloseDesktop(home);
+    check(before && !meanwhile && after, "the keyboard can be watched, then nobody can say anything, and then it can be watched again");
+    std::cout << "a desktop that nobody may open: the keyboard can be watched again afterwards\n";
+}
+
 // What Windows says about a box after a character: that it still has the keyboard, that it is closed, or nothing at all.
 void boxes() {
     Page page;
@@ -503,6 +565,8 @@ int main(int count, char** values) {
         if (count != 1 && !focus) throw std::runtime_error("Nothing, or --focus <rounds> on the isolated test machine");
         if (focus) {
             typing(count > 2 ? std::stoi(values[2]) : 100);
+            watched(count > 2 ? std::stoi(values[2]) : 100);
+            watched_again();
             boxes();
         }
         std::cout << "Frontera input on this Windows (native) passed " << checks << " checks" << (focus ? ", with real keys and clicks" : ", without any key or click") << '\n';

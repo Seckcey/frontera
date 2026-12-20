@@ -42,6 +42,7 @@ struct PanelEvidence {
     std::uint32_t breaks = 0;   // How often it has stopped being proven. Leave from before a break never counts after it.
     bool closed = false;        // It was taken down on request, and nothing of this changes any more.
     std::uint64_t quiet = 0;    // The interruptions that there had been at the last proof. It holds for no other number, see PanelPort.
+    bool control = false;       // At the last proof the tab said that the technician can control this PC. Nobody types while it says anything else.
     bool operator==(const PanelEvidence&) const = default;
 };
 
@@ -71,7 +72,7 @@ struct PanelWorld { // Tests replace these, because nobody locks a PC for a test
     std::function<bool()> ordinary;        // This is the open desktop of this session, and it has the input.
     std::function<void()> news;            // There is something new. Called on the panel's thread.
     std::uint64_t patience_us = 8'000'000; // How long it may take to be proven on an open desktop, for example while Windows is still building it.
-    // Whether the technician may type and click in this connection at all. The tab says so, and without this it says yes. It is not
+    // Whether the technician may type and click in this connection at all. The tab says so, and without this it says no. It is not
     // about whether that rests for a moment. Asked on the panel's thread, about ten times a second.
     std::function<bool()> control;
     std::function<PanelTheme()> theme; // Only tests have one.
@@ -79,6 +80,8 @@ struct PanelWorld { // Tests replace these, because nobody locks a PC for a test
 };
 // Shows the panel on a thread of its own. It never takes the keyboard or the mouse from anybody.
 std::unique_ptr<PanelPort> windows_panel(PanelWorld world);
+// The one that the product shows, on the open desktop of this session. It cannot be made without saying who answers for control.
+std::unique_ptr<PanelPort> session_panel(std::uint32_t session, std::function<std::uint64_t()> clock, std::function<bool()> control, std::function<void()> news);
 
 inline constexpr auto console_panel_class = L"Frontera.ConsolePanel";
 

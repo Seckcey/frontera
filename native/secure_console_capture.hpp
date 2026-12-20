@@ -91,6 +91,10 @@ private:
     std::unique_ptr<Parts> parts_;
 };
 
+// Goes up whenever the input moves to another desktop or another window comes to the front, also when all is as before right afterwards.
+// Nothing when Windows does not say it in a moment. Empty when nobody can watch this desktop.
+std::function<std::optional<std::uint32_t>()> watch_interruptions(HDESK desktop);
+
 struct DrawingCalls { // Tests replace one to make it fail.
     decltype(&BitBlt) copy = BitBlt;
     decltype(&GdiFlush) flush = GdiFlush;

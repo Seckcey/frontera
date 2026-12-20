@@ -20,10 +20,10 @@ using DesktopHandle = std::unique_ptr<std::remove_pointer_t<HDESK>, CloseDesktop
 // would miss that. Windows tells a thread of its own here. A question waits until everything Windows said before it is counted.
 class DesktopWatch {
 public:
-    static std::shared_ptr<DesktopWatch> start(HDESK desktop) {
+    static std::shared_ptr<DesktopWatch> start(HDESK desktop, bool windows_too = false) {
         HDESK own = nullptr;
         if (!DuplicateHandle(GetCurrentProcess(), desktop, GetCurrentProcess(), reinterpret_cast<HANDLE*>(&own), 0, FALSE, DUPLICATE_SAME_ACCESS)) return nullptr;
-        const auto watch = std::shared_ptr<DesktopWatch>(new DesktopWatch(own));
+        const auto watch = std::shared_ptr<DesktopWatch>(new DesktopWatch(own, windows_too));
         return watch->works_ ? watch : nullptr;
     }
     ~DesktopWatch() {
@@ -32,11 +32,11 @@ public:
         CloseHandle(heard_);
     }
 
-    std::optional<std::uint32_t> changes() {
+    std::optional<std::uint32_t> changes(DWORD patience_ms = 200) {
         const std::scoped_lock held(asking_);
         const auto question = ++question_;
         if (!PostThreadMessageW(id_, WM_APP, question, 0)) return std::nullopt;
-        for (const auto until = GetTickCount64() + 200; answer_ != question;) {
+        for (const auto until = GetTickCount64() + patience_ms; answer_ != question;) {
             const auto now = GetTickCount64();
             if (now >= until || WaitForSingleObject(heard_, static_cast<DWORD>(until - now)) != WAIT_OBJECT_0) return std::nullopt;
         }
@@ -44,15 +44,16 @@ public:
     }
 
 private:
-    explicit DesktopWatch(HDESK desktop) : desktop_(desktop), thread_([this] { run(); }) { WaitForSingleObject(heard_, INFINITE); }
+    DesktopWatch(HDESK desktop, bool windows_too) : desktop_(desktop), windows_too_(windows_too), thread_([this] { run(); }) { WaitForSingleObject(heard_, INFINITE); }
 
     void run() {
         counted_ = &count_;
         MSG message{};
         PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE); // Makes the queue.
         id_ = GetCurrentThreadId();
-        const auto hook = SetThreadDesktop(desktop_.get()) ? SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, &moved, 0, 0, WINEVENT_OUTOFCONTEXT) : nullptr;
-        const bool works = works_ = hook != nullptr;
+        const auto listen = [](DWORD event) { return SetWinEventHook(event, event, nullptr, &moved, 0, 0, WINEVENT_OUTOFCONTEXT); };
+        const auto hook = SetThreadDesktop(desktop_.get()) ? listen(EVENT_SYSTEM_DESKTOPSWITCH) : nullptr, front = hook && windows_too_ ? listen(EVENT_SYSTEM_FOREGROUND) : nullptr;
+        const bool works = works_ = hook && (front || !windows_too_);
         SetEvent(heard_);
         for (bool over = !works; !over && GetMessageW(&message, nullptr, 0, 0) > 0;) {
             auto question = message.message == WM_APP ? static_cast<std::uint32_t>(message.wParam) : 0;
@@ -64,12 +65,13 @@ private:
             answer_ = question;
             SetEvent(heard_);
         }
-        if (hook) UnhookWinEvent(hook);
+        for (const auto each : {hook, front}) if (each) UnhookWinEvent(each);
     }
     static void CALLBACK moved(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) { ++*counted_; }
 
     static thread_local std::atomic<std::uint32_t>* counted_;
     DesktopHandle desktop_;
+    const bool windows_too_;
     HANDLE heard_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::atomic<std::uint32_t> count_{0}, answer_{0};
     std::atomic<DWORD> id_{0};
@@ -282,6 +284,12 @@ std::optional<FocusShape> FocusReader::Parts::look(const LayoutIdentity& layout,
     }
     usable = enabled && !hidden;
     return shape;
+}
+
+// A look waits for this, so it gets much less time than a picture does.
+std::function<std::optional<std::uint32_t>()> watch_interruptions(HDESK desktop) {
+    const auto watch = DesktopWatch::start(desktop, true);
+    return watch ? std::function<std::optional<std::uint32_t>()>([watch] { return watch->changes(20); }) : nullptr;
 }
 
 std::unique_ptr<ScreenSource> windows_screen_source(const DrawingCalls& calls) { return std::make_unique<WindowsScreen>(calls); }
