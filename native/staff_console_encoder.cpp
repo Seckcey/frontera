@@ -76,8 +76,10 @@ EncodedPicture encode_picture(const Picture& picture, std::size_t room, const st
     if (!picture || room < 128 || room > max_host_media_bytes || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return result;
     std::vector<std::uint8_t> pixels;
     double ready = 0; // The scale that `pixels` holds.
+    bool dropped = false;
+    const auto stop = [&] { return dropped = !wanted(); };
     for (const auto& [scale, quality] : jpeg_steps) {
-        if (!wanted()) break;
+        if (stop()) break;
         ++result.steps;
         const auto width = std::max(1u, static_cast<std::uint32_t>(std::floor(picture.width() * scale)));
         const auto height = std::max(1u, static_cast<std::uint32_t>(std::floor(picture.height() * scale)));
@@ -85,11 +87,11 @@ EncodedPicture encode_picture(const Picture& picture, std::size_t room, const st
             wipe(pixels);
             shrink(picture, width, height, pixels);
             ready = scale;
-            if (!wanted()) break;
+            if (stop()) break;
         }
         Jpeg jpeg(room);
         if (!write_jpeg(factory.Get(), pixels, width, height, quality, jpeg.raw())) continue;
-        if (!wanted()) break;
+        if (stop()) break;
         result.outcome = Encoding::whole;
         result.jpeg = std::move(jpeg);
         result.width = width;
@@ -97,7 +99,7 @@ EncodedPicture encode_picture(const Picture& picture, std::size_t room, const st
         break;
     }
     wipe(pixels);
-    if (result.outcome != Encoding::whole) result.outcome = wanted() ? Encoding::oversize : Encoding::cancelled;
+    if (result.outcome != Encoding::whole) result.outcome = dropped ? Encoding::cancelled : Encoding::oversize;
     return result;
 }
 
