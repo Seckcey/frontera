@@ -56,6 +56,9 @@ func TestConsolePayloadsNeverMix(t *testing.T) {
 		host, viewer := newTestEndpointKeys(t), newTestEndpointKeys(t)
 		ask(w.payload("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "kx": host.kxB64, "sign": host.signB64,
 			"signature": w.dev.signHostRegistration(t, proved.Registration, host.kx, host.sign)}))
+		if kind == tunnel.PayloadConsoleV3 {
+			poll("active")
+		}
 		ask(w.payload("progress", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt}))
 		ask(w.payload("viewer", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt, "kx": viewer.kxB64, "sign": viewer.signB64}))
 		challenge := ask(w.payload("challenge_media", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session}))
@@ -201,6 +204,9 @@ func admittedConsole(t *testing.T, kind tunnel.Payload) (*consoleWorld, map[tunn
 	host, viewer := keys[tunnel.RoleHost], keys[tunnel.RoleViewer]
 	registered, _ := w.post(w.payload("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "kx": host.kxB64, "sign": host.signB64,
 		"signature": w.dev.signHostRegistration(t, proved.Registration, host.kx, host.sign)}))
+	if kind == tunnel.PayloadConsoleV3 {
+		w.report("active", 5)
+	}
 	connected, _ := w.post(w.payload("viewer", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt, "kx": viewer.kxB64, "sign": viewer.signB64}))
 	if registered.State != "connected" || connected.State != "connected" {
 		t.Fatalf("not connected: %+v %+v", registered, connected)

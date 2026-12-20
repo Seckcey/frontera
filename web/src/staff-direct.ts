@@ -18,10 +18,22 @@ const zero = new Uint8Array(24);
 // Supplied only by a qualified pilot environment. No page, URL, SDP attribute,
 // remote capability or post-gathering filter can establish profile privacy.
 export interface DirectProfile {
+  readonly routed?: string;
   qualified(): boolean;
   allows(address: string, local: boolean): boolean;
   create?(config: RTCConfiguration): RTCPeerConnection;
 }
+export function routedIPv4(address: string): boolean {
+  const octets = address.split('.');
+  return octets.length === 4 && octets.every(x => /^(0|[1-9]\d{0,2})$/.test(x) && +x <= 255) &&
+    +octets[0]! === 100 && +octets[1]! >= 64 && +octets[1]! <= 127;
+}
+
+export function approvedPair(host:string, viewer:string, pin:string):boolean {
+  return host !== viewer && routedIPv4(host) && routedIPv4(viewer) &&
+    sodium.to_hex(hash(bytes('FC03|' + host + '|' + viewer))) === pin;
+}
+
 function admitted(profile: DirectProfile, address: string, port: number, local: boolean) {
   const parts = address.split('.');
   if (parts.length !== 4 || parts.some(x => !/^(0|[1-9]\d{0,2})$/.test(x) || +x > 255) ||
@@ -34,13 +46,14 @@ export function allowedCandidate(value: string, profile: DirectProfile, local: b
   if (value.length > 1024 || !/^[\x20-\x7e]+$/.test(value)) return false;
   const f = value.split(' ');
   if (f.length < 8 || f.length % 2 || !/^candidate:[A-Za-z0-9+/]{1,32}$/.test(f[0]!) ||
-      f[1] !== '1' || f[2]?.toLowerCase() !== 'udp' || !/^[1-9]\d{0,9}$/.test(f[3]!) || +f[3]! > 0xffffffff ||
+      f[1] !== '1' || f[2]?.toLowerCase() !== 'udp' || !/^[1-9]\d{0,9}$/.test(f[3]!) || +f[3]! > 0x7fffffff ||
       !/^[1-9]\d{4}$/.test(f[5]!) || !admitted(profile, f[4]!, +f[5]!, local) || f[6] !== 'typ' || f[7] !== 'host') return false;
   const seen = new Set<string>();
   for (let i = 8; i < f.length; i += 2) {
     const k = f[i]!, v = f[i + 1]!;
     if (seen.has(k) || !(k === 'ufrag' ? v === ufrag :
-        ['generation', 'network-id', 'network-cost'].includes(k) && /^\d{1,9}$/.test(v))) return false;
+        k === 'generation' ? v === '0' :
+        ['network-id', 'network-cost'].includes(k) && /^(0|[1-9]\d{0,4})$/.test(v) && +v <= 65535)) return false;
     seen.add(k);
   }
   return true;
@@ -55,12 +68,12 @@ function description(sdp: string, offer: boolean) {
   let media = false;
   for (const line of lines.slice(1)) {
     if (line === 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel' && !media) { media = true; continue; }
-    if (/^(o=\S+ \d+ \d+ IN IP4 [\d.]+|s=-|t=0 0|c=IN IP4 [\d.]+|a=msid-semantic: WMS(?: \*)?|a=sendrecv)$/.test(line)) {
+    if (/^(o=\S+ \d+ \d+ IN IP4 [\d.]+|s=-|t=0 0|c=IN IP4 [\d.]+|a=msid-semantic: ?WMS(?: \*)?|a=extmap-allow-mixed|a=sendrecv)$/.test(line)) {
       const name = line.slice(0, 2) === 'a=' ? line.split(':')[0]! : line[0]!;
       if (fields.has(name)) return bad();
       if (name === 'o' || name === 'c') {
         const ip = line.split(' ').pop()!.split('.').map(Number);
-        if (ip.length !== 4 || !(ip.every(x => !x) || name === 'o' && ip[0] === 127 && !ip[1] && !ip[2] && ip[3] === 1)) return bad();
+        if (!/^(?:0\.0\.0\.0|127\.0\.0\.1)$/.test(line.split(' ').pop()!) || ip.length !== 4 || !(ip.every(x => !x) || name === 'o' && ip[0] === 127 && !ip[1] && !ip[2] && ip[3] === 1)) return bad();
       }
       fields.set(name, line);
       continue;
@@ -72,7 +85,7 @@ function description(sdp: string, offer: boolean) {
   const get = (k: string) => fields.get(k) ?? '';
   const mid = get('mid'), ufrag = get('ice-ufrag'), pwd = get('ice-pwd'), fp = get('fingerprint');
   if (!media || !get('o') || !get('s') || !get('t') || !get('c') || !/^[A-Za-z0-9_-]{1,32}$/.test(mid) ||
-      (get('group') && get('group') !== 'BUNDLE ' + mid) || get('ice-options') !== 'trickle' ||
+      (get('group') && get('group') !== 'BUNDLE ' + mid) || (get('ice-options') !== 'trickle' && !(offer && get('ice-options') === 'ice2 trickle')) ||
       !/^[A-Za-z0-9+/]{4,256}$/.test(ufrag) || !/^[A-Za-z0-9+/]{22,256}$/.test(pwd) ||
       !/^sha-256 (?:[\da-fA-F]{2}:){31}[\da-fA-F]{2}$/.test(fp) ||
       !(offer ? get('setup') === 'actpass' : ['active', 'passive'].includes(get('setup'))) ||
@@ -98,7 +111,17 @@ export class DirectLink {
   private remoteDone = false;
   private closed = false;
   private sending = false;
+  private masked?: {address:string; candidate:string};
+  private ambiguous = false;
+  private verified?: RTCDtlsTransport;
+  private selected?: string;
+  private windowAt = -Infinity;
+  private packets = 0;
+  private octets = 0;
+  private cost = 0;
   private pending: (string | null)[] = [];
+  private incoming: (string | null)[] = [];
+  private earlyProbe?: Uint8Array;
   private token?: Uint8Array;
   private echoed = false;
   private answered = false;
@@ -106,7 +129,12 @@ export class DirectLink {
   ready = false;
   constructor(readonly scope: Scope, private profile: DirectProfile, private secret: Uint8Array,
     private host: Uint8Array, private events: LinkEvents) {}
-  private live() { return !this.closed && this.events.live() && !this.closed; }
+  private live() {
+    if (this.closed || !this.events.live() || this.closed) return false;
+    try { if (this.profile.qualified()) return true; } catch { /* profile unavailable */ }
+    this.fail();
+    return false;
+  }
   private fail(reason = 3) { if (!this.closed) this.events.fail(reason); }
   private send(record: DirectRecord) { if (!this.live() || !this.events.send(record)) this.fail(); }
 
@@ -131,10 +159,13 @@ export class DirectLink {
       if (candidate?.candidate && (candidate.sdpMid !== remote.mid || candidate.sdpMLineIndex !== 0)) return this.fail();
       const value = candidate?.candidate || null;
       if (!value && (this.pending.includes(null) || this.localDone)) return;
-      if (!this.sending) {
+      if (!this.sending || (this.profile.routed && !this.remoteSet.size)) {
         if (this.pending.length >= 33) return this.fail();
         this.pending.push(value);
-      } else this.trickle(value);
+      } else {
+        this.trickle(value);
+        this.flushCandidates();
+      }
     };
     await pc.setRemoteDescription({type:'offer', sdp});
     if (!this.live()) return;
@@ -150,27 +181,70 @@ export class DirectLink {
     if (!this.live()) return;
     this.send(record);
     this.sending = true;
+    this.flushCandidates();
+  }
+  private flushCandidates() {
+    // Check the exact PC first. Publish our authorized tuple through the
+    // encrypted lane before enabling connectivity checks in the browser.
+    if (this.profile.routed && (!this.remoteSet.size || !this.sending)) return;
     for (const c of this.pending.splice(0)) this.trickle(c);
+    if (!this.profile.routed || this.localSet.size)
+      for (const c of this.incoming.splice(0)) this.addCandidate(c);
   }
 
   private trickle(value: string | null) {
     if (!this.local || !this.live()) return;
     if (!value && this.localDone) return; // end-of-generation and end-of-gathering
     if (!value) {
+      if (this.profile.routed && !this.localSet.size) {
+        if (!this.masked || this.ambiguous) return this.fail();
+        this.publish(this.masked.candidate);
+        if (!this.live()) return;
+      }
       this.localDone = true;
       this.send({...this.scope, role: Sender.Viewer, op: Op.Gathered});
       return;
     }
-    if (this.localDone || this.localSet.size >= 32 || this.localSet.has(value) ||
+    if (this.localDone) return this.fail();
+    if (this.profile.routed) {
+      // Never resolve or forward browser names. If the qualified browser
+      // masks its only host socket, use the explicitly supplied route and
+      // that socket's actual port. Never guess among multiple hidden ports.
+      const f = value.split(' ');
+      const masked = /^[a-z0-9-]{1,63}\.local$/i.test(f[4] ?? '');
+      if (!masked && f[4] !== this.profile.routed) return;
+      const address = f[4]!;
+      f[4] = this.profile.routed;
+      if (!allowedCandidate(f.join(' '), this.profile, true, this.local.ufrag)) return;
+      const candidate = f.slice(0, 8).join(' ');
+      if (masked) {
+        if (this.masked && this.masked.candidate !== candidate) this.ambiguous = true;
+        this.masked = {address, candidate};
+        return;
+      }
+      if (this.localSet.size) return this.fail();
+      return this.publish(candidate);
+    }
+    this.publish(value);
+  }
+  private publish(value:string) {
+    if (!this.local || !this.live() || this.localDone || this.localSet.size >= 32 || this.localSet.has(value) ||
         !allowedCandidate(value, this.profile, true, this.local.ufrag)) return this.fail();
     this.localSet.add(value);
     this.send({...this.scope, role: Sender.Viewer, op: Op.Candidate, candidate: bytes(value)});
   }
   candidate(value: string | null) {
-    if (!this.live() || !this.remote || this.remoteDone || (value !== null && (this.remoteSet.size >= 32 ||
+    if (!this.live() || !this.remote || this.remoteDone || (value !== null && (this.remoteSet.size >= (this.profile.routed ? 1 : 32) ||
         this.remoteSet.has(value) || !allowedCandidate(value, this.profile, false, this.remote.ufrag)))) return this.fail();
     if (value !== null) this.remoteSet.add(value);
-    else this.remoteDone = true;
+    else {
+      if (this.profile.routed && !this.remoteSet.size) return this.fail();
+      this.remoteDone = true;
+    }
+    this.incoming.push(value);
+    this.flushCandidates();
+  }
+  private addCandidate(value:string | null) {
     this.chain = this.chain.then(async () => {
       if (this.live()) await this.pc!.addIceCandidate({candidate: value ?? '', sdpMid: this.remote!.mid, sdpMLineIndex: 0});
     }).catch(() => this.fail(2));
@@ -186,10 +260,24 @@ export class DirectLink {
     ch.onopen = () => this.probe();
     ch.onmessage = ({data}) => {
       if (!this.live()) return;
-      if (!(data instanceof ArrayBuffer) || !this.validPair()) return this.fail();
+      if (!(data instanceof ArrayBuffer) || (pic ? data.byteLength < 199 || data.byteLength > 1098 :
+          ch.label !== 'fc03.probe' || ![114,146].includes(data.byteLength))) return this.fail();
+      const at = performance.now();
+      if (at - this.windowAt >= 1000) { this.windowAt = at; this.packets = this.octets = this.cost = 0; }
+      this.octets += data.byteLength;
+      if (++this.packets > 1024 || this.octets > 1024 * 1024 || this.cost > 250) return this.fail();
+      // In-band channels can become visible to JS in different tasks.
+      // Hold at most one early challenge until all three are open and
+      // the selected pair and DTLS identity have been verified.
+      if (!this.validPair()) {
+        if (pic || this.token || this.earlyProbe || data.byteLength !== 146) return this.fail();
+        this.earlyProbe = new Uint8Array(data);
+        return;
+      }
       if (pic) this.events.picture(new Uint8Array(data));
       else if (ch.label === 'fc03.probe') this.receiveProbe(new Uint8Array(data));
       else this.fail();
+      this.cost += performance.now() - at;
     };
     this.probe();
   }
@@ -201,17 +289,27 @@ export class DirectLink {
           dtls.state !== 'connected' || !ice || !['connected','completed'].includes(ice.state) || !pair ||
           !this.remote || !this.local || this.channels.size !== 3 ||
           [...this.channels.values()].some(c => c.readyState !== 'open')) return false;
-      const cert = dtls.getRemoteCertificates()[0];
-      if (!cert || !equal(hash(new Uint8Array(cert)), this.remote.fingerprint)) return false;
+      if (this.verified !== dtls) {
+        if (this.verified) return false;
+        const cert = dtls.getRemoteCertificates()[0];
+        if (!cert || !equal(hash(new Uint8Array(cert)), this.remote.fingerprint)) return false;
+        this.verified = dtls;
+      }
+      const selected = [pair.local.address,pair.local.port,pair.remote.address,pair.remote.port].join('|');
+      if (this.selected && this.selected !== selected) return false;
       for (const local of [true, false]) {
         const c = local ? pair.local : pair.remote;
-        if (!c || c.protocol !== 'udp' || c.type !== 'host' || c.component !== 'rtp' || !c.address || !c.port ||
-            c.relatedAddress || c.relatedPort || !admitted(this.profile, c.address, c.port, local) ||
+        const address = local && this.masked && c.address === this.masked.address &&
+          this.localSet.has(this.masked.candidate) ? this.profile.routed : c.address;
+        if (!c || c.protocol !== 'udp' || (c.type !== 'host' && (local || !this.profile.routed || c.type !== 'prflx')) ||
+            c.component !== 'rtp' || !address || !c.port ||
+            c.relatedAddress || c.relatedPort || !admitted(this.profile, address, c.port, local) ||
             ![...(local ? this.localSet : this.remoteSet)].some(v => {
               const fields = v.split(' ');
-              return fields[4] === c.address && Number(fields[5]) === c.port;
+              return fields[4] === address && Number(fields[5]) === c.port;
             })) return false;
       }
+      this.selected = selected;
       return true;
     } catch { return false; }
   }
@@ -219,6 +317,9 @@ export class DirectLink {
     if (this.token || !this.live() || !this.validPair()) return;
     this.token = sodium.randombytes_buf(32);
     this.writeProbe(signDirect({...this.scope, role: Sender.Viewer, op: Op.Probe, token: this.token}, this.secret));
+    const early = this.earlyProbe;
+    this.earlyProbe = undefined;
+    if (early && this.live()) this.receiveProbe(early);
   }
   poll() {
     if (this.ready && !this.validPair()) this.fail(2);
@@ -272,7 +373,8 @@ export class DirectLink {
     }
     this.pc = undefined;
     this.remote = this.local = undefined;
-    this.pending.length = 0;
+    this.masked = this.verified = this.selected = this.earlyProbe = undefined;
+    this.pending.length = this.incoming.length = 0;
     this.localSet.clear();
     this.remoteSet.clear();
     return clean;
@@ -280,6 +382,7 @@ export class DirectLink {
 }
 
 export interface DirectSurface {
+  refused?(): void;
   screen(screen: Screen, route: 'WSS' | 'Direct'): void;
   display(picture: Picture, wanted: () => boolean): Promise<void>;
   pause(value: boolean): void;
@@ -327,6 +430,8 @@ export class DirectViewer {
   private copying = false;
   private abandoned = false;
   private burned?: Scope;
+  private failedReady?: Scope;
+  private decoding?: Whole;
   private awaitingFallback = false;
   private closed = false;
   private paused = false;
@@ -335,7 +440,7 @@ export class DirectViewer {
   private fence = 0;
   private lastFence = 0;
   private seed?: {frame: Uint8Array; at: number};
-  private recovery?: {a: Uint8Array; b: Uint8Array};
+  private recovery?: {a: Uint8Array; b: Uint8Array; at:number};
   private needsWhole = false;
   private source = 0;
   private inputSeq = 0;
@@ -351,6 +456,7 @@ export class DirectViewer {
     if (this.closed || this.lease) return this.fail();
     this.lease = lease;
     this.last = this.io.now();
+    this.deadline = this.last + 12000;
     try { this.eligible = this.io.profile?.qualified() === true && typeof RTCPeerConnection !== 'undefined'; }
     catch { this.eligible = false; }
     this.emit({...session(this.digest), role:Sender.Viewer, op:Op.Hello, features:this.eligible ? 15 : 7, chunk:900, lifetime:150, turn:0});
@@ -396,6 +502,7 @@ export class DirectViewer {
     const scope = this.link?.scope;
     if (!scope) return;
     this.burned = scope;
+    if (this.link?.ready) this.failedReady = scope;
     this.dropLink();
     if (!this.clean) return this.fail('cleanup_failed');
     if (this.active?.route === Route.Direct) {
@@ -435,7 +542,8 @@ export class DirectViewer {
       fresh: credentials => {
         // Manifest-local equality checks only. Do not retain raw credentials.
         const tags = [credentials.ufrag, credentials.pwd].map(value => sodium.to_hex(hash(bytes(value))));
-        if (tags.some(tag => this.iceUsed.has(tag))) return false;
+        tags.push(sodium.to_hex(hash(credentials.fingerprint)));
+        if (this.iceUsed.size >= 384 || tags.some(tag => this.iceUsed.has(tag))) return false;
         for (const tag of tags) this.iceUsed.add(tag);
         return true;
       },
@@ -450,17 +558,18 @@ export class DirectViewer {
     const screen = decodeConsole(r.screen, 'host');
     if (screen?.op !== 'screen' || screen.kind === 'unknown') return this.fail();
     const prev = this.retired, barrier = this.barrier;
+    const crossed = r.route === Route.Direct && !!this.failedReady && sameScope(this.failedReady,r);
     if (!prev) {
       if (r.route !== Route.Wss || r.epoch !== 1 || r.first !== 1) return this.fail();
     } else {
       if (!barrier || r.generation < prev.generation || (r.generation === prev.generation &&
           (screen.kind !== prev.screen.kind || r.mapping < prev.mapping ||
           (r.mapping === prev.mapping && !equal(r.screen, encodeConsole(prev.screen, 'host')!))))) return this.fail();
-      if (this.awaitingFallback ? (r.route !== Route.Wss || r.epoch <= this.maxEpoch) :
+      if (this.awaitingFallback && !crossed ? (r.route !== Route.Wss || r.epoch <= this.maxEpoch) :
           (r.epoch !== barrier.nextEpoch || r.route !== barrier.route)) return this.fail();
-      if (r.route === Route.Direct && (!this.link?.ready || !sameScope(this.link.scope, r) || !this.link.validPair())) return this.fail();
+      if (r.route === Route.Direct && !crossed && (!this.link?.ready || !sameScope(this.link.scope, r))) return this.fail();
+      if (r.route === Route.Direct && !crossed && !this.link?.validPair()) this.abandon(2);
     }
-    if (!prev) this.deadline = this.last + 12000;
     if (prev?.generation !== r.generation) this.inputSeq = this.elapsed = 0;
     this.barrier = undefined;
     this.awaitingFallback = this.abandoned = this.asked = this.paused = this.needsWhole = this.moving = false;
@@ -473,6 +582,12 @@ export class DirectViewer {
     this.source = -Infinity;
     const scope = scopeOf(r);
     this.active = {...scope, screen, route:r.route};
+    if (crossed || (r.route === Route.Direct && !this.link)) {
+      // Open won the race. This epoch owes its own Clear even though it
+      // must never present a picture, send a copy or enable input.
+      this.abandoned = true;
+      return;
+    }
     if (r.route === Route.Direct) {
       this.windows = new PictureWindow(scope, screen, r.first, this.key, seq => this.io.known(seq));
       if (!this.emit({...scope, role:Sender.Viewer, op:Op.CopyFrom, index:this.io.nextIndex() + 1})) return;
@@ -485,17 +600,22 @@ export class DirectViewer {
     const a = this.active!;
     const highest = sequence(r.highest);
     const seen = this.windows?.highest ?? this.lastId;
+    const failed = this.failedReady;
+    const crossed = r.route === Route.Direct && !!failed && failed.epoch === r.nextEpoch &&
+      failed.mapping === a.mapping && failed.generation === a.generation;
     if (this.barrier || highest < sequence(seen) || (highest && highest < this.first && a.route === Route.Direct) ||
         (highest === sequence(seen) && !equal(seen, r.highest)) ||
-        (r.route === Route.Direct ? !this.link?.ready || r.nextEpoch !== this.link.scope.epoch :
+        (r.route === Route.Direct ? !crossed && (!this.link?.ready || r.nextEpoch !== this.link.scope.epoch) :
           r.nextEpoch <= this.maxEpoch)) return this.fail();
     this.debt = true;
     this.maxEpoch = r.nextEpoch;
     this.high = Math.max(this.high, highest);
     this.retired = a;
     this.barrier = r;
+    if (crossed) this.awaitingFallback = true;
     this.active = undefined;
     this.shown = this.current = this.queued = undefined;
+    this.recovery = this.seed = undefined;
     this.windows?.clear();
     this.windows = undefined;
     if (r.route === Route.Wss) this.dropLink();
@@ -538,15 +658,22 @@ export class DirectViewer {
         this.suspend();
         break;
       case Op.Resume:
-        if (!this.paused || this.pendingRequest || !this.recovery || this.fence !== r.pause ||
-            !equal(this.recovery.a, r.echo) || !equal(this.recovery.b, r.frame) || this.last - this.progress >= 1500) return this.fail();
+        if (!this.paused || !this.recovery || this.fence !== r.pause || !this.shown ||
+            !equal(this.recovery.a, r.echo) || !equal(this.recovery.b, r.frame) ||
+            !equal(this.shown.frame,r.frame) || this.shown.at !== this.recovery.at) return this.fail();
+        if (this.pendingRequest || this.last - this.recovery.at >= 1500) {
+          this.fence = 0; // Consume the crossed Resume without unlocking.
+          this.requestPause(a);
+          return;
+        }
         this.fence = 0;
         this.paused = false;
         this.seed = this.recovery = undefined;
         this.io.surface.pause(false);
         break;
-      case Op.CancelBase:
-        if (!this.windows?.cancel(r.frame)) return this.fail();
+      case Op.InputRefused:
+        if (r.request > this.inputSeq) return this.fail();
+        this.io.surface.refused?.();
         break;
       case Op.WssFrame: {
         const picture = decodeConsole(r.picture,'host');
@@ -555,8 +682,8 @@ export class DirectViewer {
         this.first++;
         this.lastId = picture.frame;
         this.high = sequence(picture.frame);
-        if (this.pendingRequest) return; // crossed our request, still consumes its WSS sequence
-        this.schedule({picture, echo:r.echo, pause:r.pause, lease:this.lease, proposal:false});
+        if (this.pendingRequest || this.recovery) return; // consumes its WSS sequence without replacing the held B
+        this.schedule({picture, echo:r.echo, pause:r.pause, lease:this.lease});
         break;
       }
       default: this.fail();
@@ -568,7 +695,7 @@ export class DirectViewer {
     const before = sequence(this.windows.highest);
     const whole = this.windows.accept(wire, this.last, this.fence);
     if (sequence(this.windows.highest) > before) this.source = this.last;
-    if (whole && !this.pendingRequest) this.schedule(whole);
+    if (whole && !this.pendingRequest && !this.recovery) this.schedule(whole);
   }
   private permitted(): boolean {
     if (this.active?.route !== Route.Direct || this.link?.validPair()) return true;
@@ -578,15 +705,20 @@ export class DirectViewer {
   private schedule(item: Whole) {
     const n = sequence(item.picture.frame);
     if (this.active?.route === Route.Direct && n <= this.high) return;
-    if (this.current) {
-      if (n > sequence(this.current.picture.frame) && (!this.queued || n > sequence(this.queued.picture.frame))) this.queued = item;
+    if (this.decoding) {
+      if ((!this.current || n > sequence(this.current.picture.frame)) && (!this.queued || n > sequence(this.queued.picture.frame))) this.queued = item;
       return;
     }
     const active = this.active;
-    const wanted = () => this.current === item && this.active === active && this.live() &&
+    const wanted = () => {
+      if (!this.closed && this.active === active && this.live()) this.silence();
+      return this.current === item && this.active === active && this.live() &&
       this.permitted() && this.io.known(item.lease) && item.pause === this.fence && !this.abandoned && !this.asked && this.io.surface.visible();
+    };
+    this.decoding = item;
     this.current = item;
     void this.io.surface.display(item.picture, wanted).then(() => {
+      if (this.decoding === item) this.decoding = undefined;
       if (this.active !== active || this.closed) return;
       if (this.current === item) {
         this.current = undefined;
@@ -597,10 +729,10 @@ export class DirectViewer {
           this.emit({...scopeOf(active), role:Sender.Viewer, op:Op.NeedWhole});
         }
       }
-      if (this.current || this.pendingRequest || item.pause !== this.fence) return;
+      if (this.current || this.pendingRequest || this.recovery) return;
       const next = this.queued;
       this.queued = undefined;
-      if (next && this.live() && this.io.known(next.lease)) this.schedule(next);
+      if (next && next.pause === this.fence && this.live() && this.io.known(next.lease)) this.schedule(next);
     }).catch(() => this.fail('callback_error'));
   }
   private resync(picture: Picture) {
@@ -618,20 +750,36 @@ export class DirectViewer {
     this.windows?.expire(this.last);
     if (this.last >= this.setupUntil) this.abandon(1);
     else this.link?.poll();
+    this.silence();
+  }
+  releaseFailed() {
+    const a = this.active;
+    if (!a || this.closed || this.abandoned || this.paused || !this.live()) return;
+    if (a.screen.kind === 'ordinary') this.requestPause(a);
+    else if (this.shown && !this.asked) {
+      if (!this.send({op:'resync',generation:a.generation,mapping:a.mapping,frame:this.shown.frame},this.io.now()))
+        this.fail('input_unsettled');
+    }
+  }
+  private requestPause(a:Path) {
+    if (this.pendingRequest) return;
+    this.suspend();
+    this.pendingRequest = ++this.request;
+    this.emit({...scopeOf(a), role:Sender.Viewer, op:Op.PauseRequest, request:this.request});
+  }
+  private silence() {
     const a = this.active;
     if (!a || this.abandoned || this.asked || this.last - this.progress < 1500) return;
     if (a.route === Route.Direct && this.source > this.progress && this.last - this.source < 1500) return this.abandon(4);
-    if (a.screen.kind === 'ordinary' && !this.paused) {
-      this.suspend();
-      this.pendingRequest = ++this.request;
-      this.emit({...scopeOf(a), role:Sender.Viewer, op:Op.PauseRequest, request:this.request});
-    }
+    if (a.screen.kind === 'ordinary' && !this.paused) this.requestPause(a);
   }
 
   send(msg: ConsoleMessage, at: number): boolean {
     const a = this.active;
     if (!a || this.asked || this.abandoned || !this.live() || !this.permitted() || !Number.isFinite(at) || at > this.last ||
         msg.generation !== a.generation || msg.mapping !== a.mapping || !('frame' in msg)) return false;
+    this.silence();
+    if (this.abandoned || this.closed) return false;
     const ordinary = a.screen.kind === 'ordinary';
     const shown = this.shown;
     const item = this.current;
@@ -661,11 +809,16 @@ export class DirectViewer {
         if (this.windows && !this.windows.painted(item!)) { this.fail(); return false; }
         if (!this.emit({...scopeOf(a), role:Sender.Viewer, op:Op.Ack, lease:this.lease, pause:this.fence, recovery:recover ? 1 : 0, proof})) return false;
         if (this.fence) {
-          if (recover) this.recovery = {a:prior!.frame, b:msg.frame.slice()};
+          // Hold the exact B until the reliable Resume or a newer Pause.
+          if (recover) {
+            this.recovery = {a:prior!.frame, b:msg.frame.slice(), at};
+            this.queued = undefined;
+          }
           this.seed = {frame:msg.frame.slice(), at:this.io.now()};
         }
         this.shown = {frame:msg.frame.slice(), at};
         this.current = undefined;
+        this.decoding = undefined; // display committed, decoder and presentation are finished
         this.deadline = at + 12000;
         this.progress = at;
         this.needsWhole = this.moving = false;

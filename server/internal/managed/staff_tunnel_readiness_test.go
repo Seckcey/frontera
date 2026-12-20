@@ -356,7 +356,15 @@ func TestConsoleSessionCarriesItsPayloadToTheEnd(t *testing.T) {
 			t.Fatalf("register_host = %+v", registered)
 		}
 		same := map[string]any{"binding": w.dev.bindingHex, "attempt": attempt}
-		if got, _ := both("progress", same); got.State != "authorized" {
+		before := "authorized"
+		if kind == tunnel.PayloadConsoleV3 {
+			before = "pending"
+			viewer := newTestEndpointKeys(t)
+			if got, _ := both("viewer", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt, "kx": viewer.kxB64, "sign": viewer.signB64}); got.State == "connected" {
+				t.Fatal("viewer before active report")
+			}
+		}
+		if got, _ := both("progress", same); got.State != before {
 			t.Fatalf("progress = %+v", got)
 		}
 
@@ -369,6 +377,9 @@ func TestConsoleSessionCarriesItsPayloadToTheEnd(t *testing.T) {
 		// Bind v3 at first activation. Later desktop revisions do not renegotiate a running grant.
 		if kind == tunnel.PayloadConsoleV3 {
 			w.report("active", 9)
+			if got, _ := both("progress", same); got.State != "authorized" {
+				t.Fatal("missing active authorization")
+			}
 			w.status("waiting", "active")
 		}
 		// From here on the PC itself decides what may be seen. Another number, a pause or an open desktop ends nothing.

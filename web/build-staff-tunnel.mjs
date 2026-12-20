@@ -16,10 +16,7 @@ function resolveEntryPath(fileName) {
   return join(scriptDir, fileName);
 }
 
-// A separately reviewed pilot build may link a local provider exporting
-// qualifiedFronteraProfile(). It must check the current browser on every
-// qualification call. The default bundle has no runtime lookup or page flag.
-export async function buildStaffTunnel({ profileModule } = {}) {
+export async function buildStaffTunnel() {
   const jsEntry = resolveEntryPath('staff-tunnel-viewer.ts');
   const cssEntry = resolveEntryPath('staff-tunnel-viewer.css');
   const outDir = join(scriptDir, 'dist-staff-tunnel');
@@ -33,7 +30,6 @@ export async function buildStaffTunnel({ profileModule } = {}) {
   await build({
     entryPoints: [jsEntry],
     plugins: [withoutProductionHostProof],
-    ...(profileModule ? { inject: [profileModule] } : { define: { qualifiedFronteraProfile: 'undefined' } }),
     outfile: jsOut,
     bundle: true,
     platform: 'browser',

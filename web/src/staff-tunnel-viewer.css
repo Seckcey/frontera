@@ -399,7 +399,7 @@ body:has(#ft-root) {
 
 /* A session that follows the Windows screen has a frame of its own for the picture. How large the picture is on it is counted in
    pixels of the display, in staff-console-layout.ts. */
-#ft-root[data-payload="console"] > :has(#ft-screen) {
+#ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]) > :has(#ft-screen) {
   padding: 0;
 }
 
@@ -447,7 +447,7 @@ body:has(#ft-root) {
 }
 
 /* Open details below the toolbar, clear of Stop even when the controls wrap. */
-#ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
+#ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]) > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
   position: relative;
 }
 
@@ -496,7 +496,7 @@ body:has(#ft-root) {
 
 /* The status line has the room for its longest sentence from the start, and on a smaller window a
    row of its own, so that nothing moves when the first picture comes or when the sentence changes. */
-#ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
+#ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]) > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
   display: grid;
   flex: none;
   gap: 0;
@@ -505,27 +505,27 @@ body:has(#ft-root) {
 }
 
 @media (max-width: 107rem) {
-  #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
+  #ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]):not([data-ended]) #ft-status {
     min-height: 4.2em;
     align-content: center;
   }
 }
 
 @media (max-width: 98rem) {
-  #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) > div:has(#ft-status) {
+  #ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]) > :first-child:not(#ft-screen):not(:has(#ft-screen)) > div:has(#ft-status) {
     display: contents;
   }
 
-  #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
+  #ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]) > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
     flex: 1 1 auto;
   }
 
-  #ft-root[data-payload="console"] #ft-status {
+  #ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]) #ft-status {
     order: 1;
     flex: 1 0 100%;
   }
 
-  #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
+  #ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]):not([data-ended]) #ft-status {
     min-height: 2.8em;
   }
 }
@@ -533,11 +533,11 @@ body:has(#ft-root) {
 /* Allow the last navigation link to stay beside the controls at laptop widths,
    including when Windows uses larger fonts. */
 @media (min-width: 64rem) and (max-width: 76rem) {
-  #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
+  #ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]) > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
     column-gap: 0.5rem;
   }
 
-  #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
+  #ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]) > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
     flex-basis: 9.25rem;
   }
 }
@@ -545,7 +545,7 @@ body:has(#ft-root) {
 /* When the status already has a row, keep the device and connection side by side
    where they fit. A third line here would take height away from the desktop. */
 @media (min-width: 76rem) and (max-width: 98rem) {
-  #ft-root[data-payload="console"] #ft-connection {
+  #ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]) #ft-connection {
     grid-column: 2;
     grid-row: 1 / 3;
     margin-inline-start: 0.75rem;
@@ -553,13 +553,13 @@ body:has(#ft-root) {
 }
 
 @media (max-width: 44rem) {
-  #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
+  #ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]):not([data-ended]) #ft-status {
     min-height: 4.2em;
   }
 }
 
 @media (max-width: 30rem) {
-  #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
+  #ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]):not([data-ended]) #ft-status {
     min-height: 5.6em;
   }
 }
@@ -651,7 +651,7 @@ body:has(#ft-root) {
 }
 
 /* The three sizes are one choice, so they look like one control. */
-#ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-sizes {
+#ft-root:is([data-payload="console"], [data-payload="frontera_console_v3"]) > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-sizes {
   display: inline-flex;
   flex: none;
   flex-wrap: nowrap;
@@ -693,3 +693,17 @@ body:has(#ft-root) {
 #ft-root[data-ended] #ft-size {
   display: none;
 }
+
+#ft-pilot {
+  position: absolute;
+  z-index: 2;
+  inset: 30% 1rem auto;
+  margin: auto;
+  max-width: 30rem;
+  padding: 1.25rem;
+  background: var(--ft-well);
+  border: 1px solid var(--ft-line);
+  border-radius: .75rem;
+}
+#ft-pilot input { display: block; margin: .75rem 0; padding: .5rem; }
+#ft-pilot button { margin: .25rem .5rem .25rem 0; }

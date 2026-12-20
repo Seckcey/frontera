@@ -96,6 +96,12 @@ function New-FronteraConsolePrograms([string] $SodiumDirectory, [string[]] $Flag
             $link = @($program.Libraries)
             if ($program.Name -ceq 'Frontera.Peer.exe') {
                 $compile += '/DRTC_STATIC', '/DRTC_ENABLE_MEDIA=0', '/DRTC_ENABLE_WEBSOCKET=0', "/I$kit\include"
+                # Only the matched private pilot build can initiate ICE. Pass
+                # lower-case SHA256 of ASCII FC03|hostIPv4|viewerIPv4, never the addresses.
+                if ($env:FRONTERA_RTC_PAIR_SHA256) {
+                    if ($env:FRONTERA_RTC_PAIR_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid RTC pair commitment.' }
+                    $compile += "/DFRONTERA_RTC_PAIR_SHA256=$env:FRONTERA_RTC_PAIR_SHA256"
+                }
                 $link += $rtcLibraries
             }
             if ($program.Sodium) {

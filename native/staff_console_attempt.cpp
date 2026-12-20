@@ -683,7 +683,7 @@ void ConsoleAttempt::type() {
         // While the line is silent nothing is typed, so nothing waits for its turn either. The helper refuses it all.
         const bool silent = suspended();
         if (under_way_.size() >= max_under_way || (!silent && (state_->input_waits(event.effect, event.slot) || !rate_.take(event.action, clock)))) return;
-        const Sent word{0, event.action.kind != staff_console::InputAction::Kind::move, event.effect, event.slot, name_of(event.action.kind)};
+        const Sent word{0, event.sequence, event.action.kind != staff_console::InputAction::Kind::move, event.effect, event.slot, name_of(event.action.kind)};
         auto number = state_->begin_input(now(), event.frame, event.sequence, event.elapsed, event.effect, event.slot);
         // What is refused here still goes to the helper, because it counts them as well, and ends the screen when one is missing.
         const bool accepted = number != 0;
@@ -696,7 +696,7 @@ void ConsoleAttempt::type() {
                 accepted && !silent && clock < event.limit ? std::min(event.limit, cutoff()) : 0.001;
             sent = allowed(sockets_.now().monotonic) && permit_->control && helper_ && helper_->dispatch(event.frame.stamp, number, static_cast<std::uint64_t>(until * 1'000), event.proof); // How old it may be is for the helper to say, which knows when the picture was taken.
             if (sent) {
-                under_way_.push_back({number, word.matters, word.effect, word.slot, word.kind});
+                under_way_.push_back({number, word.sequence, word.matters, word.effect, word.slot, word.kind});
                 input_.released.reset(); // What was let go of before says nothing about this one.
                 ++input_.started;
                 if (word.matters) { input_.dispatch = number; input_.kind = word.kind; }
@@ -704,7 +704,12 @@ void ConsoleAttempt::type() {
             else state_->input_not_sent(number);
         }
         typed_.pop_front();
-        if (!sent && word.matters) pause_input(leaves_down(word));
+        // A missing move must fence its dependent click too. Unlike a
+        // refused dispatch the helper has no move identity for this one.
+        if (!sent && (word.matters || transport_->v3())) {
+            transport_->input_refused(word.sequence);
+            pause_input(leaves_down(word));
+        }
     }
 }
 
@@ -736,7 +741,10 @@ void ConsoleAttempt::hear_input() {
             if (word.effect == Effect::release) held_.clear();
             input_.held = held_.size();
         }
-        if (answer->delivery == staff_console::Delivery::refused && word.matters) pause_input(leaves_down(word));
+        if (answer->delivery == staff_console::Delivery::refused && word.matters) {
+            transport_->input_refused(word.sequence);
+            pause_input(leaves_down(word));
+        }
     }
     input_.released = helper_->input_released();
     if (helper_->input_lost()) {

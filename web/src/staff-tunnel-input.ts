@@ -14,6 +14,8 @@ export interface StaffCanvasInputOptions {
   // `at` is when the technician did it, on the clock of performance.now(). Without it, now.
   readonly canSendInput: (at?: number) => boolean;
   readonly sendInput: (input: RemoteInput, at?: number) => boolean;
+  readonly settleRelease?: (event: RemoteInput) => boolean;
+  readonly refusedKey?: () => void;
   readonly fillsStage: () => boolean;
   // Whether the pointer may be followed while no button is down. Without it, always.
   readonly followsPointer?: () => boolean;
@@ -143,10 +145,19 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
     }
   };
 
+  const settle = (event: RemoteInput): boolean => {
+    if (disposed) return false;
+    if (options.settleRelease) return options.settleRelease(event);
+    return canSendInput() && sendInput(event);
+  };
+  let releasing = false;
   const release = (): void => {
+    if (releasing) return;
+    releasing = true;
     const held = keys.size > 0 || buttons.size > 0;
-    keys.clear();
-    buttons.clear();
+    // A v3 release is owed until sent, or the route has revoked control.
+    const settled = !held || settle({type:'release'});
+    if (settled || !options.settleRelease) { keys.clear(); buttons.clear(); }
     for (const pointerId of pointers) {
       try {
         if (canvas.hasPointerCapture(pointerId)) {
@@ -157,9 +168,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       }
     }
     pointers.clear();
-    if (held && !disposed && canSendInput()) {
-      sendInput({ type: 'release' });
-    }
+    releasing = false;
   };
 
   const releaseFocus = (): void => {
@@ -266,7 +275,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
   canvas.addEventListener(
     'pointerup',
     (event: PointerEvent): void => {
-      if (!buttons.delete(event.button)) {
+      if (!buttons.has(event.button)) {
         return;
       }
       if (pointers.delete(event.pointerId)) {
@@ -281,9 +290,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       if (isInputActive()) {
         move(event);
       }
-      if (!disposed && canSendInput()) {
-        sendInput({ type: 'button', button: event.button, down: false }, event.timeStamp);
-      }
+      if (settle({ type: 'button', button: event.button, down: false }) || !options.settleRelease) buttons.delete(event.button);
       event.preventDefault();
     },
     { signal: listenerSignal },
@@ -340,21 +347,29 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       const vk = event.keyCode;
       const key = event.key;
       if (!isInputActive()) {
+        if (options.refusedKey && document.activeElement === canvas && !QUIET_KEYS.includes(key)) {
+          options.refusedKey();
+          event.preventDefault();
+        }
         if (waits?.() && typingKey(vk) && !event.altKey && !event.ctrlKey && !event.metaKey) event.preventDefault();
         return;
       }
       if (onlyNewKeys && event.repeat && !keys.has(vk)) {
+        options.refusedKey?.();
         event.preventDefault();
         return;
       }
       if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || key.length === 0 || key.length > 12 || !typingKey(vk)) {
-        if (!QUIET_KEYS.includes(key)) onImpossibleKey?.(isShortcut(event) ? 'shortcut' : 'other');
+        if (!QUIET_KEYS.includes(key)) {
+          onImpossibleKey?.(isShortcut(event) ? 'shortcut' : 'other');
+          options.refusedKey?.();
+        }
         return;
       }
       if (sendInput({ type: 'key', key, vk, down: true }, event.timeStamp)) {
         keys.set(vk, key);
         event.preventDefault();
-      }
+      } else if (!QUIET_KEYS.includes(key)) options.refusedKey?.();
     },
     { signal: listenerSignal },
   );
@@ -367,10 +382,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       if (key === undefined) {
         return;
       }
-      keys.delete(vk);
-      if (!disposed && canSendInput()) {
-        sendInput({ type: 'key', key, vk, down: false }, event.timeStamp);
-      }
+      if (settle({ type: 'key', key, vk, down: false }) || !options.settleRelease) keys.delete(vk);
       event.preventDefault();
     },
     { signal: listenerSignal },

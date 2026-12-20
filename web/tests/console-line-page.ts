@@ -34,7 +34,9 @@ async function run() {
   const bootstrap = await (await post('/register', { kx: prepared.kx, sign: prepared.sign })).json() as TunnelBootstrap;
   const direct = bootstrap.payload === DIRECT_PAYLOAD;
   const routes: [number, 'WSS' | 'Direct'][] = [];
+  let refocus = false;
   const selected = (path: 'WSS' | 'Direct') => {
+    refocus = true;
     if (routes.at(-1)?.[1] !== path) routes.push([time(), path]);
   };
   const view = createConsoleView({
@@ -56,6 +58,10 @@ async function run() {
           if (row[4 * Math.floor((bit + .5) * canvas.width / 16)]! > 128) tick |= 1 << bit;
         }
         paints.push([Math.round(performance.timeOrigin + at!), tick * 50]);
+        if (refocus) {
+          refocus = false;
+          queueMicrotask(() => { if (active() && !canvas.hidden) canvas.focus(); });
+        }
       }
       return true;
     },

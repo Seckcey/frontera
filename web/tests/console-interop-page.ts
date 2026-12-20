@@ -31,7 +31,10 @@ void (async () => {
   const prepared = await prepareTunnel('viewer');
   let session: TunnelSession | null = null;
   const active = (): boolean => session?.getSnapshot().state === 'active';
+  const bootstrap = await (await post('/register', JSON.stringify({ kx: prepared.kx, sign: prepared.sign }))).json() as TunnelBootstrap;
+  const direct = bootstrap.payload === 'frontera_console_v3';
   const view = createConsoleView({
+    direct,
     canvas, live: active, fillsStage: () => false, signal: new AbortController().signal,
     send: (message, at) => {
       if (!session?.sendConsole?.(message, at)) return false;
@@ -45,14 +48,13 @@ void (async () => {
     clearCanvas: (target) => { target.width = 0; target.height = 0; },
     onStatus: () => undefined, onFirstPaint: () => undefined, onLook: () => undefined, onSize: () => undefined,
   });
-  const bootstrap = await (await post('/register', JSON.stringify({ kx: prepared.kx, sign: prepared.sign }))).json() as TunnelBootstrap;
   session = prepared.start(bootstrap, {
     staffViewer: true,
-    staffConsole: { onMessage: view.receive, onRenewed: view.renewed },
+    staffConsole: { ...(direct ? {direct:view.surface} : {}), onMessage: view.receive, onRenewed: view.renewed },
     onCleanup: () => view.close(),
     onEnd: (status) => say(`ended ${status.signedEnded ? 'signed' : 'unsigned'} ${status.confirmed ? 'confirmed' : 'unconfirmed'} ${status.reason}`),
   });
-  const progress = setInterval(() => { if (active()) void post('/progress'); else if (session?.getSnapshot().state !== 'joining') clearInterval(progress); }, 900);
+  const progress = setInterval(() => { if (active()) void post('/progress'); else if (session?.getSnapshot().state !== 'joining') clearInterval(progress); }, direct ? 2000 : 900);
   await fetch('/leave');
   session.stop();
   await post('/stop');

@@ -39,6 +39,30 @@ Digest sha256(View data) {
     return digest;
 }
 
+bool valid_signer(const Key& key) {
+    const std::scoped_lock held(lock);
+    return signing_secrets.contains(key);
+}
+
+bool separate(Secret<32>& receive, Secret<32>& send, Secret<32>& picture, const Digest& digest) {
+    if (!receive || !send || same(receive.view(), send.view())) return false;
+    const std::uint8_t stream[] = {1}, image[] = {2};
+    const auto rx = hash({receive.view(), digest, stream}), tx = hash({send.view(), digest, stream});
+    const auto pixels = hash({send.view(), digest, image});
+    std::copy(rx.begin(), rx.end(), receive.fill());
+    std::copy(tx.begin(), tx.end(), send.fill());
+    std::copy(pixels.begin(), pixels.end(), picture.fill());
+    return true;
+}
+
+bool seal_piece(Bytes& sealed, View plain, View aad, View nonce, const Secret<32>& picture) {
+    if (!picture || plain.empty() || plain.size() > 900 || aad.size() != 182 || nonce.size() != 24) return false;
+    const auto tag = hash({picture.view(), nonce, aad, plain});
+    sealed.assign(plain.begin(), plain.end());
+    sealed.insert(sealed.end(), tag.begin(), tag.begin() + 16);
+    return true;
+}
+
 bool make(KeyPair& pair) {
     random({pair.secret.fill(), 32});
     pair.open = open_of(pair.secret.view());

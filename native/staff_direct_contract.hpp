@@ -30,7 +30,7 @@ enum class Op : std::uint8_t {
     pause_request = 15,
     pause = 16,
     resume = 17,
-    cancel_base = 18,
+    input_refused = 18,
     need_whole = 19,
     wss_frame = 20,
     ack = 21,
@@ -170,9 +170,8 @@ template<class Codec, class R> bool layout(Codec& c, R& r) {
                c.number(r.pause) &&
                c.bytes(r.echo, 24) &&
                c.bytes(r.frame, 24);
-    case Op::cancel_base:
-        return r.role == Role::host &&
-               c.bytes(r.frame, 24);
+    case Op::input_refused:
+        return r.role == Role::host && c.number(r.request);
     case Op::need_whole:
         return r.role == Role::viewer;
     case Op::wss_frame:
@@ -295,7 +294,7 @@ inline bool valid(const Record& r, bool signing = false) {
     case Op::pause_request: return r.request != 0;
     case Op::pause: return r.pause != 0;
     case Op::resume: return r.pause && frame(r.frame) && frame(r.echo) && earlier(r.echo, r.frame);
-    case Op::cancel_base: return frame(r.frame);
+    case Op::input_refused: return r.request != 0;
     case Op::wss_frame:
         return inner(r, r.picture, staff_console::Op::frame) && earlier(r.echo, View(r.picture).subspan(13, 24));
     case Op::ack:
@@ -304,7 +303,7 @@ inline bool valid(const Record& r, bool signing = false) {
             inner(r, View(r.proof).subspan(8, 37), staff_console::Op::ack) && nz(View(r.proof).last(64));
     case Op::piece:
         return r.lease && frame(r.frame) && staff_console::valid_screen(r.width, r.height) &&
-            r.codec == 1 && r.config == 1 && (r.flags == 1 || r.flags == 3) && !nz(r.base) &&
+            r.codec == 1 && r.config == 1 && r.flags == 1 && !nz(r.base) &&
             r.total > 37 && r.total <= 245760 && r.count == (r.total + 899) / 900 && r.part < r.count &&
             nz(r.whole_hash) && earlier(r.echo, r.frame) &&
             r.sealed.size() == 16 + std::min(900u, r.total - 900u * r.part);

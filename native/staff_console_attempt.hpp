@@ -208,6 +208,7 @@ private:
     std::deque<Typed> typed_;
     struct Sent { // One that the helper has.
         std::uint32_t number = 0;
+        std::uint32_t sequence = 0;
         bool matters = true; // When it is refused.
         staff_console::Effect effect{};
         std::uint32_t slot = 0;

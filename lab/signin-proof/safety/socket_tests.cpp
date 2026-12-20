@@ -48,7 +48,7 @@ struct Event { Lane lane; char what; Bytes data; };
 namespace frontera::staff_peer {
 struct Recorder { std::vector<Event> events; std::function<void(Lane, std::string_view)> on_text; bool runs = false; };
 static Recorder recorder;
-PeerTransport::PeerTransport(HostKeys keys, TransportPort& to, TransportObserver& observer, Payload payload) : port_(to), observer_(observer), keys_(std::move(keys)), payload_(payload) {}
+PeerTransport::PeerTransport(HostKeys keys, TransportPort& to, TransportObserver& observer, Payload payload, RtcOptions) : port_(to), observer_(observer), keys_(std::move(keys)), payload_(payload) {}
 PeerTransport::~PeerTransport() = default;
 void PeerTransport::opened(Lane lane) { recorder.events.push_back({lane, 'o', {}}); }
 void PeerTransport::text(Lane lane, std::string_view message) { if (recorder.on_text) return recorder.on_text(lane, message); recorder.events.push_back({lane, 't', bytes_of(message)}); }

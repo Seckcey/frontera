@@ -25,10 +25,16 @@ void require(bool ok, int at) {
 Bytes bytes(std::string_view s) { return {s.begin(),s.end()}; }
 std::string text(View s) { return {s.begin(),s.end()}; }
 std::string token(int n, unsigned count = 32) { return to_base64url(Bytes(count, static_cast<std::uint8_t>(n))); }
-std::string address(int i) { return std::to_string(10) + ".0.0." + std::to_string(i); }
+std::string address(int i) { return std::to_string(100) + "." + std::to_string(i==1 ? 64 : 126) + ".0." + std::to_string(i); }
+RtcProfile profile_for_test() {
+    const auto h = crypto::sha256(bytes("FC03|" + address(1) + "|" + address(2)));
+    char out[65]{};
+    sodium_bin2hex(out, sizeof(out), h.data(), h.size());
+    return {address(1), 32, out, 7};
+}
 std::string candidate(int i) { return "candidate:1 1 UDP 123 " + address(i) + " 52123 typ host"; }
 Bytes sdp(bool offer) {
-    std::string body = "v=0\r\no=- 2 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n"
+    std::string body = "v=0\r\no=- 2 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=msid-semantic:WMS *\r\n"
         "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=sctp-port:5000\r\n"
         "a=ice-options:trickle\r\na=setup:";
     body += offer ? "actpass\r\na=ice-ufrag:aaaa\r\na=ice-pwd:" : "active\r\na=ice-ufrag:bbbb\r\na=ice-pwd:";
@@ -58,7 +64,7 @@ struct Pair final : TransportPort, TransportObserver {
     crypto::Key host = keys.exchange.open, signing = keys.signing.open;
     crypto::Secret<32> incoming, outgoing, pictures;
     PeerTransport h;
-    explicit Pair(Payload mode = Payload::console_v3) : h(std::move(keys), *this, *this, mode, {{address(1),24},create}) {}
+    explicit Pair(Payload mode = Payload::console_v3) : h(std::move(keys), *this, *this, mode, {profile_for_test(),create}) {}
     RecordSender sender;
     RecordReceiver receiver;
     crypto::Digest digest{};
@@ -433,7 +439,6 @@ void race() {
     for (int n=1; n<=13; ++n) {
         if (n>1) p.advance(100);
         auto id = p.frame(n,1000);
-        if (n>1 && n!=12) p.read(Op::cancel_base);
         if (n==11) a=id;
         if (n==12) b=id;
         if (n==13) last=id;
@@ -520,7 +525,29 @@ void recovery() {
     }
 }
 void failures() {
-    const RtcProfile profile{address(1),24};
+    {
+        Pair p;
+        p.start(false);
+        p.screen();
+        auto end = p.make(Op::ended,Role::authority);
+        end.challenge = Bytes(32,4);
+        end.reason = 7;
+        end.ended = p.at.wall;
+        p.h.binary(Lane::control,p.sign(end));
+        CHECK(p.h.end() && p.h.end()->signed_end && !p.h.end()->confirmed && p.h.end()->reason=="lane_dropped");
+        CHECK(p.cleanup==1 && p.receipts.empty());
+    }
+    const auto profile = profile_for_test();
+    CHECK(profile.qualified() && candidate_ok(profile,candidate(2),false,""));
+    CHECK(!candidate_ok(profile,candidate(3),false,""));
+    auto selected = candidate(2);
+    selected.replace(selected.size()-4, 4, "prflx");
+    CHECK(!candidate_ok(profile,selected,false,""));
+    CHECK(candidate_ok(profile,selected,false,"",true));
+    auto offer = text(sdp(true));
+    offer.insert(offer.find("trickle"), "ice2 ");
+    CHECK(description(bytes(offer),true).has_value());
+    CHECK(!RtcProfile{}.qualified());
     for (auto s : {"1 TCP 123 ", "2 UDP 123 ", "1 udp 0 "})
         CHECK(!candidate_ok(profile,std::string("candidate:1 ")+s+address(2)+" 52123 typ host",false,""));
     for (auto s : {" raddr invalid.local rport 7"," tcptype active"," ufrag wrong"," generation 1"})
@@ -590,10 +617,10 @@ void failures() {
 void bounds() {
     PictureWindow w;
     w.reset(0);
-    CHECK(w.budget()==40960 && !w.room(0,16384,1098) && w.budget()==16384);
+    CHECK(w.budget()==33436 && !w.room(0,16384,1098) && w.budget()==13414);
     CHECK(!w.room(0,4096,1098) && w.room(0,4095,1098));
     w.reduce();
-    CHECK(w.budget()==8192);
+    CHECK(w.budget()==6608);
     std::array<std::uint8_t,16> nonce{};
     nonce.fill(7);
     PictureId id{};
@@ -620,7 +647,6 @@ void bounds() {
     CHECK(!p.h.reserve_capture());
     p.advance(100);
     p.frame(2);
-    p.read(Op::cancel_base);
     CHECK(rtc->frames.empty());
     rtc->backlog=0;
     p.advance(500);
@@ -716,7 +742,6 @@ void interrupt_paths() {
         const auto next = p.frame(2);
         if (!n) p.painted(next);
         CHECK(!p.h.send_switch(2));
-        p.read(Op::cancel_base);
         const auto barrier=p.read(Op::barrier);
         CHECK(barrier.route==d::wss && barrier.next_epoch==3 && !p.h.record_room());
         p.clear(barrier);

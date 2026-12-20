@@ -91,6 +91,29 @@ class Measurements(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.reduce()
 
+    def test_selected_viewer_port(self):
+        plan = dict(mode="netem", payload="frontera_console_v3")
+        for bad in (False, 49151, 65536, "port"):
+            with self.assertRaises(ValueError):
+                line_plan.set_viewer_port(plan, bad)
+        for invalid in (dict(mode="ordered"), dict(payload="frontera_console_v2")):
+            with self.assertRaises(ValueError):
+                line_plan.set_viewer_port({**plan, **invalid}, 54001)
+        line_plan.set_viewer_port(plan, 54001)
+        self.assertEqual(plan["viewerUdp"], 54001)
+
+    def test_every_leg_needs_paint_and_input(self):
+        self.plan["payload"] = "frontera_console_v3"
+        v = self.record["Viewer"]
+        v["routes"] = [[9900, "WSS"], [10200, "Direct"]]
+        v["paints"] = v["paints"][1:]
+        with self.assertRaises(ValueError):
+            self.reduce()
+        v["paints"].insert(0, [10000, 0])
+        self.record["Host"].pop(1)
+        with self.assertRaises(ValueError):
+            self.reduce()
+
     def test_viewer_leg_filters(self):
         with patch("line_netem.run") as run:
             for bad in (False, 49151, 65536, "port"):

@@ -23,7 +23,7 @@ export const Op = {
   PauseRequest: 15,
   Pause: 16,
   Resume: 17,
-  CancelBase: 18,
+  InputRefused: 18,
   NeedWhole: 19,
   WssFrame: 20,
   Ack: 21,
@@ -58,7 +58,7 @@ const layouts = {
   [Op.PauseRequest]: [Sender.Viewer, { request: 4 }],
   [Op.Pause]: [Sender.Host, { request: 4, pause: 4 }],
   [Op.Resume]: [Sender.Host, { pause: 4, echo: -24, frame: -24 }],
-  [Op.CancelBase]: [Sender.Host, { frame: -24 }],
+  [Op.InputRefused]: [Sender.Host, { request: 4 }],
   [Op.NeedWhole]: [Sender.Viewer, {  }],
   [Op.WssFrame]: [Sender.Host, { pause: 4, echo: -24, picture: tail(245646) }],
   [Op.Ack]: [Sender.Viewer, { lease: 8, pause: 4, recovery: 1, proof: -109 }],
@@ -131,14 +131,14 @@ function valid(r: DirectRecord, signing = false): boolean {
     case Op.PauseRequest: return r.request > 0;
     case Op.Pause: return r.pause > 0;
     case Op.Resume: return !!r.pause && frame(r.frame) && frame(r.echo) && earlier(r.echo, r.frame);
-    case Op.CancelBase: return frame(r.frame);
+    case Op.InputRefused: return r.request > 0;
     case Op.WssFrame: return inner(r, r.picture, 3) && earlier(r.echo, r.picture.subarray(13, 37));
     case Op.Ack:
       return !!r.lease && (!r.recovery || (r.recovery === 1 && !!r.pause)) && prefix(r.proof, 'FVI2')
         && !nz(r.proof.subarray(4, 8)) && inner(r, r.proof.subarray(8, 45), 4) && nz(r.proof.subarray(45));
     case Op.Piece:
       return !!r.lease && frame(r.frame) && geometry(r.width, r.height) && r.codec === 1 && r.config === 1
-        && (r.flags === 1 || r.flags === 3) && !nz(r.base) && r.total > 37 && r.total <= 245760
+        && r.flags === 1 && !nz(r.base) && r.total > 37 && r.total <= 245760
         && r.count === Math.ceil(r.total / 900) && r.part < r.count && nz(r.wholeHash) && earlier(r.echo, r.frame)
         && r.sealed.length === 16 + Math.min(900, r.total - 900 * r.part);
     case Op.Stop: return nz(r.challenge) && !!r.started && r.deadline > r.started && r.deadline - r.started <= 3000;

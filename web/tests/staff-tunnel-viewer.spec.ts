@@ -73,6 +73,7 @@ function syntheticViewerHtml(options?: {
   readonly csrf?: string;
   readonly handle?: string;
   readonly payloadMark?: string;
+  readonly pilot?: boolean;
 }): string {
   const device = options?.deviceName ?? 'FINANCE-WS-04';
   const csrf = options?.csrf ?? VALID_CSRF;
@@ -87,7 +88,7 @@ function syntheticViewerHtml(options?: {
   <script src="/frontera-v2-js.php" defer></script>
 </head>
 <body>
-  <div id="ft-root"${options?.payloadMark === undefined ? '' : ` data-payload="${options.payloadMark}"`}>
+  <div id="ft-root"${options?.pilot ? ' data-direct-browser="Edge/120.0.1.2" data-direct-pair="' + 'ad'.repeat(32) + '"' : ''}${options?.payloadMark === undefined ? '' : ` data-payload="${options.payloadMark}"`}>
     <header>
       <h1 id="ft-device">${device}</h1>
       <p id="ft-status" role="status">Initializing…</p>
@@ -376,6 +377,11 @@ async function buildFakeTransportBundle(options?: {
         state.callbacks.staffConsole.onMessage(message);
       },
       renewed(delay) { state.callbacks.staffConsole.onRenewed(performance.now(), delay); },
+      pilotEligible: () => state.callbacks?.staffConsole?.profile?.qualified() === true,
+      routeScreen(route, generation) {
+        state.callbacks.staffConsole.direct.screen({ op:'screen', generation, mapping:1, kind:'ordinary',
+          coverage:'local', width:640, height:400, control:true }, route);
+      },
       consoleMoves: () => state.sentConsole.flatMap((it) => it.input?.type === 'move' ? [it.input] : []),
       consoleSent: () => state.sentConsole.map((it) => it.op + (it.input ? ' ' + it.input.type : '')),
       plainPictures: () => typeof state.callbacks.onFrame === 'function',
@@ -1788,7 +1794,7 @@ interface ConsoleHarness {
   emitCleanup: (trigger: string) => void;
 }
 
-async function openWith(page: Page, payloadMark: string | undefined, bootstrapPayload: unknown): Promise<{ posts: URLSearchParams[] }> {
+async function openWith(page: Page, payloadMark: string | undefined, bootstrapPayload: unknown, pilot = false): Promise<{ posts: URLSearchParams[] }> {
   const posts: URLSearchParams[] = [];
   await page.unrouteAll({ behavior: 'ignoreErrors' });
   await page.route('**/*', async (route) => {
@@ -1797,7 +1803,7 @@ async function openWith(page: Page, payloadMark: string | undefined, bootstrapPa
     if (req.url() === JS_URL) return route.fulfill({ status: 200, contentType: 'application/javascript', body: fakeBundleJs });
     if (req.url() !== ENDPOINT_URL) return route.abort();
     if (req.method() === 'GET') {
-      return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP }, body: syntheticViewerHtml({ payloadMark }) });
+      return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP }, body: syntheticViewerHtml({ payloadMark, pilot }) });
     }
     const post = new URLSearchParams(req.postData() ?? '');
     posts.push(post);
@@ -2467,21 +2473,22 @@ test('a rough picture turns sharp in its place, without a flash', async ({ page 
   }
 });
 
+const freshPair = (page: Page, first: number) => page.evaluate(async first => {
+  const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
+  const jpeg = new Uint8Array(await h.makeQuadrantJpeg(1_280, 720));
+  for (const sequence of [first, first + 1]) {
+    const acks = h.consoleSent().filter((it) => it === 'ack').length;
+    h.console({ op: 'frame', generation: 1, mapping: 1, frame: new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(sequence)]), jpeg });
+    while (h.consoleSent().filter((it) => it === 'ack').length === acks) await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}, first);
+
 test('a silent line moves nothing on the page and leaves the keyboard where it was', async ({ page }) => {
-  const freshPair = (first: number) => page.evaluate(async first => {
-    const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
-    const jpeg = new Uint8Array(await h.makeQuadrantJpeg(1_280, 720));
-    for (const sequence of [first, first + 1]) {
-      const acks = h.consoleSent().filter((it) => it === 'ack').length;
-      h.console({ op: 'frame', generation: 1, mapping: 1, frame: new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(sequence)]), jpeg });
-      while (h.consoleSent().filter((it) => it === 'ack').length === acks) await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-  }, first);
   for (const width of [1_320, 700]) {
     await page.setViewportSize({ width, height: 800 });
     await consolePage(page);
     await showLines(page, 1_280, 720);
-    await freshPair(48); // Preparing the tiles can itself take longer than the silence limit.
+    await freshPair(page, 48); // Preparing the tiles can itself take longer than the silence limit.
     await page.locator('#ft-screen').click();
     const status = page.locator('#ft-status');
     const root = page.locator('#ft-root');
@@ -2502,7 +2509,7 @@ test('a silent line moves nothing on the page and leaves the keyboard where it w
     await page.evaluate(() => { document.getElementById('ft-scroll')!.scrollTop = 0; });
 
     // Two pictures close together, and everything is as it was.
-    await freshPair(50);
+    await freshPair(page, 50);
     await expect(root).not.toHaveAttribute('data-line', /./);
     expect(await cover.evaluate(it => getComputedStyle(it).transitionDuration)).toBe('0s');
     await expect(status).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
@@ -2517,6 +2524,7 @@ test('a silent line moves nothing on the page and leaves the keyboard where it w
 test('a pause says so above a picture that stays clear, and moves nothing', async ({ page }) => {
   await consolePage(page);
   await showLines(page, 1_280, 720);
+  await freshPair(page, 48); // Start paused on a current picture, even if generating tiles was slow.
   await page.locator('#ft-screen').click();
   const before = await boxes(page);
   const pause = (paused: boolean) => page.evaluate((paused) => (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport.console({ op: 'paused', generation: 1, mapping: 1, paused }), paused);
@@ -2651,11 +2659,63 @@ test('the progress call outlasts a silent line, one at a time, and ends at once 
 });
 
 test('FC03 selects exactly the page payload and never confirms on a broker response alone', async ({page}) => {
+  await page.clock.install();
   const direct = 'frontera_console_v3';
   const { posts } = await openWith(page, direct, direct);
   await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
   await page.locator('#ft-stop').click();
-  await expect.poll(() => posts.length).toBe(4);
-  expect(posts.map(it => it.get('payload'))).toEqual([direct,direct,direct,null]);
-  await expect(page.locator('#ft-status')).not.toHaveText('Session ended. The computer confirmed that it stopped.');
+  await expect.poll(() => posts.filter(p => p.get('action') === 'stop').length).toBe(1);
+  // A valid progress renewal can race the click on a busy machine.
+  expect(posts.filter(p => p.get('action') !== 'progress').map(p => p.get('action'))).toEqual(['connect','viewer','stop']);
+  expect(posts.some(p => p.get('action') === 'progress')).toBe(true);
+  for (const post of posts) expect(post.get('payload')).toBe(post.get('action') === 'stop' ? null : direct);
+  await expect(page.locator('#ft-root')).toHaveAttribute('data-ended', 'pending');
+  await page.clock.fastForward(8001);
+  await expect(page.locator('#ft-root')).toHaveAttribute('data-ended', 'unconfirmed');
+  await harness(page, h => (h as LineHarness).emitEnd({
+    state:'stopped', signedEnded:true, confirmed:true, reason:'stop_confirmed',
+  }));
+  await expect(page.locator('#ft-root')).toHaveAttribute('data-ended', 'unconfirmed');
+});
+
+test('FC03 confirms only when the signed transport result and the broker agree in time', async ({page}) => {
+  const direct = 'frontera_console_v3';
+  await openWith(page, direct, direct);
+  await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+  await page.locator('#ft-stop').click();
+  await harness(page, h => (h as LineHarness).emitEnd({
+    state:'stopped', signedEnded:true, confirmed:true, reason:'stop_confirmed',
+  }));
+  await expect(page.locator('#ft-root')).toHaveAttribute('data-ended', 'confirmed');
+});
+
+for (const choice of ['allow','decline','different version']) test('FC03 pilot page, '+choice, async ({page}) => {
+  await page.addInitScript(version => {
+    Object.defineProperty(navigator, 'userAgentData', {value:{
+      platform:'Windows', getHighEntropyValues:async () => ({fullVersionList:[{brand:'Microsoft Edge',version}]}),
+    }});
+  }, choice === 'different version' ? '120.0.1.3' : '120.0.1.2');
+  const direct = 'frontera_console_v3', local = [100,80,1,11].join('.');
+  const {posts} = await openWith(page,direct,direct,true);
+  if (choice !== 'different version') {
+    const dialog = page.locator('#ft-pilot');
+    await expect(dialog).toBeVisible();
+    expect(posts).toHaveLength(0);
+    await expect(dialog.getByText('Allow direct this session')).toBeDisabled();
+    await dialog.locator('input').fill(local);
+    await dialog.getByText(choice === 'allow' ? 'Allow direct this session' : 'Use WebSockets').click();
+  }
+  await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+  await expect(page.locator('#ft-pilot')).toHaveCount(0);
+  type PilotHarness = ConsoleHarness & { pilotEligible():boolean; routeScreen(route:string, generation:number):void };
+  expect(await harness(page,h => (h as PilotHarness).pilotEligible())).toBe(choice === 'allow');
+  await harness(page,h => { h.activate(true); (h as PilotHarness).routeScreen('WSS',1); });
+  await expect(page.locator('#ft-status')).toHaveText(/^WSS /);
+  if (choice === 'allow') {
+    await harness(page,h => (h as PilotHarness).routeScreen('Direct',2));
+    await expect(page.locator('#ft-status')).toHaveText(/^Direct /);
+  }
+  await page.locator('#ft-stop').click();
+  await expect.poll(() => posts.some(p => p.get('action') === 'stop')).toBe(true);
+  expect(posts.some(p => p.toString().includes(local))).toBe(false);
 });

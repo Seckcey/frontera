@@ -10,7 +10,7 @@ import {
 } from './tunnel-client';
 import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-records';
 import { DIRECT_PAYLOAD } from './staff-direct-contract';
-import type { DirectProfile } from './staff-direct';
+import { approvedPair, routedIPv4, type DirectProfile } from './staff-direct';
 import { connectionIndicator, routeLabel } from './staff-console-health';
 import { createStage, type ViewMode } from './staff-console-layout';
 import { CONSOLE_LEASE_MS, PAYLOAD_CONSOLE } from './staff-console-records';
@@ -436,15 +436,55 @@ function createSizeButtons(fill: HTMLButtonElement, choose: (mode: ViewMode) => 
   };
 }
 
-// Bound by the pinned build, never by the DOM, a server response or remote SDP.
-// Production always uses the browser's own RTCPeerConnection.
-declare const qualifiedFronteraProfile: undefined | (() => Pick<DirectProfile, 'qualified' | 'allows'>);
-function pilotProfile(): DirectProfile | undefined {
-  try {
-    if (typeof qualifiedFronteraProfile !== 'function') return;
-    const profile = qualifiedFronteraProfile();
-    return { qualified: () => profile.qualified(), allows: (address, local) => profile.allows(address, local) };
-  } catch { return; }
+// The exact release is an additional check, not evidence of silent gathering.
+// The operator qualifies the profile offline. The person using it confirms
+// this is that profile before the admitted attempt can gather anything.
+async function pilotProfile(root: HTMLElement, signal: AbortSignal): Promise<DirectProfile | undefined> {
+  const expected = root.dataset.directBrowser;
+  const pin = root.dataset.directPair;
+  if (!expected || !pin || !/^[a-f0-9]{64}$/.test(pin) || !window.isSecureContext || !window.RTCPeerConnection || signal.aborted) return;
+  const ua = (navigator as Navigator & {userAgentData?: {platform:string,
+    getHighEntropyValues(hints:string[]): Promise<{fullVersionList?: {brand:string;version:string}[]}>}}).userAgentData;
+  if (ua?.platform !== 'Windows') return;
+  const versions = await ua.getHighEntropyValues(['fullVersionList']);
+  const brand = versions.fullVersionList?.find(x => x.brand === 'Microsoft Edge') ??
+    versions.fullVersionList?.find(x => x.brand === 'Google Chrome');
+  if (!brand || (brand.brand === 'Google Chrome' ? 'Chrome/' : 'Edge/') + brand.version !== expected || signal.aborted) return;
+  const area = document.createElement('section');
+  area.id = 'ft-pilot';
+  const label = document.createElement('label');
+  label.textContent = 'Using the approved pilot browser profile? Enter this PC\'s Tailscale IPv4 to share its UDP endpoint with the remote PC over the encrypted session. The browser may announce a local network name.';
+  const address = document.createElement('input');
+  address.autocomplete = 'off';
+  address.spellcheck = false;
+  address.maxLength = 15;
+  address.inputMode = 'decimal';
+  const yes = document.createElement('button'), no = document.createElement('button');
+  yes.textContent = 'Allow direct this session';
+  no.textContent = 'Use WebSockets';
+  yes.type = no.type = 'button';
+  yes.disabled = true;
+  address.oninput = () => { yes.disabled = !routedIPv4(address.value); };
+  label.append(address);
+  area.append(label, no, yes);
+  root.append(area);
+  return new Promise(resolve => {
+    const finish = (local?: string) => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+      area.remove();
+      address.value = '';
+      if (!local || !routedIPv4(local) || signal.aborted) return resolve(undefined);
+      const qualified = () => !signal.aborted && root.isConnected && root.dataset.directBrowser === expected && root.dataset.directPair === pin &&
+        document.visibilityState === 'visible' && window.isSecureContext;
+      resolve({qualified, routed:local, allows:(ip, own) => own ? ip === local : approvedPair(ip, local, pin)});
+    };
+    const cancel = () => finish();
+    const timer = setTimeout(cancel, 25000);
+    signal.addEventListener('abort', cancel, {once:true});
+    no.onclick = cancel;
+    yes.onclick = () => finish(address.value);
+  });
 }
 
 function bootStaffTunnelViewer(): void {
@@ -562,6 +602,9 @@ function bootStaffTunnelViewer(): void {
   let retryingStop = false;
   let stopHadFocus = false;
   let transportStopConfirmed = false;
+  let transportEnded = false, cleanupOk = true;
+  let finalStop: boolean | undefined;
+  let observing: { mono: number; wall: number; timer: ReturnType<typeof setTimeout> } | undefined;
   let progressRefused = false; // Milepost answered, and did not allow it to go on.
   let firstTrigger: string | null = null; // Of the connection. Nothing that happens while it ends changes it.
   let serverStopOutcome: ServerStopOutcome = credentials ? 'pending' : 'none';
@@ -589,9 +632,25 @@ function bootStaffTunnelViewer(): void {
 
   const renderTerminalStatus = (): void => {
     const reason = terminalReason ?? 'unavailable';
+    // Bound the entire observation, including a missing transport callback.
+    // An HTTP retry can still revoke access, but cannot renew the verdict.
+    if (observing && finalStop === undefined) {
+      const wall = Date.now() - observing.wall, mono = performance.now() - observing.mono;
+      if (wall < 0 || mono < 0 || wall >= 8000 || mono >= 8000) {
+        finalStop = false;
+        if (serverStopOutcome === 'pending') serverStopOutcome = 'no_evidence';
+      }
+    }
     const serverConfirmed = serverStopOutcome === 'stop_confirmed';
     const serverExplicitUnconfirmed = serverStopOutcome === 'stop_unconfirmed';
-    const confirmed = direct ? serverConfirmed && transportStopConfirmed : serverConfirmed || (transportStopConfirmed && !serverExplicitUnconfirmed);
+    const waiting = direct && tunnelWasStarted && serverConfirmed && !transportEnded && finalStop === undefined;
+    if (direct && tunnelWasStarted && !waiting && !retryingStop && serverStopOutcome !== 'pending')
+      finalStop ??= serverConfirmed && transportStopConfirmed && cleanupOk;
+    if (finalStop !== undefined && observing) {
+      clearTimeout(observing.timer);
+      observing = undefined;
+    }
+    const confirmed = direct ? finalStop === true : serverConfirmed || (transportStopConfirmed && !serverExplicitUnconfirmed);
     const neverOpened = serverStopOutcome === 'stopped' && !tunnelWasStarted;
     const neverConnected = reason === 'unavailable' && !tunnelWasStarted;
 
@@ -605,7 +664,7 @@ function bootStaffTunnelViewer(): void {
     if (retryingStop) {
       look = 'pending';
       text = 'Trying Stop again…';
-    } else if (serverStopOutcome === 'pending') {
+    } else if (serverStopOutcome === 'pending' || waiting) {
       look = 'pending';
       text = `${lead}Stopping session…`;
     } else if (serverStopOutcome === 'none') {
@@ -760,6 +819,7 @@ function bootStaffTunnelViewer(): void {
     consoleView = createConsoleView({
       canvas, direct,
       onRoute: value => { route = value; },
+      releaseFailed: () => tunnelSession?.releaseFailed?.(),
       live: () => !cleanedUp && tunnelSession?.getSnapshot().state === 'active',
       send: (message, at) => !cleanedUp && tunnelSession?.sendConsole?.(message, at) === true,
       fillsStage: () => true, // The canvas is always exactly as large as the picture on it.
@@ -818,6 +878,18 @@ function bootStaffTunnelViewer(): void {
     signal: inputAbort.signal,
   });
 
+  // Another request may already own the broker exchange. Read the same
+  // reservation until it resolves, without extending the local proof clock.
+  const askStop = async (credentials: FormCredentials): Promise<ActionReply | null> => {
+    const until = performance.now() + 8000;
+    for (;;) {
+      const reply = await sendActionRequest(credentials,'stop',undefined,undefined,Math.max(1,until-performance.now()));
+      if (!direct || reply?.status !== 202 || reply.body.state !== 'stopping') return reply;
+      if (performance.now() + 250 >= until) return null;
+      await new Promise(resolve => setTimeout(resolve,250));
+    }
+  };
+
   const sendKeepaliveStopOnce = (): void => {
     if (stopRequestSent || !credentials) {
       if (!credentials) {
@@ -830,7 +902,7 @@ function bootStaffTunnelViewer(): void {
     serverStopOutcome = 'pending';
     renderTerminalStatus();
 
-    void sendActionRequest(credentials, 'stop').then((reply) => {
+    void askStop(credentials).then((reply) => {
       serverStopOutcome = 'no_evidence';
       readStopReply(reply);
       renderTerminalStatus();
@@ -858,7 +930,7 @@ function bootStaffTunnelViewer(): void {
     retryingStop = true;
     stopHadFocus = document.activeElement === stopBtn;
     renderTerminalStatus();
-    void sendActionRequest(credentials, 'stop').then((reply) => {
+    void askStop(credentials).then((reply) => {
       retryingStop = false;
       readStopReply(reply);
       renderTerminalStatus();
@@ -870,8 +942,25 @@ function bootStaffTunnelViewer(): void {
       return;
     }
 
-    if (consoleView) consoleView.close();
-    else inputBinding?.dispose();
+    // Stop the transport clock before any DOM work. Its cleanup callback
+    // may re-enter here. The first caller alone owns the page teardown.
+    if (direct) {
+      cleanedUp = true;
+      terminalReason = reason;
+      if (tunnelWasStarted) {
+        const check = () => {
+          renderTerminalStatus();
+          if (observing) observing.timer = setTimeout(check, 25);
+        };
+        observing = { mono: performance.now(), wall: Date.now(), timer: setTimeout(check, 8000) };
+      }
+      try { tunnelSession?.stop(); } catch { cleanupOk = false; }
+      try { sendKeepaliveStopOnce(); } catch { cleanupOk = false; }
+    }
+    try {
+      if (consoleView) consoleView.close();
+      else inputBinding?.dispose();
+    } catch { cleanupOk = false; }
     cleanedUp = true;
     terminalReason = reason;
     hasPaintedLiveFrame = false;
@@ -880,7 +969,7 @@ function bootStaffTunnelViewer(): void {
     clearTimeout(preClaimTimer);
     workAbort.abort();
 
-    clearCanvasPixels(canvas);
+    try { clearCanvasPixels(canvas); } catch { cleanupOk = false; }
     root.removeAttribute('data-live');
     if (backLink.textContent !== backLabel) backLink.textContent = 'Go back while stopping';
     stopHadFocus = document.activeElement === stopBtn;
@@ -900,7 +989,7 @@ function bootStaffTunnelViewer(): void {
       }
     }
 
-    if (tunnelSession !== null) {
+    if (!direct && tunnelSession !== null) {
       const activeSession = tunnelSession;
       try {
         activeSession.stop();
@@ -909,7 +998,7 @@ function bootStaffTunnelViewer(): void {
       }
     }
 
-    sendKeepaliveStopOnce();
+    if (!direct) sendKeepaliveStopOnce();
   };
 
   const onStopAction = (event: Event): void => {
@@ -1117,7 +1206,7 @@ function bootStaffTunnelViewer(): void {
     }
   };
 
-  const handleTunnelCleanup = (trigger?: string, renewal?: RenewalObservation, numbers?: ConsoleNumbers): void => {
+  const handleTunnelCleanup = (trigger?: string, renewal?: RenewalObservation, numbers?: ConsoleNumbers): void | Promise<boolean> => {
     if (consoleView && numbers && firstTrigger === null) {
       // When this page has stopped the connection, it knows better why.
       firstTrigger = terminalReason === 'unavailable' ? progressRefused ? 'revoked' : 'progress_request_timeout' : trigger ?? 'unknown';
@@ -1129,9 +1218,11 @@ function bootStaffTunnelViewer(): void {
       if (timing) console.info(`Frontera: ${timing}`);
       cleanup('remote_stop');
     }
+    if (direct) return Promise.resolve().then(() => cleanupOk);
   };
 
   const handleTunnelEnd = (status: TunnelEndStatus): void => {
+    transportEnded = true;
     transportStopConfirmed ||=
       status.confirmed === true && status.signedEnded === true && status.reason === 'stop_confirmed';
     if (consoleView && tunnelWasStarted) {
@@ -1154,6 +1245,8 @@ function bootStaffTunnelViewer(): void {
   void (async (): Promise<void> => {
     setStatusText('Preparing secure viewer…');
 
+    const profile = direct ? await pilotProfile(root, workAbort.signal).catch(() => undefined) : undefined;
+    if (cleanedUp || workAbort.signal.aborted) return;
     let prepared: PreparedTunnel;
     try {
       prepared = await prepareTunnel('viewer');
@@ -1265,7 +1358,7 @@ function bootStaffTunnelViewer(): void {
           onActive: handleTunnelActive,
           ...(consoleView ? { staffConsole: {
             onMessage: consoleView.receive,
-            ...(direct ? { direct: consoleView.surface, profile: pilotProfile() } : {}),
+            ...(direct ? { direct: consoleView.surface, profile } : {}),
             onRenewed: (at: number, delay: number) => {
               consoleView?.renewed(at);
               connection?.renewed(at, delay);

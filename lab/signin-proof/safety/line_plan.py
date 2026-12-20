@@ -159,6 +159,16 @@ def plan(folder, profile, seconds, direction="split", rate="normal", seed=61, mo
                 singleProcess=single, windows=windows, slots=slots)
 
 
+def set_viewer_port(result, port):
+    """A selected port belongs only to the isolated v3 netem fixture."""
+    if port is None:
+        return
+    if (result.get("mode") != "netem" or result.get("payload") != "frontera_console_v3" or
+            type(port) is not int or not 49152 <= port <= 65535):
+        raise ValueError("expected selected ephemeral UDP port for v3 netem")
+    result["viewerUdp"] = port
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder")
@@ -171,12 +181,15 @@ if __name__ == "__main__":
     parser.add_argument("--offset", type=int, help="start ms within source")
     parser.add_argument("--mode", choices=("ordered","datagram","netem"), default="ordered")
     parser.add_argument("--payload", choices=("frontera_console_v2", "frontera_console_v3"))
+    parser.add_argument("--viewer-udp", type=int, help="selected viewer socket in the isolated v3 netem fixture")
     parser.add_argument("--pipe", action="store_true")
     parser.add_argument("--single", action="store_true")
     args = vars(parser.parse_args())
     output = args.pop("output")
     payload = args.pop("payload")
+    port = args.pop("viewer_udp")
     result = plan(**args)
     if payload:
         result["payload"] = payload
+    set_viewer_port(result, port)
     output.write_text(json.dumps(result, separators=(",",":")), encoding="utf-8")

@@ -1298,7 +1298,7 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   const screen = (generation: number, mapping: number): ConsoleMessage => ({ op: 'screen', generation, mapping, kind: 'sign_in', coverage: 'milepost', width: 1280, height: 800, control: true });
   return {
     session, messages, renewals, raw, screen, renewPeer, copy, cleanup: () => cleanup,
-    digestBytes, hostSign, authority, control, buffer, viewerKey: new Uint8Array(Buffer.from(viewer.sign, 'base64url')),
+    digestBytes, hostSign, authority, control, media, buffer, viewerKey: new Uint8Array(Buffer.from(viewer.sign, 'base64url')),
     packets: () => media.sent.filter((data): data is ArrayBuffer => data instanceof ArrayBuffer).slice(read)
       .map(packet => { read++; return rx.decrypt(new Uint8Array(packet))!; }),
     renew: () => { control.receive(ask()); mine++; control.receive(lease('viewer', mine, asked)); renewPeer(); },
@@ -1795,6 +1795,7 @@ test('FC03 local Stop preempts media, retains the challenge, and waits for succe
     await connect(async w=>{
       w.session.stop();w.session.stop();
       expect(w.control.sent.filter(x=>x==='{"type":"stop"}')).toHaveLength(1);
+      expect(w.media.readyState).toBe(1); // inert but retained until the signed challenge
       const scope={digest:w.digestBytes,epoch:0,generation:0,mapping:0};
       const challenge=sodium.randombytes_buf(32), started=Date.now();
       const stop=signDirect({...scope,role:Sender.Authority,op:Op.Stop,challenge,started,deadline:started+3000},w.authority.privateKey);
@@ -1811,4 +1812,59 @@ test('FC03 local Stop preempts media, retains the challenge, and waits for succe
       expect(w.end()).toMatchObject({signedEnded:true,confirmed:false,reason:'stop_unconfirmed'});
     },true,{bootstrap:payload,manifest:payload,direct:surface,release:()=>cleanup});
   }
+});
+
+test('FC03 swaps release drag and modifier against the previous visible picture and uncover before ACK',async({page})=>{
+  await open(page,true);
+  const result=await page.evaluate(async()=>{
+    const h=window.h, s=(h.view as any).surface, canvas=document.querySelector('canvas')!;
+    const root=document.createElement('div'), cover=document.createElement('div');
+    root.id='ft-root';cover.id='ft-cover';
+    cover.style.cssText='position:fixed;inset:0;background:black;pointer-events:none';
+    document.body.append(root);root.append(canvas,cover);
+    const stamp={generation:1,mapping:1};
+    const frame=async(n:number)=>({...stamp,op:'frame',frame:Uint8Array.from([0,0,0,0,0,0,0,n,...Array(16).fill(n)]),
+      jpeg:await h.jpeg(640,400,n===1?'red':'blue')});
+    s.screen({...stamp,op:'screen',kind:'ordinary',control:true,coverage:'local',width:640,height:400},'WSS');
+    await s.display(await frame(1),()=>true);
+    canvas.focus();
+    const pointer=(type:string)=>canvas.dispatchEvent(new PointerEvent(type,{pointerId:1,button:0,clientX:100,clientY:80,bubbles:true}));
+    const key=(type:string)=>canvas.dispatchEvent(new KeyboardEvent(type,{key:'Shift',keyCode:16,bubbles:true}));
+    pointer('pointerdown');key('keydown');
+    const events:string[]=[];
+    const original=h.sent.push.bind(h.sent);
+    h.sent.push=(...ms:ConsoleMessage[])=>{
+      for(const m of ms) {
+        if(m.op==='ack') events.push('ack:'+getComputedStyle(cover).display);
+        if(m.op==='input' && 'down' in m.input && !m.input.down) events.push(m.input.type+':'+m.frame[7]);
+      }
+      return original(...ms);
+    };
+    const raf=window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame=(cb)=>{window.requestAnimationFrame=raf;return raf(t=>{pointer('pointerup');key('keyup');cb(t);});};
+    await s.display(await frame(2),()=>true);
+    return events;
+  });
+  expect(result).toEqual(['button:1','key:1','ack:none']);
+});
+
+test('FC03 refuses a sensitive key during presentation and requires another click',async({page})=>{
+  await open(page,true);
+  const result=await page.evaluate(async()=>{
+    const h=window.h,s=(h.view as any).surface,canvas=document.querySelector('canvas')!;
+    const stamp={generation:1,mapping:1};
+    const frame=async(n:number)=>({...stamp,op:'frame',frame:Uint8Array.from([0,0,0,0,0,0,0,n,...Array(16).fill(n)]),
+      jpeg:await h.jpeg(640,400,'red')});
+    s.screen({...stamp,op:'screen',kind:'sign_in',control:true,coverage:'milepost',width:640,height:400},'WSS');
+    await s.display(await frame(1),()=>true);
+    canvas.focus();
+    const key=()=>canvas.dispatchEvent(new KeyboardEvent('keydown',{key:'a',keyCode:65,bubbles:true,cancelable:true}));
+    const raf=window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame=cb=>{window.requestAnimationFrame=raf;return raf(t=>{key();cb(t);});};
+    await s.display(await frame(2),()=>true);
+    key();
+    return {focused:document.activeElement===canvas,keys:h.sent.filter(m=>m.op==='input').length,status:h.status};
+  });
+  expect(result).toMatchObject({focused:false,keys:0});
+  expect(result.status).toContain('Typing stopped');
 });

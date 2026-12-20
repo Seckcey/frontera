@@ -113,7 +113,7 @@ export class DirectStop {
   }
   settled(clean: boolean): void {
     this.begin(clean);
-    this.elapsed ??= this.last - this.start!;
+    this.elapsed ??= Math.max(this.last - this.start!, this.wall - this.firstWall);
     this.tryReceipt();
   }
   private tryReceipt(): void {

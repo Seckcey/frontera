@@ -28,7 +28,7 @@ bool token(Text s, std::size_t lo, std::size_t hi) {
     return s.size() >= lo && s.size() <= hi && s.find_first_not_of(
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/") == Text::npos;
 }
-std::optional<unsigned> private_ip(Text s) {
+std::optional<unsigned> ipv4(Text s) {
     const auto parts = words(s, '.');
     if (parts.size() != 4) return {};
     unsigned address{};
@@ -37,7 +37,7 @@ std::optional<unsigned> private_ip(Text s) {
         if (!number(part, 0, 255, &octet)) return {};
         address = (address << 8) | octet;
     }
-    if ((address >> 24) != 10 && (address >> 20) != 0xac1 && (address >> 16) != 0xc0a8) return {};
+
     return address;
 }
 bool fingerprint(Text value, Bytes& out) {
@@ -56,18 +56,29 @@ bool fingerprint(Text value, Bytes& out) {
 }
 
 bool RtcProfile::qualified() const {
-    return prefix >= 16 && prefix <= 30 && private_ip(local).has_value();
+    const auto ip = ipv4(local);
+    return ip && (*ip >> 22) == 0x191 && prefix <= 32 && interface_index && pair_pin.size() == 64 &&
+        pair_pin.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
-bool candidate_ok(const RtcProfile& profile, Text value, bool local, Text username) {
+bool RtcProfile::allows(Text remote) const {
+    const auto ip = ipv4(remote);
+    if (!qualified() || !ip || (*ip >> 22) != 0x191 || remote == local) return false;
+    const std::string value = "FC03|" + local + "|" + std::string(remote);
+    const auto hash = crypto::sha256(View(reinterpret_cast<const std::uint8_t*>(value.data()), value.size()));
+    constexpr char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < hash.size(); ++i)
+        if (pair_pin[2*i] != hex[hash[i] >> 4] || pair_pin[2*i+1] != hex[hash[i] & 15]) return false;
+    return true;
+}
+
+bool candidate_ok(const RtcProfile& profile, Text value, bool local, Text username, bool selected) {
     if (!profile.qualified() || value.size() > 1024 || !value.starts_with("candidate:")) return false;
     const auto p = words(value.substr(10));
     if (p.size() < 8 || p.size() % 2 || !token(p[0], 1, 32) || p[1] != "1" || (p[2] != "udp" && p[2] != "UDP") ||
-        !number(p[3], 1, 0x7fffffff) || !number(p[5], 49152, 65535) || p[6] != "typ" || p[7] != "host") return false;
-    const auto address = private_ip(p[4]);
-    const unsigned mask = ~0u >> profile.prefix;
-    if (!address || ((*address ^ *private_ip(profile.local)) & ~mask) || !(*address & mask) || (*address & mask) == mask ||
-        (profile.local == p[4]) != local) return false;
+        !number(p[3], 1, 0x7fffffff) || !number(p[5], 49152, 65535) || p[6] != "typ" ||
+        (p[7] != "host" && !(selected && !local && p[7] == "prflx"))) return false;
+    if (local ? p[4] != profile.local : !profile.allows(p[4])) return false;
     std::set<Text> seen;
     for (std::size_t i = 8; i < p.size(); i += 2) {
         if (!seen.insert(p[i]).second) return false;
@@ -116,7 +127,7 @@ std::optional<RtcDescription> description(View sdp, bool offer) {
         else if (field == "a=setup") { if (offer ? value != "actpass" : value != "active" && value != "passive") return {}; }
         else if (field == "a=ice-ufrag") { if (!token(value, 4, 256)) return {}; result.username = value; }
         else if (field == "a=ice-pwd") { if (!token(value, 22, 256)) return {}; result.password = value; }
-        else if (line == "a=ice-options:trickle" || line == "a=msid-semantic: WMS" || line == "a=msid-semantic: WMS *" ||
+        else if (line == "a=ice-options:trickle" || (offer && line == "a=ice-options:ice2 trickle") || line == "a=msid-semantic:WMS *" || line == "a=msid-semantic: WMS" || line == "a=msid-semantic: WMS *" ||
                  line == "a=extmap-allow-mixed" || line == "a=sendrecv") continue;
         else if (field == "a=sctp-port") { if (!media || !number(value, 1, 65535)) return {}; }
         else if (field == "a=max-message-size") { if (!media || !number(value, 16384, 0xffffffff)) return {}; }

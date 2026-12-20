@@ -1,9 +1,9 @@
 # Builds the isolated fixtures and the tests of everything behind the Windows screen. Output goes to the folder given, never into
 # the repository. With -Sodium, the folder of the unpacked libsodium 1.0.22 (msvc), everything that encrypts or checks signatures is
-# built with the real library as well, the product too, and -Test runs the same tests again with it. Without it a helper can look
+# built with real sodium and a played RTC, and -Test runs the same tests again with it. Without it a helper can look
 # and never type.
 param([Parameter(Mandatory)][string]$Out, [switch]$Test, [string]$Sodium,
-    [string]$VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools')
+    [switch]$Windowless, [string]$VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools')
 $ErrorActionPreference = 'Stop'
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..')).TrimEnd('\') + '\'
 $Out = [IO.Path]::GetFullPath($Out)
@@ -12,11 +12,16 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 & (Join-Path $VisualStudioPath 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
 $native = Join-Path $repository 'native'
 . (Join-Path $native 'console_build.ps1') # What the two products are made of. The fixtures are made of the same.
-$flags = '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/permissive-', '/utf-8', '/O2', '/MT', '/MP', '/DUNICODE', '/D_UNICODE'
-$windows = 'winhttp.lib', 'crypt32.lib', 'bcrypt.lib', 'user32.lib', 'gdi32.lib', 'advapi32.lib', 'shcore.lib', 'ole32.lib', 'oleaut32.lib', 'windowscodecs.lib'
+$flags = '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/permissive-', '/utf-8', '/O2', '/MT', '/MP2', '/DUNICODE', '/D_UNICODE'
+$windows = 'iphlpapi.lib', 'ws2_32.lib', 'winhttp.lib', 'crypt32.lib', 'bcrypt.lib', 'user32.lib', 'gdi32.lib', 'advapi32.lib', 'shcore.lib', 'ole32.lib', 'oleaut32.lib', 'windowscodecs.lib'
 
 # One program. Sources without a folder are from native, or with -Lab first from here.
 function Build([string]$Name, [string[]]$Lab, [string[]]$Sources, [string[]]$More = @(), [string[]]$Link = @()) {
+    if ($Sources -contains 'staff_peer_transport') {
+        $Sources = @($Sources | Where-Object { $_ -ne 'staff_rtc_datachannel' })
+        $Sources = @($Sources + 'staff_direct_host' + 'staff_rtc_peer' + 'staff_rtc_profile' | Select-Object -Unique)
+        $Lab = @($Lab) + 'played_rtc'
+    }
     $files = @($Lab | Where-Object { $_ } | ForEach-Object { Join-Path $PSScriptRoot "$_.cpp" }) + @($Sources | Where-Object { $_ } | ForEach-Object { Join-Path $native "$_.cpp" })
     $work = Join-Path $Out "obj\$Name" # A folder for each, because the same source is built with different defines.
     New-Item -ItemType Directory -Force $work | Out-Null
@@ -74,7 +79,12 @@ try {
         Build console_peer_real @() ($peer + 'staff_peer_crypto') ($with + '/DFRONTERA_PEER_FIXTURE' + '/DFRONTERA_TEST_CERTIFICATE') $library
         Build helper_fixture @() ($helper + 'secure_console_signature') ($with + '/DFRONTERA_HELPER_FIXTURE') (@($library) + $window)
         Build viewer_fixture viewer_fixture ($ends + 'staff_peer_crypto') $with $library
-        $programs += @(New-FronteraConsolePrograms $Sodium @($flags | Where-Object { $_ -ne '/MP' }) $Out | Where-Object { $_ -like '*Frontera.Console.exe' })
+        # Link both exact source lists, substituting only the played RTC.
+        # These deliberately have no packageable product path or name.
+        Build offline_helper @() ($helper + 'secure_console_signature') $with (@($library) + $window)
+        Build offline_peer @() ($peer + 'staff_peer_crypto') $with $library
+        Build line_peer line_peer ($transport + 'staff_peer_crypto') $with $library
+        $programs += Join-Path $Out 'offline_helper.exe'
     } else {
         Build helper_fixture fake_signature $helper '/DFRONTERA_HELPER_FIXTURE' $window
         Build viewer_fixture ('viewer_fixture', 'fake_crypto') $ends
@@ -91,7 +101,7 @@ try {
         Run attempt_tests
         Run helper_tests helper_vectors.txt
         Run handoff_tests
-        Run panel_tests
+        if (!$Windowless) { Run panel_tests }
         Run input_tests proof_vectors.txt
         Run input_windows_tests # Without its switch it only reads. Nothing is typed and no window appears.
         Run transport_tests transport_vectors.txt

@@ -200,9 +200,21 @@ void conversation() {
     // Both sides talk at once, and every record arrives whole and in order.
     std::atomic<int> heard{0};
     std::thread listening([&] { for (; heard < 2'000; ++heard) { const auto got = pair.agent.hear(); if (!got || got->op != Op::granted || got->sequence != static_cast<std::uint64_t>(heard + 1)) return; } });
-    std::thread talking([&] { for (std::uint64_t at = 1; at <= 2'000; ++at) { auto permit = message(Op::permit); permit.permit.version = at; if (!pair.agent.say(permit)) return; } });
-    std::uint64_t taken = 0, said = 0;
+    // Bound both producers, even when the idle-priority consumer loses its time slice.
+    std::atomic<std::uint64_t> taken{0};
+    std::uint64_t said = 0;
     const auto until = GetTickCount64() + 30'000;
+    std::thread talking([&] {
+        for (std::uint64_t at = 1; at <= 2'000; ++at) {
+            while (at > taken.load() + 100) {
+                if (pair.link->failed() || GetTickCount64() >= until) return;
+                Sleep(1);
+            }
+            auto permit = message(Op::permit);
+            permit.permit.version = at;
+            if (!pair.agent.say(permit)) return;
+        }
+    });
     while ((taken < 2'000 || said < 2'000) && GetTickCount64() < until && !pair.link->failed()) {
         if (said < 2'000 && said < static_cast<std::uint64_t>(heard) + 100) { auto grant = message(Op::granted); grant.sequence = ++said; grant.envelope.assign(900, 'e'); if (!pair.link->send(grant)) break; }
         if (const auto got = pair.link->next()) { if (got->op != Op::permit || got->permit.version != ++taken) break; }

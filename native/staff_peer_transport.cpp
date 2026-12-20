@@ -163,6 +163,7 @@ void PeerTransport::check() {
     if (!within(hard_, now)) return fail("hard_expiry");
     if (phase_ == TransportPhase::stopping) {
         if (now.monotonic >= stop_by_ || (v_ && now.wall - v_->stop_wall >= 3000) || (stop_challenge_ && !within(stop_challenge_->until, now))) {
+            if (v_) drop_media();
             stop_challenge_.reset();
             keys_.signing.secret.clear();
         }
@@ -938,12 +939,16 @@ void PeerTransport::leave(std::string reason, bool tell_relay) {
     stop_by_ = std::min(began + stop_confirm_ms, hard_.monotonic);
     observe_by_ = std::min(began + stop_observe_ms, hard_.monotonic);
     if (v_) { v_->stop_at = began; v_->stop_wall = port_.now().wall; direct_leave(); }
-    drop_media();
+    // Retain only the inert lane until the authority has revoked forwarding.
+    // EOF on the independent socket must not race a locally initiated Stop.
+    const bool requested = v_ && tell_relay && send_text(stop_request);
+    if (!v_ || !requested) drop_media();
+    else { sender_.reset(); receiver_.reset(); early_.clear(); early_bytes_ = 0; }
     drop_secrets();
     cleanup_asked_ = true;
     observer_.clean_up(); // May answer right here.
     if (phase_ == TransportPhase::ended) return;
-    const bool told = !tell_relay || send_text(stop_request); // Also after a failed cleanup, so that the signed end still arrives.
+    const bool told = !tell_relay || (v_ ? requested : send_text(stop_request)); // Also after a failed cleanup, so that the signed end still arrives.
     if (!manifest_ || !open_[0] || !told) return finish(reason_);
     if (!within(hard_, port_.now())) return finish("hard_expiry");
     confirm_stop();

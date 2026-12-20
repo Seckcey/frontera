@@ -210,6 +210,7 @@ export interface TunnelSession {
   readonly sendInput: (input: RemoteInput) => boolean;
   /* staff-viewer:begin */
   // `at` is when the technician did it, on the clock of performance.now(). Without it, now.
+  readonly releaseFailed?: () => void;
   readonly sendConsole?: (message: ConsoleMessage, at?: number) => boolean;
   /* staff-viewer:end */
   readonly present: (frameId: string, paint: () => boolean) => boolean;
@@ -669,6 +670,7 @@ function runTunnelSession(
   let clearDirect: Promise<boolean> | undefined;
   let directCleanup = Promise.resolve(true);
   let directStopAt = 0;
+  let inertTimer: ReturnType<typeof setTimeout> | undefined;
   const knownHost = new Map<number, {mono:number; wall:number}>();
   let localGrant = 0, peerGrant = 0, untilMono = Infinity, untilWall = Infinity;
   let lastDirectWall = cfg.startWallMs, lastDirectMono = cfg.startMonoMs;
@@ -901,6 +903,9 @@ function runTunnelSession(
   };
 
   const detachAndCloseMediaSocket = (): void => {
+    /* staff-viewer:begin */
+    clearTimeout(inertTimer);
+    /* staff-viewer:end */
     mediaTicket = null;
     const ws = mediaWs;
     mediaWs = null;
@@ -1390,6 +1395,13 @@ function runTunnelSession(
       zeroSignSecret();
     }
 
+    // A locally initiated Stop travels on the other socket. Stop consuming
+    // media immediately but let the authority see Stop before a media EOF.
+    /* staff-viewer:begin */
+    if (direct && reason === 'local_stop' && manifest && isSocketOpen(controlWs)) {
+      inertTimer = setTimeout(detachAndCloseMediaSocket, Math.max(0, 3000 - (performance.now() - directStopAt)));
+    } else
+    /* staff-viewer:end */
     detachAndCloseMediaSocket();
 
     runCleanupOnce(true);
@@ -3283,6 +3295,7 @@ function runTunnelSession(
       try {
         if (!evidence || !manifest || event.data.byteLength > 2048) throw new Error('Unexpected binary control');
         const end = evidence.receive(new Uint8Array(event.data));
+        detachAndCloseMediaSocket();
         if (!isStoppingOrTerminal()) enterStopping('remote_stop', false);
         if (end) finalizeTerminal({...end, state: end.reason.startsWith('stop_') ? 'stopped' : 'expired',
           signedEnded: true, digest: manifest.digestB64});
@@ -3376,6 +3389,7 @@ function runTunnelSession(
     sendInput,
     /* staff-viewer:begin */
     sendConsole,
+    releaseFailed: () => viewer?.releaseFailed(),
     /* staff-viewer:end */
     present,
   });

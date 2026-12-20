@@ -51,6 +51,9 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	viewerServer, hostServer := newLoopbackTLSServer(t), newLoopbackTLSServer(t)
 	viewerHost, hostHost := viewerServer.Listener.Addr().String(), hostServer.Listener.Addr().String()
 	kind := PayloadConsoleV2
+	if line == nil && os.Getenv("FRONTERA_INTEROP_V3") == "1" {
+		kind = PayloadConsoleV3
+	}
 	lifetime := 3 * time.Minute
 	if line != nil {
 		kind = line.Payload
@@ -149,7 +152,17 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 
 	certificate := sha256.Sum256(hostServer.Certificate().Raw)
 	key := sha256.Sum256(viewerServer.Certificate().RawSubjectPublicKeyInfo)
+	// The restricted Windows fixture can pass bytes to the same loopback
+	// TLS relay through the Go test adapter. It does not test WinHTTP.
+	piped := line == nil && os.Getenv("FRONTERA_INTEROP_PIPE") == "1"
 	peer := exec.Command(hostPath, hex.EncodeToString(certificate[:]))
+	if kind == PayloadConsoleV3 {
+		peer.Env = append(os.Environ(), "FRONTERA_TEST_V3=1")
+	}
+	if piped {
+		t.Log("test socket adapter, no WinHTTP coverage")
+		peer.Args = append(peer.Args, "interop-pipe")
+	}
 	if line != nil {
 		peer.Args = append(peer.Args, line.Port)
 		linePriority(peer)
@@ -182,7 +195,7 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 				}
 				continue
 			}
-			if line != nil && line.Port == "line-pipe" && strings.HasPrefix(word, "socket ") {
+			if (piped || (line != nil && line.Port == "line-pipe")) && strings.HasPrefix(word, "socket ") {
 				if !bridge.forward(word) {
 					say("host", "failed socket adapter")
 				}
@@ -201,10 +214,10 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	defer os.RemoveAll(profile)
 	chrome := exec.Command(browserPath, "--headless=new", "--user-data-dir="+profile, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--disable-background-networking",
 		"--disable-component-update", "--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(key[:]), viewerOrigin+"/")
-	if line != nil {
+	if line != nil || piped {
 		linePriority(chrome)
 		chrome.Args = append(chrome.Args, "--disable-gpu", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server", "--disable-background-timer-throttling")
-		if line.SingleProcess {
+		if (line != nil && line.SingleProcess) || (piped && os.Getenv("FRONTERA_INTEROP_SHELL") == "1") {
 			// Optional Chrome Headless Shell inside a restricted Windows job.
 			// Keep the shell open on its own ephemeral loopback endpoint and
 			// use the interpreter when optimizing JIT workers cannot start.
@@ -227,8 +240,13 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	next := func() string {
 		select {
 		case word := <-words:
-			heard = append(heard, word)
 			fields := strings.Fields(word)
+			if len(fields) < 2 {
+				t.Fatal("malformed fixture event")
+			}
+			if fields[1] != "keys" {
+				heard = append(heard, word)
+			}
 			switch {
 			case len(fields) == 6 && fields[1] == "screen":
 				var c [3]int
@@ -258,7 +276,7 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 			}
 			return word
 		case <-deadline:
-			t.Fatalf("it took too long:\n%s", strings.Join(heard, "\n"))
+			t.Fatalf("fixture timeout after %d events:\n%s", len(heard), strings.Join(heard, "\n"))
 			return ""
 		}
 	}
@@ -314,7 +332,11 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	for viewerEnd == "" && how != "the browser disappears" {
 		next()
 	}
-	if !strings.HasPrefix(hostEnd, "host ended signed confirmed") || (viewerEnd != "" && !strings.HasPrefix(viewerEnd, "viewer ended signed confirmed")) {
+	if kind == PayloadConsoleV3 && how == "the browser disappears" {
+		if !strings.HasPrefix(hostEnd, "host ended signed unconfirmed ") {
+			t.Fatalf("v3 must not confirm missing viewer evidence: %s", hostEnd)
+		}
+	} else if !strings.HasPrefix(hostEnd, "host ended signed confirmed") || (viewerEnd != "" && !strings.HasPrefix(viewerEnd, "viewer ended signed confirmed")) {
 		t.Fatalf("a clean Stop is confirmed on both ends:\n%s\n%s", hostEnd, viewerEnd)
 	}
 	select {

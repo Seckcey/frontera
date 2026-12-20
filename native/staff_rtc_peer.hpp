@@ -10,14 +10,19 @@ namespace frontera::staff_peer {
 struct RtcProfile {
     std::string local;
     unsigned prefix{};
+    // A build-private commitment to the ordered pair. Never accept a range
+    // of possible destinations on a routed network.
+    std::string pair_pin{};
+    unsigned interface_index{};
     bool qualified() const;
+    bool allows(std::string_view remote) const;
 };
 struct RtcDescription {
     std::string mid, username, password;
     Bytes fingerprint;
 };
 std::optional<RtcDescription> description(View sdp, bool offer);
-bool candidate_ok(const RtcProfile& profile, std::string_view candidate, bool local, std::string_view username);
+bool candidate_ok(const RtcProfile& profile, std::string_view candidate, bool local, std::string_view username, bool selected = false);
 // Canonicalized ICE callbacks can omit optional extensions. Compare only
 // after independently validating both component-1 UDP host candidates.
 bool same_candidate(std::string_view first, std::string_view second);
@@ -45,6 +50,7 @@ struct RtcOptions {
     explicit operator bool() const { return create && profile.qualified(); }
 };
 RtcProfile private_profile();
+bool pilot_route(const RtcProfile&, std::string_view);
 RtcOptions private_rtc();
 
 } // namespace frontera::staff_peer

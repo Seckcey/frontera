@@ -53,6 +53,7 @@ const NEEDS_KEYBOARD = 'Windows sign-in. Typing a password needs a physical keyb
 
 export interface ConsoleViewOptions {
   readonly direct?: boolean;
+  readonly releaseFailed?: () => void;
   readonly onRoute?: (route: 'Direct' | 'WSS') => void;
   readonly canvas: HTMLCanvasElement;
   readonly live: () => boolean; // The connection may carry pictures and input right now.
@@ -252,6 +253,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const drop = (): void => {
     work++;
     cancelPresentation?.();
+    const overlay = options.direct && canvas.closest('#ft-root')?.querySelector<HTMLElement>('#ft-cover');
+    if (overlay) overlay.hidden = false;
     swapping = false;
     shown = null;
     canChoose = false;
@@ -306,9 +309,29 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     return true;
   };
 
-  const input = bindStaffCanvasInput({
+  const refusedKey = () => {
+    if (!current || current.kind === 'ordinary' || closed) return;
+    note = current.kind === 'sign_in' ? TYPING_STOPPED : CONTROL_STOPPED;
+    input.releaseFocus();
+    refreshStatus();
+  };
+  const input: StaffCanvasInputBinding = bindStaffCanvasInput({
     canvas,
     canSendInput: mayControl,
+    refusedKey: options.direct ? refusedKey : undefined,
+    settleRelease: options.direct ? event => {
+      // A replacement is not acknowledged yet. The previous painted ID
+      // still owns the release, even during the two presentation frames.
+      if (closed || !current || !shown || hostPaused || !live()) return true;
+      const at = performance.now();
+      const elapsedMs = Math.min(0xffff_ffff, Math.max(elapsed, Math.floor(at - began)));
+      if (send({op:'input',generation:shown.generation,mapping:shown.mapping,frame:shown.id,
+          sequence:sequence+1,elapsedMs,input:event}, at)) {
+        sequence++; elapsed = elapsedMs; return true;
+      }
+      options.releaseFailed?.();
+      return closed || hostPaused || !current || !live();
+    } : undefined,
     sendInput: (event: RemoteInput, at = performance.now()): boolean => {
       if (!mayControl(at) || !shown || !current) return false;
       const secure = current.kind !== 'ordinary';
@@ -480,8 +503,13 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       done = await (message.op === 'frame' ? paintWhole(message.jpeg, wanted) : paintTiles(message.tiles, wanted));
       if (options.direct && done && wanted()) {
         canvas.hidden = false;
+        // Expose this verified replacement before waiting for presentation.
+        // Keep control frozen. Never credit a canvas underneath the cover.
+        const overlay = canvas.closest('#ft-root')?.querySelector<HTMLElement>('#ft-cover');
+        if (overlay) overlay.hidden = true;
         done = await opportunity() && wanted() && !canvas.hidden && !!canvas.getClientRects().length &&
-          getComputedStyle(canvas).visibility === 'visible' && !!brush(canvas);
+          getComputedStyle(canvas).visibility === 'visible' && !!brush(canvas) &&
+          (!overlay || getComputedStyle(overlay).display === 'none');
       }
       drawn = performance.now();
       if (!options.direct && done && input.isInputActive()) await new Promise((resolve) => setTimeout(resolve, EVENTS_ARRIVE_MS));
@@ -490,13 +518,22 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     }
     if (closed || own !== work || !screen.mayPaint(ref) || !line) return; // A newer screen has already cleared everything.
     if (options.direct && (!done || !wanted())) {
+      const overlay = canvas.closest('#ft-root')?.querySelector<HTMLElement>('#ft-cover');
+      if (overlay) overlay.hidden = false;
       screen.cancelDecode();
       if (swapping) drop();
       counts.failed++;
       return;
     }
     const answer = screen.painted(ref, done);
-    if (!answer || !send(answer, drawn)) return lose();
+    if (!answer || !send(answer, drawn)) {
+      if (options.direct && own !== work) return;
+      return lose();
+    }
+    if (options.direct) {
+      const overlay = canvas.closest('#ft-root')?.querySelector<HTMLElement>('#ft-cover');
+      if (overlay) overlay.hidden = false;
+    }
     swapping = false;
     const answered = performance.now();
     line.painted(drawn, answered);
@@ -599,6 +636,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     cancelPresentation?.();
     work++;
     cancelPresentation?.();
+    const overlay = options.direct && canvas.closest('#ft-root')?.querySelector<HTMLElement>('#ft-cover');
+    if (overlay) overlay.hidden = false;
     swapping = false;
     shown = null;
     current = null;
@@ -612,6 +651,12 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
 
   const surface: DirectSurface = {
     visible,
+    refused() {
+      if (closed || !current) return;
+      note = current.kind === 'sign_in' ? TYPING_STOPPED : CONTROL_STOPPED;
+      input.releaseFocus();
+      refreshStatus();
+    },
     screen(message, route) {
       options.onRoute?.(route);
       receive({op:'switch', generation:message.generation, mapping:0});
