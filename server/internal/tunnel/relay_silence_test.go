@@ -106,27 +106,26 @@ type silentEnd struct {
 	keys           testEndpoint
 	control, media *silentLine
 
-	ready          bool
-	first          []byte // Its latest lease, for the moment when the relay lets media through.
-	asked          map[uint64]time.Time
-	seq            uint64
-	leases         []Lease // Its own, in order.
-	arrived        []time.Time
-	pairs          map[string]bool
-	ownUntil       time.Time
-	otherUntil     time.Time
-	received       [][]byte // Everything of the other end that is no lease.
-	stop           *StopNotice
-	ended          *EndedNotice
-	endedAt        time.Time
-	lost           string
-	confirmsStop   bool
-	countedCopies  int
-	mostControlled int
+	ready        bool
+	first        []byte // Its latest lease, for the moment when the relay lets media through.
+	asked        map[uint64]time.Time
+	seq          uint64
+	leases       []Lease // Its own, in order.
+	arrived      []time.Time
+	pairs        map[string]bool
+	ownUntil     time.Time
+	otherUntil   time.Time
+	received     [][]byte // Everything of the other end that is no lease.
+	stop         *StopNotice
+	ended        *EndedNotice
+	lost         string
+	confirmsStop bool
+	copies       int // Replies that came over the media lane first.
 }
 
 type silentWorld struct {
 	t            *testing.T
+	mu           sync.Mutex // The test holds it except while it waits. Both ends take it for each thing that they do.
 	auth         *Authority
 	relay        *Relay
 	sess         *Session
@@ -151,7 +150,9 @@ func newSilentWorld(t *testing.T, payload Payload) *silentWorld {
 		t.Fatal(err)
 	}
 	w := &silentWorld{t: t, auth: auth, relay: NewRelay(), sess: sess, began: time.Now()}
+	w.mu.Lock()
 	t.Cleanup(func() {
+		w.mu.Unlock()
 		_ = w.relay.Close()
 		synctest.Wait()
 	})
@@ -225,8 +226,10 @@ func newSilentWorld(t *testing.T, payload Payload) *silentWorld {
 
 // wait lets the world go on for exactly that long, until everything has happened.
 func (w *silentWorld) wait(d time.Duration) {
+	w.mu.Unlock()
 	time.Sleep(d)
 	synctest.Wait()
+	w.mu.Lock()
 }
 
 func (w *silentWorld) alive(when string) {
@@ -278,98 +281,107 @@ func (e *silentEnd) run() {
 		asking = time.After(max(0, 260*time.Millisecond-time.Since(last)))
 	}
 	for {
+		var do func()
 		select {
 		case <-e.world.relay.ctx.Done():
 			return
 		case <-own.C:
-			e.give("its own lease has run out")
+			do = func() { e.give("its own lease has run out") }
 		case <-expired.C:
-			e.give("the other lease has run out")
+			do = func() { e.give("the other lease has run out") }
 		case <-asking:
-			asking = nil
-			if e.stop != nil || e.lost != "" {
-				continue
+			do = func() {
+				asking = nil
+				if e.stop != nil || e.lost != "" {
+					return
+				}
+				last = time.Now()
+				e.seq++
+				e.asked[e.seq] = last
+				wire, err := SignPayload(e.keys.signPriv, LeaseChallenge{Type: TypeChallenge, Digest: e.world.digest, Role: e.role, Seq: e.seq, Nonce: nonce})
+				if err != nil {
+					e.give(err.Error())
+					return
+				}
+				e.control.sent <- wire
 			}
-			last = time.Now()
-			e.seq++
-			e.asked[e.seq] = last
-			wire, err := SignPayload(e.keys.signPriv, LeaseChallenge{Type: TypeChallenge, Digest: e.world.digest, Role: e.role, Seq: e.seq, Nonce: nonce})
-			if err != nil {
-				e.give(err.Error())
-				continue
-			}
-			e.control.sent <- wire
 		case frame := <-e.control.got:
-			e.mostControlled = max(e.mostControlled, len(e.control.got)+1)
-			if parts := bytes.Split(frame.wire, []byte("\n")); len(parts) == 3 {
-				if e.pairs[string(frame.wire)] {
-					continue // The copy was quicker.
-				}
-				e.pairs[string(frame.wire)] = true
-				take(parts[1])
-				var next relayTestChallengeMsg
-				_ = json.Unmarshal(parts[2], &next)
-				challenged(next.Nonce)
-				continue
-			}
-			var plain relayTestChallengeMsg
-			if json.Unmarshal(frame.wire, &plain) == nil && plain.Type == TypeServerChallenge {
-				challenged(plain.Nonce)
-				continue
-			}
-			if plain.Type == TypeServerReady {
-				e.ready = true
-				e.media.sent <- append([]byte{silentLease}, e.first...)
-				continue
-			}
-			body, err := VerifySigned(e.world.auth.PublicKey(), frame.wire)
-			var head struct {
-				Type string `json:"type"`
-			}
-			if err != nil || json.Unmarshal(body, &head) != nil {
-				e.give("a wrong signature")
-				continue
-			}
-			switch head.Type {
-			case TypeLease:
-				take(frame.wire)
-			case TypeStop:
-				e.stop = new(StopNotice)
-				_ = json.Unmarshal(body, e.stop)
-				if e.confirmsStop {
-					wire, _ := SignPayload(e.keys.signPriv, StopConfirmation{Type: TypeStopped, Digest: e.stop.Digest, Challenge: e.stop.Challenge})
-					e.control.sent <- wire
-				}
-			case TypeEnded:
-				e.ended, e.endedAt = new(EndedNotice), time.Now()
-				_ = json.Unmarshal(body, e.ended)
-			}
-		case frame := <-e.media.got:
-			if frame.typ == websocket.MessageText { // The copy of a pair whose original has not come.
-				e.countedCopies++
-				if parts := bytes.Split(frame.wire, []byte("\n")); len(parts) == 3 && !e.pairs[string(frame.wire)] {
+			do = func() {
+				if parts := bytes.Split(frame.wire, []byte("\n")); len(parts) == 3 {
+					if e.pairs[string(frame.wire)] {
+						return // The copy was quicker.
+					}
 					e.pairs[string(frame.wire)] = true
 					take(parts[1])
 					var next relayTestChallengeMsg
 					_ = json.Unmarshal(parts[2], &next)
 					challenged(next.Nonce)
+					return
 				}
-				continue
+				var plain relayTestChallengeMsg
+				if json.Unmarshal(frame.wire, &plain) == nil && plain.Type == TypeServerChallenge {
+					challenged(plain.Nonce)
+					return
+				}
+				if plain.Type == TypeServerReady {
+					e.ready = true
+					e.media.sent <- append([]byte{silentLease}, e.first...)
+					return
+				}
+				body, err := VerifySigned(e.world.auth.PublicKey(), frame.wire)
+				var head struct {
+					Type string `json:"type"`
+				}
+				if err != nil || json.Unmarshal(body, &head) != nil {
+					e.give("a wrong signature")
+					return
+				}
+				switch head.Type {
+				case TypeLease:
+					take(frame.wire)
+				case TypeStop:
+					e.stop = new(StopNotice)
+					_ = json.Unmarshal(body, e.stop)
+					if e.confirmsStop {
+						wire, _ := SignPayload(e.keys.signPriv, StopConfirmation{Type: TypeStopped, Digest: e.stop.Digest, Challenge: e.stop.Challenge})
+						e.control.sent <- wire
+					}
+				case TypeEnded:
+					e.ended = new(EndedNotice)
+					_ = json.Unmarshal(body, e.ended)
+				}
 			}
-			if frame.wire[0] != silentLease {
-				e.received = append(e.received, frame.wire)
-				continue
-			}
-			var lease Lease
-			if body, err := VerifySigned(e.world.auth.PublicKey(), frame.wire[1:]); err != nil || json.Unmarshal(body, &lease) != nil || lease.Role != e.other().role {
-				e.give("a wrong lease of the other end")
-				continue
-			}
-			if until := time.UnixMilli(lease.ExpiresMs); until.After(e.otherUntil) {
-				e.otherUntil = until
-				expired.Reset(time.Until(until))
+		case frame := <-e.media.got:
+			do = func() {
+				if frame.typ == websocket.MessageText { // The copy of a pair whose original has not come.
+					e.copies++
+					if parts := bytes.Split(frame.wire, []byte("\n")); len(parts) == 3 && !e.pairs[string(frame.wire)] {
+						e.pairs[string(frame.wire)] = true
+						take(parts[1])
+						var next relayTestChallengeMsg
+						_ = json.Unmarshal(parts[2], &next)
+						challenged(next.Nonce)
+					}
+					return
+				}
+				if frame.wire[0] != silentLease {
+					e.received = append(e.received, frame.wire)
+					return
+				}
+				var lease Lease
+				if body, err := VerifySigned(e.world.auth.PublicKey(), frame.wire[1:]); err != nil || json.Unmarshal(body, &lease) != nil || lease.Role != e.other().role {
+					e.give("a wrong lease of the other end")
+					return
+				}
+				if until := time.UnixMilli(lease.ExpiresMs); until.After(e.otherUntil) {
+					e.otherUntil = until
+					expired.Reset(time.Until(until))
+				}
 			}
 		}
+		e.world.mu.Lock()
+		do()
+		e.world.mu.Unlock()
 	}
 }
 
@@ -718,6 +730,27 @@ func TestQueuesKeepTheirLimits(t *testing.T) {
 					t.Fatalf("an endless queue: %+v", status)
 				}
 			})
+		})
+	}
+}
+
+// While only the control lane to the viewer is silent, copies over the media lane keep the session alive, and every original still
+// arrives afterwards. The viewer has to know that many of them again. The relay's own queue for them has 24 places.
+func TestCopiesWhileControlIsSilent(t *testing.T) {
+	for _, test := range []struct {
+		silent time.Duration
+		copies int
+	}{{5800 * time.Millisecond, 14}, {8 * time.Second, 19}, {9500 * time.Millisecond, 23}} {
+		synctest.Test(t, func(t *testing.T) {
+			w := newSilentWorld(t, PayloadConsoleV2)
+			before := w.viewer.copies
+			w.viewer.control.quiet(0, test.silent)
+			w.wait(test.silent - time.Millisecond)
+			if copies := w.viewer.copies - before; copies < test.copies-2 || copies > test.copies {
+				t.Fatalf("%d copies in %v", copies, test.silent)
+			}
+			w.wait(time.Second)
+			w.alive("after the originals")
 		})
 	}
 }

@@ -438,6 +438,11 @@ func TestConsoleScopeHasItsOwnDigest(t *testing.T) {
 	if half.valid() {
 		t.Fatal("an older scope has a number")
 	}
+	unknown := scope
+	unknown.payload = "frontera_console_v3"
+	if unknown.valid() || unknown.bindingBytes() != ([32]byte{}) {
+		t.Fatal("a scope with an unknown payload")
+	}
 }
 
 // prepare brings one session to where the host's keys are registered and the PC has not yet said that it runs.
