@@ -93,6 +93,8 @@ struct Stage {
     std::set<std::uint32_t> down; // What is held.
     double types_ms = 5, settles_ms = 0, lets_go_ms = 5;
     bool types = true, settles = true, loses = false, shuts = false, lets_go = true;
+    double deaf_until = 0; // What it says is on its way until then.
+    bool dies = true;      // Nothing comes any more after its process has ended.
     int left = 0, suspends = 0, gaps = 0;
 
     Content content(std::uint32_t width, std::uint32_t height) const {
@@ -160,7 +162,7 @@ struct FakeHelper final : HelperPort {
         check(read && read->message.op == staff_console::Op::ack && read->message.generation == stamp.generation, "the helper gets exactly what the viewer signed");
         check(input_settled() || screen == stamp, "no other screen before the last one is settled");
         if (stopped || left) return false;
-        if (screen != stamp) { sequence = elapsed = 0; silent_after = 0; acknowledged.reset(); }
+        if (screen != stamp) { sequence = elapsed = 0; silent_after = 0; acknowledged.reset(); account.reset(); }
         screen = stamp;
         const auto& picture = stage.taken.at(read->message.frame[8]);
         if (picture.number > silent_after) acknowledged = {read->message.frame, picture.begun};
@@ -190,8 +192,13 @@ struct FakeHelper final : HelperPort {
         under_way.push_back(std::move(event));
         return true;
     }
+    bool deaf() const { return clock.time.monotonic < stage.deaf_until; }
+    bool spent() override { return stage.dies && !deaf(); }
+    bool told_closed = false;
+    std::optional<bool> account;
+    std::optional<bool> input_released() override { return stage.loses ? std::optional(false) : account; }
     std::optional<InputAnswer> answered() override {
-        if (under_way.empty() || (under_way.front().counts && (!stage.types || clock.time.monotonic < under_way.front().ready))) return std::nullopt;
+        if (deaf() || under_way.empty() || (under_way.front().counts && (!stage.types || clock.time.monotonic < under_way.front().ready))) return std::nullopt;
         const auto event = std::move(under_way.front());
         under_way.pop_front();
         InputAnswer answer{*screen, event.number, event.counts ? staff_console::Delivery::delivered : staff_console::Delivery::refused, {}};
@@ -218,15 +225,19 @@ struct FakeHelper final : HelperPort {
         return true;
     }
     bool let_go() override {
-        if (!letting_go || !stage.lets_go || !under_way.empty() || clock.time.monotonic < *letting_go) return false;
+        if (deaf() || !letting_go || !stage.lets_go || !under_way.empty() || clock.time.monotonic < *letting_go) return false;
         letting_go.reset();
         stage.down.clear();
         return true;
     }
     void leave_input() override { if (screen && !std::exchange(left, true)) { left_at = clock.time.monotonic; ++stage.left; } }
-    bool input_closed() override { if (screen && stage.shuts) leave_input(); return screen && stage.shuts; }
+    std::optional<staff_console::Stamp> closed_screen() override {
+        if (deaf() || !screen || !stage.shuts || std::exchange(told_closed, true)) return std::nullopt;
+        leave_input();
+        return screen;
+    }
     bool input_settled() override {
-        if (screen && left && under_way.empty() && stage.settles && clock.time.monotonic >= left_at + stage.settles_ms) { screen.reset(); left = stage.shuts = false; letting_go.reset(); stage.down.clear(); }
+        if (!deaf() && screen && left && under_way.empty() && stage.settles && clock.time.monotonic >= left_at + stage.settles_ms) { screen.reset(); left = stage.shuts = told_closed = false; letting_go.reset(); stage.down.clear(); account = true; }
         return !screen;
     }
     bool input_lost() override { return stage.loses; }
@@ -240,7 +251,9 @@ struct Script {
     std::size_t whole_bytes = 2'000, tile_bytes = 500, most_tiles = 4;
     int asked = 0, blanks = 0; // The second one: without any picture that the viewer has acknowledged.
     std::size_t last_room = 0;
-    bool last_due = false, last_tiles = false;
+    bool last_due = false, last_tiles = false, last_sharp = false;
+    bool fills = false;             // Every whole picture is as large as it may be, like one of a page full of text.
+    std::vector<std::size_t> rooms; // Of every picture that was made.
 };
 Encode fake_encoder(std::shared_ptr<Script> script) {
     return [script](const EncodeTask& task, const std::function<bool()>& wanted) {
@@ -250,6 +263,7 @@ Encode fake_encoder(std::shared_ptr<Script> script) {
         script->last_room = task.room;
         script->last_due = task.due;
         script->last_tiles = task.tiles;
+        script->last_sharp = task.shown && task.shown->all_sharp();
         EncodedPicture made;
         if (!wanted()) { made.outcome = Encoding::cancelled; return made; }
         if (!script->next.empty()) {
@@ -289,12 +303,13 @@ Encode fake_encoder(std::shared_ptr<Script> script) {
             made.outcome = Encoding::tiles;
         } else {
             std::fill(after->sharp.begin(), after->sharp.end(), std::uint8_t{0});
-            made.jpeg = Jpeg(std::max(script->whole_bytes, after->digests.size()));
+            made.jpeg = Jpeg(script->fills ? task.room - whole_overhead_bytes : std::max(script->whole_bytes, after->digests.size()));
             for (std::size_t at = 0; at < after->digests.size(); ++at) made.jpeg.raw()[at] = after->digests[at][0];
             made.outcome = Encoding::whole;
             made.width = width;
             made.height = height;
         }
+        script->rooms.push_back(task.room);
         made.after = std::move(after);
         return made;
     };
@@ -308,11 +323,14 @@ struct Lines {
     std::deque<std::pair<double, std::function<void()>>> ways[2][2][2]; // The side, the lane, and to the relay or from it.
     bool silent[2][2] = {};
     double delay[2] = {};
+    double rate[2] = {}, busy[2] = {}; // Bytes in a millisecond on the way from the relay to this side, on the media lane. Zero for as many as you like.
     bool moving = false;
 
     explicit Lines(TestPort& time) : clock(time) {}
-    void send(Side side, Lane lane, bool from_relay, std::function<void()> act) {
-        ways[side][static_cast<int>(lane)][from_relay].emplace_back(clock.time.monotonic + delay[side], std::move(act));
+    void send(Side side, Lane lane, bool from_relay, std::function<void()> act, std::size_t bytes = 0) {
+        auto leaves = clock.time.monotonic;
+        if (rate[side] > 0 && lane == Lane::media && from_relay) leaves = busy[side] = std::max(leaves, busy[side]) + static_cast<double>(bytes) / rate[side];
+        ways[side][static_cast<int>(lane)][from_relay].emplace_back(leaves + delay[side], std::move(act));
         move();
     }
     void move() {
@@ -471,14 +489,16 @@ struct World {
     bool tight = false;
     void collect() {
         for (; noticed < port.media.size(); ++noticed)
-            lines.send(host_side, Lane::media, false, [this, at = noticed + 1] { lines.send(viewer_side, Lane::media, true, [this, at] { visible = at; }); });
+            lines.send(host_side, Lane::media, false, [this, at = noticed + 1] { lines.send(viewer_side, Lane::media, true, [this, at] { visible = at; }, port.media[at - 1].size()); });
         lines.move();
         port.waiting = tight ? lines.ways[host_side][1][0].size() : 0;
     }
 
     // Ten milliseconds for everybody.
+    bool scrolls = false;
     void turn(double ms = 10) {
         port.pass(ms);
+        if (scrolls) for (std::uint32_t at = 0; at < 6; ++at) stage.patches[at] = static_cast<std::uint8_t>(stage.patches[at] + 7);
         if (renewing && active()) renew();
         if (talking && port.time.monotonic - last_permit >= 100 && !agent.gone && !stop_asked) permit();
         work();
@@ -496,7 +516,8 @@ struct World {
     void run(double ms) { for (double at = 0; at < ms; at += 10) turn(); }
     // The viewer follows the rules of web/src/staff-console-view.ts, and checks what it is shown. With `minds` it also watches the line by
     // itself, as the notes next to staff_console::timing say.
-    bool minds = false, viewer_waits = false, asked_again = false;
+    bool minds = false, viewer_waits = false, asked_again = false, host_paused = false;
+    std::vector<bool> pauses; // What the host has said about it.
     double seen_paint = 0;                 // The last picture that it has painted, or the announcement.
     std::optional<double> answered_at;     // When it has sent the last acknowledgment.
     int waits = 0, wholes = 0, tiles = 0;
@@ -530,9 +551,13 @@ struct World {
                 screen = got;
                 told_control = got.control;
                 protected_screen = got.kind != staff_console::ScreenKind::ordinary;
-                viewer_waits = asked_again = false;
+                viewer_waits = asked_again = host_paused = false;
                 seen_paint = port.time.monotonic;
                 answered_at.reset();
+            } else if (got.op == staff_console::Op::paused) {
+                check(staff_console::pause_fits(got, screen) && screen.control && got.paused != host_paused, "the host speaks only of the desktop that is shown and used, and only when something has changed");
+                host_paused = got.paused;
+                pauses.push_back(got.paused);
             } else {
                 check(stamp == staff_console::Stamp{viewer_generation, viewer_mapping}, "a picture only ever belongs to the screen that was announced last");
                 auto next = shows;
@@ -572,7 +597,7 @@ struct World {
         if (op == staff_console::Op::ack) lines.send(viewer_side, Lane::media, false, [this] { lines.send(host_side, Lane::media, true, [this] { answer_heard = port.time.monotonic; }); });
     }
     double answer_heard = 0; // When the last acknowledgment has reached the host.
-    bool may_type() const { return acknowledged && acknowledged->stamp == staff_console::Stamp{viewer_generation, viewer_mapping} && !viewer_waits; }
+    bool may_type() const { return acknowledged && acknowledged->stamp == staff_console::Stamp{viewer_generation, viewer_mapping} && !viewer_waits && !host_paused; }
     void say(const std::string& text, std::uint32_t skip = 0) { // For the picture that the viewer has painted last.
         check(may_type(), "the viewer has a picture to type on");
         staff_console::Message made;
@@ -1682,7 +1707,7 @@ void new_beginnings() {
         check(it.types(World::key("3", 51)), "and typing works");
         it.stop();
         it.turn();
-        check(it.number("silence_count") == "1" && it.relay_stops() && it.agent.last(Op::ended)->confirmed, "it ends clean");
+        check(std::stoi(it.number("silence_count")) >= 1 && it.number("resync_count") == "0" && it.relay_stops() && it.agent.last(Op::ended)->confirmed, "it ends clean");
     }
     for (const bool desk : {true, false}) { // Asked for at any time, also when the picture under the tiles is lost, and with the last picture or the one before.
         for (const bool one_before : {false, true}) {
@@ -1744,25 +1769,38 @@ void new_beginnings() {
             it.same_screen(generation, "after a slow moment");
         }
     }
-    { // Only the host has noticed something, because an answer was late. It goes on by itself, also on a sign-in page.
+    for (const bool desk : {true, false}) { // Only the host has noticed something, because an answer was late. A desktop goes on by itself. On a sign-in page the technician has to look again.
         World it;
+        if (desk) it.desktop(wide, high);
         it.renew_ms = 300;
         it.start().run(300);
+        check(it.types(World::key("1", 49)), "somebody types");
         const auto before = it.viewer_generation;
         it.painting = false;
         it.stage.shade = 5;
-        check(it.until([&] { return it.attempt->suspended(); }) && it.active(), "no answer for a second and a half");
+        const auto wholes = it.wholes;
+        check(it.until([&] { return desk ? it.attempt->suspended() : it.viewer_generation > before; }) && it.active(), "no answer for a second and a half");
         it.painting = true;
-        it.answer(staff_console::Op::ack, *it.received);
-        it.acknowledged = it.received;
-        it.shows = it.stage.taken.at(it.received->id[8]).content;
-        it.attempt->step();
-        check(it.attempt->suspended(), "a late answer is not enough");
-        const bool on = it.until([&] { return !it.attempt->suspended(); });
-        check(on && it.viewer_generation == before, "the next picture is, without a new screen: " + std::to_string(on) + ", " + std::to_string(it.viewer_generation - before) + " new, " + it.ending());
-        const auto trip = it.port.time.monotonic - it.stage.taken.at(it.acknowledged->id[8]).begun, painted = it.port.time.monotonic - it.painted_at;
-        const bool works = it.types(World::key("a", 65));
-        check(works, "and typing works: picture begun " + std::to_string(trip) + " ms ago, painted " + std::to_string(painted) + " ms ago, typed " + std::to_string(it.stage.typed.size()) + ", " + std::to_string(it.stage.keys.size()) + " came, " + std::to_string(it.viewer_generation - before) + " new, " + it.ending() + ", code " + it.number("code") + ", suspended " + std::to_string(it.attempt->suspended()) + ", shut " + std::to_string(it.stage.shuts) + ", left " + std::to_string(it.stage.left) + ", paints " + std::to_string(it.stage.paints.size()));
+        if (desk) {
+            it.answer(staff_console::Op::ack, *it.received);
+            it.acknowledged = it.received;
+            it.shows = it.stage.taken.at(it.received->id[8]).content;
+            it.attempt->step();
+            check(it.attempt->suspended(), "a late answer is not enough");
+        }
+        check(it.until([&] { return it.may_type() && !it.attempt->suspended(); }) && it.viewer_generation == before + (desk ? 0 : 1), desk ? "the next picture is" : "a new page begins, once");
+        check(desk || it.wholes > wholes, "with a whole picture");
+        check(it.types(World::key("a", 65)) && it.active(), "and typing works");
+    }
+    for (const bool control : {true, false}) { // A page whose first picture is late. Nobody could have typed on it, so it stays.
+        World it;
+        it.renew_ms = 300;
+        it.controls = control;
+        it.stage.hangs = true;
+        it.start().run(1'800);
+        it.stage.hangs = false;
+        check(it.until([&] { return it.may_type() && !it.attempt->suspended(); }) && it.viewer_generation == 1 && it.active(), "a first picture that was late");
+        if (control) check(it.types(World::key("1", 49)) && it.viewer_generation == 1, "and the same page takes the first digit");
     }
 }
 
@@ -1911,6 +1949,16 @@ void outcomes() {
         check(it.relay_stops() && it.agent.last(Op::ended)->confirmed, "nothing is left over");
         it.finish();
     }
+    for (const auto between : {Encoding::none, Encoding::oversize, Encoding::cancelled, Encoding::expired, Encoding::invalid_capture, Encoding::unchanged}) { // Errors that are not one after another say nothing about the encoder.
+        World it;
+        it.desktop(wide, high);
+        for (int at = 0; at < 10; ++at) { it.script->next.push_back(Encoding::codec_error); it.script->next.push_back(Encoding::codec_error); it.script->next.push_back(between); }
+        it.start();
+        check(it.until([&] { return it.may_type(); }, 5'000) && it.active(), "twenty errors, and never three in a row");
+        it.stop();
+        it.turn();
+        check(it.number("codec_error_count") == "20", "all of them counted");
+    }
     { // An encoder that never works.
         World it;
         it.script->next.assign(50, Encoding::codec_error);
@@ -2014,6 +2062,7 @@ void reasons() {
     };
     for (const auto& way : ways) {
         World it;
+        if (way.trigger == "picture_stale") it.desktop(); // A lock or sign-in page would begin anew long before that.
         it.start().run(400);
         check(it.may_type(), "a screen");
         way.act(it);
@@ -2028,9 +2077,10 @@ void reasons() {
             const auto at = pair.find('=');
             const auto value = at == pair.npos ? std::string() : pair.substr(at + 1);
             const bool number = !value.empty() && value.size() < 20 && value.find_first_not_of("0123456789") == value.npos;
-            check(at > 0 && at <= 40 && (pair.starts_with("origin=") || value == "unavailable" || number), "a number: " + pair);
+            check(at > 0 && at <= 40 && (pair.starts_with("origin=") || pair.starts_with("input_first=") || pair.starts_with("input_kind=") || value == "unavailable" || number), "a number: " + pair);
         }
-        check(count == 22 && closing->summary.size() < 700, "all of them, and no more: " + std::to_string(count));
+        check(count >= 23 && count <= 33 && closing->summary.size() < 900, "all of them, and no more: " + std::to_string(count));
+        check(it.number("input_first") == (way.trigger == "input_unsettled" ? "result_unknown" : "none") && (count == 23) == (way.trigger != "input_unsettled"), "and about input only when there is something to say: " + closing->summary);
         it.relay.host->closed(Lane::control); // Whatever goes wrong afterwards changes nothing about it.
         it.stop_asked = true;
         it.run(100);
@@ -2149,6 +2199,193 @@ void storms() {
     check(silent > 250 && screens > 600 && pictures > 7'000 && typed > 5'000 && resyncs > 100 && confirmed == seeds, "everything happened often, and every end was clean");
 }
 
+// ---- what the helper has left behind
+
+// A helper ends right after it has given everything back. Its account and the word about its end come in the same turn, in either order.
+void departures() {
+    for (const bool desk : {true, false}) for (const double late : {0.0, 10.0, 100.0, 240.0}) for (const bool next_at_once : {false, true}) for (const bool account : {true, false}) {
+        const std::string what = std::string(desk ? "desktop" : "page") + ", words after " + std::to_string(static_cast<int>(late)) + " ms" + (next_at_once ? ", the next helper at once" : "") + (account ? "" : ", no account");
+        World it;
+        if (desk) it.desktop();
+        it.start().run(300);
+        it.talking = false;
+        it.permit();
+        if (desk) { // A key is held.
+            it.say(World::key("Shift", 16));
+            check(it.until([&] { return it.stage.down.size() == 1; }), "a key is down");
+        } else { // The last digit is on its way. Without an account nobody ever hears what became of it.
+            it.stage.types = account;
+            it.say(World::key("4", 52));
+        }
+        it.stage.shuts = true; // The page is gone.
+        it.stage.settles = account;
+        it.stage.deaf_until = it.port.time.monotonic + 10 + late;
+        it.port.pass(10);
+        auto gone = World::message(Op::helper_gone);
+        gone.helper = 5;
+        gone.planned = true;
+        it.agent.say(gone);
+        it.sees.reset();
+        it.stage.ordinary = false;
+        it.stage.front = it.believed = 2;
+        if (next_at_once) it.give_helper(6);
+        const auto began = it.port.time.monotonic;
+        it.attempt->step();
+        it.until([&] { return !it.active(); }, 400);
+        if (!account) {
+            check(!it.active() && it.ending() == "input_unsettled" && it.number("input_first") == "helper_exit_owed" && it.number("input_helper") == "5" && it.number("input_held") == (desk ? "1" : "0"), "without an account nobody goes on: " + what + ": " + it.ending() + " " + it.number("input_first"));
+            check(it.port.time.monotonic - began <= late + 20, "and nobody waits once nothing more can come: " + what);
+            continue;
+        }
+        check(it.active(), "what was given back is given back: " + what + ", " + it.ending() + " " + it.number("input_first"));
+        it.talking = true;
+        if (!next_at_once) it.give_helper(6); else it.helper = 6;
+        check(it.until([&] { return it.may_type(); }) && it.types(World::key("a", 65)), "and the next helper goes on: " + what);
+        it.stop();
+        it.turn();
+        check(it.relay_stops() && it.agent.last(Op::account)->complete && it.agent.last(Op::ended)->confirmed, "with a clean end: " + what);
+        it.finish();
+    }
+    for (const bool ends : {false, true}) { // Its words never come, and nobody can say that they never will.
+        World it;
+        it.desktop();
+        it.start().run(300);
+        if (ends) { it.say(World::key("Shift", 16)); it.run(30); }
+        it.talking = false;
+        it.stage.deaf_until = 1e18;
+        auto gone = World::message(Op::helper_gone);
+        gone.helper = 5;
+        gone.planned = true;
+        it.agent.say(gone);
+        it.run(200);
+        check(it.active(), "they may take a moment");
+        it.run(100);
+        check(it.active() != ends, ends ? "and no more than that" : "with nothing held nothing is missing");
+    }
+}
+
+// Which step it was after which some input could never be accounted for.
+void first_failures() {
+    struct Way { std::string first, kind; std::function<void(World&)> act; };
+    const auto other_screen = [](World& it) { it.sees->layout = 9; };
+    const std::vector<Way> ways{
+        {"result_unknown", "key", [](World& it) { it.stage.outcomes = {staff_console::Delivery::unknown}; it.say(World::key("Home", 36)); it.say(World::move(3)); it.run(50); }},
+        {"result_unknown", "button", [](World& it) { it.stage.outcomes = {staff_console::Delivery::delivered, staff_console::Delivery::unknown}; it.say(World::move(3)); it.say("{\"type\":\"button\",\"button\":0,\"down\":true}"); it.say(World::key("Home", 36)); it.run(50); }},
+        {"released_incomplete", "key", [](World& it) { it.say(World::move(3)); it.run(20); it.stage.loses = true; it.run(20); }},
+        {"release_timeout", "key", [&](World& it) { it.say(World::key("Shift", 16, false)); it.run(30); it.stage.settles = false; other_screen(it); it.run(2'700); }},
+        {"settlement_timeout", "key", [&](World& it) { it.stage.settles = false; other_screen(it); it.run(2'700); }},
+        {"suspend_timeout", "key", [](World& it) { it.stage.lets_go = false; it.lines.hush(viewer_side, true); it.run(4'200); }},
+        {"helper_exit_owed", "key", [](World& it) { it.talking = false; it.stage.settles = false; auto gone = World::message(Op::helper_gone); gone.helper = 5; gone.planned = true; it.agent.say(gone); it.run(20); }},
+    };
+    for (const auto& way : ways) {
+        World it;
+        it.desktop(wide, high);
+        it.renew_ms = 300;
+        it.start().run(300);
+        check(it.types(World::key("Shift", 16)), "a key is held");
+        const auto generation = std::to_string(it.viewer_generation), mapping = std::to_string(it.viewer_mapping);
+        way.act(it);
+        check(!it.active() && it.ending() == "input_unsettled" && it.number("input_first") == way.first, "the first step is " + way.first + ", not " + it.number("input_first") + " with " + it.ending());
+        check(it.number("input_kind") == way.kind && it.number("input_helper") == "5" && it.number("input_generation") == generation && it.number("input_mapping") == mapping, "about the event and the screen that it was: " + it.agent.last(Op::closing)->summary);
+        check(it.number("input_held") == (way.first == "release_timeout" ? "0" : "1"), "with what was down by then: " + way.first + " " + it.number("input_held"));
+        const auto started = std::stoi(it.number("input_started")), finished = std::stoi(it.number("input_finished")), dispatch = std::stoi(it.number("input_dispatch"));
+        check(started >= 1 && finished <= started && dispatch >= 1 && dispatch <= started && started <= 4, "and how many events there were");
+        if (way.first == "result_unknown") check(dispatch == (way.kind == "key" ? 2 : 3) && it.number("input_released") == "missing", "the very one that nobody knows about, and nothing made up: " + std::to_string(dispatch));
+        if (way.first == "released_incomplete") check(it.number("input_released") == "0", "its own word about it");
+        check(it.number("input_unbroken") == "missing" && it.agent.last(Op::closing)->summary.size() <= control::max_summary, "what nobody knows is left out");
+    }
+}
+
+// ---- input that the host refuses while the viewer sees nothing wrong
+
+// Pictures go on, and only the viewer's renewals are missing. The technician is told, and nothing that he types gets lost unseen.
+void pauses() {
+    for (const double ms : {2'000.0, 3'000.0, 6'000.0, 8'000.0}) {
+        Desk it;
+        const auto generation = it.viewer_generation;
+        check(it.types(World::key("Shift", 16)) && it.pauses.empty(), "nothing to say on a good line");
+        it.lines.hush(viewer_side, true, true, false);
+        const auto began = it.port.time.monotonic;
+        std::optional<double> told;
+        std::size_t said = 0;
+        while (it.port.time.monotonic - began < ms) {
+            it.change(static_cast<std::uint32_t>(it.port.time.monotonic / 10));
+            if (it.may_type() && static_cast<int>(it.port.time.monotonic) % 50 == 0) { it.say(World::key("a", 65)); ++said; }
+            it.turn();
+            check(!it.viewer_waits, "the viewer sees one picture after another");
+            if (it.host_paused && !told) told = it.port.time.monotonic - began;
+            if (!told) check(!it.attempt->suspended() || it.port.time.monotonic - began < 1'560, "the host does not keep that for itself");
+        }
+        check(told && *told >= 1'150 && *told <= 1'560, "he is told as soon as nothing is typed any more: " + std::to_string(told.value_or(-1)));
+        check(it.stage.keys.size() - it.stage.typed.size() <= 1, "so at most what was on its way is lost: " + std::to_string(it.stage.keys.size() - it.stage.typed.size()) + " of " + std::to_string(said));
+        const auto typed = it.stage.typed.size();
+        it.lines.hush(viewer_side, false);
+        check(it.until([&] { return it.goes_on(); }) && it.pauses == std::vector<bool>{true, false} && it.stage.typed.size() == typed, "and again when it is over, once, and nothing from before is typed");
+        check(it.types(World::key("b", 66)), "then typing works");
+        it.same_screen(generation, "after a pause");
+    }
+    for (const int kind : {0, 1, 2}) { // To look only, a sign-in page, and a UAC prompt. There is nothing to pause, or the screen itself says it.
+        World it;
+        it.renew_ms = 300;
+        if (kind == 0) { it.desktop(wide, high); it.controls = false; }
+        if (kind == 2) it.sees = Observation{true, 2, Lock::unlocked, 1, false, Desktop::winlogon, true, 1, 5, 3, 64, 48, Coverage::local_verified};
+        it.start().run(400);
+        it.lines.hush(viewer_side, true, true, false);
+        it.run(4'000);
+        it.lines.hush(viewer_side, false);
+        it.run(1'000);
+        check(it.active() && it.pauses.empty(), "nothing is said about another kind of screen");
+    }
+    { // The desktop changes while it is paused. The new one begins without that.
+        Desk it;
+        const auto before = it.viewer_generation;
+        it.lines.hush(viewer_side, true, true, false);
+        check(it.until([&] { return it.host_paused; }), "paused");
+        it.lines.hush(viewer_side, false);
+        it.sees->layout = 9;
+        check(it.until([&] { return it.viewer_generation > before && it.goes_on(); }) && it.types(World::key("a", 65)) && it.active(), "and a new screen is not");
+    }
+}
+
+// Pictures that are as large as they may be, while somebody scrolls without a pause, on lines that need a second for one of them.
+void slow_lines() {
+    struct Case { double kbit; std::size_t most; };
+    for (const auto& line : {Case{240, 16 * 1'024}, Case{130, 8 * 1'024}}) {
+        Desk it(20);
+        it.script->fills = it.scrolls = true;
+        it.lines.rate[viewer_side] = line.kbit / 8;
+        const auto generation = it.viewer_generation;
+        it.run(5'000);
+        it.lines.hush(viewer_side, true);
+        it.run(4'500);
+        it.lines.hush(viewer_side, false);
+        const auto back = it.port.time.monotonic;
+        const auto first = it.script->rooms.size();
+        check(it.until([&] { return it.goes_on(); }, 8'000), "the picture comes back at " + std::to_string(line.kbit) + " kbit/s");
+        const auto took = it.port.time.monotonic - back;
+        const auto& rooms = it.script->rooms;
+        check(std::all_of(rooms.begin() + static_cast<std::ptrdiff_t>(first), rooms.end(), [](auto room) { return room <= 16 * 1'024; }) && *std::min_element(rooms.begin() + static_cast<std::ptrdiff_t>(first), rooms.end()) == line.most, "with small pictures only, and smaller ones after one that was too slow");
+        it.same_screen(generation, "on a slow line");
+        std::cout << "At " << line.kbit << " kbit/s the technician goes on " << took << " ms after the line is back\n";
+        if (line.kbit < 200) continue; // Below what this is made for, it only has to come back.
+        it.run(3'000);
+        check(*std::max_element(rooms.end() - 3, rooms.end()) >= 32 * 1'024 && it.goes_on(), "and then they are as large as before");
+    }
+    { // Nothing is made sharper until typing is back, and nothing is taken for sharp that is not.
+        Desk it;
+        it.change(0, 6); // A whole picture, and nothing of it is sharp yet.
+        check(it.until([&] { return it.picture_travels(); }), "a new overview is on its way");
+        const auto tiles = it.tiles;
+        it.lines.hush(viewer_side, true);
+        it.run(3'000);
+        it.lines.hush(viewer_side, false);
+        check(it.until([&] { return it.goes_on(); }) && it.script->last_sharp && it.tiles <= tiles + 2, "it comes back without more than it needs: " + std::to_string(it.tiles - tiles));
+        check(it.until([&] { return it.tiles >= tiles + 6 && !it.script->last_sharp; }) || it.tiles >= tiles + 6, "and only then everything gets sharp");
+        it.run(1'000);
+        check(it.script->last_sharp && it.tiles >= tiles + 6, "all of it");
+    }
+}
+
 // With Windows' own encoder in place of the made-up one.
 void real_pictures() {
     World it(true);
@@ -2168,7 +2405,7 @@ int main(int count, char** values) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || !crypto::ready()) return 1;
     const std::vector<std::pair<std::string, void (*)()>> groups{{"whole", whole}, {"permissions", permissions}, {"helpers", helpers}, {"stops", stops}, {"typing", typing}, {"chaos", chaos}, {"real_pictures", real_pictures}, {"silences", silences},
         {"slow_recovery", slow_recovery}, {"bursts", bursts}, {"one_picture_in_the_queue", one_picture_in_the_queue}, {"stops_in_silence", stops_in_silence}, {"late_receipts", late_receipts}, {"new_beginnings", new_beginnings},
-        {"control_comes_later", control_comes_later}, {"placements", placements}, {"outcomes", outcomes}, {"reasons", reasons}, {"long_day", long_day}, {"storms", storms}};
+        {"control_comes_later", control_comes_later}, {"placements", placements}, {"outcomes", outcomes}, {"reasons", reasons}, {"departures", departures}, {"first_failures", first_failures}, {"pauses", pauses}, {"slow_lines", slow_lines}, {"long_day", long_day}, {"storms", storms}};
     const std::set<std::string> wanted(values + 1, values + count);
     try {
         for (const auto& [name, run] : groups) if (wanted.empty() || wanted.contains(name)) run();

@@ -158,6 +158,7 @@ public:
     // Console: a switch ends the screen before and its pictures. A screen announces the next one. Then one picture at a time.
     bool send_switch(std::uint32_t generation);
     bool send_screen(const staff_console::Message& screen);
+    bool send_paused(bool paused); // About the desktop that was announced last, and only about one.
     // The picture gets its identifier here, with the random part that the helper has made for it. Then `accept` decides whether it counts: the exact capture, its age and what is
     // allowed now. Only then is it sent, in the same step, and only when nothing else waits for the line. Refused or too old, nothing is
     // sent and the attempt goes on. If it cannot be sent after it was accepted, the attempt ends, so that nobody waits for a picture that

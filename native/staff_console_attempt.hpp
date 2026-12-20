@@ -59,9 +59,11 @@ public:
     virtual bool suspend() { return false; }
     virtual bool let_go() { return false; }
     virtual void leave_input() {}                  // The screen is gone here. No more events follow for it.
-    virtual bool input_closed() { return false; }  // The helper has closed the screen that has input now, whoever wanted that.
+    virtual std::optional<staff_console::Stamp> closed_screen() { return std::nullopt; } // Once: the helper has closed this screen, whoever wanted that. Everything of it can be settled by then.
     virtual bool input_settled() { return true; }  // Nothing of any screen is open.
     virtual bool input_lost() { return false; }    // Something that was typed or held will never be accounted for.
+    virtual std::optional<bool> input_released() { return std::nullopt; } // What its last account said: everything that was held is let go of.
+    virtual bool spent() { return true; }          // Its process has ended, and everything that it had ever said was heard.
 };
 
 class ConsoleAttempt final : private TransportObserver {
@@ -74,6 +76,8 @@ public:
     // Events that wait here, and those that the helper has. After a short silence all come at once that were made in it, and the viewer
     // goes on sending for `slow_ms`. They then leave at the rate that the helper takes.
     static constexpr std::size_t max_typed = 256, max_under_way = 16;
+    static constexpr std::size_t recovery_room = 16 * 1'024, small_recovery_room = 8 * 1'024; // For a picture that only has to bring typing back.
+    static constexpr double last_words_ms = 250; // So long what a helper had said before its process ended may take to get here.
     static constexpr int codec_tries = 3; // So many in a row, and the encoder is broken. One alone can happen when memory is short.
 
     using OpenHelper = std::function<std::unique_ptr<HelperPort>(const control::Message&)>;
@@ -111,6 +115,9 @@ private:
     void hear_input();
     void leave_screen();
     void begin_anew();
+    void finish_helper(bool at_once = false);
+    void take_helper(const control::Message& message);
+    void tell_pause();
     void pause_input(bool leaves_down = false);
     void answer(bool helpers_clean);
     void stop(staff_console::End why, std::string_view reason, std::string_view origin = "peer");
@@ -159,12 +166,18 @@ private:
     std::optional<Pending> pending_; // On its way. Nothing else is made or sent meanwhile.
     staff_console::FrameId encoding_over_{}; // The picture that the encoder compares with.
     std::size_t encoding_room_ = 0, whole_room_ = 0; // What it may use now, and what the last whole picture could use.
+    bool encoding_changes_ = false; // It was told that everything is sharp, so that it sends only what has changed.
 
     staff_console::LineWatch line_;
     bool helper_knows_ = false; // It has heard of this screen, with the first picture that was painted on it.
     bool let_go_ = true; // After the line has fallen silent: the helper has nothing more to let go of.
     double let_go_by_ = 0;
-    bool announced_control_ = false; // What the viewer was told with this screen.
+    bool announced_control_ = false, told_paused_ = false; // What the viewer was told with this screen, and since.
+    staff_console::ScreenKind kind_ = staff_console::ScreenKind::unknown; // Of it.
+    bool interactive_ = false; // The technician may have typed on it.
+    struct Gone { std::uint32_t helper = 0; double by = 0; };
+    std::optional<Gone> gone_; // Its process has ended. `helper_` is there only for its last words.
+    std::optional<control::Message> next_helper_; // It came meanwhile.
     std::optional<double> left_by_;  // Until when the helper has to say that everything of the last screen came back.
 
     struct Typed { // One event that still waits for its turn, or the word that a picture was painted. It is wiped when it goes.
@@ -183,8 +196,22 @@ private:
         bool matters = true; // When it is refused.
         staff_console::Effect effect{};
         std::uint32_t slot = 0;
+        std::string_view kind = "none";
     };
     bool leaves_down(const Sent& word) const;
+
+    // About the screen that the helper had last: what is known here when something of it is never accounted for. Kinds and counts only.
+    struct InputFacts {
+        std::string_view first = "none"; // Which step it was.
+        std::uint32_t helper = 0, dispatch = 0;
+        staff_console::Stamp stamp;
+        std::string_view kind = "none";  // Of that event: the one in doubt, or else the last one that was more than a move.
+        std::size_t held = 0, started = 0, finished = 0; // Keys and buttons that are down as far as anybody here knows. Events that went to the helper, and those that it has answered.
+        std::optional<bool> released, unbroken;          // Only what the helper has said. A page that has closed was not unbroken.
+    };
+    void input_fails(std::string_view step, const Sent* word = nullptr);
+    InputFacts input_;
+    std::optional<InputFacts> first_failure_; // As it was then. What is cleaned up afterwards changes nothing about it.
     std::deque<Sent> under_way_;
     std::set<std::uint32_t> held_; // Keys and buttons that are down on this screen.
     staff_console::InputRate rate_{24};

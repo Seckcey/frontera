@@ -505,6 +505,15 @@ bool PeerTransport::send_screen(const staff_console::Message& screen) {
     return true;
 }
 
+bool PeerTransport::send_paused(bool paused) {
+    staff_console::Message message;
+    message.op = staff_console::Op::paused;
+    message.generation = stamp_.generation;
+    message.mapping = stamp_.mapping;
+    message.paused = paused;
+    return staff_console::pause_fits(message, screen_) && send_message(message);
+}
+
 std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff_console::Stamp stamp, View jpeg, const std::array<std::uint8_t, 16>& nonce, double fresh_until, const Accept& accept) {
     if (stamp != stamp_ || jpeg.empty() || jpeg.size() > staff_console::max_picture_record_bytes) return std::nullopt;
     staff_console::Message message;

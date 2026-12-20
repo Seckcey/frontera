@@ -29,9 +29,12 @@ public:
     bool suspend() override;
     bool let_go() override;
     void leave_input() override;
-    bool input_closed() override;
+    std::optional<staff_console::Stamp> closed_screen() override;
     bool input_settled() override;
     bool input_lost() override;
+    std::optional<bool> input_released() override;
+    bool spent() override;
+    bool input_closed(); // The helper has closed the screen that has input now, and it is not settled yet.
 
 private:
     void poll();
@@ -45,6 +48,8 @@ private:
 
     std::optional<staff_console::Stamp> screen_; // The one that has input, or that is not settled yet.
     bool left_ = false, shut_ = false, lost_ = false; // We have left it; the helper has closed it.
+    std::optional<staff_console::Stamp> closed_screen_; // Not told yet. It can be settled by then.
+    std::optional<bool> released_;                      // What the helper said last about the screen that it had last.
     bool suspending_ = false, let_go_ = false;        // It was asked to let go of everything, and has not answered yet; it has.
     std::uint32_t sent_ = 0, heard_ = 0;         // The last event that went to this helper, and the last one that came back.
     std::deque<InputAnswer> answers_;

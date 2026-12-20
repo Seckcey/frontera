@@ -75,7 +75,10 @@ bool SharedHelper::painted(staff_console::Stamp stamp, View proof) {
     message.stamp = stamp;
     message.proof.assign(proof.begin(), proof.end());
     if (!link_->send(message)) return false;
-    if (!screen_) left_ = shut_ = suspending_ = let_go_ = false;
+    if (!screen_) {
+        left_ = shut_ = suspending_ = let_go_ = false;
+        released_.reset();
+    }
     screen_ = stamp;
     return true;
 }
@@ -107,6 +110,7 @@ void SharedHelper::hear_input(const PeerMessage& message) {
     }
     if (message.op == SlotOp::suspended) {
         if (!message.inputs_released || message.delivery_doubted) lost_ = true;
+        released_ = message.inputs_released;
         suspending_ = false;
         let_go_ = true;
         return;
@@ -117,8 +121,10 @@ void SharedHelper::hear_input(const PeerMessage& message) {
             left_ = false;
         }
         shut_ = true;
+        closed_screen_ = message.stamp;
         return leave_input();
     }
+    released_ = message.inputs_released;
     if (!(message.work_settled && message.inputs_released) || message.delivery_doubted) lost_ = true; // Nothing later makes that good.
     screen_.reset();
     left_ = shut_ = suspending_ = let_go_ = false;
@@ -160,7 +166,17 @@ std::optional<InputAnswer> SharedHelper::answered() {
     return answer;
 }
 
+std::optional<staff_console::Stamp> SharedHelper::closed_screen() { poll(); return std::exchange(closed_screen_, std::nullopt); }
+std::optional<bool> SharedHelper::input_released() { poll(); return released_; }
 bool SharedHelper::input_closed() { poll(); return screen_ && shut_; }
+
+// What had arrived before the link broke is still read, so the link is asked first.
+bool SharedHelper::spent() {
+    const bool over = link_->failed();
+    poll();
+    return over;
+}
+
 bool SharedHelper::input_settled() { poll(); return !screen_; }
 bool SharedHelper::input_lost() { poll(); return lost_; }
 
