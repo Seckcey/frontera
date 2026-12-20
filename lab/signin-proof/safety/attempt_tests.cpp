@@ -79,6 +79,7 @@ struct Stage {
     std::map<std::uint32_t, std::uint8_t> patches; // Other tiles of it.
     bool hangs = false, refuses = false, wrong = false, ordinary = false;
     double takes_ms = 20, lasts_ms = 1e9; // How long a picture is good, from when it was asked for.
+    bool release_work = false;            // The capture that hangs comes back now.
     int asked = 0, given = 0, live = 0;
     struct Taken { Content content; double begun = 0; int number = 0; };
     std::map<std::uint8_t, Taken> taken; // By the first byte of the helper's own number for it.
@@ -123,6 +124,7 @@ struct FakeHelper final : HelperPort {
         return true;
     }
     std::optional<CaptureAnswer> finished() override {
+        if (work && std::exchange(stage.release_work, false)) ready = clock.time.monotonic;
         if (!work || stage.hangs || (!stopped && clock.time.monotonic < ready)) return std::nullopt;
         CaptureAnswer answer{*std::exchange(work, std::nullopt), {}, until, {}};
         answer.nonce.fill(static_cast<std::uint8_t>(stage.asked % 255 + 1));
@@ -545,6 +547,7 @@ struct World {
                 }
                 colors.emplace_back(got.generation, next[0]);
                 ++pictures;
+                check(!answered_at || stage.taken.at(got.frame[8]).begun >= answer_heard, "a picture is never from before the last answer had arrived");
                 received = staff_console::FrameRef{stamp, got.frame};
                 if (!painting) continue;
                 shows = std::move(next);
@@ -566,7 +569,9 @@ struct World {
         made.mapping = frame.stamp.mapping;
         made.frame = frame.id;
         relay.answer(made);
+        if (op == staff_console::Op::ack) lines.send(viewer_side, Lane::media, false, [this] { lines.send(host_side, Lane::media, true, [this] { answer_heard = port.time.monotonic; }); });
     }
+    double answer_heard = 0; // When the last acknowledgment has reached the host.
     bool may_type() const { return acknowledged && acknowledged->stamp == staff_console::Stamp{viewer_generation, viewer_mapping} && !viewer_waits; }
     void say(const std::string& text, std::uint32_t skip = 0) { // For the picture that the viewer has painted last.
         check(may_type(), "the viewer has a picture to type on");
@@ -1705,6 +1710,23 @@ void new_beginnings() {
         it.run(300);
         check(!it.stage.gaps && it.viewer_generation == before && it.active() && it.types(World::key("b", 66)), "and no number is missing afterwards: " + std::to_string(it.stage.gaps) + ", " + std::to_string(it.viewer_generation - before) + " new");
     }
+    { // The computer itself was slow for a moment, while its desktop rests. The viewer waits for a fresh picture then, and gets it at once.
+        Desk it;
+        const auto generation = it.viewer_generation;
+        for (int round = 0; round < 5; ++round) {
+            const auto shown = it.shown;
+            check(it.until([&] { return it.shown > shown; }), "a resting desktop");
+            it.stage.takes_ms = 1e9; // One capture that hangs for a while. It is too old when it comes, and the next one is made.
+            check(it.until([&] { return it.viewer_waits; }), "no picture for a second and a half");
+            it.stage.takes_ms = 20;
+            it.stage.release_work = true;
+            const auto before = it.shown;
+            check(it.until([&] { return it.shown > before; }), "a picture again");
+            const auto painted = it.port.time.monotonic;
+            check(it.until([&] { return it.goes_on(); }) && it.port.time.monotonic - painted <= 300, "and the one that brings everything back follows at once: " + std::to_string(it.port.time.monotonic - painted));
+            it.same_screen(generation, "after a slow moment");
+        }
+    }
     { // Only the host has noticed something, because an answer was late. It goes on by itself, also on a sign-in page.
         World it;
         it.renew_ms = 300;
@@ -1772,6 +1794,23 @@ void placements() {
             check(it.relay_stops() && it.agent.last(Op::account)->complete && it.agent.last(Op::ended)->confirmed, "and nothing is missing at the end");
             it.finish();
         }
+    { // A key that Windows has got while its desktop went away. It is up again, so its helper may leave before it has said anything more.
+        World it;
+        it.desktop();
+        it.start().run(300);
+        it.stage.placements = {InputPlacement::closed};
+        it.stage.settles = false;
+        it.say(World::key("Shift", 16));
+        check(it.until([&] { return it.stage.typed.size() == 1; }) && it.stage.down.empty(), "nothing is down");
+        it.turn();
+        it.talking = false;
+        auto gone = World::message(Op::helper_gone);
+        gone.helper = 5;
+        gone.planned = true;
+        it.agent.say(gone);
+        it.run(50);
+        check(it.active(), "and that is no reason to end: " + it.ending());
+    }
     { // The end of a key that was one step never holds anything up.
         World it;
         it.start().run(300);
