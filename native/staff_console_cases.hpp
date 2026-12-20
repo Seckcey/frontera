@@ -1,6 +1,6 @@
 #pragma once
 
-// Reads the shared frontera_console_v1 cases for the two native tests.
+// Reads the shared frontera_console_v2 cases for the two native tests.
 
 #include <fstream>
 #include <iostream>
@@ -27,6 +27,9 @@ inline std::vector<std::string> lines(const char* path) {
     }
     return all;
 }
+
+// The state machine has the traces and everything that happens in them. All other cases are about the messages.
+inline bool of_trace(const std::string& line) { return line.starts_with("trace ") || (line[0] >= '0' && line[0] <= '9'); }
 
 template <typename Run>
 int run(int count, char** values, const char* name, Run run) {

@@ -136,7 +136,7 @@ export interface RenewalObservation {
 export interface TunnelCallbacks {
   readonly staffViewer?: true;
   /* staff-viewer:begin */
-  // Chosen before connecting, never guessed. The bootstrap and the signed manifest must then both name frontera_console_v1, and
+  // Chosen before connecting, never guessed. The bootstrap and the signed manifest must then both name frontera_console_v2, and
   // every picture, answer and input record carries it: screens that change, one picture at a time. Without it this client works as
   // it always has, and refuses a bootstrap or manifest that names a payload.
   readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void };

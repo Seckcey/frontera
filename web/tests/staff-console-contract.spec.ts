@@ -2,28 +2,167 @@ import { expect, test } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import sodium from 'libsodium-wrappers-sumo';
+import { signConsole } from '../src/staff-console-proof';
 import { ConsoleState, ViewerScreen, type ConsoleObservation, type ConsoleScope, type Delivery, type FrameRef, type InputEffect, type Owed } from '../src/staff-console-state';
-import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, type ConsoleDirection, type ConsoleMessage, type StopCoverage } from '../src/staff-console-records';
+import * as records from '../src/staff-console-records';
+import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, tileCount, tileRect, type ConsoleDirection, type ConsoleMessage, type StopCoverage, type Tile, type TileRect } from '../src/staff-console-records';
+import { tilePictureFits } from '../src/staff-console-tiles';
 
 // The Agent keeps a copy of this file and checks the same hash, so the three versions cannot drift apart.
-const SHARED_SHA256 = '114c26c799cca8ac0b1e3b54784bae1b742ef8050aec02a04bc41bbb76bfa05b';
+const SHARED_SHA256 = '48e781a592f884a0a2b6e08da7e6bfdda4a6f69b284e18daf85767c0f3976a98';
 const text = readFileSync(fileURLToPath(new URL('../../native/staff_console_vectors.txt', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 const lines = text.split('\n').filter(line => line && !line.startsWith('#'));
+// The state machine has the traces and everything that happens in them. All other cases are about the messages.
+const ofTrace = (line: string): boolean => /^(trace |\d)/.test(line);
+const cases = (type: string): string[][] => lines.filter(line => !ofTrace(line) && line.startsWith(type + ' ')).map(line => line.split(' ').slice(1));
+const unhex = (hex: string): Uint8Array => new Uint8Array(Buffer.from(hex === '-' ? '' : hex, 'hex'));
 
 test('the shared console cases are the agreed copy', () => {
   expect(createHash('sha256').update(text).digest('hex')).toBe(SHARED_SHA256);
 });
 
 test('console messages accept and refuse the shared cases and encode to the same bytes', () => {
-  const messages = lines.filter(line => line.startsWith('message '));
-  expect(messages.length).toBeGreaterThanOrEqual(86);
-  for (const line of messages) {
-    const [, name, direction, verdict, hex = ''] = line.split(' ') as [string, string, ConsoleDirection, string, string?];
-    const bytes = new Uint8Array(Buffer.from(hex === '-' ? '' : hex, 'hex'));
-    const message = decodeConsole(bytes, direction);
+  expect(lines.filter(line => !ofTrace(line) && !/^(message|fits|grid|control|payload|time) /.test(line)), 'no other cases').toEqual([]);
+  expect(cases('message').length).toBeGreaterThanOrEqual(178);
+  for (const [name, direction, verdict, hex] of cases('message') as [string, ConsoleDirection, string, string][]) {
+    const message = decodeConsole(unhex(hex), direction);
     expect(message !== null, name).toBe(verdict === 'ok');
-    if (message) expect(encodeConsole(message, direction), name).toEqual(bytes);
+    if (message) expect(encodeConsole(message, direction), name).toEqual(unhex(hex));
   }
+});
+
+test('tiles belong on exactly one picture of one ordinary desktop', () => {
+  expect(cases('fits').length).toBeGreaterThanOrEqual(14);
+  for (const [name, verdict, screen, acknowledged, tiles] of cases('fits') as [string, string, string, string, string][]) {
+    const over = decodeConsole(unhex(screen), 'host');
+    const parts = decodeConsole(unhex(tiles), 'host');
+    if (over?.op !== 'screen' || parts?.op !== 'tiles') throw new Error(name + ' is about two messages that are right by themselves');
+    expect(records.tilesFit(parts, over, acknowledged === '-' ? null : unhex(acknowledged)), name).toBe(verdict === 'ok');
+    expect(records.tilesFit({ ...parts, tiles: [] }, over, parts.base), name + ', without any tile').toBe(false);
+  }
+});
+
+test('the grid of tiles is the same one everywhere and covers the screen once', () => {
+  expect(cases('grid').length).toBeGreaterThanOrEqual(15);
+  for (const [width, height, count, ...places] of cases('grid') as [string, string, string, ...string[]]) {
+    const size = [Number(width), Number(height)] as const;
+    expect(tileCount(...size), size.join(' x ')).toBe(Number(count));
+    for (const place of places) {
+      const [index, where] = place.split(':') as [string, string];
+      const [left, top, wide, high] = where.split(',').map(Number);
+      expect(tileRect(...size, Number(index)), `${size.join(' x ')}, ${place}`).toEqual(where === '-' ? null : { left, top, width: wide, height: high });
+    }
+  }
+  for (const [width, height] of [[1_920, 1_080], [3_840, 2_160], [1_917, 1_022], [1_080, 1_920], [513, 65]] as const) {
+    let area = 0;
+    let next = { left: 0, top: 0 };
+    for (let index = 0; index < tileCount(width, height); index += 1) {
+      const rect = tileRect(width, height, index)!;
+      expect({ left: rect.left, top: rect.top }).toEqual(next);
+      area += rect.width * rect.height;
+      next = rect.left + rect.width === width ? { left: 0, top: rect.top + rect.height } : { left: rect.left + rect.width, top: rect.top };
+    }
+    expect([next, area]).toEqual([{ left: 0, top: height }, width * height]);
+  }
+  for (const index of [-1, 0.5, NaN]) expect(tileRect(1_920, 1_080, index)).toBeNull();
+  for (const width of [0.5, 1_919.5, NaN, -1]) expect(tileCount(width, 1_080)).toBe(0);
+});
+
+test('the fixed numbers and who may type are the agreed ones', () => {
+  const kinds = ['locked', 'sign_in', 'ordinary', 'uac', 'unknown'] as const;
+  expect(cases('control')).toHaveLength(10);
+  for (const [kind, byte, verdict] of cases('control') as [string, string, string][])
+    expect(records.takesInput(kinds[Number(kind)]!, byte === '1'), kind + ' ' + byte).toBe(verdict === 'yes');
+  expect(cases('payload')).toEqual([[records.PAYLOAD_CONSOLE]]);
+  const times: Record<string, number> = {
+    lease: records.CONSOLE_LEASE_MS, outstanding: records.CONSOLE_OUTSTANDING_MS, visible: records.CONSOLE_VISIBLE_MS,
+    'first-picture': records.CONSOLE_FIRST_PICTURE_MS, 'viewer-settlement': records.CONSOLE_VIEWER_SETTLE_MS,
+    'local-settlement': records.CONSOLE_LOCAL_SETTLE_MS, slow: records.CONSOLE_SLOW_MS, covered: records.CONSOLE_COVERED_MS,
+    recovery: records.CONSOLE_RECOVERY_MS, refresh: records.CONSOLE_REFRESH_MS,
+  };
+  expect(Object.fromEntries(cases('time').map(([name, value]) => [name, Number(value)]))).toEqual(times);
+});
+
+// What the Windows encoder has written for a plain tile at the top left of a full HD screen, and for the one at the bottom right.
+const fromWindows = (): { png: Tile; jpeg: Tile; first: TileRect; last: TileRect } => {
+  const message = decodeConsole(unhex(cases('message').find(([name]) => name === 'tiles-from-windows')![3]!), 'host');
+  if (message?.op !== 'tiles') throw new Error('The tiles from Windows are missing');
+  return { png: message.tiles[0]!, jpeg: message.tiles[1]!, first: tileRect(1_920, 1_080, message.tiles[0]!.index)!, last: tileRect(1_920, 1_080, message.tiles[1]!.index)! };
+};
+
+test('a tile that is a PNG is looked at before anybody decodes it', () => {
+  const { png, jpeg, first, last } = fromWindows();
+  expect([png.format, first, tilePictureFits(png, first)]).toEqual(['png', { left: 0, top: 0, width: 512, height: 64 }, true]);
+  const fits = (data: Uint8Array): boolean => tilePictureFits({ ...png, data }, first);
+
+  type Part = readonly [name: string, data: Uint8Array];
+  const parts: Part[] = [];
+  for (let at = 8; at < png.data.length;) {
+    const size = new DataView(png.data.buffer, png.data.byteOffset).getUint32(at);
+    parts.push([Buffer.from(png.data.subarray(at + 4, at + 8)).toString('latin1'), png.data.slice(at + 8, at + 8 + size)]);
+    at += 12 + size;
+  }
+  expect(parts.map(([name]) => name)).toEqual(['IHDR', 'sRGB', 'gAMA', 'IDAT', 'IEND']);
+  const build = (...list: readonly Part[]): Uint8Array => new Uint8Array(Buffer.concat([png.data.subarray(0, 8), ...list.flatMap(([name, data]) => {
+    const size = Buffer.alloc(4);
+    size.writeUInt32BE(data.length);
+    return [size, Buffer.from(name, 'latin1'), data, Buffer.alloc(4)]; // Checksums are for the decoder.
+  })]));
+  const [header, srgb, gamma, pixels, end] = parts as [Part, Part, Part, Part, Part];
+  const half = pixels[1].length >> 1;
+  expect(fits(build(...parts))).toBe(true);
+  expect(fits(build(header, pixels, end)), 'the two that say nothing new can be missing').toBe(true);
+  expect(fits(build(header, srgb, gamma, ['IDAT', pixels[1].slice(0, half)], ['IDAT', pixels[1].slice(half)], end)), 'pixels in two parts').toBe(true);
+
+  const saying = (at: number, value: number): Uint8Array => { const data = header[1].slice(); data[at] = value; return build(['IHDR', data], srgb, gamma, pixels, end); };
+  for (const [what, at, value] of [['wider', 2, 3], ['narrower', 3, 255], ['higher', 7, 65], ['much wider', 0, 1], ['16 bits', 8, 16], ['gray', 9, 0], ['a palette', 9, 3],
+    ['transparent', 9, 6], ['another compression', 10, 1], ['another filter', 11, 1], ['interlaced', 12, 1]] as const) expect(fits(saying(at, value)), what).toBe(false);
+  for (const name of ['acTL', 'fcTL', 'fdAT', 'tEXt', 'zTXt', 'iTXt', 'iCCP', 'eXIf', 'pHYs', 'cHRM', 'cICP', 'PLTE', 'tRNS', 'bKGD', 'tIME', 'idat', 'IDAt', 'sRGB', 'gAMA', 'IHDR', 'IEND']) {
+    const extra: Part = [name, name === 'IEND' ? new Uint8Array() : new Uint8Array(8)];
+    expect(fits(build(header, extra, srgb, gamma, pixels, end)), name + ' before the pixels').toBe(false);
+    expect(fits(build(header, srgb, gamma, pixels, extra, pixels, end)), name + ' between them').toBe(false);
+    expect(fits(build(header, srgb, gamma, pixels, extra, end)), name + ' after them').toBe(false);
+    expect(fits(build(...parts, extra)), name + ' after the end').toBe(false);
+  }
+  for (const [what, list] of [['no header', [srgb, gamma, pixels, end]], ['the header later', [srgb, header, gamma, pixels, end]], ['no pixels', [header, srgb, gamma, end]], ['no end', [header, srgb, gamma, pixels]],
+    ['an end that says something', [header, srgb, gamma, pixels, ['IEND', new Uint8Array(1)]]], ['another gamma', [header, srgb, ['gAMA', new Uint8Array([0, 0, 0xb1, 0x90])], pixels, end]],
+    ['no gamma in it', [header, srgb, ['gAMA', new Uint8Array()], pixels, end]], ['another intent', [header, ['sRGB', new Uint8Array([1])], gamma, pixels, end]],
+    ['the other order', [header, gamma, srgb, pixels, end]], ['one of them twice', [header, srgb, srgb, gamma, pixels, end]], ['colors after the pixels', [header, pixels, srgb, gamma, end]],
+    ['nothing', []]] as [string, Part[]][]) expect(fits(build(...list)), what).toBe(false);
+  for (let size = 0; size < png.data.length; size += 1) if (fits(png.data.slice(0, size))) throw new Error('A PNG that ends after ' + size + ' bytes');
+  expect(fits(new Uint8Array([...png.data, 0])), 'something behind it').toBe(false);
+  expect(fits(new Uint8Array([...png.data, ...png.data])), 'two of them').toBe(false);
+  for (let at = 0; at < 8; at += 1) { const data = png.data.slice(); data[at]! ^= 1; expect(fits(data), 'another signature').toBe(false); }
+  for (const value of [0xffff_ffff, 0x7fff_ffff, 0xffff_fff4]) {
+    const data = png.data.slice();
+    new DataView(data.buffer).setUint32(8 + 25 + 13 + 16, value); // The length of the pixels.
+    expect(fits(data), 'a length beyond the end').toBe(false);
+  }
+  expect([tilePictureFits(png, last), tilePictureFits({ ...png, data: jpeg.data }, last), tilePictureFits({ ...png, format: 'jpeg' }, first)], 'another place, another format').toEqual([false, false, false]);
+  const within = Buffer.concat([Buffer.alloc(5), png.data, Buffer.alloc(5)]).subarray(5, 5 + png.data.length);
+  expect(tilePictureFits({ ...png, data: within }, first), 'in the middle of a larger buffer').toBe(true);
+});
+
+test('a tile that is a JPEG keeps the color of every pixel', () => {
+  const { jpeg, last } = fromWindows();
+  expect([jpeg.format, last, tilePictureFits(jpeg, last)]).toEqual(['jpeg', { left: 1_536, top: 1_024, width: 384, height: 56 }, true]);
+  const fits = (data: Uint8Array): boolean => tilePictureFits({ ...jpeg, data }, last);
+  const frame = jpeg.data.findIndex((byte, at) => byte === 0xff && jpeg.data[at + 1] === 0xc0);
+  expect([...jpeg.data.slice(frame, frame + 19)], 'the frame header of 4:4:4').toEqual([0xff, 0xc0, 0, 17, 8, 0, 56, 1, 128, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+  const saying = (at: number, value: number): Uint8Array => { const data = jpeg.data.slice(); data[frame + at] = value; return data; };
+  // Windows writes 0x22 for the first part with 4:2:0, and 0x21 with 4:2:2.
+  for (const part of [11, 14, 17]) for (const value of [0x22, 0x21, 0x12, 0x41, 0]) expect(fits(saying(part, value)), `sampling ${value} at ${part}`).toBe(false);
+  for (const [what, at, value] of [['narrower', 8, 127], ['wider', 7, 2], ['higher', 6, 57], ['gray', 9, 1], ['four parts', 9, 4], ['progressive', 1, 0xc2], ['arithmetic', 1, 0xc9]] as const)
+    expect(fits(saying(at, value)), what).toBe(false);
+  const before = (...extra: number[]): Uint8Array => new Uint8Array([...jpeg.data.subarray(0, frame), ...extra, ...jpeg.data.subarray(frame)]);
+  expect(fits(before())).toBe(true);
+  expect(fits(before(0xff, 0xdb, 0, 3, 0)), 'another table').toBe(true);
+  for (const [what, marker] of [['a rotation', 0xe1], ['colors of its own', 0xe2], ['a note', 0xfe], ['a restart interval', 0xdd]] as const) expect(fits(before(0xff, marker, 0, 4, 0, 0)), what).toBe(false);
+  expect(fits(before(0xff)), 'a byte that says nothing').toBe(false);
+  expect(fits(before(0xff, 0x01)), 'a marker without a length').toBe(false);
+  for (let size = 0; size < frame + 19; size += 1) if (fits(jpeg.data.slice(0, size))) throw new Error('A JPEG that ends after ' + size + ' bytes');
+  for (const place of [{ ...last, width: 383 }, { ...last, height: 64 }, { ...last, width: 56, height: 384 }]) expect(tilePictureFits(jpeg, place), 'another place').toBe(false);
 });
 
 test('the largest picture fits the existing packet and one byte more does not', () => {
@@ -34,6 +173,49 @@ test('the largest picture fits the existing packet and one byte more does not', 
   expect(largest?.length).toBe(262_108);
   expect(decodeConsole(largest!, 'host')?.op).toBe('frame');
   expect(picture(MAX_CONSOLE_MESSAGE_BYTES - 13 - 24 + 1)).toBeNull();
+});
+
+test('the largest tiles fit the record for a picture and one byte more does not', () => {
+  const base = new Uint8Array(24);
+  base[7] = base[8] = 1;
+  const frame = base.slice();
+  frame[7] = 2;
+  const head = { op: 'tiles', generation: 1, mapping: 1, frame, base } as const;
+  const tiles = (size: number): Tile[] => [{ index: 0, format: 'png', data: new Uint8Array(100_000).fill(255) }, { index: 1, format: 'jpeg', data: new Uint8Array(size).fill(255) }];
+  const largest = encodeConsole({ ...head, tiles: tiles(145_647) }, 'host')!;
+  expect([largest.length, largest.length + 36, records.MAX_PICTURE_RECORD_BYTES]).toEqual([245_724, 245_760, 245_760]);
+  expect(decodeConsole(largest, 'host')).toEqual({ ...head, tiles: tiles(145_647) });
+  expect(encodeConsole({ ...head, tiles: tiles(145_648) }, 'host')).toBeNull();
+  const longer = new Uint8Array([...largest, 255]); // The last tile says so, and it is all there.
+  new DataView(longer.buffer).setUint32(63 + 7 + 100_000 + 3, 145_648);
+  expect(decodeConsole(longer, 'host')).toBeNull();
+  // One tile costs 99 bytes of the record and 7 more.
+  expect(encodeConsole({ ...head, tiles: [{ index: 0, format: 'png', data: new Uint8Array(1) }] }, 'host')!.length + 36).toBe(99 + 7 + 1);
+});
+
+test('what only a program could get wrong is refused as well', () => {
+  const screen = { op: 'screen', generation: 1, mapping: 1, kind: 'ordinary', coverage: 'local', width: 800, height: 600, control: true } as const;
+  expect(encodeConsole(screen, 'host')).toHaveLength(24);
+  for (const control of [undefined, null, 1, 'yes']) expect(encodeConsole({ ...screen, control } as unknown as ConsoleMessage, 'host')).toBeNull();
+  const id = (number: number): Uint8Array => { const made = new Uint8Array(24).fill(1, 8); made[7] = number; return made; };
+  const tiles = (...list: unknown[]): Uint8Array | null => encodeConsole({ op: 'tiles', generation: 1, mapping: 1, frame: id(2), base: id(1), tiles: list } as ConsoleMessage, 'host');
+  const data = new Uint8Array([1]);
+  expect(tiles({ index: 0, format: 'png', data })).not.toBeNull();
+  for (const wrong of [{ index: 0.5, format: 'png', data }, { index: -1, format: 'png', data }, { index: NaN, format: 'png', data }, { index: 0, format: 'webp', data }, { index: 0, format: 'png', data: new Uint8Array() }])
+    expect(tiles(wrong), JSON.stringify(wrong)).toBeNull();
+});
+
+test('a signed receipt or request for a new beginning has 109 bytes', async () => {
+  await sodium.ready;
+  const pair = sodium.crypto_sign_keypair();
+  const frame = new Uint8Array(24).fill(1);
+  frame.fill(0, 0, 7);
+  for (const op of ['ack', 'cleared', 'resync'] as const) {
+    const message = encodeConsole({ op, generation: 1, mapping: 1, frame }, 'viewer')!;
+    const proof = signConsole(message, 0, new Uint8Array(32), pair.privateKey);
+    expect([message.length, proof?.length, Buffer.from(proof!.subarray(0, 4)).toString()], op).toEqual([37, 109, 'FVI2']);
+    expect(signConsole(message, 1, new Uint8Array(32), pair.privateKey), 'and no age').toBeNull();
+  }
 });
 
 const scopeUntil = (hardExpiry: number): ConsoleScope =>
@@ -88,7 +270,7 @@ test('the console rules follow every shared trace', () => {
   let scope = scopeUntil(0);
   let trace = '';
   let traces = 0;
-  for (const line of lines.filter(line => !line.startsWith('message '))) {
+  for (const line of lines.filter(ofTrace)) {
     if (line.startsWith('trace ')) {
       const [, name, start, hard, grant, generation, mapping] = line.split(' ');
       trace = name!;
@@ -152,7 +334,7 @@ test('evidence that differs in one scope field is refused', () => {
 test('the viewer acknowledges only the exact picture it painted on the current screen', () => {
   const screen = new ViewerScreen();
   const show = (generation: number, mapping: number): ConsoleMessage =>
-    ({ op: 'screen', generation, mapping, kind: 'locked', coverage: 'milepost', width: 1280, height: 800 });
+    ({ op: 'screen', generation, mapping, kind: 'locked', coverage: 'milepost', width: 1280, height: 800, control: true });
   const frame = (ref: FrameRef): ConsoleMessage => ({ op: 'frame', generation: ref.generation, mapping: ref.mapping, frame: ref.id, jpeg: new Uint8Array([255]) });
   const first = picture(1, 1, 1, 1);
   const second = picture(2, 2, 3, 1);
@@ -194,7 +376,7 @@ test('identifiers are copied even when they arrive in a shared Buffer', () => {
   const shared = Buffer.from(first.id);
   const screen = new ViewerScreen();
   screen.receive({ op: 'switch', generation: 1, mapping: 0 });
-  screen.receive({ op: 'screen', generation: 1, mapping: 1, kind: 'locked', coverage: 'milepost', width: 1280, height: 800 });
+  screen.receive({ op: 'screen', generation: 1, mapping: 1, kind: 'locked', coverage: 'milepost', width: 1280, height: 800, control: true });
   const decoding = screen.receive({ op: 'frame', generation: 1, mapping: 1, frame: shared, jpeg: new Uint8Array([255]) }).decode!;
   decoding.id[8] = 2;
   shared[8] = 3;

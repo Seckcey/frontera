@@ -229,7 +229,7 @@ struct World {
     std::vector<std::uint8_t> sign(staff_console::Message message, std::uint32_t painted = 0, const crypto::SigningPair* by = nullptr, const staff_console::Key32* of = nullptr) {
         const auto inner = staff_console::encode(message, staff_console::Direction::viewer_to_host);
         check(inner.has_value(), "the viewer writes only what it may");
-        std::vector<std::uint8_t> proof{'F', 'V', 'I', '1'};
+        std::vector<std::uint8_t> proof(staff_console::proof_magic.begin(), staff_console::proof_magic.end());
         staff_console::detail::write32(proof, painted);
         proof.insert(proof.end(), inner->begin(), inner->end());
         proof.resize(proof.size() + 64);
@@ -1284,7 +1284,7 @@ void proofs(const char* path) {
         check(signed_by(signer, staff_console::SignedText(manifest, proof).view(), read->signature) == (result == "ok"), name + " should be " + result);
 #endif
     }
-    check(good == 8 && bad == 18 && unreadable >= 9, "the shared cases were read: " + std::to_string(good) + ", " + std::to_string(bad) + ", " + std::to_string(unreadable));
+    check(good == 9 && bad == 29 && unreadable >= 17, "the shared cases were read: " + std::to_string(good) + ", " + std::to_string(bad) + ", " + std::to_string(unreadable));
 }
 
 } // namespace

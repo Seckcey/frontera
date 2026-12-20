@@ -1,7 +1,7 @@
 #pragma once
 
-// What the technician's browser signs about one picture or one event: ASCII "FVI1", how many milliseconds ago the picture was
-// painted (4 bytes), the whole FC01 message exactly as it is, and an Ed25519 signature (64 bytes). The signature covers a fixed
+// What the technician's browser signs about one picture or one event: ASCII "FVI2", how many milliseconds ago the picture was
+// painted (4 bytes), the whole FC02 message exactly as it is, and an Ed25519 signature (64 bytes). The signature covers a fixed
 // word, the digest of the manifest of this one connection, and everything before itself. The media peer only carries it, so it can
 // neither make an event nor change one. The same format is in web/src/staff-console-proof.ts.
 
@@ -19,15 +19,15 @@ namespace frontera::staff_console {
 
 using Key32 = std::array<std::uint8_t, 32>;
 
-inline constexpr std::string_view viewer_domain = "frontera-console-viewer-v1";
+inline constexpr std::string_view proof_magic = "FVI2", viewer_domain = "frontera-console-viewer-v2";
 inline constexpr std::size_t proof_head_bytes = 8, signature_bytes = 64, frame_message_bytes = header_bytes + 24;
-inline constexpr std::size_t signed_ack_bytes = proof_head_bytes + frame_message_bytes + signature_bytes; // Also of a cleared receipt.
+inline constexpr std::size_t signed_ack_bytes = proof_head_bytes + frame_message_bytes + signature_bytes; // Also of a cleared receipt and of a resync.
 inline constexpr std::size_t max_signed_input_bytes = proof_head_bytes + frame_message_bytes + 8 + max_input_bytes + signature_bytes;
 static_assert(signed_ack_bytes == 109 && max_signed_input_bytes == 309);
 
 // Wipes what was typed as soon as nobody needs it any more.
 struct ViewerProof {
-    std::uint32_t painted_ms = 0; // How long ago the picture was painted, by the viewer's own clock. Zero for a receipt.
+    std::uint32_t painted_ms = 0; // How long ago the picture was painted, by the viewer's own clock. Zero for everything but an event.
     Message message;
     std::array<std::uint8_t, signature_bytes> signature{};
 
@@ -39,7 +39,7 @@ struct ViewerProof {
 
 // Only the one way in which a viewer writes it. Whether the signature is right is another question.
 inline std::optional<ViewerProof> read_proof(Bytes proof) {
-    if (proof.size() < signed_ack_bytes || proof.size() > max_signed_input_bytes || std::memcmp(proof.data(), "FVI1", 4) != 0) return std::nullopt;
+    if (proof.size() < signed_ack_bytes || proof.size() > max_signed_input_bytes || std::memcmp(proof.data(), proof_magic.data(), proof_magic.size()) != 0) return std::nullopt;
     auto message = decode(proof.subspan(proof_head_bytes, proof.size() - proof_head_bytes - signature_bytes), Direction::viewer_to_host);
     if (!message) return std::nullopt;
     ViewerProof read;

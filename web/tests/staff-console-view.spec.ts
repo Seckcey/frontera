@@ -85,7 +85,7 @@ const PAGE_CHANGED = 'Windows changed the sign-in screen. Click it, then check w
 
 async function say(page: Page, message: 'switch' | 'screen', generation: number, mapping = 0, kind = 'locked', coverage = 'milepost', width = 400, height = 250): Promise<void> {
   await page.evaluate(({ message, generation, mapping, kind, coverage, width, height }) => window.h.view.receive((message === 'switch' ? { op: 'switch', generation, mapping: 0 }
-    : { op: 'screen', generation, mapping, kind, coverage, width, height }) as ConsoleMessage), { message, generation, mapping, kind, coverage, width, height });
+    : { op: 'screen', generation, mapping, kind, coverage, width, height, control: true }) as ConsoleMessage), { message, generation, mapping, kind, coverage, width, height });
 }
 async function picture(page: Page, generation: number, mapping: number, sequence: number, color: string, width = 400, height = 250): Promise<void> {
   await page.evaluate(async ({ generation, mapping, frame, color, width, height }) => {
@@ -676,7 +676,7 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   expect(rx.decrypt(new Uint8Array(records[1]!))?.kind).toBe(RecordKind.Ready);
   let read = 2;
   const raw = (kind: RecordKind, payload: Uint8Array) => media.receive(buffer(tx.encrypt(kind, 1, payload)!));
-  const screen = (generation: number, mapping: number): ConsoleMessage => ({ op: 'screen', generation, mapping, kind: 'sign_in', coverage: 'milepost', width: 1280, height: 800 });
+  const screen = (generation: number, mapping: number): ConsoleMessage => ({ op: 'screen', generation, mapping, kind: 'sign_in', coverage: 'milepost', width: 1280, height: 800, control: true });
   return {
     session, messages, raw, screen,
     host: (message: ConsoleMessage) => raw(RecordKind.Frame, encodeConsole(message, 'host')!),
@@ -772,14 +772,14 @@ test('what the viewer signs is what the PC checks', async () => {
     expect([read.paintedMs, read.message], name).toEqual([Number(painted), hex(inner!)]);
     expect(signConsole(read.message, read.paintedMs, value('manifest'), pair.privateKey), name).toEqual(proof);
   }
-  expect([good, bad]).toEqual([8, 18]);
+  expect([good, bad]).toEqual([9, 29]);
   const ack = encodeConsole({ op: 'ack', generation: 1, mapping: 1, frame: new Uint8Array(id(1)) }, 'viewer')!;
   for (const [message, paintedMs, digest] of [[ack, 1, 32], [ack, 0, 31], [ack.slice(1), 0, 32], [ack, -1, 32], [ack, 0.5, 32]] as const) expect(signConsole(message, paintedMs, new Uint8Array(digest), pair.privateKey)).toBeNull();
 });
 
 test('the page, the bootstrap and the signed manifest must name the same kind of session', async () => {
   const good = { payload: PAYLOAD_CONSOLE };
-  const others: (Record<string, unknown> | undefined)[] = [undefined, { payload: '' }, { payload: null }, { payload: 'console' }, { payload: 'frontera_console_v2' }, { payload: [PAYLOAD_CONSOLE] }, { Payload: PAYLOAD_CONSOLE }, { ...good, more: 1 }];
+  const others: (Record<string, unknown> | undefined)[] = [undefined, { payload: '' }, { payload: null }, { payload: 'console' }, { payload: 'frontera_console_v1' }, { payload: [PAYLOAD_CONSOLE] }, { Payload: PAYLOAD_CONSOLE }, { ...good, more: 1 }];
   const reached = async (console: boolean, marks: Marks): Promise<string> => {
     let state = '';
     try {

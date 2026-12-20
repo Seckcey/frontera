@@ -157,7 +157,7 @@ struct World {
             {"viewerOrigin", "\"" + scope.viewer_origin + "\""}, {"hostOrigin", "\"" + scope.host_origin + "\""}, {"viewerKx", "\"" + to_base64url(viewer.open) + "\""},
             {"hostKx", "\"" + host->exchange_key() + "\""}, {"viewerSign", "\"" + to_base64url(viewer_signing.open) + "\""}, {"hostSign", "\"" + host->signing_key() + "\""},
             {"hardExpiryMs", std::to_string(scope.hard_expiry)}};
-        if (payload == Payload::console) fields["payload"] = "\"frontera_console_v1\"";
+        if (payload == Payload::console) fields["payload"] = "\"frontera_console_v2\"";
         if (change) change(fields);
         std::string body = "{";
         for (const auto& [name, value] : fields) body += (body.size() > 1 ? ",\"" : "\"") + name + "\":" + value;
@@ -460,7 +460,7 @@ void wrong_messages() {
         {"another viewer", opened, manifest_with("viewerOrigin", "\"https://other.example.com\""), "invalid_manifest"}, {"another host key", opened, manifest_with("hostKx", "\"" + token(9) + "\""), "invalid_manifest"},
         {"another host signer", opened, manifest_with("hostSign", "\"" + token(9) + "\""), "invalid_manifest"}, {"an empty viewer key", opened, manifest_with("viewerKx", "\"" + token(0) + "\""), "invalid_manifest"},
         {"another expiry", opened, manifest_with("hardExpiryMs", "1700000000001"), "invalid_manifest"}, {"another purpose", opened, manifest_with("purpose", "\"guest\""), "invalid_manifest"},
-        {"an extra field", opened, manifest_with("more", "1"), "invalid_manifest"}, {"the other kind of session", opened, manifest_with("payload", "\"frontera_console_v1\""), "invalid_manifest"},
+        {"an extra field", opened, manifest_with("more", "1"), "invalid_manifest"}, {"the other kind of session", opened, manifest_with("payload", "\"frontera_console_v2\""), "invalid_manifest"},
         {"a key used twice", opened, [](World& world) { const auto key = "\"" + world.host->exchange_key() + "\""; world.host->text(Lane::control, world.sign(world.manifest_body([&](auto& fields) { fields["viewerKx"] = key; }))); }, "invalid_manifest"},
         {"a lost control lane", joined, [](World& world) { world.host->closed(Lane::control); }, "lane_dropped"},
     };
@@ -862,7 +862,7 @@ void kinds() {
     World right(Payload::console);
     manifest(right);
     check(right.host->phase() == TransportPhase::joining && right.seen.shown.size() == 1, "the right kind is taken");
-    for (const auto* wrong : {"", "\"\"", "\"frontera_console_v2\"", "\"pictures\"", "1", "true", "null"}) {
+    for (const auto* wrong : {"", "\"\"", "\"frontera_console_v1\"", "\"pictures\"", "1", "true", "null"}) {
         World world(Payload::console);
         manifest(world, [&](auto& fields) { if (*wrong) fields["payload"] = wrong; else fields.erase("payload"); });
         check(world.host->phase() != TransportPhase::joining && world.seen.shown.empty(), std::string("another kind is refused: ") + wrong);

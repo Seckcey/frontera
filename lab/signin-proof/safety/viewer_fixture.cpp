@@ -78,7 +78,7 @@ struct Technician {
         message.body.assign(text.begin(), text.end());
         const auto inner = staff_console::encode(message, staff_console::Direction::viewer_to_host);
         if (!inner) return {};
-        std::vector<std::uint8_t> proof{'F', 'V', 'I', '1'};
+        std::vector<std::uint8_t> proof(staff_console::proof_magic.begin(), staff_console::proof_magic.end());
         staff_console::detail::write32(proof, op == staff_console::Op::input ? static_cast<std::uint32_t>((static_cast<double>(now_us()) - painted) / 1'000) : 0);
         proof.insert(proof.end(), inner->begin(), inner->end());
         proof.resize(proof.size() + staff_console::signature_bytes);

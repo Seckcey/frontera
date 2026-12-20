@@ -1,4 +1,5 @@
 #include "staff_peer_records.hpp"
+#include "staff_console_protocol.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -302,7 +303,7 @@ ServerMessage read_server_message(std::string_view raw) {
 
 std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now, bool console) {
     const auto& fields = envelope.fields;
-    const bool shape = console ? fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs", "payload"}) && is(fields, "payload", "frontera_console_v1")
+    const bool shape = console ? fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs", "payload"}) && is(fields, "payload", staff_console::payload_name)
                                : fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs"});
     if (!shape ||
         !is(fields, "type", "frontera-manifest-v2") || !is(fields, "sid", expected.session) || !is(fields, "binding", expected.binding) || !is(fields, "purpose", "staff") ||

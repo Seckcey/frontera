@@ -1,5 +1,5 @@
-// What this browser signs about one picture or one event: ASCII "FVI1", how many milliseconds ago the picture was painted
-// (4 bytes), the whole FC01 message exactly as it is, and an Ed25519 signature (64 bytes). The signature covers a fixed word, the
+// What this browser signs about one picture or one event: ASCII "FVI2", how many milliseconds ago the picture was painted
+// (4 bytes), the whole FC02 message exactly as it is, and an Ed25519 signature (64 bytes). The signature covers a fixed word, the
 // digest of the manifest of this one connection, and everything before itself. The program that faces the network on the PC only
 // carries it, and the one that types checks it again. The same format is in native/staff_console_proof.hpp, and both run the cases
 // in lab/signin-proof/safety/proof_vectors.txt.
@@ -8,8 +8,8 @@ import sodium from 'libsodium-wrappers-sumo';
 import { decodeConsole } from './staff-console-records';
 import { encodeUtf8 } from './tunnel-records';
 
-const MAGIC = [0x46, 0x56, 0x49, 0x31]; // "FVI1"
-const DOMAIN = 'frontera-console-viewer-v1';
+const MAGIC = [0x46, 0x56, 0x49, 0x32]; // "FVI2"
+const DOMAIN = 'frontera-console-viewer-v2';
 const HEAD_BYTES = 8;
 const SIGNATURE_BYTES = 64;
 const MAX_PROOF_BYTES = 309;

@@ -23,7 +23,7 @@ enum class Evidence { manifest, stop, ended };
 
 // What the encrypted picture, answer and input records carry. Both sides choose it before they connect. Nothing is guessed.
 //   pictures  plain pictures of one desktop, as the browser viewer has always used
-//   console   frontera_console_v1 messages: screens that change, with one picture at a time. Everything that the viewer says is
+//   console   frontera_console_v2 messages: screens that change, with one picture at a time. Everything that the viewer says is
 //             signed by it as well, so that the helper can check it again without having to believe this process
 enum class Payload { pictures, console };
 
