@@ -192,7 +192,7 @@ func tell(c chan struct{}) {
 func (q *wayQueue) put(p wayPiece, gone chan struct{}) bool {
 	for {
 		q.mu.Lock()
-		if q.bytes < wayRoom {
+		if q.bytes == 0 || q.bytes+len(p.data) <= wayRoom {
 			q.list, q.bytes = append(q.list, p), q.bytes+len(p.data)
 			q.mu.Unlock()
 			tell(q.more)
