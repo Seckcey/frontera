@@ -375,10 +375,11 @@ async function buildFakeTransportBundle(options?: {
       console(message) {
         state.callbacks.staffConsole.onMessage(message);
       },
+      consoleMoves: () => state.sentConsole.flatMap((it) => it.input?.type === 'move' ? [it.input] : []),
       consoleSent: () => state.sentConsole.map((it) => it.op + (it.input ? ' ' + it.input.type : '')),
       plainPictures: () => typeof state.callbacks.onFrame === 'function',
-      emitCleanup(trigger, renewal) {
-        if (state.callbacks?.staffViewer) state.callbacks.onCleanup(trigger, renewal);
+      emitCleanup(trigger, renewal, numbers) {
+        if (state.callbacks?.staffViewer) state.callbacks.onCleanup(trigger, renewal, numbers);
       },
       emitEnd(endStatus) {
         state.canSendInput = false;
@@ -1821,7 +1822,8 @@ test('a session that follows the Windows screen starts only when the page and th
   }
   for (const [mark, payload] of [['console', undefined], ['console', 'frontera_console_v1'], ['console', null], [undefined, PAYLOAD], [undefined, '']] as const) {
     const { posts } = await openWith(page, mark, payload);
-    await expect(page.locator('#ft-status'), `${mark} ${payload}`).toHaveText(mismatch);
+    const updated = 'This computer needs an updated Frontera viewer. Refresh the page and try again. Session ended, confirmed by the computer.';
+    await expect(page.locator('#ft-status'), `${mark} ${payload}`).toHaveText(mark ? updated : mismatch);
     expect(posts.map((it) => it.get('action'))).toEqual(['connect', 'progress', 'viewer', 'stop']);
     const summary = await getHarnessSummary(page);
     expect([summary.startCalls, summary.disposeCalls], 'nothing was opened').toEqual([0, 1]);
@@ -1894,7 +1896,7 @@ test('Stop can be reached on every screen, and the end says why', async ({ page 
   expect(await harness(page, (h) => h.consoleSent())).toEqual(sent);
 
   for (const [trigger, text] of [
-    ['remote_stop', 'Stop received from the computer or Milepost'], ['invalid_console_message', 'The computer sent something this viewer cannot show'],
+    ['remote_stop', "Support ended on the computer's side"], ['invalid_console_message', 'The computer sent something this viewer cannot show'],
     ['invalid_manifest', 'This viewer does not fit this Frontera session'], ['first_frame_timeout', 'The first screen update timed out'],
     ['lane_dropped', 'Connection lost'], ['hard_expiry', 'Session time limit reached'],
   ] as const) {
@@ -2048,6 +2050,11 @@ test('no status sentence moves a button or the picture while a session is live',
     `Windows sign-in. Your keyboard and mouse now go to this computer. Esc releases them.${stop}`,
     `Windows sign-in. Typing a password needs a physical keyboard. Sign in from a computer.${stop}`,
     'Typing stopped. Some keys may not have arrived. Click the screen, clear the password box and type it again.',
+    'Connection is slow. Waiting for the picture…',
+    'Windows changed the sign-in screen while you were typing. Some characters may already be in the box. Click the screen, clear the box and type it again.',
+    'Check the sign-in screen before continuing. Some keys may not have arrived. Click the screen to control it.',
+    "Waiting for the computer's screen. Something may be covering its Stop button. Windows may also be showing an administrator prompt, which only somebody at the computer can answer.",
+    'Windows is showing an administrator prompt. It cannot be answered from here. Somebody at the computer must answer it.',
   ];
   const buttons = '<button id="ft-scale">Fill view</button><button id="ft-fullscreen">Fullscreen</button><form id="ft-form"><button id="ft-stop">Stop</button></form><a id="ft-back" href="#">Stop and go back</a>';
   const text = '<h1 id="ft-device">FINANCE-WS-04</h1><p id="ft-status"></p>';
@@ -2055,12 +2062,381 @@ test('no status sentence moves a button or the picture while a session is live',
     document.getElementById('ft-status')!.textContent = sentence;
     return ['ft-scale', 'ft-fullscreen', 'ft-stop', 'ft-back', 'ft-screen'].map((id) => JSON.stringify(document.getElementById(id)!.getBoundingClientRect()));
   }, sentence);
-  for (const [where, header] of [['Milepost', `<div>${text}</div><div>${buttons}</div>`], ['one row', text + buttons]] as const) {
-    await page.setContent(`<!doctype html><style>${fakeBundleCss}</style><main id="ft-root" data-live><header>${header}</header><canvas id="ft-screen" tabindex="0"></canvas></main>`);
-    for (const width of [360, 390, 480, 700, 720, 900, 1020, 1030, 1150, 1270, 1290, 1320, 1920]) {
+  // A session that follows the Windows screen has three buttons more, and two lines for the name.
+  const name = '<div id="ft-name"><h1 id="ft-device">FINANCE-WS-0423</h1><p id="ft-size">1920 × 1080, now 50 %</p></div><p id="ft-status"></p>';
+  const three = buttons.replace('<button id="ft-scale">Fill view</button>', '<div id="ft-sizes"><button>Fit</button><button>Actual size</button><button id="ft-scale">Fill view</button></div>');
+  const older = sentences.slice(0, 6);
+  for (const [where, header, mark, said] of [['Milepost', `<div>${text}</div><div>${buttons}</div>`, '', older], ['one row', text + buttons, '', older],
+    ['Windows screen', `<div>${name}</div><div>${three}</div>`, ' data-payload="console"', sentences], ['Windows screen, one row', name + three, ' data-payload="console"', sentences]] as const) {
+    await page.setContent(`<!doctype html><style>${fakeBundleCss}</style><main id="ft-root" data-live${mark}><header>${header}</header><canvas id="ft-screen" tabindex="0"></canvas></main>`);
+    for (const width of [360, 390, 480, 490, 700, 720, 800, 900, 1020, 1030, 1150, 1210, 1220, 1270, 1290, 1320, 1400, 1410, 1536, 1920]) {
       await page.setViewportSize({ width, height: 700 });
       const first = await boxes(sentences[0]!);
-      for (const sentence of sentences) expect(await boxes(sentence), `${where} at ${width}: ${sentence}`).toEqual(first);
+      for (const sentence of said) expect(await boxes(sentence), `${where} at ${width}: ${sentence}`).toEqual(first);
     }
   }
+});
+
+// ---- the picture of a session that follows the Windows screen: its size, its sharpness and a silent line
+
+type Numbers = Record<string, number | boolean>;
+interface LineHarness extends ConsoleHarness { emitCleanup: (trigger: string, renewal?: unknown, numbers?: Numbers) => void; emitEnd: (status: Record<string, unknown>) => void }
+
+const consolePage = async (page: Page): Promise<{ posts: URLSearchParams[] }> => {
+  const opened = await openWith(page, 'console', PAYLOAD);
+  await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+  await harness(page, (h) => h.activate(true));
+  return opened;
+};
+
+// A screen of fine lines, so that every pixel is black or white and nothing in between. It is drawn as the host sends it: a whole
+// picture first, and then the same pixels as tiles.
+const showLines = (page: Page, width: number, height: number, turn = 1, sharp = true): Promise<void> => page.evaluate(async ({ width, height, turn, sharp }) => {
+  const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
+  const frame = (sequence: number) => new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(sequence)]);
+  const acks = () => h.consoleSent().filter((it) => it === 'ack').length;
+  const until = async (count: number) => { while (acks() < count) await new Promise((resolve) => setTimeout(resolve, 5)); };
+  const before = acks();
+  h.console({ op: 'switch', generation: turn, mapping: 0 });
+  h.console({ op: 'screen', generation: turn, mapping: turn, kind: 'ordinary', coverage: 'local', width, height, control: true });
+  const half = [Math.floor(width / 2), Math.floor(height / 2)] as const;
+  h.console({ op: 'frame', generation: turn, mapping: turn, frame: frame(2 * turn), jpeg: new Uint8Array(await h.makeQuadrantJpeg(...half)) });
+  await until(before + 1);
+  if (!sharp) return;
+  const crc = (data: Uint8Array): number => {
+    let sum = 0xffff_ffff;
+    for (const byte of data) { sum ^= byte; for (let bit = 0; bit < 8; bit++) sum = sum & 1 ? (sum >>> 1) ^ 0xedb8_8320 : sum >>> 1; }
+    return (sum ^ 0xffff_ffff) >>> 0;
+  };
+  const part = (name: string, data: Uint8Array): Uint8Array => {
+    const all = new Uint8Array(12 + data.length);
+    const view = new DataView(all.buffer);
+    view.setUint32(0, data.length);
+    all.set([...name].map((letter) => letter.charCodeAt(0)), 4);
+    all.set(data, 8);
+    view.setUint32(8 + data.length, crc(all.subarray(4, 8 + data.length)));
+    return all;
+  };
+  const png = async (left: number, top: number, wide: number, high: number): Promise<Uint8Array> => {
+    const rows = new Uint8Array(high * (1 + 3 * wide));
+    for (let y = 0; y < high; y++) for (let x = 0; x < wide; x++) rows.fill(((left + x) * 7 + (top + y) * 3 + (left + x) * (top + y)) % 5 < 2 ? 0 : 255, y * (1 + 3 * wide) + 1 + 3 * x, y * (1 + 3 * wide) + 4 + 3 * x);
+    const packed = new Uint8Array(await new Response(new Blob([rows]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+    const header = new Uint8Array([0, 0, wide >> 8, wide & 255, 0, 0, high >> 8, high & 255, 8, 2, 0, 0, 0]);
+    return new Uint8Array(await new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), part('IHDR', header), part('IDAT', packed), part('IEND', new Uint8Array())] as BlobPart[]).arrayBuffer());
+  };
+  const tiles = [];
+  for (let top = 0, index = 0; top < height; top += 64) for (let left = 0; left < width; left += 512, index++)
+    tiles.push({ index, format: 'png', data: await png(left, top, Math.min(512, width - left), Math.min(64, height - top)) });
+  h.console({ op: 'tiles', generation: turn, mapping: turn, frame: frame(2 * turn + 1), base: frame(2 * turn), tiles });
+  await until(before + 2);
+}, { width, height, turn, sharp });
+
+// How many pixels of the display differ from the ones on the computer, in the part of the picture that can be seen.
+async function wrongPixels(page: Page, ratio: number): Promise<{ seen: number; wrong: number }> {
+  await page.evaluate(() => { document.getElementById('ft-cover')!.style.display = 'none'; }); // No new pictures come here, so the line counts as silent.
+  const shot = (await page.screenshot({ scale: 'device', animations: 'disabled' })).toString('base64');
+  return page.evaluate(async ({ shot, ratio }) => {
+    const bitmap = await createImageBitmap(await (await new Response(Uint8Array.from(atob(shot), (letter) => letter.charCodeAt(0)))).blob());
+    const drawing = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = drawing.getContext('2d')!;
+    context.drawImage(bitmap, 0, 0);
+    const canvas = document.getElementById('ft-screen')!.getBoundingClientRect();
+    const around = document.getElementById('ft-scroll')!;
+    const frame = around.getBoundingClientRect();
+    const [x0, y0] = [Math.round(canvas.left * ratio), Math.round(canvas.top * ratio)];
+    const data = context.getImageData(0, 0, bitmap.width, bitmap.height).data;
+    const real = document.querySelector<HTMLCanvasElement>('#ft-screen')!;
+    const source = real.getContext('2d')!.getImageData(0, 0, real.width, real.height).data;
+    let seen = 0, wrong = 0;
+    const bars = [around.offsetWidth - around.clientWidth, around.offsetHeight - around.clientHeight] as const;
+    const [right, bottom] = [Math.floor((frame.right - bars[0]) * ratio + 0.05), Math.floor((frame.bottom - bars[1]) * ratio + 0.05)];
+    const [left, top] = [Math.ceil(frame.left * ratio - 0.05), Math.ceil(frame.top * ratio - 0.05)];
+    for (let y = Math.max(top, y0); y < Math.min(bottom, y0 + real.height); y++) for (let x = Math.max(left, x0); x < Math.min(right, x0 + real.width); x++) {
+      seen++;
+      if (Math.abs(data[(y * bitmap.width + x) * 4]! - source[((y - y0) * real.width + x - x0) * 4]!) > 8) wrong++; // At the very edge the browser rounds.
+    }
+    return { seen, wrong };
+  }, { shot, ratio });
+}
+
+const boxes = (page: Page) => page.evaluate(() => ['ft-screen', 'ft-fit', 'ft-actual', 'ft-scale', 'ft-fullscreen', 'ft-stop', 'ft-back'].map((id) => JSON.stringify(document.getElementById(id)!.getBoundingClientRect())));
+const pressed = (page: Page) => page.evaluate(() => [...document.querySelectorAll('#ft-sizes > button')].filter((it) => it.getAttribute('aria-pressed') === 'true').map((it) => it.textContent));
+
+for (const ratio of [1, 1.25, 1.5] as const) {
+  test(`at actual size one pixel of the computer is one pixel here, with the display at ${ratio * 100} %`, async ({ playwright }) => {
+    // The browser itself is told the scale, as Windows does it. The one that Playwright can set for a page only enlarges what is
+    // already laid out, and then the edges fall elsewhere.
+    const browser = await playwright.chromium.launch({ args: [`--force-device-scale-factor=${ratio}`, `--window-size=${Math.round(1_601 / ratio)},${Math.round(1_003 / ratio)}`] });
+    try {
+      const page = await (await browser.newContext({ viewport: null })).newPage();
+      await consolePage(page);
+      const [real, width, height] = await page.evaluate(() => [devicePixelRatio, innerWidth * devicePixelRatio, innerHeight * devicePixelRatio] as const);
+      expect([real, width > 1_500, height > 850], `${width} x ${height}`).toEqual([ratio, true, true]);
+      await showLines(page, 1_280, 720);
+      expect(await pressed(page), 'it fits, so this is how it starts').toEqual(['Actual size']);
+      await expect(page.locator('#ft-size')).toHaveText('1280 × 720');
+      let shown = await wrongPixels(page, ratio);
+      expect(shown).toEqual({ seen: 1_280 * 720, wrong: 0 });
+
+      await showLines(page, 1_366, 768, 2); // Odd sizes and odd margins.
+      shown = await wrongPixels(page, ratio);
+      expect(shown).toEqual({ seen: 1_366 * 768, wrong: 0 });
+
+      await showLines(page, 1_920, 1_080, 3); // Larger than the window. It is made smaller until somebody wants it sharp.
+      expect(await pressed(page)).toEqual(['Fit']);
+      const taken = await page.evaluate((ratio) => { const it = document.querySelector<HTMLCanvasElement>('#ft-screen')!, box = it.getBoundingClientRect(); return [[it.width, it.height], [box.width * ratio, box.height * ratio].map(Math.round)]; }, ratio);
+      expect(taken[0], 'it is made smaller once, with care, and the browser does not do it again').toEqual(taken[1]);
+      shown = await wrongPixels(page, ratio);
+      expect([shown.wrong, shown.seen]).toEqual([0, taken[0]![0]! * taken[0]![1]!]);
+      await page.locator('#ft-actual').click();
+      expect(await pressed(page)).toEqual(['Actual size']);
+      for (const [left, top] of [[0, 0], [100, 60], [10_000, 10_000]]) {
+        await page.evaluate(([left, top]) => document.getElementById('ft-scroll')!.scrollTo(left!, top!), [left, top]);
+        shown = await wrongPixels(page, ratio);
+        expect(shown.wrong, `scrolled to ${left}, ${top}`).toBe(0);
+        expect(shown.seen).toBeGreaterThan(1_000_000);
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+test('the three sizes are one choice, follow the window until somebody chooses, and never move a button', async ({ page }) => {
+  await page.setViewportSize({ width: 1_400, height: 900 });
+  await consolePage(page);
+  for (const button of await page.locator('#ft-sizes > button').all()) await expect(button).toBeDisabled();
+  await showLines(page, 1_280, 720);
+  const box = async () => { const it = (await page.locator('#ft-screen').boundingBox())!; return [it.width, it.height].map(Math.round); };
+  expect([await pressed(page), await box()]).toEqual([['Actual size'], [1_280, 720]]);
+  const buttons = (await boxes(page)).slice(1);
+  await page.setViewportSize({ width: 1_000, height: 900 });
+  await expect.poll(() => pressed(page)).toEqual(['Fit']);
+  expect(await box(), 'all of it, in its own proportions').toEqual([1_000, 563]);
+  await page.setViewportSize({ width: 1_400, height: 900 });
+  await expect.poll(() => pressed(page)).toEqual(['Actual size']);
+
+  await page.locator('#ft-fit').click();
+  expect([await pressed(page), (await box())[0]], 'as large as possible').toEqual([['Fit'], 1_400]);
+  await page.locator('#ft-scale').click();
+  const stage = (await page.locator('#ft-stage').boundingBox())!;
+  expect([await pressed(page), await box()]).toEqual([['Fill view'], [stage.width, stage.height].map(Math.round)]);
+  expect((await boxes(page)).slice(1)).toEqual(buttons);
+  await showLines(page, 1_280, 720, 2);
+  expect(await pressed(page), 'the next screen keeps the choice').toEqual(['Fill view']);
+
+  // A click means the same place in every size.
+  for (const size of ['#ft-fit', '#ft-actual', '#ft-scale']) {
+    await page.locator(size).click();
+    const at = (await page.locator('#ft-screen').boundingBox())!;
+    await page.mouse.click(at.x + at.width / 4, at.y + at.height / 2);
+    const moves = await page.evaluate(() => (globalThis as unknown as { __ftFakeTransport: { consoleMoves: () => { x: number; y: number }[] } }).__ftFakeTransport.consoleMoves());
+    const last = moves.at(-1)!;
+    expect([Math.abs(last.x - 65_535 / 4) < 120, Math.abs(last.y - 65_535 / 2) < 120], size).toEqual([true, true]);
+  }
+});
+
+test('the page says how large the screen of the computer is, and when its picture is smaller for longer', async ({ page }) => {
+  await page.clock.install();
+  await consolePage(page);
+  const size = page.locator('#ft-size');
+  await expect(size).toHaveText('');
+  await showLines(page, 1_920, 1_080, 1, false);
+  await expect(size).toHaveText('1920 × 1080');
+  await page.clock.runFor(2_100);
+  await expect(size).toHaveText('1920 × 1080, now 50 %');
+  await expect(size).toHaveAttribute('title', 'The picture comes with 960 × 540 pixels at the moment, to keep up with the connection');
+  await page.clock.resume();
+  await showLines(page, 1_920, 1_080, 2);
+  await expect(size).toHaveText('1920 × 1080');
+  await page.clock.runFor(2_100);
+  await expect(size, 'it is sharp now').toHaveText('1920 × 1080');
+  await page.locator('#ft-stop').click();
+  await expect(size).toBeHidden();
+});
+
+test('a rough picture turns sharp in its place, without a flash', async ({ page }) => {
+  await page.setViewportSize({ width: 1_000, height: 700 });
+  await consolePage(page);
+  // Everything that could be seen while it changes: another place or size, an empty canvas, a canvas that is not there.
+  await page.evaluate(() => {
+    const canvas = document.querySelector<HTMLCanvasElement>('#ft-screen')!;
+    const seen: string[] = (globalThis as unknown as { seen: string[] }).seen = [];
+    const watch = (): void => {
+      if (!canvas.hidden) {
+        const box = canvas.getBoundingClientRect();
+        const [, , , solid] = canvas.getContext('2d')!.getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data;
+        seen.push(JSON.stringify([box.left, box.top, box.width, box.height, canvas.width, canvas.height, solid, document.getElementById('ft-root')!.getAttribute('data-line')]));
+      }
+      requestAnimationFrame(watch);
+    };
+    watch();
+  });
+  for (const turn of [1, 2]) { // Smaller than the PC's screen, and then at its actual size.
+    await page.evaluate(() => { (globalThis as unknown as { seen: string[] }).seen.length = 0; });
+    await showLines(page, 1_920, 1_080, turn);
+    await page.waitForTimeout(150);
+    const seen = new Set(await page.evaluate(() => (globalThis as unknown as { seen: string[] }).seen));
+    expect([...seen], 'one and the same all the time').toHaveLength(1);
+    expect([...seen][0]).toContain(',255,null]');
+    await page.locator('#ft-actual').click();
+  }
+});
+
+test('a silent line moves nothing on the page and leaves the keyboard where it was', async ({ page }) => {
+  for (const width of [1_320, 700]) {
+    await page.setViewportSize({ width, height: 800 });
+    await consolePage(page);
+    await showLines(page, 1_280, 720);
+    await page.locator('#ft-screen').click();
+    const status = page.locator('#ft-status');
+    const root = page.locator('#ft-root');
+    const cover = page.locator('#ft-cover');
+    await expect(status).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
+    await expect(cover).toBeHidden();
+    const before = await boxes(page);
+    await expect(root).toHaveAttribute('data-line', 'slow');
+    expect(await boxes(page), `slow at ${width}`).toEqual(before);
+    await expect(status).toHaveText('Connection is slow. Waiting for the picture…');
+    await expect(cover).toBeVisible();
+    await expect(root).toHaveAttribute('data-line', 'covered');
+    expect(await boxes(page), `covered at ${width}`).toEqual(before);
+    const look = await cover.evaluate((it) => { const style = getComputedStyle(it); return [style.opacity, style.backgroundColor, style.pointerEvents]; });
+    expect(look, 'nothing of the old picture can be seen').toEqual(['1', 'rgb(9, 20, 25)', 'none']);
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe('ft-screen');
+    await page.locator('#ft-stop').click({ trial: true });
+    await page.evaluate(() => { document.getElementById('ft-scroll')!.scrollTop = 0; });
+
+    // Two pictures close together, and everything is as it was.
+    await page.evaluate(async () => {
+      const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
+      const jpeg = new Uint8Array(await h.makeQuadrantJpeg(1_280, 720));
+      for (const sequence of [50, 51]) {
+        const acks = h.consoleSent().filter((it) => it === 'ack').length;
+        h.console({ op: 'frame', generation: 1, mapping: 1, frame: new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(sequence)]), jpeg });
+        while (h.consoleSent().filter((it) => it === 'ack').length === acks) await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    });
+    await expect(root).not.toHaveAttribute('data-line', /./);
+    await expect(status).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
+    expect(await boxes(page), `back at ${width}`).toEqual(before);
+    await expect(cover).toBeHidden();
+    await page.locator('#ft-stop').click();
+    await expect(page.locator('#ft-end')).toBeVisible();
+    await expect(cover, 'and the end is never under it').toBeHidden();
+  }
+});
+
+test('a session of another version ends before anything is shown, and says what to do', async ({ page }) => {
+  const text = 'This computer needs an updated Frontera viewer. Refresh the page and try again.';
+  // Milepost refuses to connect this viewer with a computer that speaks another version.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  const posts = await routeViewerHarness(page, { connect: (route) => fulfillJson(route, 409, { state: 'unavailable' }), stop: (route) => fulfillJson(route, 200, { state: 'stopped' }) });
+  await page.goto(ENDPOINT_URL);
+  await expect(page.locator('#ft-status'), 'the older kind of page has the older words').toHaveText('Could not connect to this computer. No connection was opened. Go back to the computer and choose Refresh status.');
+  await page.route(ENDPOINT_URL, (route) => route.request().method() === 'GET'
+    ? route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP }, body: syntheticViewerHtml({ payloadMark: 'console' }) }) : route.fallback());
+  await page.goto(ENDPOINT_URL);
+  await expect(page.locator('#ft-status')).toHaveText(`${text} No connection was opened.`);
+  expect(posts.map((post) => post.action)).toEqual(['connect', 'stop', 'connect', 'stop']);
+  expect((await getHarnessSummary(page)).startCalls).toBe(0);
+  // It also looks for itself.
+  for (const payload of ['frontera_console_v1', null, undefined]) {
+    await openWith(page, 'console', payload);
+    await expect(page.locator('#ft-status')).toHaveText(`${text} Session ended, confirmed by the computer.`);
+    await expect(page.locator('#ft-screen')).toBeHidden();
+    expect((await getHarnessSummary(page)).startCalls).toBe(0);
+  }
+});
+
+test('the reason comes first, and what only the computer knows is said as that', async ({ page }) => {
+  const numbers: Numbers = { localLeaseMs: 8_123, peerLeaseMs: -1, askedMs: 40, replyMs: 12, peerMs: 77, screenMs: 5_000, receivedMs: 100_000, paintedMs: 3, displayGapMs: 16, queuedKiB: 0, copiesUsed: 2, hidden: false };
+  const signed = (reason: string, confirmed = reason === 'stop_confirmed') => ({ state: confirmed ? 'stopped' : 'expired', reason, confirmed, signedEnded: true, digest: 'd', endedMs: 1 });
+  const logs = viewerLogs(page);
+  for (const [trigger, word, ended, text] of [
+    ['remote_stop', 'remote_stop', signed('stop_confirmed'), "Support ended on the computer's side."], ['remote_stop', 'remote_stop', signed('lease_expired'), 'The connection to the computer timed out.'],
+    ['remote_stop', 'remote_stop', signed('progress_timeout'), 'Milepost could not renew this session.'], ['remote_stop', 'remote_stop', signed('lane_dropped'), 'The connection to the computer was lost.'],
+    ['picture_stale', 'picture_stale', signed('stop_confirmed'), 'Screen updates timed out.'], ['frame_timeout', 'frame_timeout', signed('lease_expired'), 'Screen updates timed out.'],
+    ['lane_dropped', 'lane_dropped', signed('stop_confirmed'), 'Connection lost.'], ['anything <b>else', 'protocol_error', signed('stop_confirmed'), 'Viewer ended the connection.'],
+  ] as const) {
+    logs.length = 0;
+    await consolePage(page);
+    await page.evaluate(({ trigger, numbers, ended }) => {
+      const h = (globalThis as unknown as { __ftFakeTransport: LineHarness }).__ftFakeTransport;
+      h.emitCleanup(trigger, undefined, numbers);
+      h.emitEnd(ended);
+    }, { trigger, numbers, ended });
+    await expect(page.locator('#ft-status'), `${trigger} ${ended.reason}`).toHaveText(`${text} Session ended, confirmed by the computer.`);
+    expect(logs, 'the numbers are there for every reason').toEqual([
+      `Frontera: ended, trigger=${word} origin=${word === 'remote_stop' ? 'relay' : 'viewer'} local_lease_left_ms=8123 peer_lease_left_ms=none last_question_ms=40 last_reply_took_ms=12 last_peer_renewal_ms=77 `
+        + 'screen_ms=5000 last_picture_ms=99999 last_paint_ms=3 display_gap_ms=16 queued_kib=0 copies_used=2 hidden=false picture_count=0 tile_count=0 slow_count=0 covered_count=0 resync_count=0 failed_picture_count=0',
+      `Frontera: terminal=${ended.reason} confirmed=${ended.confirmed}`]);
+  }
+});
+
+test('a renewal that came too late is told with the longer limits of this kind of session', async ({ page }) => {
+  const logs = viewerLogs(page);
+  for (const [windowMs, told] of [[10_000, true], [10_001, false]] as const) {
+    logs.length = 0;
+    await consolePage(page);
+    await page.evaluate((windowMs) => (globalThis as unknown as { __ftFakeTransport: LineHarness }).__ftFakeTransport.emitCleanup('lease_expired', {
+      source: 'viewer', elapsedMs: 10_003, windowMs, viewer: { waiting: 'reply', sentMs: 9_743, peerMs: 31, displayGapMs: 20, queuedKiB: 0, hidden: false, signedMs: 10_000, replyMs: 104, copiesUsed: 3 },
+    }), windowMs);
+    await expect(page.locator('#ft-status')).toContainText('The connection to the computer timed out.');
+    expect(logs).toEqual(told ? ['Frontera: Viewer renewal timed out (10003 ms elapsed, 10000 ms available) [waiting for reply, sent 9743 ms ago, peer 31 ms ago, display gap 20 ms, 0 KiB queued, visible, signed 10000 ms, last reply 104 ms, copies used 3]'] : []);
+  }
+});
+
+test('the progress call outlasts a silent line, one at a time, and ends at once when Milepost says no', async ({ page }) => {
+  const seen: { at: number; open: number }[] = [];
+  let open = 0;
+  let answer: (route: Route, turn: number) => Promise<void> = (route) => fulfillJson(route, 200, { state: 'authorized' });
+  const begin = async (): Promise<void> => {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    seen.length = open = 0;
+    let claimed = false;
+    await routeViewerHarness(page, {
+      stop: (route) => fulfillJson(route, 200, { state: 'stop_confirmed' }),
+      viewer: (route) => { claimed = true; return fulfillJson(route, 200, { state: 'connected', bootstrap: { ...sampleBootstrap(), payload: PAYLOAD } }); },
+      progress: async (route) => {
+        if (!claimed) return fulfillJson(route, 200, { state: 'authorized' });
+        seen.push({ at: Date.now(), open: ++open });
+        try { await answer(route, seen.length); } catch { /* The page has given it up. */ } finally { open--; }
+      },
+    });
+    await page.route(ENDPOINT_URL, (route) => route.request().method() === 'GET'
+      ? route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', headers: { 'Content-Security-Policy': HARNESS_NO_INLINE_CSP }, body: syntheticViewerHtml({ payloadMark: 'console' }) }) : route.fallback());
+    await page.goto(ENDPOINT_URL);
+    await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+  };
+  const status = page.locator('#ft-status');
+  const gap = (from: number, to: number) => seen[to]!.at - seen[from]!.at;
+  test.setTimeout(120_000);
+
+  // An answer after eight seconds is in time, and nothing else is asked meanwhile.
+  answer = async (route, turn) => { if (turn === 1) await new Promise((resolve) => setTimeout(resolve, 8_000)); await fulfillJson(route, 200, { state: 'authorized' }); };
+  await begin();
+  await expect.poll(() => seen.length, { timeout: 25_000 }).toBe(3);
+  expect([Math.max(...seen.map((it) => it.open)), gap(0, 1) >= 9_900]).toEqual([1, true]);
+  await expect(page.locator('#ft-end')).toBeHidden();
+
+  // A request that the line has broken is asked again.
+  answer = (route, turn) => turn === 1 || turn === 2 ? route.abort('connectionreset') : fulfillJson(route, 200, { state: 'authorized' });
+  await begin();
+  await expect.poll(() => seen.length, { timeout: 25_000 }).toBe(4);
+  expect([gap(0, 1) >= 1_900, gap(1, 2) >= 1_900]).toEqual([true, true]);
+  await expect(page.locator('#ft-end')).toBeHidden();
+
+  // Without any answer it ends after twelve seconds.
+  answer = () => new Promise(() => undefined);
+  await begin();
+  await expect.poll(() => seen.length, { timeout: 10_000 }).toBe(1);
+  await expect(status).toHaveText('Milepost could not renew this session. Session ended, confirmed by the computer.', { timeout: 20_000 });
+  expect([Date.now() - seen[0]!.at >= 11_900, Date.now() - seen[0]!.at < 14_000, seen.length]).toEqual([true, true, 1]);
+
+  // A no is a no.
+  answer = (route) => fulfillJson(route, 503, { state: 'unavailable' });
+  await begin();
+  await expect(status).toHaveText('Milepost could not renew this session. Session ended, confirmed by the computer.');
+  expect([seen.length, Date.now() - seen[0]!.at < 3_000]).toEqual([1, true]);
 });

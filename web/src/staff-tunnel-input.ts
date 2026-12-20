@@ -17,6 +17,10 @@ export interface StaffCanvasInputOptions {
   readonly fillsStage: () => boolean;
   // Whether the pointer may be followed while no button is down. Without it, always.
   readonly followsPointer?: () => boolean;
+  // A key that was already down when the keyboard came here, or when it was let go, is not typed any more while it stays down.
+  readonly onlyNewKeys?: boolean;
+  // Control comes back by itself in a moment. Until then keys and the wheel do nothing here, so that the page does not scroll.
+  readonly waits?: () => boolean;
   // Somebody pressed a key that can never be sent. Nobody is told which one. Escape has already let go of the keyboard.
   readonly onImpossibleKey?: (why: ImpossibleKey) => void;
   readonly onInteractionStateChange?: (
@@ -90,7 +94,7 @@ export function mapCanvasPointToRemote(
 }
 
 export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCanvasInputBinding {
-  const { canvas, canSendInput, sendInput, fillsStage, followsPointer, onImpossibleKey, onInteractionStateChange, signal } = options;
+  const { canvas, canSendInput, sendInput, fillsStage, followsPointer, onlyNewKeys, waits, onImpossibleKey, onInteractionStateChange, signal } = options;
   const localAbort = new AbortController();
   const listenerSignal = localAbort.signal;
 
@@ -312,6 +316,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
     'wheel',
     (event: WheelEvent): void => {
       if (!isInputActive() || !event.deltaY || !Number.isFinite(event.deltaY)) {
+        if (waits?.() && document.activeElement === canvas) event.preventDefault();
         return;
       }
       const notches = Math.min(4, Math.max(1, Math.round(Math.abs(event.deltaY) / 120)));
@@ -332,11 +337,16 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
         if (active) onImpossibleKey?.('escape');
         return;
       }
-      if (!isInputActive()) {
-        return;
-      }
       const vk = event.keyCode;
       const key = event.key;
+      if (!isInputActive()) {
+        if (waits?.() && typingKey(vk) && !event.altKey && !event.ctrlKey && !event.metaKey) event.preventDefault();
+        return;
+      }
+      if (onlyNewKeys && event.repeat && !keys.has(vk)) {
+        event.preventDefault();
+        return;
+      }
       if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || key.length === 0 || key.length > 12 || !typingKey(vk)) {
         if (!QUIET_KEYS.includes(key)) onImpossibleKey?.(isShortcut(event) ? 'shortcut' : 'other');
         return;
