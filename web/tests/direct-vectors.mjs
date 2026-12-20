@@ -85,6 +85,6 @@ for (const i of [6, 38, 42, 46, 53, 78]) {
   assert.ok(!directCleared(other, clear, verify));
 }
 assert.equal(decodeScoped(clear, Sender.Viewer, 'control', { digest, epoch: 5, generation: 7, mapping: 9 }), null);
-assert.ok(rejected >= 92 && verdicts >= 13 && sealed >= 4);
+assert.ok(rejected >= 108 && verdicts >= 16 && sealed >= 4);
 assert.equal(deriveDirectKey(kx, digest, Sender.Viewer, 2, hmac), null);
 console.log('FC03', wires.size, 'round trips,', rejected, 'rejections,', verdicts, 'verdicts,', sealed, 'nonces');

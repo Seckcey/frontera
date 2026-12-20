@@ -133,6 +133,7 @@ private:
     bool input(View) override { return false; }
     bool console(const staff_console::Message& message, View proof) override;
     void freeze(bool switching) override;
+    void visibility(bool hidden) override;
     bool released() override;
     bool cleared(std::uint32_t generation) override;
     bool resumable() override;

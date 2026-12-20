@@ -77,8 +77,16 @@ public static class FronteraConsoleResource
     if ($bytes) { return [Text.Encoding]::ASCII.GetString($bytes) }
 }
 
+function Assert-FronteraCompilerEnvironment {
+    # cl and link implicitly append these to the reviewed command line.
+    foreach ($variable in 'CL','_CL_','LINK','_LINK_') {
+        if ([Environment]::GetEnvironmentVariable($variable)) { throw "Unexpected compiler or linker options from $variable." }
+    }
+}
+
 # Builds both into <Output>\console, next to the license of libsodium, and returns the paths of the programs.
 function New-FronteraConsolePrograms([string] $SodiumDirectory, [string[]] $Flags, [string] $Output, [string] $RtcDirectory, [string] $RtcInventorySha256) {
+    Assert-FronteraCompilerEnvironment
     if ($Flags -match 'FIXTURE|TEST') { throw 'The product is never built with a fixture or test define.' }
     $SodiumDirectory = [IO.Path]::GetFullPath($SodiumDirectory)
     $console = Join-Path $Output 'console'
@@ -96,12 +104,6 @@ function New-FronteraConsolePrograms([string] $SodiumDirectory, [string[]] $Flag
             $link = @($program.Libraries)
             if ($program.Name -ceq 'Frontera.Peer.exe') {
                 $compile += '/DRTC_STATIC', '/DRTC_ENABLE_MEDIA=0', '/DRTC_ENABLE_WEBSOCKET=0', "/I$kit\include"
-                # Only the matched private pilot build can initiate ICE. Pass
-                # lower-case SHA256 of ASCII FC03|hostIPv4|viewerIPv4, never the addresses.
-                if ($env:FRONTERA_RTC_PAIR_SHA256) {
-                    if ($env:FRONTERA_RTC_PAIR_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid RTC pair commitment.' }
-                    $compile += "/DFRONTERA_RTC_PAIR_SHA256=$env:FRONTERA_RTC_PAIR_SHA256"
-                }
                 $link += $rtcLibraries
             }
             if ($program.Sodium) {

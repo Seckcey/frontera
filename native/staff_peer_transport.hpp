@@ -37,6 +37,11 @@ inline constexpr double join_ms = 12'000, first_frame_ms = 8'000, outstanding_fr
 // nobody can take it out any more, and the line has `picture_leaves_ms` to take it.
 inline constexpr double hand_over_ms = 30, picture_leaves_ms = staff_console::timing::outstanding_ms;
 inline constexpr std::int64_t pilot_lifetime_ms = 30 * 60 * 1'000;
+// Bound storage for both lanes, including the work items for empty messages.
+inline constexpr std::size_t socket_queue_bytes = 2 * 1'048'576;
+inline constexpr bool socket_queue_full(std::size_t bytes, std::size_t events, std::size_t event_size) {
+    return bytes > socket_queue_bytes || (event_size && events > (socket_queue_bytes - bytes) / event_size);
+}
 inline constexpr std::size_t max_control_buffered = 65'536, max_media_buffered = 1'048'576;
 inline constexpr std::size_t early_packets = 4, early_packet_bytes = 2'048, early_total_bytes = 4'096;
 inline constexpr char fixed_host_origin[] = "https://frontera-host.invalid";
@@ -102,6 +107,7 @@ public:
     // FC03 callbacks. The owner revokes local work before a route change and
     // reports release independently from the viewer's signed Clear.
     virtual void freeze(bool /*switching*/) {}
+    virtual void visibility(bool /*hidden*/) {}
     virtual bool released() { return false; }
     virtual void reopened() {}
     virtual bool cleared(std::uint32_t) { return false; }
@@ -179,9 +185,11 @@ public:
     bool v3() const { return !!v_; }
     bool frozen() const { return v_ && (v_->barrier || !v_->epoch); }
     bool needs_whole() const { return v_ && v_->need_whole; }
-    bool paused() const { return v_ && v_->pause; }
+    bool direct_route() const { return v_ && v_->active; }
+    bool paused() const { return v_ && (v_->pause || v_->hidden || v_->restarting); }
     bool settling(double at) const { return v_ && v_->closing && at < v_->stop_at + 2500 && phase_ == TransportPhase::stopping; }
     bool unsettled() const { return v_ && (v_->barrier || v_->unclean || v_->closing); }
+    bool awaiting_originals() const { return v_ && !v_->copies.empty(); }
     double input_cutoff() const { return v_ ? v_->input_by : 0; }
     void tenure(std::uint64_t id) { if (v_) v_->tenure = id; }
     bool reserve_capture();
@@ -244,7 +252,7 @@ private:
     void direct_ack(const direct::Record& record);
     void direct_action(const MediaRecord& record);
     void direct_flush();
-    std::optional<staff_console::FrameRef> direct_picture(View jpeg, const std::array<std::uint8_t, 16>& nonce, double until, const Accept& accept);
+    std::optional<staff_console::FrameRef> direct_picture(staff_console::Message& message, const std::array<std::uint8_t, 16>& nonce, double until, const Accept& accept);
     bool direct_verify(direct::Role sender, View message, View signature) const;
     std::optional<Bytes> direct_sign(direct::Record record) const;
     std::unique_ptr<DirectSession> v_;

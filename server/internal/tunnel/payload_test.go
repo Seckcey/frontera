@@ -9,12 +9,15 @@ import (
 )
 
 // setupPayloadSession is an active session of one payload with a clock of its own. A zero grant leaves it without one.
-func setupPayloadSession(t *testing.T, payload Payload, grant time.Duration) (*Authority, *testClock, *Session, testEndpoint, testEndpoint, time.Time) {
+func setupPayloadSession(t *testing.T, payload Payload, grant time.Duration, pair ...string) (*Authority, *testClock, *Session, testEndpoint, testEndpoint, time.Time) {
 	t.Helper()
 	now := testBaseTime()
 	auth, clk := newTestAuthority(t, now)
 	cfg := validConfig(now)
 	cfg.Payload = payload
+	if len(pair) == 1 {
+		cfg.DirectPair = pair[0]
+	}
 	cfg.HardExpiry = now.Add(30 * time.Minute)
 	if grant != 0 {
 		cfg.GrantExpiry = now.Add(grant)
@@ -50,6 +53,32 @@ var payloadTimes = []struct {
 	{PayloadConsoleV1, 3 * time.Second, 8 * time.Second, 3 * time.Second},
 	{PayloadConsoleV2, 10 * time.Second, 15 * time.Second, 12 * time.Second},
 	{PayloadConsoleV3, 10 * time.Second, 15 * time.Second, 12 * time.Second},
+}
+
+func TestDirectPairBoundToSignedGrant(t *testing.T) {
+	pin := strings.Repeat("ab", 32)
+	_, _, s, _, _, _ := setupPayloadSession(t, PayloadConsoleV3, 0, pin)
+	wire, err := s.SignedManifestBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := VerifySigned(s.AuthorityPublicKey(), wire)
+	var m Manifest
+	if err != nil || json.Unmarshal(body, &m) != nil || m.DirectPair != pin {
+		t.Fatal("pair not bound to signed manifest")
+	}
+	now := testBaseTime()
+	a, _ := newTestAuthority(t, now)
+	for _, wrong := range []string{pin, strings.ToUpper(pin), pin[:63], strings.Repeat("0", 64)} {
+		cfg := validConfig(now)
+		cfg.Payload, cfg.DirectPair = PayloadConsoleV3, wrong
+		if wrong == pin {
+			cfg.Payload = PayloadConsoleV2
+		}
+		if _, err := a.NewSession(cfg, now); err == nil {
+			t.Fatal("accepted mismatched pair")
+		}
+	}
 }
 
 func TestPayloadIsKnownAndSignedExactly(t *testing.T) {

@@ -36,11 +36,13 @@ if ($fronteraHasStaff) {
     $StaffHostBundleDirectory = [IO.Path]::GetFullPath($StaffHostBundleDirectory)
     . (Join-Path $PSScriptRoot 'staff_web_build.ps1')
 }
+if (($RtcDirectory -or $RtcInventorySha256) -and !$SodiumDirectory) { throw 'The RTC peer also requires the reviewed SodiumDirectory.' }
 if ($SodiumDirectory) {
     $SodiumDirectory = [IO.Path]::GetFullPath($SodiumDirectory)
     if (!$RtcDirectory -or !$RtcInventorySha256) { throw "A product console build requires the pinned RTC kit and inventory hash." }
     $RtcDirectory = [IO.Path]::GetFullPath($RtcDirectory)
     . (Join-Path $PSScriptRoot 'console_build.ps1')
+    Assert-FronteraCompilerEnvironment
 }
 
 if (($Smoke -or $SmokeLoopback -or $SmokeManagedPanel) -and $CompileOnly) {

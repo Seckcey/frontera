@@ -4,7 +4,7 @@
 
 import type { DirectSurface } from './staff-direct';
 import type { RemoteInput } from './input';
-import { type ConsoleMessage, MAX_SCREEN_DIMENSION, offersQuality, offersTabMove, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
+import { type ConsoleMessage, CONSOLE_SLOW_MS, MAX_SCREEN_DIMENSION, offersQuality, offersTabMove, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
 import { type FrameRef, type LineLook, ViewerLine, ViewerScreen } from './staff-console-state';
 import { tilePictureFits } from './staff-console-tiles';
 import { readJpegSize } from './staff-jpeg';
@@ -123,12 +123,21 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let swapping = false, generation = 0;
   let cancelPresentation: (() => void) | undefined;
   const decoding = new Set<Promise<void>>();
-  const visible = () => !closed && !document.hidden && canvas.isConnected;
+  let covered = false, wakeFrame = 0;
+  const visible = () => !closed && !covered && !document.hidden && canvas.isConnected &&
+    (canvas.hidden || (canvas.getClientRects().length > 0 && getComputedStyle(canvas).visibility === 'visible'));
   const opportunity = () => new Promise<boolean>(resolve => {
+    // Occluded windows may keep document.hidden false while the browser
+    // suspends animation frames. Only a fresh presentation can earn credit.
+    const timer = setTimeout(() => {
+      covered = true;
+      cancelPresentation?.();
+      wakeFrame = requestAnimationFrame(() => { covered = false; wakeFrame = 0; });
+    }, CONSOLE_SLOW_MS);
     let id = requestAnimationFrame(() => {
-      id = requestAnimationFrame(() => { cancelPresentation = undefined; resolve(true); });
+      id = requestAnimationFrame(() => { clearTimeout(timer); cancelPresentation = undefined; resolve(true); });
     });
-    cancelPresentation = () => { cancelAnimationFrame(id); cancelPresentation = undefined; resolve(false); };
+    cancelPresentation = () => { clearTimeout(timer); cancelAnimationFrame(id); cancelPresentation = undefined; resolve(false); };
   });
   let work = 0; // Goes up whenever pending decoding has become worthless.
   let shown: FrameRef | null = null; // The picture on the canvas, after its acknowledgment was sent.
@@ -213,7 +222,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       refreshStatus();
     }
     // A desktop goes on by itself. On the other screens a key may be missing in a password, so they begin again.
-    if (current && current.kind !== 'ordinary' && line?.silent(now)) startAgain();
+    if (current && current.kind !== 'ordinary' && (!options.direct || visible()) && line?.silent(now)) startAgain();
     const at = untold ? Math.min(pausedAt! + TELL_PAUSE_MS, line?.next(now) ?? Infinity) : line?.next(now) ?? null;
     if (at !== null) lineTimer = setTimeout(followLine, Math.max(1, Math.ceil(at - now)));
   };
@@ -446,7 +455,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
         return true;
       })) return false;
     }
-    if (!wanted() || !present()) return false;
+    if (!wanted()) return false;
+    if (options.direct) swapping = true;
+    if (!present()) return false;
     for (const { index } of tiles) blurred?.delete(index);
     counts.tiles += tiles.length;
     if (blurred?.size === 0) {
@@ -587,7 +598,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       paused = interrupted && (message.kind === 'sign_in' || message.kind === 'locked') ? CHECK_SIGN_IN : message.kind !== before ? null :
         message.kind === 'sign_in' && typed ? CHANGED_WHILE_TYPING : message.kind === 'locked' && pressed ? CONTROL_STOPPED : null;
       pressed = typed = interrupted = false;
-      note = null;
+      // A refusal can cross Clear and Open in the same event-loop turn.
+      // Leave it readable until the technician acts on the new picture.
+      if (!options.direct || (note !== CONTROL_STOPPED && note !== TYPING_STOPPED)) note = null;
       current = { kind: message.kind, coverage: message.coverage, width: message.width, height: message.height, control: message.control };
       line = new ViewerLine(performance.now(), renewedAt);
       hostPaused = false;
@@ -633,7 +646,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     options.onMovement?.(false);
     input.dispose(); // While it may still say that held keys are let go.
     closed = true;
-    cancelPresentation?.();
+    if (wakeFrame) cancelAnimationFrame(wakeFrame);
     work++;
     cancelPresentation?.();
     const overlay = options.direct && canvas.closest('#ft-root')?.querySelector<HTMLElement>('#ft-cover');
@@ -652,8 +665,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const surface: DirectSurface = {
     visible,
     refused() {
-      if (closed || !current) return;
-      note = current.kind === 'sign_in' ? TYPING_STOPPED : CONTROL_STOPPED;
+      if (closed) return;
+      note = (current?.kind ?? before) === 'sign_in' ? TYPING_STOPPED : CONTROL_STOPPED;
+      if (!current) { options.onStatus(note); return; }
       input.releaseFocus();
       refreshStatus();
     },

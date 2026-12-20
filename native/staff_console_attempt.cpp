@@ -322,9 +322,14 @@ void ConsoleAttempt::follow() {
 
 // The viewer sees for itself when no picture comes. When only its renewals are missing, nobody else can tell it that nothing is typed. On a
 // lock or sign-in screen the new screen says so.
+void ConsoleAttempt::visibility(bool hidden) {
+    if (state_ && !stopping_) state_->viewer_hidden(now(), hidden);
+}
 void ConsoleAttempt::freeze(bool switching) {
     if (!state_ || stopping_) return;
     if (!switching && kind_ != staff_console::ScreenKind::ordinary) return begin_anew();
+    pending_.reset(); // Neither a switch nor a pause can carry an unconfirmed tile base.
+    shown_ = {};
     state_->route_freeze(switching);
     for (auto& event : typed_) event.limit = 0;
     if (helper_knows_ && let_go_ && state_->showing()) {
@@ -425,8 +430,8 @@ void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     const bool late = judged + std::max(pace_ms, judged - begun_) >= published_at_ + staff_console::timing::refresh_ms;
     const auto left = picture_until_ - sockets_.now().monotonic; // Leave can end sooner. Then its screen ends as well, and the encoder hears that.
     EncodeTask task;
-    task.independent = transport_->v3();
-    task.tiles = !transport_->v3() && ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
+    task.independent = transport_->direct_route();
+    task.tiles = !task.independent && ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
     task.offer_quality = !transport_->v3() && ordinary && !shown_.shown;
     task.offer_move = task.offer_quality && announced_control_;
     if (ordinary && !recovers) task.quality = quality_;
@@ -442,7 +447,8 @@ void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     task.due = transport_->v3() ? transport_->needs_whole() || transport_->paused() || state_->needs_frame() ||
         judged >= published_at_ + staff_console::direct_refresh_ms || quality_ != published_quality_ : due;
     // Until typing is back nothing is made sharper, because that would make this picture larger. So the encoder is told that all of it is.
-    task.shown = recovers && shown_.shown ? marked(*shown_.shown, std::vector<std::uint8_t>(shown_.shown->sharp.size(), 1)) : shown_.shown;
+    task.shown = !task.independent && (transport_->needs_whole() || (transport_->v3() && recovers)) ? nullptr :
+        recovers && shown_.shown ? marked(*shown_.shown, std::vector<std::uint8_t>(shown_.shown->sharp.size(), 1)) : shown_.shown;
     encoding_changes_ = recovers;
     encoding_quality_ = task.quality;
     if (room && left > 0 && encoder_.begin(std::move(task))) {
@@ -487,7 +493,7 @@ void ConsoleAttempt::publish(EncodedPicture& made) {
                                  : transport_->send_console_tiles(made.ref.stamp, std::exchange(made.tiles, {}), encoding_over_, picture_nonce_, until, accept);
         if (frame) {
             published_quality_ = encoding_quality_; // The choice may have changed while this picture was being made.
-            if (!transport_->v3()) pending_ = Pending{*frame, after};
+            if (!transport_->direct_route()) pending_ = Pending{*frame, after};
             else shown_.shown = after; // Source comparison only. This never authorizes input or a delta.
             published_at_ = sockets_.now().monotonic;
             line_.published(now(), static_cast<Time>(std::floor(begun_)));
@@ -507,7 +513,10 @@ void ConsoleAttempt::publish(EncodedPicture& made) {
 void ConsoleAttempt::painted(const Typed& word) {
     if (transport_->v3()) {
         if (transport_->frozen() || !state_->painted_direct(now(), word.frame, transport_->paused())) return;
-        shown_.id = word.frame.id;
+        if (pending_ && pending_->frame == word.frame) {
+            shown_ = {word.frame.id, pending_->after};
+            pending_.reset();
+        } else shown_.id = word.frame.id;
         painted_at_ = word.at;
         if (transport_->paused() || !announced_control_ || !staff_console::takes_input(kind_, announced_control_)) return;
         if (!helper_ || !helper_->painted(word.frame.stamp, word.proof)) return stop(End::revoked, "input_unsettled");
@@ -628,6 +637,7 @@ bool ConsoleAttempt::console(const staff_console::Message& message, View proof) 
     if (message.op == staff_console::Op::input) {
         if (stopping_ || frame.stamp != state_->stamp()) return true; // Typed for a screen that is gone.
         if (typed_.size() >= max_typed) { // More than anybody can type. The viewer begins again with a screen that it has to look at first.
+            transport_->input_refused(message.input_sequence);
             pause_input();
             return true;
         }

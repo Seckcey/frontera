@@ -5,16 +5,9 @@
 #include <iphlpapi.h>
 #include "staff_rtc_peer.hpp"
 
-#define FC_STRING_INNER(x) #x
-#define FC_STRING(x) FC_STRING_INNER(x)
-#ifndef FRONTERA_RTC_PAIR_SHA256
-#define FRONTERA_RTC_PAIR_SHA256 disabled
-#endif
-
 namespace frontera::staff_peer {
-RtcProfile private_profile() {
-    constexpr auto pin = FC_STRING(FRONTERA_RTC_PAIR_SHA256);
-    if (std::string_view(pin).size() != 64) return {};
+RtcProfile private_profile(const std::string& pin) {
+    if (pin.size() != 64) return {};
     constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     ULONG size = 16384;
     std::vector<std::uint64_t> storage;

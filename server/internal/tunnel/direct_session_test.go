@@ -12,11 +12,16 @@ import (
 )
 
 func TestDirectTwoControlLanes(t *testing.T) {
-	for _, tc := range []string{"host first", "viewer first", "identical", "different", "swapped", "other challenge", "other manifest", "forged", "host gone", "viewer gone", "media after", "media before", "rollback", "2999", "3000", "missing host", "missing viewer", "text proof", "wrong flags", "late settlement"} {
+	for _, tc := range []string{"host first", "viewer first", "identical", "different", "swapped", "other challenge", "other manifest", "forged", "host gone", "viewer gone", "media after", "media before", "before rollback", "rollback", "2999", "3000", "missing host", "missing viewer", "text proof", "wrong flags", "late settlement"} {
 		t.Run(tc, func(t *testing.T) {
 			_, clk, s, v, h, at := setupPayloadSession(t, PayloadConsoleV3, 0)
 			if tc == "media before" {
 				s.Disconnect(RoleViewer, LaneMedia, at)
+			}
+			if tc == "before rollback" {
+				clk.AdvanceMonoRollbackWall(time.Millisecond, time.Millisecond)
+				s.Status(at)
+				at = clk.Advance(3 * time.Millisecond)
 			}
 			notice, e := s.Stop(at)
 			n, err := DecodeDirect(notice, DirectAuthority)
@@ -95,7 +100,7 @@ func TestDirectTwoControlLanes(t *testing.T) {
 				at = clk.Advance(8 * time.Second)
 			}
 			_ = s.ConfirmDirectStop(last, y, at)
-			want := tc == "host first" || tc == "viewer first" || tc == "identical" || tc == "media after" || tc == "2999"
+			want := tc == "before rollback" || tc == "host first" || tc == "viewer first" || tc == "identical" || tc == "media after" || tc == "2999"
 			at = clk.Advance(8 * time.Second)
 			end, _ := s.EndedNotification(at)
 			r, err := DecodeDirect(end, DirectAuthority)
@@ -108,6 +113,55 @@ func TestDirectTwoControlLanes(t *testing.T) {
 				t.Fatal("terminal mutated")
 			}
 		})
+	}
+}
+
+func TestDirectExpiryStillDrainsSignedEnd(t *testing.T) {
+	for _, stopping := range []bool{false, true} {
+		_, clk, s, _, _, at := setupPayloadSession(t, PayloadConsoleV3, 0)
+		s.hardExpiry = at.Add(time.Second)
+		if stopping {
+			if _, err := s.Stop(at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		at = clk.Advance(time.Second)
+		wire, ok := s.EndedNotification(at)
+		r, err := DecodeDirect(wire, DirectAuthority)
+		if !ok || err != nil || r.Reason == 1 || !directVerified(wire, DirectAuthority, s.verifyDirect) || s.CanForward(at) {
+			t.Fatal("expiry must produce a signed negative and revoke access")
+		}
+		for _, role := range []Role{RoleViewer, RoleHost} {
+			if d, ok := s.ctrlWriteBudget(ctrlFrameEnded, role); !ok || d <= 0 || d > terminalWriteTimeout {
+				t.Fatal("expiry suppressed terminal write")
+			}
+		}
+	}
+}
+
+type inFlightControl struct {
+	*terminalTestSocket
+	stop context.CancelFunc
+}
+
+func (c *inFlightControl) Write(ctx context.Context, _ websocket.MessageType, _ []byte) error {
+	c.stop()
+	select {
+	case <-time.After(500 * time.Millisecond):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestDirectOrdinaryWriteAtStop(t *testing.T) {
+	_, _, s, _, _, _ := setupPayloadSession(t, PayloadConsoleV3, 0)
+	media, stop := context.WithCancel(context.Background())
+	defer stop()
+	hub := sessionHub{sess: s, mediaCtx: media}
+	conn := &inFlightControl{newTerminalTestSocket(), stop}
+	if err := hub.writeControl(context.Background(), conn, []byte("test"), s.limits.write, ctrlFrameOrdinary); err != nil {
+		t.Fatal("ordinary control was cut before the standard grace period", err)
 	}
 }
 

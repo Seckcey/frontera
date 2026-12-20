@@ -33,6 +33,7 @@ export const Op = {
   HostStopped: 25,
   ViewerStopped: 26,
   Ended: 27,
+  Visibility: 28,
 } as const;
 type Opcode = typeof Op[keyof typeof Op];
 
@@ -55,6 +56,7 @@ const layouts = {
   [Op.Clear]: [Sender.Viewer, { nextEpoch: 4, route: 1, highest: -24, signature: -64 }],
   [Op.CopyFrom]: [Sender.Viewer, { index: 8 }],
   [Op.LeaseSeen]: [Sender.Viewer, { lease: 8 }],
+  [Op.Visibility]: [Sender.Viewer, { flags: 1 }],
   [Op.PauseRequest]: [Sender.Viewer, { request: 4 }],
   [Op.Pause]: [Sender.Host, { request: 4, pause: 4 }],
   [Op.Resume]: [Sender.Host, { pause: 4, echo: -24, frame: -24 }],
@@ -96,6 +98,22 @@ function inner(r: Header, b: Uint8Array, op: number): boolean {
     && b[23]! <= 1 && (b[13] !== 3 || b[23] === 0) && geometry(number(b, 15, 4), number(b, 19, 4));
   return (op === 3 ? b.length > 37 : op === 4 && b.length === 37) && frame(b.subarray(13, 37));
 }
+function tiles(r: Extract<DirectRecord, { op: typeof Op.WssFrame }>): boolean {
+  const b = r.picture;
+  if (r.pause || b.length < 63 || !prefix(b,'FC02') || b[4] !== 7 ||
+      number(b,5,4) !== r.generation || number(b,9,4) !== r.mapping ||
+      !frame(b.subarray(13,37)) || !frame(r.echo) || !same(r.echo,b.subarray(37,61))) return false;
+  const count = number(b,61,2);
+  let at = 63, last = -1;
+  for (let i = 0; i < count; ++i) {
+    if (at + 7 > b.length || b[at+2]! < 1 || b[at+2]! > 2) return false;
+    const index = number(b,at,2), size = number(b,at+3,4);
+    if (index <= last || index >= 272 || !size || at + 7 + size > b.length) return false;
+    last = index;
+    at += 7 + size;
+  }
+  return count > 0 && at === b.length;
+}
 function signal(b: Uint8Array, sdp: boolean): boolean {
   const start = sdp ? 'v=0\r\n' : 'candidate:';
   if (b.length <= start.length || !prefix(b, start)) return false;
@@ -128,11 +146,12 @@ function valid(r: DirectRecord, signing = false): boolean {
       return (r.route === Route.Wss || r.route === Route.Direct) && r.nextEpoch > r.epoch && frame(r.highest, true);
     case Op.CopyFrom: return r.index > 0 && r.index < Number.MAX_SAFE_INTEGER;
     case Op.LeaseSeen: return r.lease > 0;
+    case Op.Visibility: return r.flags <= 1;
     case Op.PauseRequest: return r.request > 0;
     case Op.Pause: return r.pause > 0;
     case Op.Resume: return !!r.pause && frame(r.frame) && frame(r.echo) && earlier(r.echo, r.frame);
     case Op.InputRefused: return r.request > 0;
-    case Op.WssFrame: return inner(r, r.picture, 3) && earlier(r.echo, r.picture.subarray(13, 37));
+    case Op.WssFrame: return (inner(r, r.picture, 3) || tiles(r)) && earlier(r.echo, r.picture.subarray(13, 37));
     case Op.Ack:
       return !!r.lease && (!r.recovery || (r.recovery === 1 && !!r.pause)) && prefix(r.proof, 'FVI2')
         && !nz(r.proof.subarray(4, 8)) && inner(r, r.proof.subarray(8, 45), 4) && nz(r.proof.subarray(45));
@@ -214,7 +233,7 @@ function write(r: DirectRecord, signing: boolean): Uint8Array | null {
 export function encodeDirect(r: DirectRecord) { return write(r, false); }
 export type DirectLane = 'media' | 'probe' | 'picture' | 'control';
 export function directLane(op: Opcode): DirectLane {
-  if (op >= Op.Stop) return 'control';
+  if (op >= Op.Stop && op <= Op.Ended) return 'control';
   if (op === Op.Piece) return 'picture';
   if (op === Op.Probe || op === Op.EchoProbe || op === Op.Hint) return 'probe';
   return 'media';
@@ -268,6 +287,7 @@ export function deriveDirectKey(directionKey: Uint8Array, digest: Uint8Array, se
 }
 
 // The first Stop starts the local clock. Clean includes settled prior debts and no contradiction.
+export const clockSkewMs = 2000;
 export function directConfirmed(digest: Uint8Array, stop: Uint8Array, ended: Uint8Array,
   clock: { nowMs: number; elapsedMs: number; clean: boolean },
   verify: Verify): boolean {
@@ -275,7 +295,7 @@ export function directConfirmed(digest: Uint8Array, stop: Uint8Array, ended: Uin
       || clock.elapsedMs < 0 || clock.elapsedMs >= 3000) return false;
   const s = decodeDirect(stop, Sender.Authority), e = decodeDirect(ended, Sender.Authority);
   if (s?.op !== Op.Stop || e?.op !== Op.Ended || e.reason !== 1 || !same(digest, s.digest) || !same(digest, e.digest)
-      || !same(s.challenge, e.challenge) || e.ended < s.started || e.ended > clock.nowMs || clock.nowMs >= s.deadline) return false;
+      || !same(s.challenge, e.challenge) || e.ended < s.started || e.ended >= s.deadline || clock.nowMs >= s.deadline || e.ended > clock.nowMs + clockSkewMs) return false;
   const check = (role: DirectRole, b: Uint8Array) => verify(role, b.subarray(0, -64), b.subarray(-64));
   return check(Sender.Authority, stop) && check(Sender.Authority, ended)
     && check(Sender.Host, e.evidence.subarray(0, RECEIPT_BYTES)) && check(Sender.Viewer, e.evidence.subarray(RECEIPT_BYTES));

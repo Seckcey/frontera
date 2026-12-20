@@ -117,7 +117,7 @@ func TestDirectVectors(t *testing.T) {
 			t.Fatal(kind)
 		}
 	}
-	if len(ops) != 27 || rejects < 92 || verdicts < 13 || nonces < 4 {
+	if len(ops) != 28 || rejects < 108 || verdicts < 16 || nonces < 4 {
 		t.Fatal("incomplete coverage")
 	}
 	barrier, clearWire := wires["barrier"], wires["clear"]

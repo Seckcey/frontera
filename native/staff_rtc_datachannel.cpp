@@ -3,23 +3,21 @@
 #include "staff_rtc_peer.hpp"
 #include <rtc/rtc.h>
 #include <atomic>
-#include <chrono>
+#include "staff_rtc_lifetime.hpp"
 #include <cstring>
 #include <deque>
-#include <future>
 #include <mutex>
 
 namespace frontera::staff_peer {
 namespace {
-class ChannelPort final : public RtcPort {
+class ChannelPort final {
     int pc_ = -1, picture_ = -1, back_ = -1, probe_ = -1;
     std::atomic<bool> failed_{}, closed_{}, connected_{}, consent_{};
     std::mutex lock_;
     std::deque<RtcEvent> events_;
     std::string local_, remote_;
     RtcProfile profile_;
-    std::future<bool> cleanup_;
-    bool paired_{}, done_{};
+    bool paired_{};
 
     static ChannelPort& port(void* p) { return *static_cast<ChannelPort*>(p); }
     void post(RtcEvent::Kind type, const char* value = nullptr, std::size_t n = 0) noexcept {
@@ -92,6 +90,8 @@ class ChannelPort final : public RtcPort {
         remote_ = attribute(remoteValue);
         return true;
     }
+public:
+    void retire() { closed_ = true; }
     bool destroy() {
         bool ok = true;
         if (pc_ >= 0) ok = rtcClosePeerConnection(pc_) >= 0;
@@ -100,16 +100,11 @@ class ChannelPort final : public RtcPort {
         rtcCleanup(); // One peer per process. Wait for callbacks off the session owner.
         return ok;
     }
-public:
-    ~ChannelPort() override {
-        close();
-        if (cleanup_.valid()) cleanup_.wait();
-    }
-    bool start(const RtcProfile& profile) override {
+    bool start(const RtcProfile& profile) {
         if (!profile.qualified() || closed_ || pc_ >= 0) return false;
         // The first ordinary desktop can appear well after Hello. Recheck
         // the interface inventory before allowing the library to gather.
-        const auto current = private_profile();
+        const auto current = private_profile(profile.pair_pin);
         if (!current.qualified() || current.local != profile.local || current.prefix != profile.prefix ||
             current.interface_index != profile.interface_index || current.pair_pin != profile.pair_pin) return false;
         profile_ = current;
@@ -131,18 +126,18 @@ public:
             channel(picture_, "fc03.picture", true) && channel(back_, "fc03.return", false) &&
             channel(probe_, "fc03.probe", false) && rtcSetLocalDescription(pc_, "offer") >= 0;
     }
-    bool answer(View sdp) override {
+    bool answer(View sdp) {
         // The owner has matched the signed-in session's one SHA-256 fingerprint.
         // The library checks that SDP fingerprint against the DTLS certificate.
         return !closed_ && !failed_ && rtcSetRemoteDescription(pc_, std::string(sdp.begin(), sdp.end()).c_str(), "answer") >= 0;
     }
-    bool candidate(std::string_view value, std::string_view mid) override {
+    bool candidate(std::string_view value, std::string_view mid) {
         // Validate the route before giving ICE a destination. In particular,
         // never send the first check over a different adapter after a VPN change.
         if (!pilot_route(profile_, value)) return false;
         return !closed_ && !failed_ && rtcAddRemoteCandidate(pc_, std::string(value).c_str(), std::string(mid).c_str()) >= 0;
     }
-    std::optional<RtcEvent> next() override {
+    std::optional<RtcEvent> next() {
         if (closed_) return {};
         if (failed_ || (paired_ && !pair())) return RtcEvent{};
         if (!paired_ && pair()) {
@@ -155,27 +150,19 @@ public:
         events_.pop_front();
         return event;
     }
-    std::size_t buffered() override {
+    std::size_t buffered() {
         const int n = closed_ ? -1 : rtcGetBufferedAmount(picture_);
         if (n < 0) { failed_ = true; return 16384; }
         return static_cast<std::size_t>(n);
     }
-    bool send(View wire, bool probe) override {
+    bool send(View wire, bool probe) {
         if (!paired_ || !pair() || wire.empty() || wire.size() > 1098) return false;
         return rtcSendMessage(probe ? probe_ : picture_, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size())) >= 0;
     }
-    void close() override {
-        if (closed_.exchange(true)) return;
-        try { cleanup_ = std::async(std::launch::async, [this] { return destroy(); }); }
-        catch (...) { failed_ = true; (void)destroy(); } // Quiesce callbacks, never attest the failure.
-    }
-    bool settled() override {
-        if (cleanup_.valid() && cleanup_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) done_ = cleanup_.get();
-        return done_;
-    }
+
 };
-std::unique_ptr<RtcPort> create() { return std::make_unique<ChannelPort>(); }
+std::unique_ptr<RtcPort> create() { return std::make_unique<RtcOwner<ChannelPort>>(); }
 } // namespace
 
-RtcOptions private_rtc() { return {private_profile(), create}; }
+RtcOptions private_rtc() { return {{}, create, private_profile}; }
 } // namespace frontera::staff_peer

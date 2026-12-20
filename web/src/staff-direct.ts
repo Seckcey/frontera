@@ -1,7 +1,7 @@
 import sodium from 'libsodium-wrappers-sumo';
 import { decodeDirect, decodeScoped, directLane, encodeDirect, Op, Route, Sender, type DirectRecord } from './staff-direct-contract';
 import { equal, PictureWindow, sequence, type Scope, type Whole, type Picture } from './staff-picture-window';
-import { decodeConsole, encodeConsole, type ConsoleMessage } from './staff-console-records';
+import { decodeConsole, encodeConsole, tilesFit, type ConsoleMessage } from './staff-console-records';
 import { signConsole, signDirect } from './staff-console-proof';
 
 type Offer = Extract<DirectRecord, {op: typeof Op.Offer}>;
@@ -19,6 +19,7 @@ const zero = new Uint8Array(24);
 // remote capability or post-gathering filter can establish profile privacy.
 export interface DirectProfile {
   readonly routed?: string;
+  readonly pairPin?: string;
   qualified(): boolean;
   allows(address: string, local: boolean): boolean;
   create?(config: RTCConfiguration): RTCPeerConnection;
@@ -418,6 +419,8 @@ export class DirectViewer {
   private setupUntil = Infinity;
   private last = 0;
   private progress = 0;
+  private hidden = false;
+  private readonly visibilityChanged = () => { if (this.live()) this.visibility(); };
   private lease = 0;
   private first = 1;
   private high = 0;
@@ -459,7 +462,10 @@ export class DirectViewer {
     this.deadline = this.last + 12000;
     try { this.eligible = this.io.profile?.qualified() === true && typeof RTCPeerConnection !== 'undefined'; }
     catch { this.eligible = false; }
-    this.emit({...session(this.digest), role:Sender.Viewer, op:Op.Hello, features:this.eligible ? 15 : 7, chunk:900, lifetime:150, turn:0});
+    if (this.emit({...session(this.digest), role:Sender.Viewer, op:Op.Hello, features:this.eligible ? 15 : 7, chunk:900, lifetime:150, turn:0})) {
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.visibilityChanged);
+      this.visibility();
+    }
   }
   private fail(reason = 'invalid_console_message'): void {
     if (!this.closed) {
@@ -470,7 +476,7 @@ export class DirectViewer {
   private live(): boolean {
     if (this.closed || !this.io.live() || this.closed) return false; // checking authority can itself close the viewer
     const now = this.io.now();
-    if (now < this.last || now >= this.deadline) { this.fail('picture_stale'); return false; }
+    if (now < this.last || (!this.hidden && now >= this.deadline)) { this.fail('picture_stale'); return false; }
     this.last = now;
     return true;
   }
@@ -647,6 +653,12 @@ export class DirectViewer {
       return;
     }
     const a = this.active;
+    // A refusal can follow Barrier while the host settles the retiring input queue.
+    if (r.op === Op.InputRefused && sameScope(r, a ?? this.retired ?? session(this.digest))) {
+      if (r.request > this.inputSeq) return this.fail();
+      this.io.surface.refused?.();
+      return;
+    }
     if (!a || !sameScope(a, r)) return this.fail();
     if (r.op === Op.Barrier) return this.switch(r);
     if (this.abandoned || this.asked) return;
@@ -661,6 +673,7 @@ export class DirectViewer {
         if (!this.paused || !this.recovery || this.fence !== r.pause || !this.shown ||
             !equal(this.recovery.a, r.echo) || !equal(this.recovery.b, r.frame) ||
             !equal(this.shown.frame,r.frame) || this.shown.at !== this.recovery.at) return this.fail();
+        if (this.hidden) { this.fence = 0; this.recovery = this.seed = undefined; return; }
         if (this.pendingRequest || this.last - this.recovery.at >= 1500) {
           this.fence = 0; // Consume the crossed Resume without unlocking.
           this.requestPause(a);
@@ -671,18 +684,16 @@ export class DirectViewer {
         this.seed = this.recovery = undefined;
         this.io.surface.pause(false);
         break;
-      case Op.InputRefused:
-        if (r.request > this.inputSeq) return this.fail();
-        this.io.surface.refused?.();
-        break;
       case Op.WssFrame: {
         const picture = decodeConsole(r.picture,'host');
-        if (a.route !== Route.Wss || this.current || r.pause !== this.fence || picture?.op !== 'frame' ||
+        if (a.route !== Route.Wss || this.current || r.pause !== this.fence ||
+            (picture?.op !== 'frame' && picture?.op !== 'tiles') ||
             sequence(picture.frame) !== this.first) return this.fail();
         this.first++;
         this.lastId = picture.frame;
         this.high = sequence(picture.frame);
-        if (this.pendingRequest || this.recovery) return; // consumes its WSS sequence without replacing the held B
+        if (this.hidden || this.pendingRequest || this.recovery) return; // consumes its WSS sequence without replacing the held B
+        if (picture.op === 'tiles' && !tilesFit(picture, a.screen, this.shown?.frame ?? null)) return this.fail();
         this.schedule({picture, echo:r.echo, pause:r.pause, lease:this.lease});
         break;
       }
@@ -695,7 +706,7 @@ export class DirectViewer {
     const before = sequence(this.windows.highest);
     const whole = this.windows.accept(wire, this.last, this.fence);
     if (sequence(this.windows.highest) > before) this.source = this.last;
-    if (whole && !this.pendingRequest && !this.recovery) this.schedule(whole);
+    if (whole && !this.hidden && !this.pendingRequest && !this.recovery) this.schedule(whole);
   }
   private permitted(): boolean {
     if (this.active?.route !== Route.Direct || this.link?.validPair()) return true;
@@ -719,7 +730,9 @@ export class DirectViewer {
     this.current = item;
     void this.io.surface.display(item.picture, wanted).then(() => {
       if (this.decoding === item) this.decoding = undefined;
-      if (this.active !== active || this.closed) return;
+      if (this.closed) return;
+      this.visibility();
+      if (this.active !== active) { this.drainDecode(); return; }
       if (this.current === item) {
         this.current = undefined;
         if (active?.screen.kind !== 'ordinary') this.resync(item.picture);
@@ -729,11 +742,14 @@ export class DirectViewer {
           this.emit({...scopeOf(active), role:Sender.Viewer, op:Op.NeedWhole});
         }
       }
-      if (this.current || this.pendingRequest || this.recovery) return;
-      const next = this.queued;
-      this.queued = undefined;
-      if (next && next.pause === this.fence && this.live() && this.io.known(next.lease)) this.schedule(next);
+      this.drainDecode();
     }).catch(() => this.fail('callback_error'));
+  }
+  private drainDecode() {
+    if (this.current || this.hidden || this.pendingRequest || this.recovery) return;
+    const next = this.queued;
+    this.queued = undefined;
+    if (next && next.pause === this.fence && this.live() && this.io.known(next.lease)) this.schedule(next);
   }
   private resync(picture: Picture) {
     this.send({op:'resync', generation:picture.generation, mapping:picture.mapping, frame:picture.frame}, this.io.now());
@@ -747,6 +763,7 @@ export class DirectViewer {
 
   tick() {
     if (!this.live()) return;
+    this.visibility();
     this.windows?.expire(this.last);
     if (this.last >= this.setupUntil) this.abandon(1);
     else this.link?.poll();
@@ -767,9 +784,29 @@ export class DirectViewer {
     this.pendingRequest = ++this.request;
     this.emit({...scopeOf(a), role:Sender.Viewer, op:Op.PauseRequest, request:this.request});
   }
+  private visibility() {
+    const hidden = !this.io.surface.visible();
+    if (this.hidden === hidden || this.closed) return;
+    this.hidden = hidden;
+    if (hidden) {
+      this.current = this.queued = undefined;
+      this.paused = true;
+      this.io.surface.pause(true);
+    } else {
+      this.deadline = this.last + 12000;
+      this.progress = this.last;
+      this.source = -Infinity;
+      if (this.active?.screen.kind !== 'ordinary') {
+        this.paused = false;
+        this.shown = undefined;
+        this.io.surface.pause(false);
+      }
+    }
+    this.emit({...session(this.digest), role:Sender.Viewer, op:Op.Visibility, flags:hidden ? 1 : 0});
+  }
   private silence() {
     const a = this.active;
-    if (!a || this.abandoned || this.asked || this.last - this.progress < 1500) return;
+    if (this.hidden || !a || this.abandoned || this.asked || this.last - this.progress < 1500) return;
     if (a.route === Route.Direct && this.source > this.progress && this.last - this.source < 1500) return this.abandon(4);
     if (a.screen.kind === 'ordinary' && !this.paused) this.requestPause(a);
   }
@@ -779,7 +816,7 @@ export class DirectViewer {
     if (!a || this.asked || this.abandoned || !this.live() || !this.permitted() || !Number.isFinite(at) || at > this.last ||
         msg.generation !== a.generation || msg.mapping !== a.mapping || !('frame' in msg)) return false;
     this.silence();
-    if (this.abandoned || this.closed) return false;
+    if (this.hidden || this.abandoned || this.closed) return false;
     const ordinary = a.screen.kind === 'ordinary';
     const shown = this.shown;
     const item = this.current;
@@ -836,6 +873,7 @@ export class DirectViewer {
   async close(): Promise<boolean> {
     if (this.closed) return false;
     this.closed = true;
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.visibilityChanged);
     this.dropLink(true);
     this.iceUsed.clear();
     this.active = this.retired = undefined;

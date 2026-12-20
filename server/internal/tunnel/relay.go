@@ -1498,9 +1498,6 @@ func (h *sessionHub) forwardMedia(srcRole Role, payload []byte) bool {
 // Stop's time than any ordinary write always had, so that a silent line cannot hold up the end.
 func (h *sessionHub) writeControl(parent context.Context, conn laneSocket, payload []byte, timeout time.Duration, kind ctrlFrameKind) error {
 	grace := writeTimeout
-	if h.sess.payload == PayloadConsoleV3 && kind != ctrlFrameStop && kind != ctrlFrameEnded {
-		grace = 250 * time.Millisecond
-	}
 	if timeout > grace {
 		ctx, cancel := context.WithCancel(parent)
 		defer cancel()
@@ -1615,11 +1612,11 @@ func (s *Session) ctrlWriteBudget(kind ctrlFrameKind, role Role) (time.Duration,
 		if s.payload == PayloadConsoleV3 {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			deadline := s.hardExpiry
-			if !s.direct.start.IsZero() {
-				deadline = minTime(deadline, s.direct.start.Add(8*time.Second))
+			// Hard expiry stops access. The signed negative still needs a write.
+			if s.direct.start.IsZero() {
+				return terminalWriteTimeout, true
 			}
-			remaining := deadline.Sub(s.observeTrustedLocked())
+			remaining := s.direct.start.Add(8 * time.Second).Sub(s.observeTrustedLocked())
 			return min(terminalWriteTimeout, remaining), remaining > 0
 		}
 		return terminalWriteTimeout, true

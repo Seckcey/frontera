@@ -79,6 +79,7 @@ struct Manifest {
     crypto::Digest digest{};
     std::string digest_text;
     crypto::Key viewer_exchange{}, viewer_signing{};
+    std::string direct_pair{};
 };
 // A session that follows the Windows screen names that in one more signed field. One kind is never taken for the other.
 std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now, bool console, bool v3 = false);

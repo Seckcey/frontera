@@ -34,6 +34,13 @@ public:
         acquired_ = -1e9;
         waiting_ = false;
     }
+    void visible_again(double now) {
+        sent_.clear();
+        changed_ = false;
+        painted_ = now;
+        acquired_ = -1e9;
+        receipt_.reset();
+    }
     void discard_pending() { sent_.clear(); }
     void expire(double now) {
         while (!sent_.empty() && now - sent_.front().ticket.began >= 12000) sent_.pop_front();

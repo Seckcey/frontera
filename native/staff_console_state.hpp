@@ -143,6 +143,19 @@ public:
     bool restart(Time now) { return advance(now) && showing() && retire(); }
 
     // The technician's line is silent, see LineWatch. Nothing is typed, and the screen, its numbers and its pictures go on.
+    void viewer_hidden(Time now, bool hidden) {
+        if (!advance(now)) return;
+        viewer_hidden_ = hidden;
+        suspended_ = true;
+        if (!hidden) {
+            acknowledged_.reset();
+            if (showing()) {
+                phase_ = Phase::await_frame;
+                announced_at_ = now_;
+                suspended_ = true;
+            }
+        }
+    }
     void route_freeze(bool switching) { if (showing()) { suspended_ = true; switching_route_ = switching; } }
     void suspend() { suspended_ = showing(); }
     void resume() { suspended_ = false; }
@@ -167,7 +180,7 @@ public:
 
     // Returns a capture number, or zero. From here the helper owes a buffer. One capture at a time.
     std::uint32_t begin_capture(Time now, Stamp stamp) {
-        if (!advance(now) || stamp != stamp_ || !showing() || capture_ || switching_route_) return 0;
+        if (!advance(now) || stamp != stamp_ || !showing() || capture_ || switching_route_ || viewer_hidden_) return 0;
         if (next_capture_ == last_id) { if (direct_epoch_) finish(End::exhausted, now_); return 0; }
         capture_ = Capture{++next_capture_, now_, false};
         return next_capture_;
@@ -213,7 +226,7 @@ public:
         return true;
     }
     bool painted_direct(Time now, const FrameRef& frame, bool paused) {
-        if (!advance(now) || !showing() || frame.stamp != stamp_ || !detail::valid_frame(frame.id) ||
+        if (!advance(now) || viewer_hidden_ || !showing() || frame.stamp != stamp_ || !detail::valid_frame(frame.id) ||
             frame_sequence(frame.id) > last_frame_ || (acknowledged_ && frame_sequence(acknowledged_->id) >= frame_sequence(frame.id))) return false;
         acknowledged_ = frame;
         acknowledged_at_ = now_;
@@ -452,8 +465,8 @@ private:
             due((owed_ & bit(Owed::viewer)) != 0, viewer_by_, End::unsettled);
             due(true, std::min(grant_, scope_.hard_expiry), End::expired);
             due(outstanding_.has_value(), sent_at_ + outstanding_ms, End::frame_timeout);
-            due(!switching_route_ && phase_ == Phase::controlling, acknowledged_at_ + visible_ms, End::picture_stale);
-            due(!switching_route_ && phase_ == Phase::await_frame, announced_at_ + first_frame_ms, End::first_frame);
+            due(!viewer_hidden_ && !switching_route_ && phase_ == Phase::controlling, acknowledged_at_ + visible_ms, End::picture_stale);
+            due(!viewer_hidden_ && !switching_route_ && phase_ == Phase::await_frame, announced_at_ + first_frame_ms, End::first_frame);
             if (reason == End::none) return true;
             if (reason == End::unsettled) unpaid_ |= overdue();
             finish(reason, first);
@@ -514,6 +527,7 @@ private:
     Stamp stamp_;
     Phase phase_ = Phase::switching;
     End reason_ = End::none;
+    bool viewer_hidden_ = false;
     bool view_ = false, control_ = false, confirmed_ = false, receipt_ = false, lost_ = false, suspended_ = false, switching_route_ = false, direct_epoch_ = false;
     std::optional<Observation> seen_;
     bool anchored_ = false;

@@ -111,6 +111,7 @@ type staffTunnelAttempt struct {
 	renewalChallenge  DeviceChallenge
 	payload           tunnel.Payload
 	candidate         [staffTunnelKeyBytes]byte
+	directPair        string
 	admissionRevision uint64 // The number that it was asked for under.
 	heard             bool   // Console: the PC has named this one as the one it starts.
 	begun             bool   // Console: the PC has said that this one runs. Until then it can be taken back.
@@ -831,6 +832,7 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			payload:    req.payload,
 			candidate:  h.online.candidate,
 
+			directPair:        req.directPair,
 			admissionRevision: req.admissionRevision,
 		}
 		h.attempt = pending
@@ -992,6 +994,7 @@ func (h *StaffTunnelHandler) applyProve(ctx context.Context, req staffTunnelRequ
 		Binding:      scope.bindingBytes(),
 		Purpose:      tunnel.PurposeStaff,
 		Payload:      scope.payload,
+		DirectPair:   cur.directPair,
 		ViewerOrigin: h.viewerOrigin,
 		HostOrigin:   h.hostOrigin,
 		HardExpiry:   hardDeadline,

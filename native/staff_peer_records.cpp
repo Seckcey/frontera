@@ -311,7 +311,11 @@ ServerMessage read_server_message(std::string_view raw) {
 
 std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now, bool console, bool v3) {
     const auto& fields = envelope.fields;
-    const bool shape = console ? fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs", "payload"}) && is(fields, "payload", v3 ? direct::payload : staff_console::payload_name)
+    const auto* pin = fields.text("directPair");
+    if (pin && (!v3 || pin->size() != 64 || pin->find_first_not_of('0') == std::string::npos ||
+                pin->find_first_not_of("0123456789abcdef") != std::string::npos)) return std::nullopt;
+    const bool shape = console ? (pin ? fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs", "payload", "directPair"})
+                                      : fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs", "payload"})) && is(fields, "payload", v3 ? direct::payload : staff_console::payload_name)
                                : fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs"});
     if (!shape ||
         !is(fields, "type", "frontera-manifest-v2") || !is(fields, "sid", expected.session) || !is(fields, "binding", expected.binding) || !is(fields, "purpose", "staff") ||
@@ -327,7 +331,7 @@ std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportS
     const auto exchange = key_from(*viewer_exchange), signing = key_from(*viewer_signing);
     if (!exchange || !signing || (v3 && !crypto::valid_signer(*signing))) return std::nullopt;
     const auto digest = crypto::sha256(envelope.body);
-    return Manifest{digest, to_base64url(digest), *exchange, *signing};
+    return Manifest{digest, to_base64url(digest), *exchange, *signing, pin ? *pin : std::string{}};
 }
 
 std::optional<Lease> read_lease(const JsonObject& fields, std::string_view digest, std::string_view role, std::int64_t hard_expiry, std::int64_t after, std::int64_t longest) {

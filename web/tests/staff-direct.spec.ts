@@ -99,6 +99,7 @@ function world(options:{routed?:boolean; masked?:boolean; ambiguous?:boolean; ba
   const routes:string[]=[], paused:boolean[]=[];
   const display: (()=>void)[]=[];
   const pic=new Channel('fc03.picture'), probe=new Channel('fc03.probe'), back=new Channel('fc03.return');
+  let refusals=0;
   let at=0, active=true, visible=true, opens=0, releases=0, held=!!options.hold;
   const ip = (local:boolean) => [100,local?65:125,1,local?1:2].join('.');
   const pin = sodium.to_hex(hash(ascii(['FC03',ip(false),ip(true)].join('|'))));
@@ -150,7 +151,7 @@ function world(options:{routed?:boolean; masked?:boolean; ambiguous?:boolean; ba
       return true;
     },
     surface:{
-      visible:()=>visible,screen:(_,route)=>routes.push(route),pause:x=>paused.push(x),
+      refused:()=>{refusals++;},visible:()=>visible,screen:(_,route)=>routes.push(route),pause:x=>paused.push(x),
       clear:async()=>{releases++;},
       display:async(p,wanted)=>{
         if(held) await new Promise<void>(resolve=>display.push(resolve));
@@ -192,7 +193,7 @@ function world(options:{routed?:boolean; masked?:boolean; ambiguous?:boolean; ba
   const input=(n:number,seq:number,when=at,scope=initial)=>v.send({generation:scope.generation,mapping:scope.mapping,op:'input',
     sequence:seq,elapsedMs:when,frame:id(n),input:{type:'key',key:'a',vk:65,down:true}},when);
   return {v,session,host,viewer,key,tx,streamKey,socket,records,painted,sent,failures,routes,paused,pic,probe,back,ice,pc,profile,
-    blocked:()=>display.length,advance:(ms:number)=>{at+=ms;},hide:()=>{visible=false;},opens:()=>opens,clears:()=>releases,setLive:(x:boolean)=>{active=x;},
+    blocked:()=>display.length,advance:(ms:number)=>{at+=ms;},hide:()=>{visible=false;},show:()=>{visible=true;},refusals:()=>refusals,opens:()=>opens,clears:()=>releases,setLive:(x:boolean)=>{active=x;},
     release:()=>{held=false;display.splice(0).forEach(done=>done());}, send,open,begin,offer,remote,channels,prepare,prove,barrier,wss,input,write,
     async direct(){
       begin();await prepare();prove();const b=barrier();await flush();
@@ -332,13 +333,60 @@ test('FC03 a fence during decode, a stall with fresh fragments and a hidden dire
   const x=world();await x.direct();x.hide();
   for(const b of parts(3,x.key))x.pic.receive(b);
   await flush();expect(x.painted).toEqual([]);expect(x.sent).toEqual([]);
-  expect(x.records.at(-1)?.op).toBe(Op.NeedWhole);
+  expect(x.records.at(-1)).toMatchObject({op:Op.Visibility, flags:1});
+});
+
+for (const route of ['Direct','WSS']) {
+  test('FC03 hidden viewer holds '+route+' without acknowledging or typing',async()=>{
+    const w=world({hold:true});
+    if(route==='Direct') { await w.direct(); for(const b of parts(1,w.key))w.pic.receive(b); }
+    else { w.begin(); w.wss(1); }
+    w.hide();w.v.tick();w.release();await flush();
+    w.advance(12001);w.v.tick();
+    expect(w.failures).toEqual([]);
+    expect(w.sent).toEqual([]);
+    expect(w.input(1,1)).toBe(false);
+    expect(w.records.filter(r=>r.op===Op.Visibility)).toHaveLength(1);
+    const scope=route==='Direct'?proposed:initial;
+    w.send({...scope,op:Op.Pause,role:Sender.Host,pause:1,request:0});
+    w.show();w.v.tick();
+    expect(w.records.at(-1)).toMatchObject({op:Op.Visibility,flags:0});
+    w.send({...scope,op:Op.Pause,role:Sender.Host,pause:2,request:0});
+    if(route==='Direct') {for(const b of parts(2,w.key,{pause:2}))w.pic.receive(b);}
+    else w.wss(2,2);
+    await flush();
+    expect(w.sent).toEqual(['ack2']);
+    expect(w.input(2,1,12001,scope)).toBe(false);
+    expect(w.failures).toEqual([]);
+    expect(await w.v.close()).toBe(true);
+  });
+}
+
+test('FC03 WSS tiles require the exact acknowledged ordinary base',async()=>{
+  for(const wrong of [false,true]){
+    const w=world();w.begin();w.wss(1);if(wrong)w.wss(2);
+    const picture=encodeConsole({op:'tiles',generation:initial.generation,mapping:initial.mapping,
+      frame:id(3),base:id(1),tiles:[{index:0,format:'png',data:bytes(1,1)}]},'host')!;
+    w.send({...initial,role:Sender.Host,op:Op.WssFrame,pause:0,echo:id(1),picture});
+    expect(w.sent).toEqual(wrong?['ack1','ack2']:['ack1']);
+    expect(w.failures).toHaveLength(1); // Wrong acknowledged base or a sequence gap.
+  }
+  const w=world();w.begin();w.wss(1);
+  const picture=encodeConsole({op:'tiles',generation:initial.generation,mapping:initial.mapping,
+    frame:id(2),base:id(1),tiles:[{index:0,format:'png',data:bytes(1,1)}]},'host')!;
+  w.send({...initial,role:Sender.Host,op:Op.WssFrame,pause:0,echo:id(1),picture});
+  expect(w.sent).toEqual(['ack1','ack2']);
+  expect(w.input(1,1)).toBe(false);
+  expect(w.input(2,1)).toBe(true);
+  await w.v.close();
 });
 
 test('FC03 retire before Clear, burn failed proposal, preserve watchdog and stamp counters',async()=>{
   const w=world();w.begin();w.wss(1);expect(w.input(1,1)).toBe(true);
   await w.prepare();w.prove();w.barrier(initial,2,2,id(1));
   expect(w.input(1,2)).toBe(false);
+  w.send({...initial,role:Sender.Host,op:Op.InputRefused,request:1});
+  expect(w.refusals()).toBe(1);
   w.ice.state='disconnected';w.v.tick();await flush();
   expect(w.records.filter(r=>r.op===Op.Clear)).toHaveLength(1);
   expect(w.records.filter(r=>r.op===Op.Abandon)).toHaveLength(1);

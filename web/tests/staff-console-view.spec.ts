@@ -5,7 +5,7 @@ import { deflateSync } from 'node:zlib';
 import { build } from 'esbuild';
 import sodium from 'libsodium-wrappers-sumo';
 import { Sender, Op, encodeDirect, decodeDirect, DIRECT_PAYLOAD } from '../src/staff-direct-contract';
-import type { DirectSurface } from '../src/staff-direct';
+import type { DirectProfile, DirectSurface } from '../src/staff-direct';
 import { openConsoleProof, signConsole, directKeys, signDirect } from '../src/staff-console-proof';
 import { CONSOLE_LEASE_MS, type ConsoleMessage, decodeConsole, encodeConsole, MAX_SCREEN_DIMENSION, PAYLOAD_CONSOLE, type TileFormat, tileRect } from '../src/staff-console-records';
 import { readJpegSize } from '../src/staff-jpeg';
@@ -1226,7 +1226,7 @@ class MemorySocket {
   receive(data: string | ArrayBuffer) { this.onmessage?.({ data }); }
 }
 
-interface Marks { readonly release?: () => Promise<boolean>; readonly direct?: DirectSurface; readonly bootstrap?: Record<string, unknown>; readonly manifest?: Record<string, unknown> }
+interface Marks { readonly profile?: DirectProfile; readonly release?: () => Promise<boolean>; readonly direct?: DirectSurface; readonly bootstrap?: Record<string, unknown>; readonly manifest?: Record<string, unknown> }
 const CONSOLE: Marks = { bootstrap: { payload: PAYLOAD_CONSOLE }, manifest: { payload: PAYLOAD_CONSOLE } };
 
 async function connect(run: (world: Awaited<ReturnType<typeof start>>) => void | Promise<void>, console = true, marks: Marks = console ? CONSOLE : {}): Promise<void> {
@@ -1256,7 +1256,7 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   let cleanup: { trigger?: string; numbers?: ConsoleNumbers } | undefined;
   const renewals: number[] = [];
   const session = viewer.start({ role: 'viewer', ...scope, sourceOrigin: scope.viewerOrigin, socketTarget: 'wss://viewer.example.com', authorityPublicKey: toBase64Url(authority.publicKey), tickets: { control: token(3), media: token(4) }, ...marks.bootstrap },
-    { ...(console ? { staffViewer: true as const, staffConsole: { direct: marks.direct, onMessage: (message: ConsoleMessage) => { messages.push(message); }, onRenewed: (at: number) => { renewals.push(at); } } } : {}),
+    { ...(console ? { staffViewer: true as const, staffConsole: { direct: marks.direct, profile: marks.profile, onMessage: (message: ConsoleMessage) => { messages.push(message); }, onRenewed: (at: number) => { renewals.push(at); } } } : {}),
       onCleanup: (trigger, _, numbers) => { cleanup ??= { trigger, numbers }; return marks.release?.(); }, onEnd: (status) => { end = status; } });
   const [control, media] = sockets as [MemorySocket, MemorySocket];
   control.open();
@@ -1720,6 +1720,21 @@ test('every end has its numbers, and they are only numbers', async () => {
   }, false);
 });
 
+test('FC03 consults the pilot profile only for an exact signed pair', async () => {
+  const a = 'a'.repeat(64), b = 'b'.repeat(64);
+  for (const [setting, signed, expected] of [[a,a,1], [a,b,0], [a,undefined,0], [undefined,undefined,0]] as const) {
+    let checks = 0;
+    const profile: DirectProfile = {pairPin:setting, qualified:() => { checks++; return false; }, allows:() => false};
+    const direct: DirectSurface = {screen:()=>{}, visible:()=>true, clear:async()=>{}, pause:()=>{}, display:async()=>{}};
+    const bootstrap = {payload:DIRECT_PAYLOAD};
+    await connect(async w => {
+      expect(w.session.state).toBe('active');
+      expect(checks).toBe(expected);
+      expect(w.packets().map(x => decodeDirect(x.payload,Sender.Viewer))).toMatchObject([{op:Op.Hello,features:7}]);
+    }, true, {bootstrap, manifest:{...bootstrap, ...(signed ? {directPair:signed} : {})}, direct, profile});
+  }
+});
+
 test('FC03 encrypted WSS fallback, separate lease feedback and matching two-party terminal proof', async () => {
   const payload = {payload:DIRECT_PAYLOAD};
   let clears = 0;
@@ -1784,6 +1799,50 @@ test('FC03 canvas swaps require visible presentation and a retired decode cannot
     return [painted,h.color(),h.sent.map(m => m.op),h.bitmaps];
   });
   expect(result).toEqual([red,null,['ack'],{made:3,closed:3}]);
+});
+
+test('FC03 a refused tap remains visible over the new WSS picture and its tile updates',async({page})=>{
+  await open(page,true);
+  const result = await page.evaluate(async () => {
+    const h=window.h, s=(h.view as any).surface, stamp={generation:1,mapping:1};
+    const screen={...stamp,op:'screen',kind:'ordinary',control:true,coverage:'local',width:640,height:400};
+    const id=(n:number)=>Uint8Array.from([0,0,0,0,0,0,0,n,...Array(16).fill(n)]);
+    s.screen(screen,'Direct');
+    await s.clear();
+    s.refused();
+    s.screen(screen,'WSS');
+    await s.display({...stamp,op:'frame',frame:id(1),jpeg:await h.jpeg(640,400,'red')},()=>true);
+    await s.display({...stamp,op:'tiles',frame:id(2),base:id(1),
+      tiles:[{index:0,format:'jpeg',data:await h.jpeg(512,64,'blue')}]},()=>true);
+    const ctx=document.querySelector('canvas')!.getContext('2d')!;
+    return {note:h.status,ack:h.sent.map(m=>m.op),blue:ctx.getImageData(25,25,1,1).data[2],
+      red:ctx.getImageData(25,80,1,1).data[0]};
+  });
+  expect(result.note).toContain('last key or click');
+  expect(result.ack).toEqual(['ack','ack']);
+  expect(result.red).toBeGreaterThan(245);
+  expect(result.blue).toBeGreaterThan(245);
+});
+
+test('FC03 a covered window without animation frames earns no ACK and wakes on presentation', async ({page}) => {
+  await open(page,true);
+  const result = await page.evaluate(async () => {
+    const h = window.h, s = (h.view as any).surface;
+    const stamp = {generation:1,mapping:1};
+    s.screen({...stamp,op:'screen',kind:'ordinary',control:true,coverage:'local',width:640,height:400},'WSS');
+    const request = window.requestAnimationFrame;
+    let wake: FrameRequestCallback | undefined;
+    window.requestAnimationFrame = cb => { wake = cb; return 0; };
+    const frame = {...stamp,op:'frame',frame:Uint8Array.from([0,0,0,0,0,0,0,1,...Array(16).fill(1)]),
+      jpeg:await h.jpeg(640,400,'red')};
+    try {
+      await s.display(frame,() => s.visible());
+      const paused = !s.visible();
+      wake?.(performance.now());
+      return [paused,s.visible(),h.sent.length];
+    } finally { window.requestAnimationFrame = request; }
+  });
+  expect(result).toEqual([true,true,0]);
 });
 
 test('FC03 local Stop preempts media, retains the challenge, and waits for successful viewer release',async()=>{

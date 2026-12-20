@@ -1,6 +1,8 @@
 // Synthetic authority, answerer, two independently scheduled mandatory lanes and
 // an in-memory RTC proposal. No devices, system clock, resolver or desktop.
 #include "staff_peer_transport.hpp"
+#include "staff_rtc_lifetime.hpp"
+#include <future>
 #include "staff_rtc_played.hpp"
 #include "secure_console_input.hpp"
 #include <atomic>
@@ -64,7 +66,12 @@ struct Pair final : TransportPort, TransportObserver {
     crypto::Key host = keys.exchange.open, signing = keys.signing.open;
     crypto::Secret<32> incoming, outgoing, pictures;
     PeerTransport h;
-    explicit Pair(Payload mode = Payload::console_v3) : h(std::move(keys), *this, *this, mode, {profile_for_test(),create}) {}
+    static RtcProfile resolve(const std::string& pin) {
+        auto profile = profile_for_test();
+        profile.pair_pin = pin;
+        return profile;
+    }
+    explicit Pair(Payload mode = Payload::console_v3) : h(std::move(keys), *this, *this, mode, {{},create,resolve}) {}
     RecordSender sender;
     RecordReceiver receiver;
     crypto::Digest digest{};
@@ -163,7 +170,7 @@ struct Pair final : TransportPort, TransportObserver {
         h.binary(Lane::media,wrap(bytes(lease(false)),RecordKind::lease));
         CHECK(granted_count == remote);
     }
-    void start(bool eligible = true, int fault = 0, int interrupt = 0) {
+    void start(bool eligible = true, int fault = 0, int interrupt = 0, bool provisioned = true) {
         ++sessions;
         TransportScope scope{token(7,16), token(8), "https://viewer.frontera.test", fixed_host_origin, "wss://relay.test",
             to_base64url(authority.signing.open),at.wall+60000};
@@ -179,6 +186,11 @@ struct Pair final : TransportPort, TransportObserver {
             "\",\"viewerSign\":\""+(fault == 1 ? h.signing_key() : to_base64url(viewer.signing.open))+"\",\"hostSign\":\""+
             h.signing_key()+"\",\"hardExpiryMs\":"+std::to_string(scope.hard_expiry)+",\"payload\":\"frontera_console_v"+
             ((fault == 2) == h.v3() ? "2" : "3")+"\"}";
+        if (h.v3() && provisioned && fault != 2) {
+            body.pop_back();
+            const auto pin = fault == 4 ? std::string(64,'A') : profile_for_test().pair_pin;
+            body += ",\"directPair\":\"" + pin + "\"}";
+        }
         digest = crypto::sha256(bytes(body));
         h.text(Lane::control,sign_envelope(body, fault == 3 ? viewer.signing.secret : authority.signing.secret).value());
         if (fault) { CHECK(cleanup == 1 && h.phase() != TransportPhase::active); return; }
@@ -201,7 +213,7 @@ struct Pair final : TransportPort, TransportObserver {
         h.binary(Lane::media,wrap(bytes(lease(false)),RecordKind::ready));
         CHECK(h.phase() == TransportPhase::active && granted_count == 1);
         if (!h.v3()) { CHECK(media.empty()); return; }
-        CHECK(read(Op::hello).features == 15);
+        CHECK(read(Op::hello).features == (provisioned ? 15 : 7));
         if (interrupt==8) return;
         auto hello = make(Op::hello);
         hello.features = eligible ? 15 : 7;
@@ -336,23 +348,29 @@ struct Pair final : TransportPort, TransportObserver {
         return wrap(d::encode(r).value());
     }
     void painted(PictureId id, bool recovered = false) { h.binary(Lane::media,ack(id,recovered)); }
-    Bytes notice() {
+    Bytes notice(int skew=0) {
         auto r = make(Op::stop,Role::authority);
         r.challenge = Bytes(32,3);
-        r.started = at.wall;
+        r.started = static_cast<std::uint64_t>(at.wall + skew);
         r.deadline = r.started + 3000;
         return sign(r);
     }
-    void terminate(int delay=0,int verdict=0,bool clean=true) {
+    void terminate(int delay=0,int verdict=0,bool clean=true,Bytes original={},int skew=0) {
         ++stops;
-        auto wire = notice();
+        auto wire = notice(skew);
         h.binary(Lane::control,wire);
         h.binary(Lane::control,wire);
         CHECK(cleanup == 1 && !h.record_room() && !h.reserve_capture());
         advance(delay);
         h.cleaned_up(clean);
         h.tick();
-        if (!clean || delay>=2500 || h.unsettled()) {
+        if (!original.empty()) {
+            CHECK(receipts.empty() && h.awaiting_originals() && !h.unsettled());
+            const auto before = applied;
+            h.binary(Lane::media, original);
+            CHECK(applied == before);
+        }
+        if (!clean || delay>=2500 || h.unsettled() || h.awaiting_originals()) {
             CHECK(receipts.empty());
             advance(8000);
             h.tick();
@@ -372,7 +390,7 @@ struct Pair final : TransportPort, TransportObserver {
         end.reason = 1;
         if (verdict==2) { end.evidence.clear(); end.reason=2; }
         if (verdict==3 || verdict==4) advance((verdict==3 ? 3000 : 2999)-delay);
-        end.ended = at.wall;
+        end.ended = static_cast<std::uint64_t>(at.wall + skew);
         h.binary(Lane::control,sign(end));
         CHECK(h.end() && h.end()->confirmed == (verdict==0 || verdict==4));
         CHECK(closes == 2 && cleanup==1);
@@ -380,6 +398,31 @@ struct Pair final : TransportPort, TransportObserver {
 };
 // Replay the three v2 first-picture shapes. Neither a provisioned RTC
 // factory nor the new verifier can put FC03 into an existing v2 grant.
+struct StalledCleanup {
+    static inline std::promise<void> release, finished;
+    static inline std::atomic<bool> retired{};
+    bool start(const RtcProfile&) { return true; }
+    bool answer(View) { return true; }
+    bool candidate(std::string_view, std::string_view) { return true; }
+    std::optional<RtcEvent> next() { return {}; }
+    std::size_t buffered() { return 0; }
+    bool send(View, bool) { return true; }
+    void retire() { retired = true; }
+    bool destroy() { release.get_future().wait(); finished.set_value(); return true; }
+};
+void hung_cleanup() {
+    auto owner = std::async(std::launch::async, [] {
+        RtcOwner<StalledCleanup> port;
+        port.close();
+        port.close();
+        return !port.settled() && !port.send({}, false);
+    });
+    const auto returned = owner.wait_for(std::chrono::seconds(2));
+    StalledCleanup::release.set_value();
+    CHECK(returned == std::future_status::ready && owner.get() && StalledCleanup::retired);
+    CHECK(StalledCleanup::finished.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+}
+
 void legacy_routes() {
     const auto before=trials;
     for (int version=0;version<3;++version) {
@@ -779,7 +822,7 @@ void helper_inputs() {
     using Stage = sc::InputStage;
     using Outcome = sc::InputOutcome;
     const auto stages = std::array{Stage::queued,Stage::before_validation,Stage::after_validation,Stage::before_delivery,Stage::after_delivery};
-    for (int test=0; test<15; ++test) {
+    for (int test=0; test<16; ++test) {
         Pair p;
         p.digest.fill(5);
         std::atomic<std::uint64_t> now{200000}, contacts{};
@@ -835,10 +878,15 @@ void helper_inputs() {
                 if (test==7) ++contacts;
                 if (test==8) { auto later=permit; later.until=700000; input->permit(later); now=410000; }
                 if (test==9) input->suspend();
-                if (test==10) { auto changed=permit; ++changed.layout.left; input->permit(changed); }
+                if (test==10 || test==15) {
+                    auto changed=permit;
+                    ++changed.layout.left;
+                    input->permit(changed);
+                    if (test==15) input->permit(permit);
+                }
             }
         };
-        if (test<=10) {
+        if (test<=10 || test==15) {
             CHECK(input->dispatch({1,p.proof(id,true),200000,test==5 || test==6 ? 220000u : 600000u}));
             const bool delivered=test==4 || test==5;
             CHECK(result()==(delivered ? Outcome::delivered : Outcome::refused));
@@ -875,6 +923,96 @@ void helper_inputs() {
         input->stop();
         CHECK(!input->dispatch({9,p.proof(id,true),now}) && result()==Outcome::refused);
         ++helper_cases;
+    }
+}
+
+void corrected_paths() {
+    {
+        Pair absent;
+        absent.start(true,0,0,false);
+        const auto before = trials;
+        absent.screen();
+        CHECK(before == trials && absent.h.record_room());
+        absent.terminate();
+        Pair malformed;
+        malformed.start(true,4);
+    }
+    for (int skew : {-500, 500, 2000}) {
+        Pair p;
+        p.start(false);
+        p.terminate(0, 0, true, {}, skew);
+    }
+    for (int skew : {-3000, 2001, 3000}) {
+        Pair p;
+        p.start(false);
+        p.h.binary(Lane::control,p.notice(skew));
+        p.h.cleaned_up(true);
+        CHECK(p.receipts.empty());
+    }
+    for (bool corrupt : {false,true}) {
+        Pair p;
+        p.direct();
+        auto ack = p.ack(p.frame(1));
+        p.copy(ack);
+        CHECK(p.applied == std::vector<int>{1});
+        p.h.stop();
+        if (corrupt) ack.back() ^= 1;
+        p.terminate(1,0,true,ack);
+        CHECK(p.h.end()->confirmed == !corrupt);
+    }
+    for (bool direct : {false,true}) {
+        Pair p;
+        if (direct) p.direct();
+        else { p.start(false); p.screen(); }
+        p.frame(1);
+        if (!direct) p.read(Op::wss_frame);
+        auto hidden = p.make(Op::visibility);
+        hidden.flags = 1;
+        p.send_record(hidden);
+        CHECK(p.read(Op::pause).pause == 1 && p.h.paused() && !p.h.record_room());
+        p.h.tick();
+        for (int i=0;i<5;++i) { p.advance(3000); p.renew(); p.h.tick(); }
+        CHECK(p.h.phase() == TransportPhase::active && p.h.direct_route() == direct);
+        hidden.flags = 0;
+        p.send_record(hidden);
+        CHECK(p.read(Op::pause).pause == 2 && p.h.needs_whole());
+        p.known();
+        p.pause = 2;
+        p.frame(2);
+        if (!direct) CHECK(p.read(Op::wss_frame).pause == 2);
+        p.terminate();
+    }
+    {
+        Pair p;
+        p.start(false);
+        p.screen();
+        const auto base = p.frame(1);
+        p.read(Op::wss_frame);
+        p.painted(base);
+        p.advance(100);
+        CHECK(p.h.reserve_capture());
+        std::array<std::uint8_t,16> nonce{};
+        nonce.fill(2);
+        const auto frame = p.h.send_console_tiles({1,1}, {{0,c::TileFormat::png,{1,2}}}, base,nonce,p.at.monotonic+500,[](auto&){return true;});
+        CHECK(frame && !p.h.record_room());
+        const auto tile = p.read(Op::wss_frame);
+        const auto inner = c::decode(tile.picture,c::Direction::host_to_viewer);
+        CHECK(inner && inner->op==c::Op::tiles && inner->base==base && crypto::same(tile.echo,base));
+        p.painted(frame->id);
+        p.terminate();
+    }
+    {
+        Pair p;
+        p.direct();
+        const auto id = p.frame(1);
+        p.painted(id);
+        p.event({RtcEvent::failed});
+        p.read(Op::abandon);
+        p.read(Op::barrier);
+        p.h.binary(Lane::media,p.wrap(p.proof(id,true),RecordKind::input));
+        CHECK(p.h.frozen() && !p.h.input_cutoff() && p.applied == std::vector<int>{1});
+        p.h.input_refused(1);
+        CHECK(p.read(Op::input_refused).request == 1);
     }
 }
 
@@ -933,6 +1071,11 @@ int main(int argc, char** argv) try {
         return 0;
     }
     CHECK(argc==1);
+    CHECK(!socket_queue_full(0, socket_queue_bytes / 32, 32));
+    CHECK(socket_queue_full(0, socket_queue_bytes / 32 + 1, 32));
+    CHECK(socket_queue_full(socket_queue_bytes - 1, 1, 32));
+    CHECK(socket_queue_full(socket_queue_bytes + 1, 0, 32));
+    hung_cleanup();
     legacy_routes();
     helper_inputs();
     race();
@@ -940,6 +1083,7 @@ int main(int argc, char** argv) try {
     failures();
     bounds();
     interrupt_paths();
+    corrected_paths();
     termination();
     std::cout << checks << " checks, " << sessions << " starts, " << trials << " trials, " << pieces << " authenticated pieces, "
               << races << " ordered race, " << helper_cases << " helper cases, " << grants << " grants, " << stops << " Stop scenarios\n";

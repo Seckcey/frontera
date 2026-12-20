@@ -240,7 +240,12 @@ public:
             const bool offer = !task.independent && task.offer_quality && !shown;
             const auto comments = offer ? quality_offer.size() + (task.offer_move ? move_offer.size() : 0) : 0;
             const auto overhead = whole_overhead_bytes + comments;
-            whole(picture, room > overhead ? room - overhead : 0, until, wanted, result, task.quality, comments);
+            // A quiet direct refresh has no tile base. Spend its existing
+            // budget on the text profile only when the source is unchanged.
+            const bool still = task.independent && task.due && task.quality == staff_console::Quality::automatic &&
+                               shown && shown->digests == after->digests;
+            whole(picture, room > overhead ? room - overhead : 0, until, wanted, result,
+                  still ? staff_console::Quality::text : task.quality, comments);
             if (offer && result.outcome == Encoding::whole) advertise(result.jpeg.raw(), task.offer_move);
             if (!count) after->sharp[0] = result.width == picture.width() && result.height == picture.height();
         }

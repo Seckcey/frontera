@@ -34,6 +34,7 @@ type staffTunnelRequest struct {
 	payload           tunnel.Payload // Of a session that follows the Windows screen. Everything else names none.
 	candidate         [staffTunnelKeyBytes]byte
 	consoleState      string
+	directPair        string
 	admissionRevision uint64
 	reportSeq         uint64
 }
@@ -322,6 +323,13 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 				fieldCount++
 			}
 		case "connect":
+			if raw, present := fields["direct_pair_sha256"]; present {
+				if request.payload != tunnel.PayloadConsoleV3 || !unmarshalStaffTunnelString(raw, &request.directPair) ||
+					!validLowerHexNonzero(request.directPair, 32) {
+					return staffTunnelRequest{}, false
+				}
+				fieldCount++
+			}
 			request.admissionRevision = uint64(positiveMilepostID(fields["admission_revision"]))
 			if request.admissionRevision == 0 {
 				return staffTunnelRequest{}, false

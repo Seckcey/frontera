@@ -133,7 +133,7 @@ bool PeerTransport::start(const TransportScope& expected, TransportBootstrap boo
 std::optional<PeerTransport::Deadline> PeerTransport::progress_deadline() const {
     if (phase_ != TransportPhase::active) return std::nullopt;
     if (v_) {
-        if (v_->barrier || !v_->epoch) return std::nullopt;
+        if (v_->hidden || v_->barrier || !v_->epoch) return std::nullopt;
         return Deadline{v_->window.last_paint() + 12000, "picture_stale"};
     }
     if (payload_ == Payload::console) {
@@ -162,7 +162,7 @@ void PeerTransport::check() {
     }
     if (!within(hard_, now)) return fail("hard_expiry");
     if (phase_ == TransportPhase::stopping) {
-        if (now.monotonic >= stop_by_ || (v_ && now.wall - v_->stop_wall >= 3000) || (stop_challenge_ && !within(stop_challenge_->until, now))) {
+        if (now.monotonic >= stop_by_ || (stop_challenge_ && !within(stop_challenge_->until, now))) {
             if (v_) drop_media();
             stop_challenge_.reset();
             keys_.signing.secret.clear();
@@ -594,11 +594,10 @@ bool PeerTransport::send_paused(bool paused) {
 
 std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff_console::Stamp stamp, View jpeg, const std::array<std::uint8_t, 16>& nonce, double fresh_until, const Accept& accept) {
     if (stamp != stamp_ || jpeg.empty() || jpeg.size() > staff_console::max_picture_record_bytes) return std::nullopt;
-    if (v_) return direct_picture(jpeg, nonce, fresh_until, accept);
     staff_console::Message message;
     message.op = staff_console::Op::frame;
     message.body.assign(jpeg.begin(), jpeg.end());
-    const auto frame = offer(message, nonce, fresh_until, accept);
+    const auto frame = v_ ? direct_picture(message, nonce, fresh_until, accept) : offer(message, nonce, fresh_until, accept);
     crypto::wipe(message.body.data(), message.body.size());
     return frame;
 }
@@ -611,8 +610,9 @@ std::optional<staff_console::FrameRef> PeerTransport::send_console_tiles(staff_c
     message.mapping = stamp.mapping;
     message.base = base;
     message.tiles = std::move(tiles);
-    const bool fits = stamp == stamp_ && staff_console::tiles_fit(message, screen_, acknowledged_);
-    const auto frame = fits ? offer(message, nonce, fresh_until, accept) : std::nullopt;
+    const bool fits = stamp == stamp_ && (!v_ || (!v_->active && !paused() && !needs_whole())) &&
+        staff_console::tiles_fit(message, screen_, v_ ? v_->window.echo() : acknowledged_);
+    const auto frame = !fits ? std::nullopt : v_ ? direct_picture(message, nonce, fresh_until, accept) : offer(message, nonce, fresh_until, accept);
     for (auto& tile : message.tiles) crypto::wipe(tile.data.data(), tile.data.size());
     return frame;
 }
@@ -647,7 +647,7 @@ bool PeerTransport::upload_busy() {
 
 std::size_t PeerTransport::record_room() {
     if (v_) {
-        if (!forwarding() || frozen() || !v_->hello) return 0;
+        if (!forwarding() || frozen() || !v_->hello || v_->hidden || v_->restarting) return 0;
         const auto now = port_.now();
         if (!v_->active) return !v_->window.outstanding() && !port_.buffered(Lane::media) ? console_budget_.limit(now.monotonic) - staff_console::wss_frame_overhead : 0;
         return v_->newest(now.monotonic, now.wall) ? v_->window.budget() : 0;
@@ -718,7 +718,19 @@ void PeerTransport::binary(Lane lane, View packet) {
     if (phase_ == TransportPhase::prepared || phase_ == TransportPhase::ended) return;
     if (lane == Lane::control && v_) return direct_control(packet);
     if (lane == Lane::control) return fail("invalid_control_message");
-    if (!running()) return;
+    if (!running()) {
+        // During Stop only compare the mandatory originals already consumed
+        // via RTC. Never decrypt, renew, acknowledge or dispatch another event.
+        if (v_ && !v_->copies.empty() && !v_->unclean) {
+            if (!open_[1] || packet.empty() || packet.size() > max_viewer_media_bytes ||
+                crypto::sha256(packet) != v_->copies.front()) v_->unclean = true;
+            else {
+                v_->copies.pop_front();
+                direct_confirm();
+            }
+        }
+        return;
+    }
     if (packet.empty() || packet.size() > max_viewer_media_bytes) return leave("invalid_media_size", true);
     if (local_ready_) return received(packet);
     if (packet.size() > early_packet_bytes || early_.size() >= early_packets || early_bytes_ + packet.size() > early_total_bytes) return leave("pre_ready_buffer_overflow", true);
@@ -729,7 +741,10 @@ void PeerTransport::binary(Lane lane, View packet) {
 void PeerTransport::text(Lane lane, std::string_view message) {
     check();
     if (phase_ == TransportPhase::prepared || phase_ == TransportPhase::ended) return;
-    if (lane == Lane::media) return leave("invalid_media_frame_type", true);
+    if (lane == Lane::media) {
+        if (v_ && !v_->copies.empty()) v_->unclean = true;
+        return leave("invalid_media_frame_type", true);
+    }
     const auto read = read_server_message(message);
     switch (read.kind) {
     case ServerMessage::Kind::invalid: return fail("invalid_control_message");
@@ -768,6 +783,10 @@ void PeerTransport::on_manifest(const Envelope& envelope, std::string_view raw) 
     const bool derived = crypto::host_keys(receive_key_, send_key_, keys_.exchange, manifest->viewer_exchange);
     keys_.exchange.secret.clear();
     if (!derived || (v_ && !crypto::separate(receive_key_, send_key_, v_->picture, manifest->digest))) return crypto_failed("kx_derivation_failed");
+    if (v_ && v_->rtc.resolve) {
+        // Only the verified authority manifest may provision the product adapter.
+        v_->rtc.profile = v_->rtc.resolve(manifest->direct_pair);
+    }
     manifest_ = std::move(manifest);
     tell(Evidence::manifest, raw);
 }
@@ -942,7 +961,7 @@ void PeerTransport::leave(std::string reason, bool tell_relay) {
     // Retain only the inert lane until the authority has revoked forwarding.
     // EOF on the independent socket must not race a locally initiated Stop.
     const bool requested = v_ && tell_relay && send_text(stop_request);
-    if (!v_ || !requested) drop_media();
+    if (!v_ || (!requested && v_->copies.empty())) drop_media();
     else { sender_.reset(); receiver_.reset(); early_.clear(); early_bytes_ = 0; }
     drop_secrets();
     cleanup_asked_ = true;

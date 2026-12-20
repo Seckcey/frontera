@@ -4,7 +4,7 @@
 // carries it, and the one that types checks it again. The same format is in native/staff_console_proof.hpp, and both run the cases
 // in lab/signin-proof/safety/proof_vectors.txt.
 
-import { decodeScoped, deriveDirectKey, directConfirmed, Op, Sender, signingBytes, type DirectRole } from './staff-direct-contract';
+import { clockSkewMs, decodeScoped, deriveDirectKey, directConfirmed, Op, Sender, signingBytes, type DirectRole } from './staff-direct-contract';
 import sodium from 'libsodium-wrappers-sumo';
 import { decodeConsole } from './staff-console-records';
 import { encodeUtf8 } from './tunnel-records';
@@ -109,7 +109,7 @@ export class DirectStop {
     this.begin(true);
     const elapsedMs = this.last - this.start!;
     return { nowMs: this.wall, elapsedMs, clean: this.clean && !this.finished && this.wall < this.hard &&
-      this.wall < this.firstWall + 3000 && elapsedMs < 3000 };
+      elapsedMs < 3000 };
   }
   settled(clean: boolean): void {
     this.begin(clean);
@@ -133,13 +133,13 @@ export class DirectStop {
         !this.verify(Sender.Authority, wire.subarray(0, -64), r.signature)) return this.invalid();
     const at = this.sample();
     if (r.op === Op.Stop) {
-      if (r.started > at.nowMs || r.deadline > this.hard || (this.notice && !sodium.memcmp(this.notice, wire))) return this.invalid();
+      if (r.started > at.nowMs + clockSkewMs || r.deadline > this.hard || (this.notice && !sodium.memcmp(this.notice, wire))) return this.invalid();
       this.notice ??= wire.slice();
       this.tryReceipt();
       return null;
     }
     const notice = this.notice && decodeScoped(this.notice, Sender.Authority, 'control', this.scope);
-    if (r.ended > at.nowMs || (notice?.op === Op.Stop && (!sodium.memcmp(r.challenge, notice.challenge) || r.ended < notice.started))) return this.invalid();
+    if (r.ended > at.nowMs + clockSkewMs || (notice?.op === Op.Stop && (!sodium.memcmp(r.challenge, notice.challenge) || r.ended < notice.started))) return this.invalid();
     const confirmed = r.reason === 1 && !!this.notice && !!this.receipt && sodium.memcmp(this.receipt, r.evidence.subarray(149)) &&
       directConfirmed(this.scope.digest, this.notice, wire, at, this.verify) && this.sample().clean && notice?.op === Op.Stop && this.wall < notice.deadline;
     if (r.reason === 1 && !confirmed) return this.invalid();

@@ -60,7 +60,7 @@ struct Bench {
     std::function<std::optional<Written>(const Image&)> instead; // What the codec says without being asked. `tries` has only the calls before.
     Encode encode;
     staff_console::Quality quality = staff_console::Quality::automatic;
-    bool offer = false, movement = false;
+    bool offer = false, movement = false, independent = false;
 
     explicit Bench(int at_once = 0) {
         encode = windows_encoder({[this] { return time; }, [this](const Image& image, std::span<std::uint8_t> into, std::size_t& size, const std::function<bool()>& go_on) {
@@ -85,6 +85,7 @@ struct Bench {
         task.room = room;
         task.until_ms = GetTickCount64() + 60'000;
         task.tiles = tiles;
+        task.independent = independent;
         task.quality = quality;
         task.offer_quality = offer;
         task.offer_move = movement;
@@ -346,6 +347,15 @@ void preferences() {
     bench.quality = Quality::automatic;
     const auto sharp = bench.make(picture, start, true, automatic.after);
     check(sharp.outcome == Encoding::tiles && sharp.after->all_sharp(), "the default still refines");
+    Bench direct;
+    direct.independent = true;
+    const auto fresh = direct.make(picture, most, true);
+    check(fresh.outcome == Encoding::whole && !direct.tries.empty(), "direct starts with a whole picture");
+    const auto freshQuality = direct.tries.front().quality;
+    const auto rest = direct.make(picture, most, true, fresh.after, true);
+    check(rest.outcome == Encoding::whole && rest.tiles.empty() && !direct.tries.empty() &&
+          direct.tries.front().quality > freshQuality && rest.jpeg.size() + whole_overhead_bytes <= most,
+          "independent quiet refresh sharpens within its existing budget");
     bench.quality = Quality::text;
     check(text_quality(0.93f) == 1.0f && text_quality(1.0f) == 1.0f, "even a higher future step cannot exceed the codec limit");
     const auto whole = bench.make(picture, most);

@@ -3,7 +3,7 @@ import { decodeScoped, Op, pieceContext, Sender, type DirectRecord } from './sta
 import { decodeConsole, type ConsoleMessage } from './staff-console-records';
 
 export type Scope = Pick<DirectRecord, 'digest' | 'epoch' | 'generation' | 'mapping'>;
-export type Picture = Extract<ConsoleMessage, {op: 'frame'}>;
+export type Picture = Extract<ConsoleMessage, {op: 'frame' | 'tiles'}>;
 export type Whole = { picture: Picture; pause: number; echo: Uint8Array; lease: number };
 type Piece = Extract<DirectRecord, {op: typeof Op.Piece}>;
 type Slot = { first: number; prefix: Uint8Array; record: Piece; bytes: Uint8Array; parts: Set<number> };

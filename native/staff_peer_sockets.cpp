@@ -15,8 +15,6 @@
 namespace frontera::staff_peer {
 namespace {
 
-constexpr std::size_t max_queued = 2 * 1'048'576; // Far more than any correct relay can have outstanding.
-
 enum class Happened { opened, text, binary, closed };
 
 std::wstring wide(std::string_view text) { return {text.begin(), text.end()}; } // Only for the checked ASCII of an address.
@@ -40,7 +38,7 @@ struct PeerSockets::Queue {
     }
     bool full() {
         const std::scoped_lock held(lock);
-        return bytes > max_queued;
+        return socket_queue_full(bytes, events.size(), sizeof(Event));
     }
 };
 
@@ -188,7 +186,7 @@ struct PeerSockets::Lane_ {
 };
 
 PeerSockets::PeerSockets(SocketOptions options) : queue_(std::make_shared<Queue>()), options_(std::move(options)), ready_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
-    DuplicateHandle(GetCurrentProcess(), ready_, GetCurrentProcess(), &queue_->ready, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (!ready_ || !DuplicateHandle(GetCurrentProcess(), ready_, GetCurrentProcess(), &queue_->ready, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
     session_ = WinHttpOpen(L"Frontera", options_.use_proxy ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
     if (!session_) return;
     DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;

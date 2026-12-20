@@ -67,6 +67,7 @@ void PeerTransport::direct_open(std::uint32_t epoch, bool rtc) {
     open.screen = *screen;
     open.first = v_->next;
     v_->active = rtc;
+    v_->restarting = false;
     v_->epoch = epoch;
     v_->copy_from = 0;
     v_->pause = 0;
@@ -281,7 +282,7 @@ void PeerTransport::direct_tick() {
         if (now >= t.until) return direct_abandon(1);
         if (t.paired && t.ready && t.echoed && !t.other.empty() && !paused()) return direct_switch(false, true);
     }
-    if (v_->active && now - v_->window.last_paint() >= 1500 && v_->window.changed()) return direct_abandon(4);
+    if (!v_->hidden && v_->active && now - v_->window.last_paint() >= 1500 && v_->window.changed()) return direct_abandon(4);
     if (!paused() && now - std::min(v_->window.last_paint(), peer_renewed_at_) >= 1500) pause_direct();
     if (!running()) return;
     if (v_->release_by && now >= v_->release_by) return fail("input_unsettled");
@@ -310,6 +311,18 @@ void PeerTransport::direct_record(const MediaRecord& packet) {
     if (!v_->hello) return fail("expected_hello");
     if (r.op == Op::answer || r.op == Op::candidate || r.op == Op::gathered || r.op == Op::abandon || r.op == Op::direct_ready)
         return direct_signal(r);
+    if (r.op == Op::visibility) {
+        const bool hidden = r.flags != 0;
+        if (hidden == v_->hidden) return fail("invalid_visibility");
+        v_->hidden = hidden;
+        observer_.visibility(hidden);
+        if (frozen()) return;
+        if (hidden) return pause_direct();
+        v_->window.visible_again(port_.now().monotonic);
+        v_->need_whole = true;
+        if (screen_.kind == staff_console::ScreenKind::ordinary) pause_direct();
+        return;
+    }
     if (r.op == Op::clear) {
         const auto verify = [&](Role role, View m, View s) { return direct_verify(role, m, s); };
         if (!v_->barrier || v_->barrier->cleared || !direct::cleared(v_->barrier->wire, wire, verify) ||
@@ -342,7 +355,7 @@ void PeerTransport::direct_record(const MediaRecord& packet) {
 }
 
 void PeerTransport::input_refused(std::uint32_t sequence) {
-    if (!v_ || !sequence || frozen() || !forwarding()) return;
+    if (!v_ || !sequence || !v_->epoch || !forwarding()) return;
     auto reply = make_record(Op::input_refused);
     reply.request = sequence;
     direct_send(std::move(reply));
@@ -351,7 +364,7 @@ void PeerTransport::input_refused(std::uint32_t sequence) {
 void PeerTransport::pause_direct(std::uint32_t request) {
     if (!v_ || frozen() || !forwarding()) return;
     if (screen_.kind != staff_console::ScreenKind::ordinary) {
-        if (!v_->pause) { v_->pause = 1; observer_.freeze(false); }
+        if (!std::exchange(v_->restarting, true)) observer_.freeze(false);
         return;
     }
     if (v_->last_pause == UINT32_MAX) return fail("sequence_overflow");
@@ -374,7 +387,7 @@ void PeerTransport::direct_ack(const Record& r) {
     if (!read || read->message.op != staff_console::Op::ack ||
         !crypto::verify(read->signature, staff_console::SignedText(manifest_->digest, r.proof).view(), manifest_->viewer_signing))
         return fail("invalid_viewer_signature");
-    if (!forwarding() || frozen()) return;
+    if (!forwarding() || frozen() || v_->hidden || v_->restarting) return;
     const auto now = port_.now();
     const auto& id = read->message.frame;
     if (!paused() && now.monotonic - std::min(v_->window.last_paint(), peer_renewed_at_) >= 1500) pause_direct();
@@ -462,7 +475,7 @@ bool PeerTransport::reserve_capture() {
 void PeerTransport::source_acquired() { if (v_ && v_->taking) v_->window.acquired(v_->taking->began); }
 void PeerTransport::abort_capture() { if (v_) v_->taking.reset(); }
 
-std::optional<staff_console::FrameRef> PeerTransport::direct_picture(View jpeg, const std::array<std::uint8_t, 16>& nonce, double until, const Accept& accept) {
+std::optional<staff_console::FrameRef> PeerTransport::direct_picture(staff_console::Message& m, const std::array<std::uint8_t, 16>& nonce, double until, const Accept& accept) {
     if (!v_->taking) return {};
     const auto ticket = *std::exchange(v_->taking, std::nullopt);
     const auto now = port_.now();
@@ -472,14 +485,11 @@ std::optional<staff_console::FrameRef> PeerTransport::direct_picture(View jpeg, 
     const auto id = picture_id_of(static_cast<std::int64_t>(ticket.sequence), nonce);
     if (!id) return {};
     const staff_console::FrameRef frame{stamp_, *id};
-    staff_console::Message m;
-    m.op = staff_console::Op::frame;
     m.generation = stamp_.generation;
     m.mapping = stamp_.mapping;
     m.frame = *id;
-    m.body.assign(jpeg.begin(), jpeg.end());
+    if (m.op == staff_console::Op::tiles && (v_->active || ticket.pause || m.base != ticket.echo)) return {};
     auto plain = staff_console::encode(m, staff_console::Direction::host_to_viewer);
-    crypto::wipe(m.body.data(), m.body.size());
     if (!plain) return {};
     const auto size = plain->size();
     if (size > (v_->active ? v_->window.budget() : 245646) || !accept(frame) || !forwarding() || port_.now().monotonic >= until) {
@@ -552,7 +562,7 @@ void PeerTransport::direct_flush() {
 
 void PeerTransport::direct_leave() {
     if (std::exchange(v_->stopped, true)) return;
-    if (v_->barrier || !v_->copies.empty() || !both_open() || (reason_ != "remote_stop" && reason_ != "local_stop" && reason_ != "revoked" && reason_ != "shutdown"))
+    if (v_->barrier || !both_open() || (reason_ != "remote_stop" && reason_ != "local_stop" && reason_ != "revoked" && reason_ != "shutdown"))
         v_->unclean = true;
     v_->tail.reset();
     v_->taking.reset();
@@ -576,10 +586,10 @@ void PeerTransport::direct_confirm() {
             if (closed.wall - v_->stop_wall >= 2500) v_->unclean = true;
         }
     }
-    if (v_->unclean || cleanup_broken_ || !cleanup_done_ || !v_->settled_at || v_->closing || !v_->challenge || !keys_.signing.secret || !open_[0]) return;
+    if (unsettled() || awaiting_originals() || cleanup_broken_ || !cleanup_done_ || !v_->settled_at || !v_->challenge || !keys_.signing.secret || !open_[0]) return;
     const auto elapsed = *v_->settled_at - v_->stop_at;
     const auto allowed = [&](Clock at) {
-        return within(hard_, at) && at.wall >= v_->last_wall && at.wall - v_->stop_wall < 3000 && at.monotonic >= v_->last_tick && at.monotonic < stop_by_ &&
+        return within(hard_, at) && at.wall >= v_->last_wall && at.monotonic >= v_->last_tick && at.monotonic < stop_by_ &&
                at.wall < static_cast<std::int64_t>(v_->challenge->deadline);
     };
     if (elapsed < 0 || elapsed >= 2500 || !allowed(now)) { v_->unclean = true; return; }
@@ -604,12 +614,12 @@ void PeerTransport::direct_control(View wire) {
             if (!crypto::same(wire, v_->notice)) return finish("stop_unconfirmed");
             return;
         }
-        if (r->deadline > static_cast<std::uint64_t>(hard_.wall) || r->started > static_cast<std::uint64_t>(now.wall))
+        if (r->deadline > static_cast<std::uint64_t>(hard_.wall) || r->started > static_cast<std::uint64_t>(now.wall) + direct::clock_skew_ms)
             return fail("invalid_stop_notice");
         by_relay_ = by_relay_ || running();
         leave("remote_stop", false);
         if (phase_ != TransportPhase::stopping) return;
-        drop_media();
+        if (v_->copies.empty()) drop_media();
         v_->notice = bytes(wire);
         v_->challenge = *r;
         stop_by_ = std::min(stop_by_, now.monotonic + static_cast<double>(static_cast<std::int64_t>(r->deadline) - now.wall));
@@ -617,7 +627,7 @@ void PeerTransport::direct_control(View wire) {
         return;
     }
     constexpr const char* reasons[] = {"", "stop_confirmed", "stop_unconfirmed", "join_timeout", "progress_timeout", "lease_expired", "hard_expiry", "lane_dropped"};
-    if (r->op != Op::ended || r->ended > static_cast<std::uint64_t>(now.wall) ||
+    if (r->op != Op::ended || r->ended > static_cast<std::uint64_t>(now.wall) + direct::clock_skew_ms ||
         (v_->challenge && (v_->challenge->challenge != r->challenge || r->ended < v_->challenge->started)))
         return fail("invalid_ended_notice");
     // A lost control lane can force a signed negative before any Stop
@@ -629,7 +639,7 @@ void PeerTransport::direct_control(View wire) {
                          static_cast<std::int64_t>(r->ended)}, to_base64url(wire));
     }
     const auto check_proof = [&](Role role, View m, View sig) { return direct_verify(role, m, sig); };
-    const bool clean = stopped_sent_ && cleanup_done_ && !cleanup_broken_ && !v_->unclean && !v_->barrier &&
+    const bool clean = stopped_sent_ && cleanup_done_ && !cleanup_broken_ && !unsettled() && !awaiting_originals() &&
         r->evidence.size() == 298 && crypto::same(View(r->evidence).first(149), v_->receipt) && now.monotonic >= v_->stop_at;
     const bool proved = direct::confirmed(manifest_->digest, v_->notice, wire,
         {static_cast<std::uint64_t>(now.wall), static_cast<std::uint64_t>(now.monotonic - v_->stop_at), clean}, check_proof);
@@ -637,7 +647,7 @@ void PeerTransport::direct_control(View wire) {
     if (phase_ != TransportPhase::stopping) return;
     const auto after = port_.now();
     const bool yes = proved && within(hard_, after) && after.monotonic >= now.monotonic && after.wall >= now.wall &&
-        after.monotonic < stop_by_ && after.wall - v_->stop_wall < 3000 && after.wall < static_cast<std::int64_t>(v_->challenge->deadline);
+        after.monotonic < stop_by_ && after.wall < static_cast<std::int64_t>(v_->challenge->deadline);
     conclude({r->reason == 1 && !yes ? "stop_unconfirmed" : reasons[r->reason], r->reason > 2, true, yes,
         manifest_->digest_text, static_cast<std::int64_t>(r->ended)}, to_base64url(wire));
 }

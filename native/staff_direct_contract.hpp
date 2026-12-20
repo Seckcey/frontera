@@ -40,6 +40,7 @@ enum class Op : std::uint8_t {
     host_stopped = 25,
     viewer_stopped = 26,
     ended = 27,
+    visibility = 28,
 };
 
 // Only the fields listed for the opcode in layout() are transmitted.
@@ -158,6 +159,8 @@ template<class Codec, class R> bool layout(Codec& c, R& r) {
     case Op::lease_seen:
         return r.role == Role::viewer &&
                c.number(r.lease);
+    case Op::visibility:
+        return r.role == Role::viewer && c.number(r.flags);
     case Op::pause_request:
         return r.role == Role::viewer &&
                c.number(r.request);
@@ -291,12 +294,16 @@ inline bool valid(const Record& r, bool signing = false) {
         return route && r.next_epoch > r.epoch && frame(r.highest, true);
     case Op::copy_from: return r.index && r.index < max_number;
     case Op::lease_seen: return r.lease != 0;
+    case Op::visibility: return r.flags <= 1;
     case Op::pause_request: return r.request != 0;
     case Op::pause: return r.pause != 0;
     case Op::resume: return r.pause && frame(r.frame) && frame(r.echo) && earlier(r.echo, r.frame);
     case Op::input_refused: return r.request != 0;
     case Op::wss_frame:
-        return inner(r, r.picture, staff_console::Op::frame) && earlier(r.echo, View(r.picture).subspan(13, 24));
+        return (inner(r, r.picture, staff_console::Op::frame) ||
+                (!r.pause && inner(r, r.picture, staff_console::Op::tiles) &&
+                 std::equal(r.echo.begin(), r.echo.end(), r.picture.begin() + 37))) &&
+            earlier(r.echo, View(r.picture).subspan(13, 24));
     case Op::ack:
         return r.lease && (r.recovery == 0 || (r.recovery == 1 && r.pause)) &&
             std::equal(r.proof.begin(), r.proof.begin() + 4, "FVI2") && !nz(View(r.proof).subspan(4, 4)) &&
@@ -341,7 +348,7 @@ inline std::optional<Bytes> encode(const Record& r) {
 
 enum class Lane { media, probe, picture, control };
 inline Lane lane(Op op) {
-    if (op >= Op::stop) return Lane::control;
+    if (op >= Op::stop && op <= Op::ended) return Lane::control;
     if (op == Op::piece) return Lane::picture;
     if (op == Op::probe || op == Op::echo_probe || op == Op::hint) return Lane::probe;
     return Lane::media;
@@ -401,6 +408,7 @@ template<class Hmac> bool derive(View direction_key, View digest, Role sender, P
 
 // The local clock starts at the first Stop, even if the signed challenge arrives later.
 // clean includes all prior switch debt, uninterrupted clocks and no contradictions.
+inline constexpr std::uint64_t clock_skew_ms = 2000;
 struct StopCheck { std::uint64_t now_ms, elapsed_ms; bool clean; };
 template<class Verify>
 bool confirmed(View digest, View stop, View ended, StopCheck clock, Verify verify) {
@@ -408,7 +416,7 @@ bool confirmed(View digest, View stop, View ended, StopCheck clock, Verify verif
     const auto s = decode(stop, Role::authority), e = decode(ended, Role::authority);
     if (!s || !e || s->op != Op::stop || e->op != Op::ended || e->reason != 1 ||
         !std::equal(digest.begin(), digest.end(), s->digest.begin()) || s->digest != e->digest || s->challenge != e->challenge ||
-        e->ended < s->started || e->ended > clock.now_ms || clock.now_ms >= s->deadline) return false;
+        e->ended < s->started || e->ended >= s->deadline || clock.now_ms >= s->deadline || e->ended > clock.now_ms + clock_skew_ms) return false;
     const auto check = [&](Role role, View w) { return verify(role, w.first(w.size() - 64), w.last(64)); };
     return check(Role::authority, stop) && check(Role::authority, ended) &&
         check(Role::host, View(e->evidence).first(receipt_bytes)) && check(Role::viewer, View(e->evidence).last(receipt_bytes));

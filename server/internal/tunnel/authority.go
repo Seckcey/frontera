@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"sync"
 	"time"
@@ -139,6 +140,7 @@ type Manifest struct {
 	ViewerSign   string  `json:"viewerSign"`
 	HostSign     string  `json:"hostSign"`
 	HardExpiryMs int64   `json:"hardExpiryMs"`
+	DirectPair   string  `json:"directPair,omitempty"`
 	Payload      Payload `json:"payload,omitempty"` // Only of a session that does not carry plain pictures.
 }
 
@@ -198,6 +200,7 @@ type SessionConfig struct {
 	SessionID    [16]byte
 	Binding      [32]byte
 	Purpose      string
+	DirectPair   string
 	Payload      Payload
 	ViewerOrigin string
 	HostOrigin   string
@@ -316,6 +319,7 @@ type Session struct {
 	idB64         string
 	binding       [32]byte
 	bindingB64    string
+	directPair    string
 	payload       Payload
 	limits        payloadLimits
 	viewerOrigin  string
@@ -395,6 +399,12 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 	if isZero(cfg.Binding[:]) {
 		return nil, ErrInvalidScope
 	}
+	if cfg.DirectPair != "" {
+		pin, err := hex.DecodeString(cfg.DirectPair)
+		if cfg.Payload != PayloadConsoleV3 || err != nil || len(pin) != 32 || !directNonzero(pin) || hex.EncodeToString(pin) != cfg.DirectPair {
+			return nil, ErrMalformedPayload
+		}
+	}
 	if cfg.Purpose != PurposeStaff || !cfg.Payload.Valid() {
 		return nil, ErrInvalidScope
 	}
@@ -440,6 +450,7 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 		idB64:         encodeB64URL(sid[:]),
 		binding:       cfg.Binding,
 		bindingB64:    encodeB64URL(cfg.Binding[:]),
+		directPair:    cfg.DirectPair,
 		payload:       cfg.Payload,
 		limits:        cfg.Payload.limits(),
 		viewerOrigin:  viewerOrigin,
@@ -624,6 +635,7 @@ func (s *Session) issueManifestLocked(now time.Time) error {
 		ViewerSign:   encodeB64URL(s.viewer.sign[:]),
 		HostSign:     encodeB64URL(s.host.sign[:]),
 		HardExpiryMs: s.hardExpiry.UnixMilli(),
+		DirectPair:   s.directPair,
 		Payload:      s.payload,
 	}
 	signed, bodyBytes, wireBytes, err := s.auth.signJSON(m)
@@ -1142,6 +1154,8 @@ func (s *Session) stopLocked(challenge *[32]byte, effNow time.Time) error {
 	var err error
 	if s.payload == PayloadConsoleV3 {
 		s.direct.start = effNow
+		s.direct.startWall = s.direct.wall
+		s.direct.startMono = s.anchorMono
 		wireBytes, err = s.auth.signDirect(DirectRecord{Op: DirectStop, Role: DirectAuthority,
 			Digest: s.manifestDigest[:], Challenge: challenge[:], Started: uint64(effNow.UnixMilli()), Deadline: uint64(deadlineMs)})
 	} else {
@@ -1263,7 +1277,7 @@ func (s *Session) observeTrustedLocked() time.Time {
 	wallNow, monoElapsed := s.sampleTrustedLocked()
 	deltaMono := monoElapsed - s.anchorMono
 	if s.payload == PayloadConsoleV3 {
-		if deltaMono < 0 || wallNow.Before(s.direct.wall) {
+		if !s.direct.start.IsZero() && (deltaMono < 0 || wallNow.Before(s.direct.wall)) {
 			s.direct.unclean = true
 		}
 		s.direct.wall = wallNow
@@ -1469,6 +1483,8 @@ func (r *roleState) clearTransient() {
 // The authority independently accounts for the lanes, clocks and both signatures.
 type directSession struct {
 	wall, grant, start time.Time
+	startWall          time.Time
+	startMono          time.Duration
 	viewerSeq, hostSeq uint64
 	unclean            bool
 	failure            [32]byte
@@ -1492,8 +1508,9 @@ func (s *Session) verifyDirect(role DirectRole, text, signature []byte) bool {
 }
 
 func (s *Session) directClockLocked(now time.Time) DirectStopCheck {
-	return DirectStopCheck{NowMS: uint64(now.UnixMilli()), ElapsedMS: uint64(now.Sub(s.direct.start).Milliseconds()),
-		Clean: !s.direct.unclean && s.host.control.admitted && s.viewer.control.admitted && now.Before(s.stopDeadline)}
+	elapsed := s.anchorMono - s.direct.startMono
+	return DirectStopCheck{NowMS: uint64(now.UnixMilli()), ElapsedMS: uint64(elapsed.Milliseconds()),
+		Clean: elapsed >= 0 && elapsed < StopConfirmBudget && !s.direct.unclean && s.host.control.admitted && s.viewer.control.admitted && now.Before(s.stopDeadline)}
 }
 
 // ConfirmDirectStop consumes one binary control message on its authenticated lane.
@@ -1510,7 +1527,7 @@ func (s *Session) ConfirmDirectStop(role Role, wire []byte, now time.Time) error
 		s.finishUnconfirmedStopLocked(minTime(at, s.stopDeadline))
 		return ErrMalformedPayload
 	}
-	if !valid || caller.Before(s.direct.start) || !at.Before(s.stopDeadline) || len(wire) != DirectReceiptBytes {
+	if !valid || caller.Before(s.direct.startWall) || !at.Before(s.stopDeadline) || len(wire) != DirectReceiptBytes {
 		return reject()
 	}
 	from, op, dst := DirectHost, DirectHostStopped, &s.direct.host

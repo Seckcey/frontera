@@ -10,7 +10,7 @@ namespace frontera::staff_peer {
 struct RtcProfile {
     std::string local;
     unsigned prefix{};
-    // A build-private commitment to the ordered pair. Never accept a range
+    // The signed grant commitment to the ordered pair. Never accept a range
     // of possible destinations on a routed network.
     std::string pair_pin{};
     unsigned interface_index{};
@@ -47,9 +47,10 @@ using RtcFactory = std::unique_ptr<RtcPort>(*)();
 struct RtcOptions {
     RtcProfile profile{};
     RtcFactory create{};
+    RtcProfile (*resolve)(const std::string&) = nullptr;
     explicit operator bool() const { return create && profile.qualified(); }
 };
-RtcProfile private_profile();
+RtcProfile private_profile(const std::string& pin);
 bool pilot_route(const RtcProfile&, std::string_view);
 RtcOptions private_rtc();
 

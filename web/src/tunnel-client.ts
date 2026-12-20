@@ -2690,7 +2690,7 @@ function runTunnelSession(
               return true;
             });
           viewer = new DirectViewer(m.digestBytes, m.peerSignBytes, signSecret, keys.picture, {
-            surface: direct, profile: staffConsole?.profile,
+            surface: direct, profile: verified.parsed.directPair && staffConsole?.profile?.pairPin === verified.parsed.directPair ? staffConsole.profile : undefined,
             now: () => performance.now(), live: isForwardingLive,
             known: seq => {
               const end = knownHost.get(seq);

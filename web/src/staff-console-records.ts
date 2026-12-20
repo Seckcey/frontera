@@ -150,7 +150,9 @@ export function verifyConsoleManifestPayload(
   nowWallMs: number,
   expectedPayload: typeof PAYLOAD_CONSOLE | 'frontera_console_v3' = PAYLOAD_CONSOLE,
 ): VerifiedManifest | null {
-  const { payload, ...plain } = parsed;
+  const { payload, directPair, ...plain } = parsed;
+  if (Object.hasOwn(parsed, 'directPair') && (payload !== 'frontera_console_v3' || typeof directPair !== 'string' ||
+      !/^(?!0{64}$)[0-9a-f]{64}$/.test(directPair))) return null;
   return payload === expectedPayload ? verifyManifestPayload(bodyBytes, plain, expected, nowWallMs) : null;
 }
 

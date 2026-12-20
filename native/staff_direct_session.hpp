@@ -38,6 +38,7 @@ struct DirectSession {
     std::optional<Trial> trial;
     std::optional<Barrier> barrier;
     std::optional<Tail> tail;
+    bool hidden{}, restarting{};
     PictureWindow window;
     std::optional<PictureTicket> taking;
     std::set<std::uint64_t> tried;

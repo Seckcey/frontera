@@ -59,6 +59,7 @@ const (
 	DirectHostStopped   DirectOp = 25
 	DirectViewerStopped DirectOp = 26
 	DirectEnded         DirectOp = 27
+	DirectVisibility    DirectOp = 28
 )
 
 // DirectRecord transmits only the fields named by its opcode in layout.
@@ -215,6 +216,9 @@ func (r *DirectRecord) layout(c *directCodec) bool {
 	case DirectLeaseSeen:
 		c.u64(&r.Lease)
 		return r.Role == DirectViewer
+	case DirectVisibility:
+		c.u8(&r.Flags)
+		return r.Role == DirectViewer
 	case DirectPauseRequest:
 		c.u32(&r.Request)
 		return r.Role == DirectViewer
@@ -320,6 +324,25 @@ func (r *DirectRecord) inner(b []byte, op byte) bool {
 		return len(b) == 24 && b[13] <= 3 && (b[14] == 1 || b[13] < 2 && b[14] == 2) && b[23] <= 1 && (b[13] != 3 || b[23] == 0) && directGeometry(binary.BigEndian.Uint32(b[15:]), binary.BigEndian.Uint32(b[19:]))
 	case 3:
 		return len(b) > 37 && directFrame(b[13:37], false)
+	case 7:
+		if r.Pause != 0 || len(b) < 63 || !directFrame(b[13:37], false) ||
+			!directFrame(b[37:61], false) || !bytes.Equal(r.Echo, b[37:61]) {
+			return false
+		}
+		count := int(binary.BigEndian.Uint16(b[61:]))
+		b = b[63:]
+		last := -1
+		for i := 0; i < count; i++ {
+			if len(b) < 7 || b[2] < 1 || b[2] > 2 {
+				return false
+			}
+			idx, n := int(binary.BigEndian.Uint16(b)), binary.BigEndian.Uint32(b[3:])
+			if idx <= last || idx >= 272 || n == 0 || uint64(n) > uint64(len(b)-7) {
+				return false
+			}
+			last, b = idx, b[7+int(n):]
+		}
+		return count > 0 && len(b) == 0
 	case 4:
 		return len(b) == 37 && directFrame(b[13:], false)
 	}
@@ -387,6 +410,8 @@ func (r DirectRecord) valid(signing bool) bool {
 		return r.Index > 0 && r.Index < directMaxNumber
 	case DirectLeaseSeen:
 		return r.Lease > 0
+	case DirectVisibility:
+		return r.Flags <= 1
 	case DirectPauseRequest:
 		return r.Request > 0
 	case DirectPause:
@@ -396,7 +421,7 @@ func (r DirectRecord) valid(signing bool) bool {
 	case DirectInputRefused:
 		return r.Request > 0
 	case DirectWssFrame:
-		return r.inner(r.Picture, 3) && directEarlier(r.Echo, r.Picture[13:37])
+		return (r.inner(r.Picture, 3) || r.inner(r.Picture, 7)) && directEarlier(r.Echo, r.Picture[13:37])
 	case DirectAck:
 		return r.Lease > 0 && (r.Recovery == 0 || r.Recovery == 1 && r.Pause != 0) && string(r.Proof[:4]) == "FVI2" && !directNonzero(r.Proof[4:8]) && r.inner(r.Proof[8:45], 4) && directNonzero(r.Proof[45:])
 	case DirectPiece:
@@ -498,7 +523,7 @@ const (
 
 func (r DirectRecord) Lane() DirectLane {
 	switch {
-	case r.Op >= DirectStop:
+	case r.Op >= DirectStop && r.Op <= DirectEnded:
 		return DirectControlLane
 	case r.Op == DirectPiece:
 		return DirectPictureLane
@@ -536,6 +561,8 @@ func directVerified(wire []byte, role DirectRole, verify DirectVerify) bool {
 	return verify != nil && len(wire) >= 64 && verify(role, wire[:len(wire)-64], wire[len(wire)-64:])
 }
 
+const directClockSkewMS = 2000
+
 // DirectStopEvidence is the relay's decision immediately before signing.
 // Evidence is always in host/viewer order, independent of arrival order.
 // Keep a failed/expired decision terminal in the session owner.
@@ -544,7 +571,7 @@ func DirectStopEvidence(digest, stop, host, viewer []byte, clock DirectStopCheck
 		return nil, false
 	}
 	s, err := DecodeDirect(stop, DirectAuthority)
-	if err != nil || s.Op != DirectStop || !bytes.Equal(digest, s.Digest) || clock.NowMS < s.Started || clock.NowMS >= s.Deadline {
+	if err != nil || s.Op != DirectStop || !bytes.Equal(digest, s.Digest) || clock.NowMS >= s.Deadline || s.Started > clock.NowMS+directClockSkewMS {
 		return nil, false
 	}
 	pair := append(bytes.Clone(host), viewer...)
@@ -558,11 +585,11 @@ func DirectStopEvidence(digest, stop, host, viewer []byte, clock DirectStopCheck
 // DirectConfirmed verifies the signed verdict and BOTH original receipts.
 func DirectConfirmed(digest, stop, ended []byte, clock DirectStopCheck, verify DirectVerify) bool {
 	e, err := DecodeDirect(ended, DirectAuthority)
-	if err != nil || e.Op != DirectEnded || e.Reason != 1 || e.Ended > clock.NowMS || !directVerified(ended, DirectAuthority, verify) {
+	if err != nil || e.Op != DirectEnded || e.Reason != 1 || e.Ended > clock.NowMS+directClockSkewMS || !directVerified(ended, DirectAuthority, verify) {
 		return false
 	}
 	s, err := DecodeDirect(stop, DirectAuthority)
-	if err != nil || s.Op != DirectStop || e.Ended < s.Started {
+	if err != nil || s.Op != DirectStop || e.Ended < s.Started || e.Ended >= s.Deadline {
 		return false
 	}
 	_, ok := DirectStopEvidence(digest, stop, e.Evidence[:DirectReceiptBytes], e.Evidence[DirectReceiptBytes:], clock, verify)

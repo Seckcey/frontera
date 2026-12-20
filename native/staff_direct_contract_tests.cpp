@@ -104,7 +104,7 @@ int main(int argc, char** argv) try {
             check(!encode(*r), name);
         }
     }
-    check(input.eof() && covered.size() == 27 && rejected >= 92 && verdicts >= 13 && nonces >= 4, "incomplete cases");
+    check(input.eof() && covered.size() == 28 && rejected >= 108 && verdicts >= 16 && nonces >= 4, "incomplete cases");
     const auto& barrier = wires.at("barrier");
     const auto& clear = wires.at("clear");
     check(cleared(barrier, clear, verify) && !cleared(wires.at("empty_barrier"), clear, verify), "clear debt");

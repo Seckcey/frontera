@@ -45,6 +45,35 @@ type staffTunnelFixtures struct {
 	challengeHex string
 }
 
+func TestPrivateConnectPair(t *testing.T) {
+	f := newStaffTunnelFixtures(t)
+	pin := strings.Repeat("ab", 32)
+	for _, name := range []string{"valid", "wrong payload", "wrong operation", "noncanonical", "zero"} {
+		op := "connect"
+		if name == "wrong operation" {
+			op = "progress"
+		}
+		fields := f.validFields(op)
+		fields["payload"], fields["direct_pair_sha256"] = "frontera_console_v3", pin
+		if op == "connect" {
+			fields["admission_revision"] = 1
+		}
+		switch name {
+		case "wrong payload":
+			fields["payload"] = "frontera_console_v2"
+		case "noncanonical":
+			fields["direct_pair_sha256"] = strings.ToUpper(pin)
+		case "zero":
+			fields["direct_pair_sha256"] = strings.Repeat("0", 64)
+		}
+		body, err := json.Marshal(fields)
+		r, ok := parseStaffTunnelRequest(body)
+		if err != nil || ok != (name == "valid") || ok && r.directPair != pin {
+			t.Fatal(name)
+		}
+	}
+}
+
 func newStaffTunnelFixtures(t *testing.T) staffTunnelFixtures {
 	t.Helper()
 	devPriv, err := ecdh.P256().NewPrivateKey(bytes.Repeat([]byte{0x21}, 32))

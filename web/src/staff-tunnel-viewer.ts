@@ -477,7 +477,7 @@ async function pilotProfile(root: HTMLElement, signal: AbortSignal): Promise<Dir
       if (!local || !routedIPv4(local) || signal.aborted) return resolve(undefined);
       const qualified = () => !signal.aborted && root.isConnected && root.dataset.directBrowser === expected && root.dataset.directPair === pin &&
         document.visibilityState === 'visible' && window.isSecureContext;
-      resolve({qualified, routed:local, allows:(ip, own) => own ? ip === local : approvedPair(ip, local, pin)});
+      resolve({qualified, routed:local, pairPin:pin, allows:(ip, own) => own ? ip === local : approvedPair(ip, local, pin)});
     };
     const cancel = () => finish();
     const timer = setTimeout(cancel, 25000);

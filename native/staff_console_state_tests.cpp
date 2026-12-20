@@ -280,6 +280,20 @@ void direct_routes() {
         check(capture && t.state.end_capture(13, t.scope, capture, true), "played capture");
         check(t.state.publish_direct(12+age, t.scope, capture, numbered(t.state.stamp(),2)) == (age<500), "exclusive publication cutoff");
     }
+    Shown hidden;
+    hidden.state.route_open(11);
+    hidden.state.viewer_hidden(12, true);
+    hidden.state.tick(13000);
+    check(hidden.state.showing() && !hidden.state.control() && !hidden.state.begin_capture(13000, hidden.state.stamp()),
+        "hidden viewer keeps grant without control or capture");
+    hidden.state.viewer_hidden(13001, false);
+    hidden.state.tick(25001);
+    check(hidden.state.reason() == End::first_frame, "showing resumes the picture deadline");
+    Shown expired;
+    expired.state.route_open(11);
+    expired.state.viewer_hidden(12, true);
+    expired.state.tick(100000);
+    check(expired.state.reason() == End::expired, "hidden viewer cannot extend grant");
     Shown stalled;
     stalled.state.route_open(11);
     stalled.state.tick(12011);

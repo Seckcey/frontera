@@ -90,7 +90,11 @@ public:
             it.taps.clear();
             it.ended = false;
         }
-        if (same && !it.alike(*it.allowed, permit)) ++it.grounds;
+        if (same && !it.alike(*it.allowed, permit)) {
+            ++it.grounds;
+            it.acknowledged.reset();
+            it.pictures.clear();
+        }
         it.allowed = permit;
         it.leave = permit.until;
     }
@@ -235,6 +239,7 @@ private:
     struct Event {
         std::uint32_t dispatch = 0, last_move = 0; // The move before it, whatever became of that one.
         staff_console::Stamp stamp;
+        std::uint64_t ground = 0; // A changed and later restored permission still invalidates this event.
         std::uint64_t until = 0; // Decided when it came. No later permit or picture ever extends it. The permission of the moment counts as well.
         InputPicture picture;    // What the technician saw. No later one ever takes its place.
         std::optional<InputAction> action;
@@ -294,7 +299,7 @@ private:
 
         static bool alike(const InputPermit& one, const InputPermit& other) { // In all that a picture is compared with.
             return one.session == other.session && one.helper == other.helper && one.desktop == other.desktop && one.context == other.context && one.layout == other.layout &&
-                one.page_revision == other.page_revision;
+                one.page_revision == other.page_revision && one.kind == other.kind && one.viewer == other.viewer && one.manifest == other.manifest;
         }
 
         bool signed_by_viewer(const staff_console::ViewerProof& read, staff_console::Bytes proof) const {
@@ -400,6 +405,7 @@ private:
                 end_screen();
                 return false;
             }
+            made.ground = grounds;
             made.picture = acknowledged->picture;
             made.until = std::min({arrived + local_us, acknowledged->at + visible_us, last_picture_at + acquired_us, allowed->until, event.cutoff});
             return now < made.until;
@@ -520,11 +526,9 @@ private:
         }
 
         bool live(const Event& event, std::uint64_t began, const InputPermit& permit) {
-            std::uint64_t ground = 0;
             {
                 const std::scoped_lock hold(lock);
-                if (epoch != began || stopped || !allows(event.picture)) return false;
-                ground = grounds;
+                if (epoch != began || stopped || grounds != event.ground || !allows(event.picture)) return false;
             }
             // What can wait comes first: Windows can take a while to say that its desktop has not changed, and the panel has a lock.
             const bool panel = permit.kind == ScreenKind::ordinary;
@@ -537,7 +541,7 @@ private:
             // one here sees that count as well. Everything that somebody can do meanwhile is asked after the time.
             const auto until = std::min(event.until, leave.load());
             const auto now = clock();
-            return now < until && !(permit.cancelled && permit.cancelled()) && (!panel || permit.interruptions() == *quiet) && grounds == ground && epoch == began;
+            return now < until && !(permit.cancelled && permit.cancelled()) && (!panel || permit.interruptions() == *quiet) && grounds == event.ground && epoch == began;
         }
 
         bool holds(std::uint32_t slot) {

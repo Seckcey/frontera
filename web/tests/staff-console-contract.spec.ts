@@ -615,6 +615,27 @@ test('identifiers are copied even when they arrive in a shared Buffer', () => {
   expect([state.ack(1, { ...first, id: sent }), state.ack(1, first)]).toEqual([false, true]);
 });
 
+test('FC03 allows two seconds behind the signed clock and never extends the deadline',async()=>{
+  await sodium.ready;
+  for(const skew of [-3000,-2001,-2000,-500,500,2000,3000]){
+    const authority=sodium.crypto_sign_keypair(), host=sodium.crypto_sign_keypair(), viewer=sodium.crypto_sign_keypair();
+    const session={digest:new Uint8Array(32).fill(4),epoch:0,generation:0,mapping:0,challenge:new Uint8Array(32).fill(5)};
+    const notice=signDirect({...session,op:Op.Stop,role:Sender.Authority,started:10000,deadline:13000},authority.privateKey);
+    let receipt:Uint8Array|undefined;
+    const stop=new DirectStop(session.digest,20000,{mono:()=>0,wall:()=>10000+skew},viewer.privateKey,
+      (role,b,s)=>sodium.crypto_sign_verify_detached(s,b,role===Sender.Authority?authority.publicKey:role===Sender.Host?host.publicKey:viewer.publicKey),
+      wire=>{receipt=wire;return true;});
+    if(skew < -2000){expect(()=>stop.receive(notice)).toThrow();continue;}
+    stop.receive(notice);
+    stop.settled(true);
+    if(skew >= 3000){expect(receipt).toBeUndefined();continue;}
+    const h=signDirect({...session,op:Op.HostStopped,role:Sender.Host,settled:0,flags:7},host.privateKey);
+    const end=signDirect({...session,op:Op.Ended,role:Sender.Authority,ended:10000,reason:1,
+      evidence:new Uint8Array([...h,...receipt!])},authority.privateKey);
+    expect(stop.receive(end)?.confirmed).toBe(true);
+  }
+});
+
 test('FC03 ViewerStopped and Ended use the original clocks, exact nested proof and clean settlement',async()=>{
   await sodium.ready;
   for(const scenario of ['normal','late notice','2500','sleep','3000','old debt','rewind','conflict','substitute','negative','forged host','hard expiry']){

@@ -52,6 +52,16 @@ try {
     [IO.File]::WriteAllBytes($library, $bytes)
     Refuse 'not the reviewed' 'one changed bit in the library is refused' { Copy-FronteraSodium $fake $into }
     Check (@(Get-ChildItem -LiteralPath $into).Count -eq 0) 'a refused library leaves no copy'
+    Refuse 'also requires the reviewed SodiumDirectory' 'an RTC-only request cannot silently skip the peer' {
+        & "$PSScriptRoot\build.ps1" -CompileOnly -RtcDirectory $fake -BuildDirectory $into
+    }
+    foreach ($variable in 'CL','_CL_','LINK','_LINK_') {
+        $saved = [Environment]::GetEnvironmentVariable($variable)
+        try {
+            [Environment]::SetEnvironmentVariable($variable, '/DFRONTERA_TEST_CERTIFICATE')
+            Refuse 'Unexpected compiler or linker options' "implicit $variable is refused" { New-FronteraConsolePrograms $SodiumDirectory @('/nologo') $into }
+        } finally { [Environment]::SetEnvironmentVariable($variable, $saved) }
+    }
     foreach ($define in '/DFRONTERA_PEER_FIXTURE', '/DFRONTERA_TEST_CERTIFICATE') {
         Refuse 'never built with a fixture' "$define is refused" { New-FronteraConsolePrograms $SodiumDirectory @('/nologo', $define) $into }
     }
