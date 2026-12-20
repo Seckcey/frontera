@@ -74,6 +74,7 @@ type integration struct {
 	revision            uint64
 	lastConsole, lastUI string
 	page                *browserPage
+	ways                map[string]*way // The technician's line and the PC's.
 }
 
 func newIntegration(t *testing.T, dir, browser string) *integration {
@@ -82,7 +83,8 @@ func newIntegration(t *testing.T, dir, browser string) *integration {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &integration{t: t, dir: dir, browser: browser, scope: defaultTestScope(), began: time.Now(), log: log}
+	w := &integration{t: t, dir: dir, browser: browser, scope: defaultTestScope(), began: time.Now(), log: log,
+		ways: map[string]*way{"viewer": {silent: map[string]time.Time{}}, "pc": {silent: map[string]time.Time{}}}}
 	auth, err := tunnel.NewAuthority()
 	if err != nil {
 		t.Fatal(err)
@@ -119,9 +121,9 @@ func newIntegration(t *testing.T, dir, browser string) *integration {
 	w.approve()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /offer", w.offer)
-	mux.HandleFunc("POST /api/frontera-v2.php", func(out http.ResponseWriter, r *http.Request) { w.device(out, r, hex.EncodeToString(secret)) })
+	mux.HandleFunc("POST /api/frontera-v2.php", w.ways["pc"].calls(func(out http.ResponseWriter, r *http.Request) { w.device(out, r, hex.EncodeToString(secret)) }))
 	mux.HandleFunc("GET /staff", func(out http.ResponseWriter, r *http.Request) { w.staffPage(out, hex.EncodeToString(secret)) })
-	mux.HandleFunc("POST /frontera-v2.php", func(out http.ResponseWriter, r *http.Request) { w.staffAction(out, r, hex.EncodeToString(secret)) })
+	mux.HandleFunc("POST /frontera-v2.php", w.ways["viewer"].calls(func(out http.ResponseWriter, r *http.Request) { w.staffAction(out, r, hex.EncodeToString(secret)) }))
 	for path, file := range map[string]string{"GET /frontera-v2-js.php": "viewer.js", "GET /frontera-v2-css.php": "viewer.css"} {
 		content, err := os.ReadFile(filepath.Join(dir, file))
 		if err != nil {
@@ -197,7 +199,7 @@ func (w *integration) watch() {
 func (w *integration) lane(end string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 		began := time.Now()
-		next.ServeHTTP(out, r)
+		w.ways[end].socket(filepath.Base(r.URL.Path), next).ServeHTTP(out, r)
 		w.say(fmt.Sprintf("lane of the %s over: %s after %d ms", end, filepath.Base(r.URL.Path), time.Since(began).Milliseconds()))
 	})
 }
@@ -419,7 +421,17 @@ func (w *integration) commands() {
 	}
 }
 
+// The line can be changed at any time: "freeze viewer all 6000", "freeze pc media 6000", "delay viewer 25", "late viewer 1000 3000",
+// "limit pc 20000". Times are in milliseconds.
 func (w *integration) command(word, rest string) error {
+	switch word {
+	case "freeze", "delay", "late", "limit":
+		end, rest, _ := strings.Cut(rest, " ")
+		if w.ways[end] == nil {
+			return errors.New("there is no such end")
+		}
+		return w.ways[end].command(word, rest)
+	}
 	if word == "open" {
 		if w.page != nil {
 			w.page.close()
