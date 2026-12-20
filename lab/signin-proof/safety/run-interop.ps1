@@ -2,7 +2,8 @@
 # -Page is web/tests/console-interop-page.ts, bundled with esbuild. The browser runs without a window and with an empty profile of its own.
 param([Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$Sodium, [Parameter(Mandatory)][string]$Page,
     [string]$Browser = 'C:\Program Files\Google\Chrome\Application\chrome.exe', [int]$Count = 1,
-    [string]$VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools')
+    [string]$VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools',
+    [switch]$BuildOnly)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 $native = Join-Path $root 'native'
@@ -19,9 +20,10 @@ Push-Location $Out
 try {
     . (Join-Path $native 'console_build.ps1')
     $parts = @('staff_console_attempt', 'staff_peer_control', 'staff_console_encoder', 'staff_peer_transport', 'staff_peer_records', 'staff_peer_sockets', 'staff_peer_crypto', 'staff_shared_helper', 'secure_console_signature') + $fronteraShared | ForEach-Object { Join-Path $native "$_.cpp" }
-    & cl.exe /nologo /std:c++20 /EHsc /W4 /WX /permissive- /utf-8 /O2 /MT /MP /DUNICODE /D_UNICODE /DFRONTERA_TEST_CERTIFICATE /DSODIUM_STATIC "/I$(Join-Path $Sodium 'include')" (Join-Path $PSScriptRoot 'interop_host.cpp') @parts /Feinterop_host.exe /link $library winhttp.lib crypt32.lib bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
+    & cl.exe /nologo /std:c++20 /EHsc /W4 /WX /permissive- /utf-8 /O2 /MT /MP2 /DUNICODE /D_UNICODE /DFRONTERA_TEST_CERTIFICATE /DSODIUM_STATIC "/I$(Join-Path $Sodium 'include')" (Join-Path $PSScriptRoot 'interop_host.cpp') @parts /Feinterop_host.exe /link $library winhttp.lib crypt32.lib bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
     if ($LASTEXITCODE -ne 0) { throw 'interop_host did not build.' }
 } finally { Pop-Location }
+if ($BuildOnly) { return }
 $env:FRONTERA_INTEROP_HOST = Join-Path $Out 'interop_host.exe'
 $env:FRONTERA_INTEROP_PAGE = [IO.Path]::GetFullPath($Page)
 $env:FRONTERA_INTEROP_BROWSER = $Browser

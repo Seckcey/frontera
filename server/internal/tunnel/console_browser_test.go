@@ -29,12 +29,16 @@ func TestConsoleBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("page: %v", err)
 	}
+	if path := os.Getenv("FRONTERA_LINE_PLAN"); path != "" {
+		consoleBrowser(t, host, browser, page, "line", readLineRun(t, path))
+		return
+	}
 	for _, how := range []string{"the computer stops", "the technician stops", "the browser disappears"} {
-		t.Run(how, func(t *testing.T) { consoleBrowser(t, host, browser, page, how) })
+		t.Run(how, func(t *testing.T) { consoleBrowser(t, host, browser, page, how, nil) })
 	}
 }
 
-func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, how string) {
+func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, how string, line *lineRun) {
 	auth, err := NewAuthority()
 	if err != nil {
 		t.Fatal(err)
@@ -46,10 +50,15 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 
 	viewerServer, hostServer := newLoopbackTLSServer(t), newLoopbackTLSServer(t)
 	viewerHost, hostHost := viewerServer.Listener.Addr().String(), hostServer.Listener.Addr().String()
+	lifetime := 3 * time.Minute
+	if line != nil {
+		viewerHost = line.connect(t, viewerServer)
+		lifetime = 15 * time.Minute
+	}
 	viewerOrigin := "https://" + viewerHost
 	const hostOrigin = "https://frontera-host.invalid"
 	now := time.Now().UTC()
-	sess, err := auth.NewSession(SessionConfig{Binding: binding, Purpose: PurposeStaff, Payload: PayloadConsoleV2, ViewerOrigin: viewerOrigin, HostOrigin: hostOrigin, HardExpiry: now.Add(3 * time.Minute)}, now)
+	sess, err := auth.NewSession(SessionConfig{Binding: binding, Purpose: PurposeStaff, Payload: PayloadConsoleV2, ViewerOrigin: viewerOrigin, HostOrigin: hostOrigin, HardExpiry: now.Add(lifetime)}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +87,9 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	}
 	leave := make(chan struct{})
 	mux := http.NewServeMux()
+	if line != nil {
+		line.routes(mux)
+	}
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(w, "<!doctype html><canvas width=640 height=400></canvas><script src=/page.js></script>")
@@ -136,7 +148,17 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	certificate := sha256.Sum256(hostServer.Certificate().Raw)
 	key := sha256.Sum256(viewerServer.Certificate().RawSubjectPublicKeyInfo)
 	peer := exec.Command(hostPath, hex.EncodeToString(certificate[:]))
+	if line != nil {
+		peer.Args = append(peer.Args, line.Port)
+		linePriority(peer)
+	}
 	toPeer, _ := peer.StdinPipe()
+	var sending sync.Mutex
+	tell := func(line string) {
+		sending.Lock()
+		defer sending.Unlock()
+		_, _ = io.WriteString(toPeer, line+"\n")
+	}
 	fromPeer, _ := peer.StdoutPipe()
 	if err := peer.Start(); err != nil {
 		t.Fatal(err)
@@ -146,8 +168,25 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	reading.Add(1)
 	go func() {
 		defer reading.Done()
-		for lines := bufio.NewScanner(fromPeer); lines.Scan(); {
-			say("host", lines.Text())
+		lines := bufio.NewScanner(fromPeer)
+		lines.Buffer(nil, 1<<20)
+		bridge := lineBridge{server: hostServer, tell: tell}
+		defer bridge.close()
+		for lines.Scan() {
+			word := lines.Text()
+			if line != nil && line.Port == "line-pipe" && strings.HasPrefix(word, "picture ") {
+				if !bridge.picture(word) {
+					say("host", "failed lab picture")
+				}
+				continue
+			}
+			if line != nil && line.Port == "line-pipe" && strings.HasPrefix(word, "socket ") {
+				if !bridge.forward(word) {
+					say("host", "failed socket adapter")
+				}
+				continue
+			}
+			say("host", word)
 		}
 	}()
 	go func() { reading.Wait(); peerDone <- peer.Wait() }()
@@ -160,10 +199,23 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	defer os.RemoveAll(profile)
 	chrome := exec.Command(browserPath, "--headless=new", "--user-data-dir="+profile, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--disable-background-networking",
 		"--disable-component-update", "--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(key[:]), viewerOrigin+"/")
+	if line != nil {
+		linePriority(chrome)
+		chrome.Args = append(chrome.Args, "--disable-gpu", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server", "--disable-background-timer-throttling")
+		if line.SingleProcess {
+			// Optional Chrome Headless Shell inside a restricted Windows job.
+			// Keep the shell open on its own ephemeral loopback endpoint and
+			// use the interpreter when optimizing JIT workers cannot start.
+			chrome.Args = append(chrome.Args, "--single-process", "--in-process-gpu", "--disable-software-rasterizer", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0")
+			chrome.Args = append(chrome.Args, "--js-flags=--no-sparkplug --no-maglev --no-turbofan --no-wasm-tier-up")
+		}
+	}
 	if err := chrome.Start(); err != nil {
 		t.Fatal(err)
 	}
-	gone := sync.OnceFunc(func() { _ = chrome.Process.Kill(); _ = chrome.Wait() })
+	cd := make(chan struct{})
+	go func() { _ = chrome.Wait(); close(cd) }()
+	gone := sync.OnceFunc(func() { _ = chrome.Process.Kill(); <-cd })
 	defer gone()
 
 	deadline := time.After(90 * time.Second)
@@ -208,7 +260,6 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 			return ""
 		}
 	}
-	tell := func(line string) { _, _ = io.WriteString(toPeer, line+"\n") }
 
 	var kx, sign string
 	for kx == "" {
@@ -223,6 +274,10 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 		t.Fatal(err)
 	}
 	tell(fmt.Sprintf("begin %s %s %s %d %s wss://%s %s %s", sess.IDString(), encodeB64URL(binding[:]), encodeB64URL(auth.PublicKey()), sess.HardExpiry().UnixMilli(), viewerOrigin, hostHost, tickets.Control, tickets.Media))
+	if line != nil {
+		line.measure(t, tell, words, peerDone, cd)
+		return
+	}
 
 	for screen := 1; screen <= 6; screen++ { // Each new page is painted and typed on before Windows goes to the next.
 		tell(fmt.Sprintf("show %d", screen))

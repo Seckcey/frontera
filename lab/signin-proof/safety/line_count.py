@@ -1,0 +1,181 @@
+"""Reduce an observed test run to one stable JSON line. No payloads or keystrokes."""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+
+FRESH_MS = 350
+SIGNED = "ended signed confirmed stop_confirmed"
+
+
+def union(intervals):
+    out = []
+    for a, b in sorted(intervals, key=lambda pair: pair[0]):
+        if b <= a:
+            continue
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def spans(edges, start, end, initial, include):
+    """Convert state changes to disjoint half-open intervals in the measured window."""
+    result = []
+    last, state = 0, initial
+    for ts, new in [*edges, [start + end, initial]]:
+        t = min(end, max(0, ts - start))
+        if include(state):
+            result.append([last, t])
+        last, state = t, new
+    return union(result)
+
+
+def length(intervals):
+    return sum(b-a for a, b in intervals)
+
+
+def percentile(values):
+    return sorted(values)[math.ceil(.95*len(values))-1] if values else None
+
+
+def motion_times(paints, covers, start, end, cycle):
+    # A changing picture is fresh only until 350 ms after its *source*
+    # timestamp. A new ACK for an old image buys no extra time. Covers hide
+    # even a fresh picture. Never charge the resting half for missing motion.
+    fresh = []
+    previous = -1
+    for ts, mark in paints:
+        if mark < previous or mark > max(0, ts-start) + 50:
+            raise ValueError("unreadable or reversed canvas timecode")
+        previous = mark
+        fresh.append((max(ts-start, 0), min(mark+FRESH_MS, end)))
+    good = union(fresh)
+    unavailable = union([*covers, *zip([0]+[b for _, b in good], [a for a, _ in good]+[end])])
+    moving = [(a, min(a+cycle, end)) for a in range(0, end, cycle*2)]
+    gaps = union((max(a, lo), min(b, hi)) for a, b in unavailable for lo, hi in moving)
+    return length(moving), length(gaps)
+
+
+def count(plan, record, version, revision, browser):
+    start = record["Start"]
+    view = record["Viewer"]
+    host = record["Host"]
+    if not start or view["fault"] or not view["paints"]:
+        raise ValueError("no usable desktop window")
+    if not host or host[-1] != "finished" or not any(w.startswith("ended ") for w in host):
+        raise ValueError("missing host accounting")
+    stop = view["stopping"]
+    end = min(plan["duration"], view["until"] - start)
+    if end <= 0:
+        raise ValueError("ended before the first observation")
+    clean = record["End"] == SIGNED and SIGNED in host and "account complete" in host
+    completed = stop and end == plan["duration"]
+    keys = view["keys"]
+    delivered = set()
+    previous = -1
+    stale = repeated = 0
+    pauses = [[int(fields[1]), fields[2] == "1"] for fields in map(str.split,host) if fields[0]=="pause"]
+    blocked = spans(view["controls"], start, end, False, lambda live: not live)
+    # Continue watching the host while the final inputs drain.
+    through_stop = max([view["until"], *[int(s.split()[2]) for s in host if s.startswith("key ")]])+1
+    host_pauses = spans(pauses, start, through_stop-start, False, bool)
+    for word in host:
+        fields = word.split()
+        if fields[0] != "key":
+            continue
+        idx, when, wrong = map(int, fields[1:])
+        duplicate = idx in delivered
+        repeated += int(duplicate)
+        if idx < 0 or idx >= len(keys) or not keys[idx][1]:
+            stale += 1
+            continue
+        # Independent cross-check against the actual attempt, even after the
+        # last scheduled key. The Windows observer also checks signed picture
+        # age, stamp, frame identity and the local dispatch deadline.
+        fired = keys[idx][0]
+        age = when - fired
+        during_pause = any(a <= fired-start < b for a,b in blocked)
+        crossed = any(fired-start < a <= when-start or a <= when-start < b for a,b in host_pauses)
+        stale += int(bool(wrong) or during_pause or crossed or age >= 1000 or age < -10 or
+                     (not duplicate and idx < previous))
+        previous = max(previous, idx)
+        delivered.add(idx)
+    if completed and (not delivered or len(keys) < end//250-1):
+        raise ValueError("keyboard observation missing or test driver starved")
+    looks = view["looks"]
+    def visual(select):
+        return spans(looks, start, end, "live", select)
+    cover = visual(lambda s: s == "covered")
+    veil = visual(lambda s: s == "slow")
+    message = visual(lambda s: s == "paused")
+    warning = union(veil + message)
+    interrupted = union(cover + warning)
+    suspended = spans(pauses, start, end, False, bool)
+    moving, missed = motion_times(view["paints"], cover, start, end, plan["cycle"])
+    post = []
+    for a, b in interrupted:
+        overlaps = [finish for begin, finish in plan["windows"] if begin < b and finish > a]
+        if overlaps:
+            post.append(max(0, b - max(overlaps)))
+    raw = dict(session_ends=int(not stop), full_covers=len(cover), veils_or_messages=len(warning),
+               motion_missing_ms=missed, control_unavailable_ms=length(union(blocked+suspended)),
+               keys_refused=len(keys)-len(delivered), stale=stale, repeated=repeated)
+    slots = plan["slots"]
+    fingerprint = hashlib.sha256(json.dumps(slots, separators=(",",":"), sort_keys=True).encode()).hexdigest()
+    # Never turn a truncated session into a fictitious ten-minute observation.
+    # Replaying the exceptional trace cut as if it occurred every two minutes
+    # would over-weight that one cluster. Supply only the observations there.
+    exceptional_cut = end < 600000 and any(
+        b-a >= 5700 and a < end for a, b in plan["windows"])
+    balanced = end == 600000 or (end >= 2*plan["cycle"] and end % (2*plan["cycle"]) == 0)
+    comparable = completed and not exceptional_cut and balanced
+    omitted = "ended early" if not completed else "exceptional slice" if exceptional_cut else "partial cycle"
+    rates = {k:round(v*600000/end, 2) for k,v in raw.items()} if comparable else None
+    return dict(schema="frontera-line-v1", version=version, revision=revision, browser=browser,
+                profile=plan["profile"], mode=plan["mode"], seed=plan["seed"],
+                direction=plan["direction"], kbps=plan["kbps"], offset_ms=plan["offset"],
+                trace_sha256=plan["source"], schedule_sha256=fingerprint, start_ms=start,
+                host="linux-stand-in" if plan["mode"] == "netem" else "windows-interop",
+                host_sockets="go" if plan["port"]=="line-pipe" else "winhttp",
+                chrome_single_process=plan["singleProcess"], planned_ms=plan["duration"],
+                observed_ms=end, moving_ms=moving, fresh_limit_ms=FRESH_MS,
+                bursts=sum(a < end for a, _ in plan["windows"]),
+                retry_slots=[sum(s["retry"][i] > 0 for s in slots) for i in (0,1)] if plan["mode"]=="ordered" else None,
+                raw=raw,
+                per_600s=rates, scaled=comparable and end!=600000,
+                rate_omitted=None if comparable else omitted,
+                attempted=len(keys), keyboard_deliveries=len(delivered),
+                viewer_refused=sum(not sent for _, sent in keys),
+                sent_without_delivery=sum(sent for _, sent in keys)-len(delivered),
+                paints=sum(start <= t < start+end for t, _ in view["paints"]),
+                veils=len(veil), pause_messages=len(message), interruptions=len(interrupted),
+                cover_ms=length(cover), warning_ms=length(warning), viewer_blocked_ms=length(blocked),
+                host_suspended_ms=length(suspended), interruption_p95_ms=percentile([b-a for a,b in interrupted]),
+                after_burst_p95_ms=percentile(post), stop_confirmed=clean,
+                viewer_end=record["End"], host_end=next(w for w in host if w.startswith("ended ")),
+                input_ok=not (stale or repeated))
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("plan", type=Path)
+    cli.add_argument("record", type=Path)
+    cli.add_argument("version")
+    cli.add_argument("revision")
+    cli.add_argument("browser")
+    cli.add_argument("--netem", type=Path)
+    args = cli.parse_args()
+    result = count(json.loads(args.plan.read_bytes()), json.loads(args.record.read_bytes()),
+                   args.version, args.revision, args.browser)
+    if result["mode"] == "netem":
+        if not args.netem:
+            raise ValueError("missing kernel counters")
+        result["netem"] = json.loads(args.netem.read_bytes())
+    print(json.dumps(result, separators=(",",":")))
+    if args.netem and not sum(result["netem"]["dropped"]):
+        raise SystemExit("no kernel drops recorded")
+    if not result["input_ok"] or not result["stop_confirmed"] or result["raw"]["session_ends"]:
+        raise SystemExit(1)
