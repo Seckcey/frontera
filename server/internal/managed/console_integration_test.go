@@ -469,6 +469,16 @@ func (w *integration) command(word, rest string) error {
 			err = os.WriteFile(filepath.Join(w.dir, filepath.Base(rest)+".png"), picture, 0o600)
 		}
 		return err
+	case "canvas": // The remote picture itself, pixel for pixel, to be compared with what the PC really shows.
+		data, err := w.page.text("document.getElementById('ft-screen').toDataURL('image/png')")
+		if err != nil {
+			return err
+		}
+		picture, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(data, "data:image/png;base64,"))
+		if err == nil {
+			err = os.WriteFile(filepath.Join(w.dir, filepath.Base(rest)+".png"), picture, 0o600)
+		}
+		return err
 	case "click": // In thousandths of the remote picture.
 		var x, y float64
 		if _, err := fmt.Sscan(rest, &x, &y); err != nil {
