@@ -25,7 +25,7 @@ bool SharedHelper::begin(const CaptureAsk& ask) {
 void SharedHelper::poll() {
     while (const auto message = link_->next()) {
         if (message->op == SlotOp::result || message->op == SlotOp::input_closed || message->op == SlotOp::released || message->op == SlotOp::suspended) {
-            hear_input(*message);
+            words_.push_back(*message);
             continue;
         }
         if (message->op == SlotOp::wiped) {
@@ -63,6 +63,17 @@ void SharedHelper::poll() {
         back.publication = message->publication;
         link_->send(back);
     }
+    hear_words();
+}
+
+// One word after another, and none that came after a result before somebody has taken that result. Every question here can bring new
+// words with it. So whoever asks whether a screen is settled, closed or lost already knows everything that was said before that.
+void SharedHelper::hear_words() {
+    while (answers_.empty() && !words_.empty()) {
+        const auto word = std::move(words_.front());
+        words_.pop_front();
+        hear_input(word);
+    }
 }
 
 // ---- input
@@ -77,7 +88,7 @@ bool SharedHelper::painted(staff_console::Stamp stamp, View proof) {
     if (!link_->send(message)) return false;
     if (!screen_) {
         left_ = shut_ = suspending_ = let_go_ = false;
-        released_.reset();
+        account_.reset();
     }
     screen_ = stamp;
     return true;
@@ -110,7 +121,7 @@ void SharedHelper::hear_input(const PeerMessage& message) {
     }
     if (message.op == SlotOp::suspended) {
         if (!message.inputs_released || message.delivery_doubted) lost_ = true;
-        released_ = message.inputs_released;
+        account_ = Account{message.dispatch, message.inputs_released};
         suspending_ = false;
         let_go_ = true;
         return;
@@ -124,7 +135,7 @@ void SharedHelper::hear_input(const PeerMessage& message) {
         closed_screen_ = message.stamp;
         return leave_input();
     }
-    released_ = message.inputs_released;
+    account_ = Account{message.dispatch, message.inputs_released};
     if (!(message.work_settled && message.inputs_released) || message.delivery_doubted) lost_ = true; // Nothing later makes that good.
     screen_.reset();
     left_ = shut_ = suspending_ = let_go_ = false;
@@ -143,11 +154,7 @@ bool SharedHelper::suspend() {
     return suspending_ = true;
 }
 
-// The results of the events before it come first, because they say what there was to let go of.
-bool SharedHelper::let_go() {
-    poll();
-    return answers_.empty() && std::exchange(let_go_, false);
-}
+bool SharedHelper::let_go() { poll(); return std::exchange(let_go_, false); }
 
 void SharedHelper::leave_input() {
     if (!screen_ || std::exchange(left_, true)) return;
@@ -167,7 +174,7 @@ std::optional<InputAnswer> SharedHelper::answered() {
 }
 
 std::optional<staff_console::Stamp> SharedHelper::closed_screen() { poll(); return std::exchange(closed_screen_, std::nullopt); }
-std::optional<bool> SharedHelper::input_released() { poll(); return released_; }
+std::optional<bool> SharedHelper::input_released() { poll(); return account_ && account_->dispatch == sent_ ? std::optional(account_->released) : std::nullopt; } // It says nothing about an event after it.
 bool SharedHelper::input_closed() { poll(); return screen_ && shut_; }
 
 // What had arrived before the link broke is still read, so the link is asked first.
@@ -177,7 +184,7 @@ bool SharedHelper::spent() {
     return over;
 }
 
-bool SharedHelper::input_settled() { poll(); return !screen_; }
+bool SharedHelper::input_settled() { poll(); return !screen_ && answers_.empty(); }
 bool SharedHelper::input_lost() { poll(); return lost_; }
 
 // Our own copy goes at once, whatever the helper still has to say about the memory.

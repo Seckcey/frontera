@@ -162,6 +162,7 @@ void ConsoleAttempt::finish_helper(bool at_once) {
         const bool spent = helper_->spent();
         hear_input();
         if (!at_once && !spent && !helper_->input_settled() && sockets_.now().monotonic < gone_->by) return;
+        hear_input(); // What came with that very question is there as well. Nothing is thrown away unheard.
         if (state_) settle();
     }
     const auto helper = std::exchange(gone_, std::nullopt)->helper;
@@ -627,10 +628,7 @@ void ConsoleAttempt::hear_input() {
             word = under_way_.front();
             under_way_.pop_front();
         }
-        if (answer->stamp == input_.stamp) {
-            ++input_.finished;
-            if (answer->placement == secure_console::InputPlacement::closed) input_.unbroken = false;
-        }
+        if (answer->stamp == input_.stamp) ++input_.finished;
         if (answer->delivery == staff_console::Delivery::unknown) {
             input_fails("result_unknown", &word);
             input_lost_ = true;
@@ -647,7 +645,7 @@ void ConsoleAttempt::hear_input() {
         }
         if (answer->delivery == staff_console::Delivery::refused && word.matters) pause_input(leaves_down(word));
     }
-    if (const auto released = helper_->input_released()) input_.released = released;
+    input_.released = helper_->input_released();
     if (helper_->input_lost()) {
         input_fails("released_incomplete");
         input_lost_ = true;
@@ -757,7 +755,6 @@ std::string ConsoleAttempt::numbers(std::string_view origin) {
     add("input_started", input.started);
     add("input_finished", input.finished);
     if (input.released) add("input_released", *input.released);
-    if (input.unbroken) add("input_unbroken", *input.unbroken);
     return line;
 }
 

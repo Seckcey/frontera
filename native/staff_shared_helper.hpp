@@ -38,6 +38,7 @@ public:
 
 private:
     void poll();
+    void hear_words();
     void hear_input(const secure_console::peer_link::Message& message);
 
     std::shared_ptr<void> owner_; // Keeps the memory and the pipe. First, so that it goes last.
@@ -49,10 +50,12 @@ private:
     std::optional<staff_console::Stamp> screen_; // The one that has input, or that is not settled yet.
     bool left_ = false, shut_ = false, lost_ = false; // We have left it; the helper has closed it.
     std::optional<staff_console::Stamp> closed_screen_; // Not told yet. It can be settled by then.
-    std::optional<bool> released_;                      // What the helper said last about the screen that it had last.
+    struct Account { std::uint32_t dispatch = 0; bool released = false; };
+    std::optional<Account> account_;                    // What the helper said last about everything that was held, and up to which event that counts.
     bool suspending_ = false, let_go_ = false;        // It was asked to let go of everything, and has not answered yet; it has.
     std::uint32_t sent_ = 0, heard_ = 0;         // The last event that went to this helper, and the last one that came back.
     std::deque<InputAnswer> answers_;
+    std::deque<secure_console::peer_link::Message> words_; // About input, that nobody has heard yet. See hear_words.
 };
 
 // Takes over the two handles that the Agent has put into this process. Null when anything about them is wrong. Both are closed
