@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import sodium from 'libsodium-wrappers-sumo';
 import { signConsole } from '../src/staff-console-proof';
-import { ConsoleState, ViewerScreen, type ConsoleObservation, type ConsoleScope, type Delivery, type FrameRef, type InputEffect, type Owed } from '../src/staff-console-state';
+import { ConsoleState, ViewerLine, ViewerScreen, type ConsoleObservation, type ConsoleScope, type Delivery, type FrameRef, type InputEffect, type Owed } from '../src/staff-console-state';
 import * as records from '../src/staff-console-records';
 import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, tileCount, tileRect, type ConsoleDirection, type ConsoleMessage, type StopCoverage, type Tile, type TileRect } from '../src/staff-console-records';
 import { tilePictureFits } from '../src/staff-console-tiles';
@@ -314,8 +314,8 @@ test('three quiet minutes stay on one screen without losing control', () => {
     if (!healthy || !state.control) throw new Error('A healthy quiet screen lapsed at ' + now);
   }
   expect([state.phase, state.stamp.generation]).toEqual(['controlling', 1]);
-  expect(pictures).toBeGreaterThanOrEqual(80);
-  expect(pictures).toBeLessThanOrEqual(91);
+  expect(pictures, 'one each second, so that a desktop at rest never looks like a silent line').toBeGreaterThanOrEqual(160);
+  expect(pictures).toBeLessThanOrEqual(181);
   expect(captures).toBeGreaterThanOrEqual(170);
   expect(captures).toBeLessThanOrEqual(181);
 });
@@ -369,6 +369,73 @@ test('the viewer acknowledges only the exact picture it painted on the current s
   screen.close();
   expect([screen.mayPaint(last), screen.painted(last, true)], 'nothing after Stop').toEqual([false, null]);
   expect(screen.receive({ op: 'switch', generation: 9, mapping: 0 }).clear).toBe(false);
+});
+
+test('tiles are one picture like every other, and a new beginning is asked for once', () => {
+  const screen = new ViewerScreen();
+  const desktop: ConsoleMessage = { op: 'screen', generation: 1, mapping: 1, kind: 'ordinary', coverage: 'local', width: 1920, height: 1080, control: true };
+  const whole = (ref: FrameRef): ConsoleMessage => ({ op: 'frame', generation: ref.generation, mapping: ref.mapping, frame: ref.id, jpeg: new Uint8Array([255]) });
+  const parts = (ref: FrameRef, base: FrameRef): ConsoleMessage =>
+    ({ op: 'tiles', generation: ref.generation, mapping: ref.mapping, frame: ref.id, base: base.id, tiles: [{ index: 0, format: 'png', data: new Uint8Array([1]) }] });
+  const [first, second, third, fourth] = [1, 2, 3, 4].map((number) => picture(1, 1, number, 1)) as [FrameRef, FrameRef, FrameRef, FrameRef];
+  screen.receive({ op: 'switch', generation: 1, mapping: 0 });
+  screen.receive(desktop);
+  expect(screen.again(), 'nothing came that it could name').toBeNull();
+  screen.receive(whole(first));
+  expect(screen.painted(first, true)?.op).toBe('ack');
+  expect(screen.receive(parts(second, first)).decode).toEqual(second);
+  expect(screen.receive(parts(third, second)).decode, 'one picture at a time').toBeNull();
+  expect(screen.painted(second, true)).toEqual({ op: 'ack', generation: 1, mapping: 1, frame: second.id });
+
+  expect(screen.receive(parts(third, second)).decode).toEqual(third);
+  expect(screen.again()).toEqual({ op: 'resync', generation: 1, mapping: 1, frame: third.id });
+  expect([screen.mayPaint(third), screen.painted(third, true), screen.again()], 'that picture is given up, and nobody asks twice').toEqual([false, null, null]);
+  expect(screen.receive(whole(fourth)).decode, 'what was on its way already is not painted').toBeNull();
+  expect(screen.receive({ op: 'switch', generation: 2, mapping: 0 }), 'but it is the one that is cleared')
+    .toEqual({ clear: true, decode: null, cleared: { op: 'cleared', generation: 1, mapping: 1, frame: fourth.id } });
+  screen.receive({ ...desktop, generation: 2, mapping: 2 });
+  const next = picture(2, 2, 5, 1);
+  expect(screen.receive(whole(next)).decode, 'the new screen starts over').toEqual(next);
+  expect(screen.again()?.op, 'also with asking').toBe('resync');
+  screen.close();
+  expect(screen.again()).toBeNull();
+});
+
+test('a silent line takes input away after 1.5 s and the picture after 3 s', () => {
+  const line = new ViewerLine(1_000);
+  expect([line.look(2_499), line.next(1_000)]).toEqual(['live', 2_500]);
+  line.painted(2_400, 2_401);
+  expect([line.look(3_899), line.next(2_400), line.look(3_900), line.next(3_900), line.look(5_399), line.look(5_400), line.look(60_000)])
+    .toEqual(['live', 3_900, 'slow', 5_400, 'slow', 'covered', 'covered']);
+  expect(line.next(5_400), 'then only a picture changes it').toBeNull();
+
+  const late = new ViewerLine(0); // Nobody had asked before the picture came.
+  late.painted(1_500, 1_500);
+  expect(late.look(1_501), 'a picture that comes too late was on its way for too long').toBe('slow');
+});
+
+test('after a silence the first picture is late, and only one that follows its receipt at once is new', () => {
+  const after = (...pictures: [at: number, answered: number][]) => {
+    const line = new ViewerLine(0);
+    line.painted(100, 101);
+    for (const one of pictures) line.painted(...one);
+    const [last] = pictures.at(-1)!;
+    return [line.look(last + 1), line.look(last + 1_499), line.look(last + 1_500)];
+  };
+  expect(after([4_000, 4_010], [4_200, 4_205])).toEqual(['live', 'live', 'slow']);
+  expect(after([4_000, 4_010], [5_009, 5_010]), '999 ms').toEqual(['live', 'live', 'slow']);
+  expect(after([4_000, 4_010], [5_010, 5_011]), '1,000 ms is too long').toEqual(['covered', 'covered', 'covered']);
+  expect(after([4_000, 4_010], [5_010, 5_011], [5_300, 5_301]), 'and then it goes on with the next one').toEqual(['live', 'live', 'slow']);
+  expect(after([1_700, 1_701]), 'a late picture alone never uncovers anything').toEqual(['slow', 'covered', 'covered']);
+  expect(after([1_700, 1_701], [1_900, 1_901], [3_000, 3_001]), 'afterwards everything is as before').toEqual(['live', 'live', 'slow']);
+  expect(after([1_700, 1_701], [1_900, 1_901], [3_500, 3_501], [3_600, 3_601]), 'also the next silence').toEqual(['live', 'live', 'slow']);
+});
+
+test('a screen needs a new beginning when nothing came for 1.5 s, not when a picture is only late', () => {
+  const line = new ViewerLine(0);
+  expect([line.silent(1_499), line.silent(1_500)]).toEqual([false, true]);
+  line.painted(2_000, 2_001);
+  expect([line.look(2_100), line.silent(2_100), line.next(2_100), line.silent(3_499), line.silent(3_500), line.next(3_500)]).toEqual(['slow', false, 3_000, false, true, null]);
 });
 
 test('identifiers are copied even when they arrive in a shared Buffer', () => {
