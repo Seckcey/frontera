@@ -30,9 +30,12 @@ using Microsoft::WRL::ComPtr;
 constexpr UINT_PTR look_timer = 1, doubt_timer = 2;
 constexpr UINT close_message = WM_APP + 41;
 constexpr int focus_tab = 1;
+constexpr auto previous_class = L"Frontera.PreviousStop";
+constexpr std::uint64_t step_interval_us = 1'000'000, previous_us = 400'000;
 
 struct TabStep {
     bool down;
+    std::uint64_t requested;
     std::function<bool()> valid;
 };
 
@@ -41,6 +44,7 @@ struct Shared {
     mutable std::mutex lock;
     PanelEvidence evidence;
     std::optional<TabStep> step;
+    std::atomic<bool> deciding{false};
     std::atomic<std::uint64_t> interruptions{0};
     HWND window = nullptr;
     bool closing = false;
@@ -54,6 +58,7 @@ public:
     }
     ~Panel() {
         closing_ = true;
+        retire_previous();
         glow_.clear();
         if (hotkey_) UnregisterHotKey(window_, focus_tab);
         if (power_) UnregisterPowerSettingNotification(power_);
@@ -86,9 +91,11 @@ public:
             const bool input = PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE | PM_QS_INPUT) != FALSE;
             if (input) {
                 if (message.message == WM_QUIT) break;
+                contacts_.hear(message.message, message.wParam);
                 handle(message, true);
             }
-            viewer_step();
+            if (previous_ && world_.clock() >= previous_until_ && !input && !queued()) retire_previous();
+            if (shared_->deciding) viewer_step(input);
             if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE | PM_QS_POSTMESSAGE | PM_QS_PAINT | PM_QS_SENDMESSAGE)) {
                 if (message.message == WM_QUIT) break;
                 handle(message, false);
@@ -115,7 +122,7 @@ private:
             (message.wParam == VK_UP || message.wParam == VK_DOWN || message.wParam == VK_HOME || message.wParam == VK_END ||
              message.wParam == VK_RETURN || message.wParam == VK_SPACE);
         if (direct_key || (panel::pointer_message(message.message) &&
-                    (message.hwnd == window_ || message.hwnd == controls_.toggle || message.hwnd == controls_.fold))) {
+                    (message.hwnd == window_ || message.hwnd == previous_ || message.hwnd == controls_.toggle || message.hwnd == controls_.fold))) {
             input_ = input ? &message : nullptr;
             DispatchMessageW(&message);
             input_ = nullptr;
@@ -360,6 +367,7 @@ private:
         }
         world_.news();
         placing_ = true;
+        retire_previous();
         glow_.clear();
         if (window_) ShowWindow(window_, SW_HIDE);
     }
@@ -433,6 +441,7 @@ private:
     // The desktop is not there. That says nothing about the tab, and whatever was in front of it was the lock screen on its way. A
     // display that is merely off excuses nothing.
     void leave() {
+        retire_previous();
         glow_.clear();
         cancel_drag();
         const bool open = !locked_ && world_.ordinary();
@@ -491,19 +500,108 @@ private:
         if (GetCapture() == from) ReleaseCapture();
     }
 
-    void viewer_step() {
+    static bool queued() {
+        return GetInputState() || HIWORD(GetQueueStatus(QS_INPUT | QS_TOUCH | QS_POINTER | QS_HOTKEY | QS_SENDMESSAGE));
+    }
+
+    bool busy(const Rect& target) const {
+        if (closing_ || !place_ || !layout_ || drag_ || contacts_.any() || queued() || GetCapture() || primary_down() || stop_held()) return true;
+        PanelWorld::Hand hand{};
+        if (world_.hand) hand = world_.hand();
+        else {
+            for (const auto key : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2})
+                if (GetAsyncKeyState(key) & 0x8000) return true;
+            CURSORINFO cursor{sizeof(cursor)};
+            if (!GetCursorInfo(&cursor)) return true;
+            hand = {cursor.ptScreenPos.x, cursor.ptScreenPos.y, (cursor.flags & CURSOR_SUPPRESSED) != 0, false};
+        }
+        const auto pad = managed_panel::scale(48, place_->dpi);
+        const auto near_hand = [&](const Rect& area) {
+            return hand.x >= area.left - pad && hand.x < area.right + pad && hand.y >= area.top - pad && hand.y < area.bottom + pad;
+        };
+        return hand.contact || hand.queued || near_hand(layout_->window) || near_hand(target) ||
+               world_.clock() < next_step_ || queued();
+    }
+
+    // The queue and cursor checks cannot be atomic with SetWindowPos. Cover the
+    // old footprint *before* moving, below the real tab, without activating or
+    // capturing. Keep the old Stop target live while a racing press is delivered.
+    static LRESULT CALLBACK previous_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+        if (message == WM_NCCREATE) SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<const CREATESTRUCTW*>(lparam)->lpCreateParams));
+        const auto panel = reinterpret_cast<Panel*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (!panel || panel->previous_ != window) return DefWindowProcW(window, message, wparam, lparam);
+        switch (message) {
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            const auto dc = BeginPaint(window, &paint);
+            RECT box{};
+            GetClientRect(window, &box);
+            FillRect(dc, &box, GetSysColorBrush(COLOR_BTNFACE));
+            auto button = panel->previous_button_;
+            FillRect(dc, &button, GetSysColorBrush(COLOR_HIGHLIGHT));
+            SetTextColor(dc, GetSysColor(COLOR_HIGHLIGHTTEXT));
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, panel->previous_handle_ ? L"Show Stop" : L"Stop", -1, &button, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            EndPaint(window, &paint);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_POINTERDOWN: {
+            POINT at{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
+            if (message == WM_POINTERDOWN && !ScreenToClient(window, &at)) return 0;
+            if (panel->previous_handle_) {
+                // Let Windows promote the primary contact for the normal local-source check.
+                if (message == WM_POINTERDOWN) break;
+                const auto input = panel->take_input(window, message, wparam, lparam);
+                if ((input == PanelInput::mouse || input == PanelInput::contact) && panel->layout_ && panel->layout_->handle)
+                    panel->press(panel->controls_.fold);
+            } else if (PtInRect(&panel->previous_button_, at)) panel->lose(PanelLoss::stop);
+            return 0;
+        }
+        }
+        return DefWindowProcW(window, message, wparam, lparam);
+    }
+
+    void retire_previous() {
+        if (previous_) DestroyWindow(std::exchange(previous_, nullptr));
+    }
+
+    bool cover_previous() {
+        WNDCLASSW type{};
+        type.hInstance = GetModuleHandleW(nullptr);
+        type.lpfnWndProc = previous_proc;
+        type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        type.lpszClassName = previous_class;
+        if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+        const auto box = layout_->window;
+        previous_handle_ = layout_->handle;
+        const auto& button = previous_handle_ ? box : layout_->stop;
+        previous_button_ = {static_cast<LONG>(button.left - box.left), static_cast<LONG>(button.top - box.top),
+                            static_cast<LONG>(button.right - box.left), static_cast<LONG>(button.bottom - box.top)};
+        previous_ = CreateWindowExW(request_window::managed_ex_style, previous_class, L"Frontera", WS_POPUP,
+                                    static_cast<int>(box.left), static_cast<int>(box.top), static_cast<int>(box.width()), static_cast<int>(box.height()),
+                                    nullptr, nullptr, type.hInstance, this);
+        RECT actual{};
+        return previous_ && SetWindowPos(previous_, window_, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW) &&
+               GetWindow(previous_, GW_HWNDPREV) == window_ && IsWindowVisible(previous_) && GetWindowRect(previous_, &actual) &&
+               actual.left == box.left && actual.top == box.top && actual.right == box.right && actual.bottom == box.bottom;
+    }
+
+    void viewer_step(bool input) {
         std::optional<TabStep> step;
         {
             const std::scoped_lock held(shared_->lock);
             step = std::exchange(shared_->step, std::nullopt);
-            if (!step || shared_->closing || !proven(shared_->evidence, world_.clock())) return;
+            if (input || shared_->closing || !step || step->requested < next_step_ || !proven(shared_->evidence, world_.clock())) step.reset();
         }
-        if (drag_ || !place_ || !layout_ || !control_ || primary_down() || stop_held() ||
-            !ground() || inspect() != Check::clear) return;
-        const auto distance = layout_->window.height() + managed_panel::scale(8, place_->dpi);
-        const auto center = indicator::center(layout_->window).y;
-        slide(panel::anchor_at(place_->work, center + (step->down ? distance : -distance)), &*step);
-        look();
+        if (step && !previous_ && place_ && layout_ && control_ && !busy(layout_->window) && ground() && inspect() == Check::clear) {
+            const auto distance = layout_->window.height() + managed_panel::scale(8, place_->dpi);
+            const auto center = indicator::center(layout_->window).y;
+            slide(panel::anchor_at(place_->work, center + (step->down ? distance : -distance)), &*step);
+            look();
+        }
+        shared_->deciding = false;
+        world_.news();
     }
 
     // Only translate the existing window during a gesture. Its fonts, child coordinates and region do not change.
@@ -517,25 +615,38 @@ private:
         if (!top) return;
         const auto dy = *top - layout_->window.top;
         if (!dy) return;
-        if (step) {
-            auto target = layout_->window;
-            target.top += dy;
-            target.bottom += dy;
-            if (panel::scan_above(window_, {target, target, target}) != managed_panel::Scan::clear ||
-                !ground() || find_place() != place_ || drag_ || primary_down() || stop_held() || !step->valid()) return;
-        }
+        auto target = layout_->window;
+        target.top += dy;
+        target.bottom += dy;
+        if (step && (busy(target) || panel::scan_above(window_, {target, target, target}) != managed_panel::Scan::clear ||
+                     !ground() || find_place() != place_)) return;
+        if (step && (!cover_previous() || !step->valid() || placing_ || !previous_ || !IsWindowVisible(previous_) || busy(target)))
+            return retire_previous();
         doubt();
         covering_.interrupted();
+        placing_ = true;
+        if (step && busy(target)) {
+            placing_ = false;
+            return retire_previous();
+        }
+        const bool placed = SetWindowPos(window_, nullptr, static_cast<int>(target.left), static_cast<int>(*top), 0, 0,
+                                         request_window::managed_move_flags | SWP_NOSIZE) != FALSE;
+        placing_ = false;
+        if (!placed) {
+            place_.reset();
+            return retire_previous();
+        }
+        if (step) {
+            const auto now = world_.clock();
+            next_step_ = now + step_interval_us;
+            previous_until_ = now + previous_us;
+        }
         anchor_ = anchor;
         moved_ = true;
         for (const auto part : {&layout_->window, &layout_->title, &layout_->status, &layout_->toggle, &layout_->stop, &layout_->fold}) {
             part->top += dy;
             part->bottom += dy;
         }
-        placing_ = true;
-        if (!SetWindowPos(window_, nullptr, static_cast<int>(layout_->window.left), static_cast<int>(*top), 0, 0,
-                          request_window::managed_move_flags | SWP_NOSIZE)) place_.reset();
-        placing_ = false;
     }
 
     bool key(WPARAM code, bool local) {
@@ -706,6 +817,11 @@ private:
     bool folded_ = true, handle_ = false, hotkey_ = false, moved_ = false;
     std::int64_t anchor_ = panel::anchor_units / 3;
     std::optional<Drag> drag_;
+    panel::Contacts contacts_;
+    HWND previous_ = nullptr;
+    RECT previous_button_{};
+    bool previous_handle_ = false;
+    std::uint64_t previous_until_ = 0, next_step_ = 0;
     std::uint64_t last_motion_look_ = 0;
     std::uint64_t retry_shortcut_ = 0;
     panel::Covering covering_;
@@ -722,17 +838,23 @@ private:
 
 class WindowsPanel final : public PanelPort {
 public:
-    explicit WindowsPanel(PanelWorld world) {
+    explicit WindowsPanel(PanelWorld world) : clock_(world.clock) {
         shared_->evidence.state = PanelState::starting;
         shared_->evidence.beat = world.clock();
         thread_ = std::thread([shared = shared_, world = std::move(world)] { Panel(shared, world).run(); });
     }
     void move_tab(bool down, std::function<bool()> valid) override {
+        const auto requested = clock_();
         const std::scoped_lock held(shared_->lock);
-        if (shared_->closing || !shared_->window || shared_->step || !valid) return;
-        shared_->step.emplace(TabStep{down, std::move(valid)});
-        PostMessageW(shared_->window, WM_NULL, 0, 0); // Wake only. The panel reads the private request itself.
+        if (shared_->closing || !shared_->window || shared_->deciding || !valid) return;
+        shared_->step.emplace(TabStep{down, requested, std::move(valid)});
+        shared_->deciding = true;
+        if (!PostMessageW(shared_->window, WM_NULL, 0, 0)) { // Wake only. The panel reads the private request itself.
+            shared_->step.reset();
+            shared_->deciding = false;
+        }
     }
+    bool deciding_step() const noexcept override { return shared_->deciding; }
     void close() override {
         const std::scoped_lock held(shared_->lock);
         if (std::exchange(shared_->closing, true)) return;
@@ -747,6 +869,7 @@ public:
     std::uint64_t interruptions() const noexcept override { return shared_->interruptions; }
 
 private:
+    const std::function<std::uint64_t()> clock_;
     const std::shared_ptr<Shared> shared_ = std::make_shared<Shared>();
     std::thread thread_;
 };

@@ -375,6 +375,7 @@ async function buildFakeTransportBundle(options?: {
       console(message) {
         state.callbacks.staffConsole.onMessage(message);
       },
+      renewed(delay) { state.callbacks.staffConsole.onRenewed(performance.now(), delay); },
       consoleMoves: () => state.sentConsole.flatMap((it) => it.input?.type === 'move' ? [it.input] : []),
       consoleSent: () => state.sentConsole.map((it) => it.op + (it.input ? ' ' + it.input.type : '')),
       plainPictures: () => typeof state.callbacks.onFrame === 'function',
@@ -1778,6 +1779,7 @@ const PAYLOAD = 'frontera_console_v2';
 interface ConsoleHarness {
   activate: (allow: boolean) => void;
   console: (message: unknown) => void;
+  renewed: (delay: number) => void;
   consoleSent: () => string[];
   plainPictures: () => boolean;
   makeQuadrantJpeg: (width: number, height: number) => Promise<number[]>;
@@ -2026,7 +2028,11 @@ test('Stop is not offered again when Milepost no longer accepts it from this pag
 });
 
 test('while a session is live the link says that leaving stops it', async ({ page }) => {
-  await started(page, (route) => fulfillJson(route, 200, { state: 'stop_confirmed' }));
+  const held = deferRoute();
+  await started(page, async route => {
+    await held.ready;
+    await fulfillJson(route, 200, { state: 'stop_confirmed' });
+  });
   const back = page.locator('#ft-back');
   await expect(back).toHaveText('Back to computer');
   await page.evaluate(async () => {
@@ -2037,6 +2043,13 @@ test('while a session is live the link says that leaving stops it', async ({ pag
   await expect(back).toHaveText('Stop and go back');
   expect(await page.title()).toBe('Remote Viewer');
   await page.locator('#ft-stop').click();
+  try {
+    await expect(back).toHaveText('Go back while stopping');
+    await expect(page.locator('#ft-root')).toHaveAttribute('data-ended', 'pending');
+    expect(await page.title()).toBe('Remote Viewer');
+  } finally {
+    held.release();
+  }
   await expect(back).toHaveText('Back to computer');
   expect(await page.title()).toBe('Ended · Remote Viewer');
 });
@@ -2256,17 +2269,20 @@ test('only a current movement offer enables the Stop tab arrows by keyboard and 
   const down = page.getByRole('button', { name: 'Move Stop tab down' });
   await showLines(page, 800, 600, 1, false, true);
   await expect(up).toBeDisabled();
+  await expect(up).toHaveAttribute('title', /Requires .*Stop tab movement support/);
   await showLines(page, 800, 600, 2, false, true, true);
   await up.press('Enter');
   await expect(down).toBeDisabled();
-  await expect(page.locator('#ft-status')).toContainText('Moving the Stop tab');
+  await expect(page.locator('#ft-status')).toContainText('Stop tab move requested');
   await page.locator('#ft-screen').click();
   await page.keyboard.press('ArrowRight');
   expect((await harness(page, h => h.consoleSent())).some(op => op.startsWith('input'))).toBe(false);
   await showLines(page, 800, 600, 3, false, true, true);
+  await expect(page.locator('#ft-status')).not.toContainText('Stop tab');
   await down.click();
   await showLines(page, 800, 600, 4, false);
   await expect(down).toBeDisabled();
+  await expect(down).toHaveAttribute('title', /Requires .*Stop tab movement support/);
   expect((await harness(page, h => h.consoleSent())).filter(op => op === 'moveTab')).toHaveLength(2);
   const health = page.locator('#ft-connection');
   await health.focus();
@@ -2274,6 +2290,72 @@ test('only a current movement offer enables the Stop tab arrows by keyboard and 
   await expect(page.locator('#ft-delay')).toContainText('5 min');
   await health.press('Escape');
   await expect(page.locator('#ft-delay')).toBeHidden();
+});
+
+test('held Enter cannot repeat a tab step after a refusal, silence or a switch', async ({ page }) => {
+  await consolePage(page);
+  await showLines(page, 800, 600, 1, false, true, true);
+  const up = page.getByRole('button', { name: 'Move Stop tab up' });
+  const status = page.locator('#ft-status');
+  const count = () => harness(page, h => h.consoleSent().filter(op => op === 'moveTab').length);
+  await up.focus();
+  await page.keyboard.down('Enter');
+  await expect(up).toBeDisabled();
+  await expect(status).toContainText('move requested');
+  const picture = (sequence: number) => page.evaluate(async sequence => {
+    const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
+    const jpeg = new Uint8Array(await h.makeQuadrantJpeg(800, 600));
+    const before = h.consoleSent().length;
+    h.console({ op: 'frame', generation: 1, mapping: 1, frame: new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(sequence)]), jpeg });
+    while (h.consoleSent().length === before) await new Promise(resolve => setTimeout(resolve, 5));
+    return h.consoleSent().at(-1);
+  }, sequence);
+  expect(await picture(3)).toBe('ack');
+  await expect(up).toBeDisabled();
+  await expect(status).toContainText('move requested');
+  expect(await picture(4)).toBe('ack');
+  await expect(up).toBeEnabled();
+  await expect(status).toContainText('Stop tab did not move');
+  await page.keyboard.down('Enter');
+  expect(await count()).toBe(1);
+  await page.keyboard.up('Enter');
+  await page.keyboard.down('Enter');
+  expect(await count()).toBe(2);
+  await expect(page.locator('#ft-root')).toHaveAttribute('data-line', 'slow');
+  await expect(up).toBeDisabled();
+  await expect(status).toContainText('Waiting for the picture');
+  await showLines(page, 800, 600, 3, false, true, true); // The last picture was already number four.
+  await expect(up).toBeEnabled();
+  await expect(status).not.toContainText('Stop tab');
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  expect(await count()).toBe(2);
+});
+
+test('the indicator omits hidden time and reports a host pause before the banner appears', async ({ page }) => {
+  await consolePage(page);
+  await showLines(page, 800, 600, 1, false);
+  const health = page.locator('#ft-connection');
+  const state = await harness(page, h => {
+    h.renewed(63);
+    const label = () => document.getElementById('ft-connection')!.dataset.state;
+    const good = label();
+    h.console({ op: 'paused', generation: 1, mapping: 1, paused: true });
+    return [good, label(), document.getElementById('ft-root')!.dataset.line ?? null];
+  });
+  expect(state).toEqual(['Good', 'Unsteady', null]);
+  await expect(page.locator('#ft-delay')).toContainText('Frontera service (not the computer) took 63 ms');
+  const visibility = (hidden: boolean) => page.evaluate(hidden => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  await visibility(true);
+  await page.waitForTimeout(1_600);
+  await harness(page, h => h.renewed(1_600));
+  await visibility(false);
+  await expect(health).toHaveAttribute('data-state', 'Checking');
+  await harness(page, h => h.renewed(0));
+  await expect(page.locator('#ft-delay')).toContainText('last 5 min: 0');
 });
 
 test('the three sizes are one choice, follow the window until somebody chooses, and never move a button', async ({ page }) => {

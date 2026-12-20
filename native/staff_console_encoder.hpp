@@ -84,7 +84,6 @@ struct EncodeTask {
     staff_console::Quality quality = staff_console::Quality::automatic;
     bool offer_quality = false;         // Only the first whole picture of an ordinary desktop.
     bool offer_move = false;            // Additionally requires control.
-    bool recovery = false;              // Send the first fit instead of trying to improve it.
 };
 
 inline constexpr std::size_t whole_overhead_bytes = staff_console::record_overhead_bytes + staff_console::header_bytes + sizeof(staff_console::FrameId);

@@ -76,6 +76,8 @@ private:
 struct World {
     struct Played {
         std::atomic<bool> open{true}, hangs{false}, control{true}, held{true};
+        std::atomic<bool> contact{false}, queued{false};
+        std::atomic<long> x{-10'000}, y{-10'000};
         std::atomic<PanelInput> input{PanelInput::mouse};
         std::atomic<PanelTheme> theme{PanelTheme::light};
         std::atomic<int> news{0};
@@ -86,7 +88,8 @@ struct World {
     explicit World(std::uint64_t patience_us = 8'000'000, bool system_corners = true) {
         panel = windows_panel({clock_us, [played = played] { while (played->hangs) Sleep(5); return played->open.load(); }, [played = played] { ++played->news; }, patience_us,
                                [played = played] { return played->control.load(); }, [played = played] { return played->theme.load(); }, system_corners,
-                               [played = played] { return played->input.load(); }, 0, [played = played] { return played->held.load(); }});
+                               [played = played] { return played->input.load(); }, 0, [played = played] { return played->held.load(); }, {},
+                               [played = played] { return PanelWorld::Hand{played->x.load(), played->y.load(), played->contact.load(), played->queued.load()}; }});
     }
     ~World() { played->hangs = false; }
     PanelEvidence now() const { return panel->now(); }
@@ -767,31 +770,120 @@ void glow() {
 }
 
 void viewer_steps() {
+    panel::Contacts contacts;
+    contacts.hear(WM_POINTERDOWN, MAKEWPARAM(1, POINTER_MESSAGE_FLAG_INCONTACT));
+    contacts.hear(WM_POINTERDOWN, MAKEWPARAM(2, POINTER_MESSAGE_FLAG_INCONTACT));
+    contacts.hear(WM_POINTERUP, MAKEWPARAM(1, 0));
+    check(contacts.any(), "a second contact counts even after the first one ended");
+    contacts.hear(WM_POINTERUPDATE, MAKEWPARAM(2, POINTER_MESSAGE_FLAG_CANCELED));
+    check(!contacts.any(), "the final contact ended");
+    contacts.hear(WM_POINTERUPDATE, MAKEWPARAM(3, POINTER_MESSAGE_FLAG_INCONTACT));
+    check(contacts.any(), "a pen touching without a promoted click counts");
+    contacts.hear(WM_POINTERCAPTURECHANGED, MAKEWPARAM(3, 0));
+    check(!contacts.any(), "capture change ends tracking");
     World it;
     it.played->held = false;
     it.shown();
     const auto at = World::place();
+    const auto declined = [&](bool down, const char* what, std::function<bool()> valid = [] { return true; }) {
+        const auto before = World::place();
+        const auto breaks = it.now().breaks;
+        it.panel->move_tab(down, std::move(valid));
+        check(it.until([&] { return !it.panel->deciding_step(); }), "the decision is complete");
+        const auto after = World::place();
+        check(EqualRect(&before, &after) && it.now().breaks == breaks, what);
+    };
+    it.played->x = at.left + 2;
+    it.played->y = at.top + 2;
+    declined(true, "the cursor is hovering over the tab");
+    it.played->x = at.left - 20;
+    declined(true, "the hand is approaching the present position");
+    it.played->y = at.bottom + static_cast<long>(scale(8, GetDpiForWindow(World::window()))) + (at.bottom - at.top) / 2;
+    declined(true, "the hand is near the destination");
+    it.played->x = at.right - 5;
+    declined(true, "the hand is on the destination");
+    it.played->x = -10'000;
+    it.played->queued = true;
+    declined(true, "a Stop press is still in the input queue");
+    it.played->queued = false;
+    it.played->contact = true;
+    declined(true, "touch or pen contact away from the tab");
+    it.played->contact = false;
+    declined(true, "input arrived during the last proof check", [&] { it.played->queued = true; return true; });
+    it.played->queued = false;
+    declined(true, "a contact arrived during the last proof check", [&] { it.played->contact = true; return true; });
+    it.played->contact = false;
     it.panel->move_tab(true, [] { return true; });
-    check(it.until([&] { return it.now().breaks && World::place().top > at.top; }), "one step interrupts proof");
+    check(it.until([&] { return !it.panel->deciding_step() && it.now().breaks && World::place().top > at.top; }), "one step interrupts proof");
     it.shown();
     const auto moved = World::place();
     check(moved.left == at.left && moved.right == at.right && moved.bottom - moved.top == at.bottom - at.top &&
           World::words(panel::stop_id) == L"Stop", "no change of size or horizontal position");
-    it.panel->move_tab(false, [] { return false; });
-    check(!it.until([&] { return World::place().top != moved.top; }, 300), "expired requests do nothing");
+    declined(false, "no immediate repeat");
+    pass(600);
+    it.shown();
+    declined(false, "even after the old footprint has gone the one-second interval holds");
+    pass(500);
+    it.shown();
+    declined(false, "expired requests do nothing", [] { return false; });
     it.played->held = true;
-    it.panel->move_tab(false, [] { return true; });
-    check(!it.until([&] { return World::place().top != moved.top; }, 300), "local contact wins");
+    declined(false, "local contact wins");
     it.played->held = false;
     {
         Cover cover(at);
-        it.panel->move_tab(false, [] { return true; });
-        check(!it.until([&] { return World::place().top != moved.top; }, 300), "no step behind a window");
+        declined(false, "no step behind a window");
     }
     it.shown();
     it.panel->move_tab(false, [] { return true; });
     check(it.until([&] { return World::place().top < moved.top; }), "the next request can move it up");
     it.shown();
+    pass(1'100);
+    it.shown();
+    World::press(panel::fold_id);
+    it.shown();
+    const auto handle = World::place();
+    it.panel->move_tab(true, [] { return true; });
+    check(it.until([&] { return !it.panel->deciding_step() && World::place().top > handle.top; }) &&
+          !IsWindowVisible(GetDlgItem(World::window(), panel::stop_id)), "moving a handle preserves the local fold choice");
+    it.shown();
+    pass(1'100);
+    it.shown();
+    const auto host = World::window();
+    it.played->held = true;
+    SendMessageW(host, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
+    SendMessageW(host, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(5, -10'000));
+    SendMessageW(host, WM_LBUTTONUP, 0, MAKELPARAM(5, 5));
+    it.played->held = false;
+    it.shown();
+    check(World::place().top < at.top, "the handle reached the upper edge");
+    declined(false, "an outward step at the edge cannot break proof");
+}
+
+void viewer_stop() {
+    for (const bool late : {false, true}) {
+        World it;
+        it.played->held = false;
+        it.shown();
+        const auto before = World::place(), stop = World::place(panel::stop_id);
+        const auto button = GetDlgItem(World::window(), panel::stop_id);
+        if (!late) {
+            it.panel->move_tab(true, [button] {
+                SendMessageW(button, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 12));
+                return true;
+            });
+            check(it.until([&] { return !it.panel->deciding_step(); }) && World::place().top == before.top, "same-pass Stop down wins");
+            SendMessageW(button, WM_LBUTTONUP, 0, MAKELPARAM(12, 12));
+        } else {
+            it.panel->move_tab(true, [] { return true; });
+            check(it.until([&] { return !it.panel->deciding_step() && World::place().top > before.top; }), "the viewer moved it");
+            const auto previous = WindowFromPoint({stop.left + 12, stop.top + 12});
+            wchar_t type[80]{};
+            check(previous && GetClassNameW(previous, type, ARRAYSIZE(type)) && std::wstring_view(type) == L"Frontera.PreviousStop",
+                  "the old Stop position is still hit-testable above the application");
+            SendMessageW(previous, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(stop.left + 12 - before.left, stop.top + 12 - before.top));
+        }
+        it.ends(PanelLoss::stop, late ? "the old Stop is still heard" : "the held Stop is heard");
+    }
 }
 
 void folds() {
@@ -1338,6 +1430,7 @@ int main(int count, char** arguments) {
         handle_damage();
         glow();
         viewer_steps();
+        viewer_stop();
         folds();
         undisturbed();
         own_corners();

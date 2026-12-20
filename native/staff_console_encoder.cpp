@@ -240,7 +240,7 @@ public:
             const bool offer = task.offer_quality && !shown;
             const auto comments = offer ? quality_offer.size() + (task.offer_move ? move_offer.size() : 0) : 0;
             const auto overhead = whole_overhead_bytes + comments;
-            whole(picture, room > overhead ? room - overhead : 0, until, wanted, result, task.quality, comments, task.recovery);
+            whole(picture, room > overhead ? room - overhead : 0, until, wanted, result, task.quality, comments);
             if (offer && result.outcome == Encoding::whole) advertise(result.jpeg.raw(), task.offer_move);
             if (!count) after->sharp[0] = result.width == picture.width() && result.height == picture.height();
         }
@@ -250,7 +250,7 @@ public:
 
     // The room is for the JPEG alone.
     void whole(const Picture& picture, std::size_t room, double until, const std::function<bool()>& wanted, EncodedPicture& result,
-               staff_console::Quality preference = staff_console::Quality::automatic, std::size_t comments = 0, bool recovery = false) {
+               staff_console::Quality preference = staff_console::Quality::automatic, std::size_t comments = 0) {
         result.outcome = Encoding::oversize;
         if (!room) return;
         if (width_ != picture.width() || height_ != picture.height()) { // Another screen. This guess is for a screen without much on it.
@@ -301,7 +301,6 @@ public:
             while (next < best && (tried[next] || (jpeg_steps[next].small_screens && !small_screen) || needs_[next] * caution > static_cast<double>(room))) ++next;
             if (next == best) break;
             last = attempt_step(next);
-            if (recovery && last == Written::done) break;
             if (last == Written::failed || last == Written::stopped) break;
         }
         if (best == steps && last != Written::failed && wanted()) { // The smallest step with half of what was kept back, then the last resort with the rest.
@@ -340,7 +339,7 @@ private:
 
         const bool text = task.quality == staff_console::Quality::text, fast = task.quality == staff_console::Quality::faster;
         const std::uint8_t detail = text ? 2 : 1;
-        const double end = std::min(calls_.clock() + (task.recovery ? 12 : fast ? 30 : tile_work_ms), until - whole_reserve_ms);
+        const double end = std::min(calls_.clock() + (fast ? 30 : tile_work_ms), until - whole_reserve_ms);
         std::size_t used = staff_console::tiles_overhead_bytes;
         Scratch pixels(tile_bytes), png(tile_room), jpeg(tile_room);
         enum class Added { yes, no_room, no_time, over };

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <map>
 #include <random>
@@ -599,9 +600,28 @@ void tab_requests() {
     it.stage->interruptions = 0;
     check(it.show() && !it.input->move_tab({proof}), "never on an old picture");
     move.frame = it.frame;
-    *it.now += 1'000'000;
-    it.permit();
+    it.permit(3'000'000);
+    *it.now += 2'000'000;
     check(!it.input->move_tab({it.sign(move)}), "never on a stale capture");
+    for (const auto age : {900'000, 1'000'000, 1'100'000, 1'999'999}) {
+        it.permit(3'000'000);
+        check(it.show(), "a resting desktop");
+        *it.now += age;
+        move.frame = it.frame;
+        check(it.input->move_tab({it.sign(move)}) && pending(), "movement uses the same acquisition limit as typing");
+        std::future<bool> checking;
+        bool immediate = false;
+        it.stage->checking = [&] {
+            checking = std::async(std::launch::async, pending);
+            immediate = checking.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
+        };
+        check(it.show(), "a newer picture crossed the request");
+        it.stage->checking = [] {};
+        check(immediate && !checking.get(), "the panel declines instead of waiting for the input lock");
+        check(pending(), "a crossing receipt alone does not cancel the move");
+        *it.now += std::min(250'000, 2'000'000 - age);
+        check(!pending(), "a crossing receipt never extends the original local or acquisition deadline");
+    }
     World locked;
     locked.permission.move_tab = it.permission.move_tab;
     locked.permit();

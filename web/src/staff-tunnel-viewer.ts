@@ -606,7 +606,10 @@ function bootStaffTunnelViewer(): void {
     endNote.textContent = text;
     endNote.hidden = false;
     root.setAttribute('data-ended', look);
-    if (look !== 'pending') document.title = `${look === 'unconfirmed' ? 'Not confirmed' : 'Ended'} · ${pageTitle}`;
+    if (look !== 'pending') {
+      document.title = `${look === 'unconfirmed' ? 'Not confirmed' : 'Ended'} · ${pageTitle}`;
+      backLink.textContent = backLabel;
+    }
 
     // Stop is offered again only while a second request can still bring an answer.
     const offerStop = look === 'unconfirmed' && !stopRefused && serverStopOutcome !== 'stopped';
@@ -659,6 +662,7 @@ function bootStaffTunnelViewer(): void {
     sizes.element.before(quality);
   }
   const connection = stage ? connectionIndicator(workAbort.signal) : null;
+  const moveUnavailable = 'Requires a connected desktop with control and Stop tab movement support';
   const steps: HTMLButtonElement[] = [];
   if (quality) {
     const group = document.createElement('div');
@@ -670,9 +674,12 @@ function bootStaffTunnelViewer(): void {
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = down ? '\u2193' : '\u2191';
-      button.title = 'Move Stop tab ' + (down ? 'down' : 'up');
-      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-label', 'Move Stop tab ' + (down ? 'down' : 'up'));
+      button.title = moveUnavailable;
       button.setAttribute('aria-disabled', 'true');
+      button.addEventListener('keydown', event => {
+        if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+      }, { signal: workAbort.signal });
       button.addEventListener('click', () => {
         if (button.getAttribute('aria-disabled') === 'false') consoleView?.moveTab(down);
       }, { signal: workAbort.signal });
@@ -750,11 +757,13 @@ function bootStaffTunnelViewer(): void {
       },
       onMovement: enabled => {
         for (const step of steps) {
-          if (step.getAttribute('aria-disabled') !== String(!enabled)) step.setAttribute('aria-disabled', String(!enabled));
+          if (step.getAttribute('aria-disabled') === String(!enabled)) continue;
+          step.setAttribute('aria-disabled', String(!enabled));
+          step.title = enabled ? step.getAttribute('aria-label')! : moveUnavailable;
         }
       },
+      onHealth: look => connection?.picture(look),
       onLook: (look) => {
-        connection?.picture(look);
         if (look === 'live') return root.removeAttribute('data-line');
         coverText.textContent = look === 'paused' ? PAUSED : SLOW;
         root.setAttribute('data-line', look);
@@ -852,7 +861,7 @@ function bootStaffTunnelViewer(): void {
 
     clearCanvasPixels(canvas);
     root.removeAttribute('data-live');
-    backLink.textContent = backLabel;
+    if (backLink.textContent !== backLabel) backLink.textContent = 'Go back while stopping';
     stopHadFocus = document.activeElement === stopBtn;
     if (sizes) sizes.enable(false);
     else scaleBtn.disabled = true;

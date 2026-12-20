@@ -464,6 +464,9 @@ void ConsoleHelper::publish(const CaptureRef& ref) {
 }
 
 void ConsoleHelper::begin_capture() {
+    // One capture may already be on its way. The next one must follow the
+    // panel's decision and, if it moved, require a new proof and permit.
+    if (ordinary_ && attachment_.panel->deciding_step()) return;
     if (working_ || forget_ || !allowed()) return;
     const auto now = clock_();
     const bool page = latest_->facts.desktop == Desktop::winlogon;

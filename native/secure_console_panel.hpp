@@ -58,13 +58,14 @@ inline bool proven(const PanelEvidence& panel, std::uint64_t now) {
 class PanelPort {
 public:
     virtual ~PanelPort() = default;
-    virtual PanelEvidence now() const = 0; // From any thread. Never waits for the panel's own.
+    virtual PanelEvidence now() const = 0; // From any thread. Takes the short snapshot lock.
     // Goes up with Stop and with everything else that ends or interrupts the proof, before `now` says so. From any thread, and nobody
     // ever waits here, not even for a lock. So it can still be asked when there is no time for anything else.
     virtual std::uint64_t interruptions() const noexcept = 0;
-    // Takes it down, after everything that somebody has already pressed there. Returns at once, and `closed` says when it is done.
     // Private to the helper. No message to a window carries or authorizes a request.
     virtual void move_tab(bool, std::function<bool()>) {}
+    virtual bool deciding_step() const noexcept { return false; }
+    // Takes it down, after everything that somebody has already pressed there. Returns at once, and `closed` says when it is done.
     virtual void close() = 0;
 };
 
@@ -85,6 +86,8 @@ struct PanelWorld { // Tests replace these, because nobody locks a PC for a test
     std::uint32_t position = 0;
     std::function<bool()> primary_down; // Tests can release outside the window without touching a real mouse.
     std::function<void()> local_hover; // Optional manual test. A physical mouse moved over Details.
+    struct Hand { long x, y; bool contact, queued; };
+    std::function<Hand()> hand; // Only tests supply cursor and queue observations.
 };
 // Shows the panel on a thread of its own. It never takes the keyboard or the mouse from anybody.
 std::unique_ptr<PanelPort> windows_panel(PanelWorld world);

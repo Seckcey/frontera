@@ -53,14 +53,17 @@ export function createStage({ canvas, onPlace, signal }: StageOptions): Stage {
     if (!screen || signal.aborted) return;
     const ratio = window.devicePixelRatio || 1;
     // The browser rounds a little, so a whole pixel can look as if a bit of it were missing.
-    const pixels = (size: number): number => Math.max(1, Math.floor(size * ratio + 0.05));
+    // Only whole display pixels between the edges fit. A fractional toolbar height
+    // can otherwise cost the first row even when the stage height looks integral.
+    const first = (edge: number): number => Math.ceil(edge * ratio - 0.05);
+    const pixels = (from: number, to: number): number => Math.max(1, Math.floor(to * ratio + 0.05) - first(from));
     const around = element.getBoundingClientRect();
-    at = placeScreen(screen, { width: pixels(around.width), height: pixels(around.height) }, chosen);
+    at = placeScreen(screen, { width: pixels(around.left, around.right), height: pixels(around.top, around.bottom) }, chosen);
     element.dataset.mode = at.mode;
     canvas.style.width = `${at.width / ratio}px`;
     canvas.style.height = `${at.height / ratio}px`;
-    canvas.style.left = `${at.left / ratio}px`;
-    canvas.style.top = `${at.top / ratio}px`;
+    canvas.style.left = `${(first(around.left) + at.left) / ratio - around.left}px`;
+    canvas.style.top = `${(first(around.top) + at.top) / ratio - around.top}px`;
     onPlace(at.mode);
     settle();
   };

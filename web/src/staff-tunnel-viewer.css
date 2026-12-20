@@ -530,6 +530,28 @@ body:has(#ft-root) {
   }
 }
 
+/* Allow the last navigation link to stay beside the controls at laptop widths,
+   including when Windows uses larger fonts. */
+@media (min-width: 64rem) and (max-width: 76rem) {
+  #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
+    column-gap: 0.5rem;
+  }
+
+  #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
+    flex-basis: 9.25rem;
+  }
+}
+
+/* When the status already has a row, keep the device and connection side by side
+   where they fit. A third line here would take height away from the desktop. */
+@media (min-width: 76rem) and (max-width: 98rem) {
+  #ft-root[data-payload="console"] #ft-connection {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    margin-inline-start: 0.75rem;
+  }
+}
+
 @media (max-width: 44rem) {
   #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
     min-height: 4.2em;

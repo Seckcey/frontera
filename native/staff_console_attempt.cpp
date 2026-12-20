@@ -374,13 +374,12 @@ void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     const bool later = capture_ != capture_at_receipt_ && static_cast<Time>(std::floor(begun_)) >= line_.heard();
     auto room = stopping_ || pending_ || !later ? 0 : transport_->record_room();
     const bool ordinary = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary;
-    const bool recovers = line_.recovering() || (ordinary && shown_.shown && line_.thin(now()));
+    const bool recovers = line_.recovering();
     if (recovers) room = std::min(room, line_.failed() ? small_recovery_room : recovery_room);
     // The next capture would be as slow as this one. When that would be too late for a resting screen, this one goes out.
     const bool late = judged + std::max(pace_ms, judged - begun_) >= published_at_ + staff_console::timing::refresh_ms;
     const auto left = picture_until_ - sockets_.now().monotonic; // Leave can end sooner. Then its screen ends as well, and the encoder hears that.
     EncodeTask task;
-    task.recovery = ordinary && recovers;
     task.tiles = ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
     task.offer_quality = ordinary && !shown_.shown;
     task.offer_move = task.offer_quality && announced_control_;
@@ -540,9 +539,9 @@ bool ConsoleAttempt::console(const staff_console::Message& message, View proof) 
         mind_line();
         if (allowed(sockets_.now().monotonic) && permit_->control && kind_ == staff_console::ScreenKind::ordinary &&
             state_->control() && frame.stamp == state_->stamp() && frame.id == shown_.id && !line_.suspended() &&
-            helper_knows_ && helper_ && typed_.empty()) {
+            helper_knows_ && helper_) {
             line_.tab_requested();
-            helper_->move_tab(frame.stamp, proof);
+            if (typed_.empty() && under_way_.empty()) helper_->move_tab(frame.stamp, proof);
         }
         return true;
     }
@@ -856,10 +855,10 @@ double ConsoleAttempt::next_wake() {
     const auto at = sockets_.now().monotonic;
     double wake = at + 1'000;
     if (transport_) wake = std::min(wake, transport_->next_wake().value_or(wake));
-    if (capturing_ || encoding_ || cleaning_ || gone_ || !let_go_ || !typed_.empty() || !under_way_.empty() || (helper_ && !helper_->input_settled()) || (state_ && state_->owed())) wake = std::min(wake, at + poll_ms);
-    // WinHTTP write completion does not wake this loop. During recovery a short lease write can
-    // otherwise cost a full capture interval. Never put a second picture behind it.
-    if (!stopping_ && !pending_ && line_.hurries() && at >= begun_ + pace_ms && sockets_.buffered(Lane::media))
+    // A suspended screen stays open, so input_settled() remains false even after
+    // all keys are up. Only poll for actual work or settlement during the outage.
+    if (capturing_ || encoding_ || cleaning_ || gone_ || !let_go_ || !typed_.empty() || !under_way_.empty() ||
+        (helper_ && (!line_.suspended() || left_by_) && !helper_->input_settled()) || (state_ && state_->owed()))
         wake = std::min(wake, at + poll_ms);
     if (helper_) wake = std::min(wake, at + pace_ms);
     if (state_ && !stopping_) wake = std::min(wake, static_cast<double>(line_.silent_at()));

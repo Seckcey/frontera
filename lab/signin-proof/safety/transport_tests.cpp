@@ -1036,7 +1036,11 @@ void quality_replies() {
     it.answer(Op::move_tab, first);
     check(it.nobody.movements == 1 && it.nobody.acknowledged == 1, "one request per picture, never a receipt");
     it.answer(Op::ack, *second);
+    it.answer(Op::move_tab, first);
+    check(it.nobody.movements == 1, "a replaced frame cannot move the tab");
     it.announce(2, 2);
+    it.answer(Op::move_tab, *second);
+    check(it.nobody.movements == 1, "the last displayed frame cannot move the tab across a switch");
     it.answer(Op::quality, first);
     check(it.nobody.preferences == 1 && it.nobody.acknowledged == 2 && it.host.phase() == TransportPhase::active, "an old choice cannot cross a switch");
     Screen view;

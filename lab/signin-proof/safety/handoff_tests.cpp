@@ -57,6 +57,8 @@ class PlayedPanel final : public PanelPort {
 public:
     PanelEvidence now() const override { const std::scoped_lock held(lock_); return evidence_; }
     std::uint64_t interruptions() const noexcept override { return interruptions_; }
+    bool deciding = false;
+    bool deciding_step() const noexcept override { return deciding; }
     void close() override {
         if (at_close) at_close();
         if (!hangs) { const std::scoped_lock held(lock_); evidence_.closed = true; }
@@ -371,6 +373,17 @@ void parts() {
 
 // The panel is proven, and then it is not.
 void proofs() {
+    {
+        World it;
+        it.run(300'000);
+        const auto copies = it.stage->copies.load();
+        it.panel->deciding = true;
+        check(it.peer->begin(it.wanted()), "asked during a viewer step");
+        it.run(80'000);
+        check(it.stage->copies == copies && !it.peer->finished(), "no new capture until the move has been decided");
+        it.panel->deciding = false;
+        check(it.until([&] { return it.stage->copies > copies; }), "a declined move allows the follow-up picture");
+    }
     {
         World it;
         it.proving = false;

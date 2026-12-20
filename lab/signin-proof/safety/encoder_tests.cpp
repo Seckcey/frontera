@@ -60,7 +60,7 @@ struct Bench {
     std::function<std::optional<Written>(const Image&)> instead; // What the codec says without being asked. `tries` has only the calls before.
     Encode encode;
     staff_console::Quality quality = staff_console::Quality::automatic;
-    bool offer = false, movement = false, recovery = false;
+    bool offer = false, movement = false;
 
     explicit Bench(int at_once = 0) {
         encode = windows_encoder({[this] { return time; }, [this](const Image& image, std::span<std::uint8_t> into, std::size_t& size, const std::function<bool()>& go_on) {
@@ -88,7 +88,6 @@ struct Bench {
         task.quality = quality;
         task.offer_quality = offer;
         task.offer_move = movement;
-        task.recovery = recovery;
         task.due = due;
         task.shown = std::move(shown);
         return encode(task, wanted);
@@ -324,10 +323,6 @@ void preferences() {
           std::equal(offer.begin(), offer.end(), bytes.begin() + at) && std::equal(move.begin(), move.end(), bytes.begin() + at + 12) &&
           testing::decode_jpeg(bytes).bgr == testing::decode_jpeg(automatic.jpeg.view()).bgr,
           "older viewers still see the quality offer and identical pixels");
-    bench.recovery = true;
-    const auto quick = bench.make(picture, start, true);
-    check(quick.outcome == Encoding::whole && quick.steps == 1, "recovery sends the first fitting whole JPEG");
-    bench.recovery = false;
     bench.movement = false;
     bench.offer = false;
     bench.quality = Quality::faster;

@@ -11,8 +11,18 @@ export class ConnectionHealth {
   #delay = 0;
   #unsteadyUntil = 0;
   #drops: number[] = [];
+  #visibleSince = -Infinity;
+
+  visibility(hidden: boolean, at: number): void {
+    // The browser can suspend timers and hold a reply across either transition.
+    // Keep the history, but start a new interval with a wholly visible exchange.
+    this.#visibleSince = hidden ? Infinity : at;
+    this.#last = null;
+    this.#unsteadyUntil = 0;
+  }
 
   renewed(at: number, delay: number): void {
+    if (at - delay < this.#visibleSince) return;
     if (this.#last !== null) {
       const gap = at - this.#last;
       if (gap >= WARNING_MS) this.#unsteadyUntil = at + 3_000;
@@ -30,12 +40,13 @@ export class ConnectionHealth {
     const state = this.#last === null ? 'Checking' : interrupted ? 'Interrupted' :
       age >= WARNING_MS || now < this.#unsteadyUntil || look !== 'live' ? 'Unsteady' : 'Good';
     const drops = this.#drops.length + Number(interrupted);
-    const delay = this.#last === null ? 'Waiting for a reply.' : 'Last viewer renewal round trip ' + this.#delay + ' ms.';
+    const delay = this.#last === null ? 'Waiting for a reply from the Frontera service.' :
+      'Round trip to the Frontera service (not the computer) took ' + this.#delay + ' ms.';
     const current = age >= WARNING_MS ? ' Waiting for another renewal.' :
       look === 'slow' || look === 'covered' ? ' Waiting for a picture despite recent replies.' :
       look === 'paused' ? ' Control paused.' : '';
-    const detail = delay + current + ' Renewal gaps of 1.5 s or more in the last 5 min: ' + drops +
-      '. Includes browser and service delays. The cause may be on either side.';
+    const detail = delay + current + ' Renewal gaps of 1.5 s or more while visible in the last 5 min: ' + drops +
+      '. Includes browser and service delays.';
     return { state, drops, detail, next: this.#last === null || interrupted ? null :
       this.#last + (age >= WARNING_MS ? CONSOLE_SLOW_MS : WARNING_MS) };
   }
@@ -79,10 +90,13 @@ export function connectionIndicator(signal: AbortSignal) {
     if (next !== null) timer = setTimeout(update, Math.max(1, Math.ceil(next - now)));
   };
   signal.addEventListener('abort', () => { clearTimeout(timer); indicator.remove(); }, { once: true });
+  const visibility = (): void => { health.visibility(document.hidden, performance.now()); update(); };
+  document.addEventListener('visibilitychange', visibility, { signal });
+  if (document.hidden) health.visibility(true, performance.now());
   update();
   return {
     indicator,
     renewed(at: number, delay: number) { health.renewed(at, delay); update(); },
-    picture(next: LineLook) { look = next; update(); },
+    picture(next: LineLook) { if (next !== look) { look = next; update(); } },
   };
 }

@@ -121,7 +121,7 @@ public:
     }
 
     bool move_tab(const SignedAck& request) override {
-        const auto until = it_->clock() + local_us;
+        const auto arrived = it_->clock();
         const auto read = staff_console::read_proof(request.proof);
         if (!read || read->message.op != staff_console::Op::move_tab) return false;
         const std::scoped_lock held(it_->lock);
@@ -129,16 +129,24 @@ public:
         const auto frame = read->message.frame;
         if (!it.open() || !it.allowed->move_tab || !it.allowed->panel_proof || !it.allowed->interruptions ||
             staff_console::Stamp{read->message.generation, read->message.mapping} != it.allowed->stamp ||
-            !it.acknowledged || it.acknowledged->moved || !it.signed_by_viewer(*read, request.proof)) return false;
+            !it.acknowledged || it.acknowledged->frame != frame || it.acknowledged->moved || !it.signed_by_viewer(*read, request.proof)) return false;
+        // Bind once to the signed picture. An in-flight receipt may replace the last
+        // acknowledgment, but cannot substitute a newer witness or extend either deadline.
+        const auto& ack = *it.acknowledged;
+        if (ack.at - ack.picture.began_at >= visible_us || arrived < ack.picture.began_at) return false;
+        const auto until = std::min({arrived + local_us, ack.at + visible_us, it.last_picture_at + acquired_us});
         const auto quiet = it.allowed->panel_proof();
-        if (!quiet || !it.can_move(frame, *quiet) || it.clock() >= until) return false;
+        if (!quiet || !it.can_move(ack.picture, *quiet) || it.clock() >= until) return false;
         it.acknowledged->moved = true;
-        it.allowed->move_tab(read->message.down, [weak = std::weak_ptr(it_), frame, quiet, until, epoch = it.epoch.load(), grounds = it.grounds.load()] {
+        it.allowed->move_tab(read->message.down, [weak = std::weak_ptr(it_), picture = ack.picture, quiet, until,
+                                                 epoch = it.epoch.load(), grounds = it.grounds.load(), sequence = it.sequence] {
             const auto state = weak.lock();
             if (!state) return false;
-            const std::unique_lock guard(state->lock, std::try_to_lock); // Stop must never wait for input.
-            return guard && state->epoch == epoch && state->grounds == grounds &&
-                   state->can_move(frame, *quiet) && state->clock() < until;
+            // Skip a busy input lock. The proof check can still briefly take
+            // the allowance and panel snapshot locks.
+            const std::unique_lock guard(state->lock, std::try_to_lock);
+            return guard && state->epoch == epoch && state->grounds == grounds && state->sequence == sequence &&
+                   state->can_move(picture, *quiet) && state->clock() < until;
         });
         return true;
     }
@@ -294,12 +302,11 @@ private:
             return verify && records::any(allowed->viewer) && verify(allowed->viewer, text.view(), read.signature);
         }
 
-        bool can_move(const staff_console::FrameId& frame, std::uint64_t quiet) const {
+        bool can_move(const InputPicture& picture, std::uint64_t quiet) const {
             if (!open() || silent || !allowed->control || allowed->kind != ScreenKind::ordinary || allowed->desktop != Desktop::standard ||
-                !acknowledged || acknowledged->frame != frame || !allows(acknowledged->picture) || !allowed->panel_proof || !allowed->interruptions) return false;
-            const auto& picture = acknowledged->picture;
+                executing || waiting() || !held.empty() || !acknowledged || !allows(picture) || !allowed->panel_proof || !allowed->interruptions) return false;
             return picture.unbroken && picture.unbroken() && allowed->panel_proof() == quiet &&
-                   allowed->interruptions() == quiet && open() && clock() - picture.began_at < trip_us;
+                   allowed->interruptions() == quiet && open();
         }
 
         void close() {

@@ -61,6 +61,7 @@ export interface ConsoleViewOptions {
   // The computer's screen, and how large the picture of it is that came. Nothing between screens.
   readonly onSize: (screen: PictureSize | null, picture: PictureSize | null) => void;
   readonly onMovement?: (enabled: boolean) => void;
+  readonly onHealth?: (look: LineLook) => void; // Even a short pause that does not need a banner.
   readonly onQuality?: (choice: PictureQuality | null) => void; // Null while the displayed desktop has no offer.
   // How many pixels of the display the picture takes. Without it, as many as the picture has.
   readonly shownAt?: () => PictureSize | null;
@@ -172,6 +173,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (closed) return;
     const now = performance.now();
     const seen = line?.look(now) ?? 'live';
+    options.onHealth?.(stalled && !shown ? 'covered' : seen);
     if (typing !== (seen === 'live')) {
       typing = !typing;
       if (typing) controlSince = now; // What was done meanwhile is not typed now.
@@ -213,7 +215,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (!current) return options.onStatus(waitedLong ? explain(before) : before === null && !switched ? 'Waiting for remote screen…' : 'Switching screens…');
     if (current.kind === 'uac') return options.onStatus(APPROVAL);
     if (!shown) return options.onStatus('Waiting for remote screen…');
-    if (pendingMove) return options.onStatus('Moving the Stop tab. Keyboard and mouse paused.');
+    if (pendingMove) return options.onStatus('Stop tab move requested. Keyboard and mouse paused.');
     const active = input.isInputActive();
     if (active) {
       pageChanged = false;
@@ -426,9 +428,10 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const moveTab = (down: boolean): void => {
     if (!canMove || !shown || broken || current?.kind !== 'ordinary' || !mayControl()) return;
     input.releaseFocus();
-    if (!send({ op: 'moveTab', generation: shown.generation, mapping: shown.mapping, frame: shown.id, down })) return;
-    // A move breaks proof and changes screens. If the PC declined, an in-flight picture can cross the
-    // request. Its receipt retires the signed frame at the helper. Wait for the following capture too.
+    if (!send({ op: 'moveTab', generation: shown.generation, mapping: shown.mapping, frame: shown.id, down }))
+      return say('Stop tab move could not be sent. Click the screen to resume control.');
+    // A move interrupts proof and starts a new screen. A picture in flight can cross
+    // the request. Wait for the capture after its receipt before reporting no change.
     pendingMove = 2;
     options.onMovement?.(false);
     refreshStatus();
@@ -459,7 +462,10 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (!answer || !send(answer, drawn)) return lose();
     const answered = performance.now();
     line.painted(drawn, answered);
-    if (pendingMove && --pendingMove === 0) controlSince = answered;
+    if (pendingMove && --pendingMove === 0) {
+      controlSince = answered;
+      note = 'Stop tab did not move. Click the screen to resume control.';
+    }
     if (!shown) {
       controlSince = drawn;
       canChoose = offer;

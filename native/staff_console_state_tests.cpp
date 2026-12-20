@@ -266,19 +266,19 @@ void silent_lines() {
         LineWatch line;
         line.renewed(5'000);
         line.announced(5'000);
-        check(!line.thin(5'779) && line.thin(5'780) && !line.suspend(5'780), "three missed renewals trim new work without changing permission");
+        check(!line.suspend(5'780) && !line.recovering(), "three missed renewals alone do not trim a desktop picture");
         line.renewed(6'300);
-        check(line.hurries() && !line.suspend(6'300), "a gap visible only to the viewer gets quick follow-up pictures");
+        check(line.hurries() && !line.suspend(6'300) && !line.recovering(), "a viewer gap gets quick follow-up pictures at the chosen quality");
         line.published(6'310, 6'301);
         line.acknowledged(6'320, true);
         check(line.hurries(), "one picture can have crossed the renewal");
         line.published(6'430, 6'402);
         line.acknowledged(6'450, true);
-        check(!line.hurries() && !line.thin(6'450), "the ordinary budget returns after two receipts");
+        check(!line.hurries() && !line.recovering(), "the ordinary pace returns after two receipts");
         line.tab_requested();
         line.published(6'550, 6'500);
         line.acknowledged(6'580, true);
-        check(line.hurries() && !line.suspended(), "a declined move needs one picture after the one already in flight");
+        check(line.hurries() && !line.recovering(), "a declined move needs one full-quality picture after the one already in flight");
         line.published(6'650, 6'600);
         line.acknowledged(6'680, true);
         check(!line.hurries(), "an idle desktop can rest again");
@@ -287,16 +287,13 @@ void silent_lines() {
         LineWatch line;
         line.renewed(1'000);
         line.announced(1'000);
-        line.published(1'010, 1'001);
-        line.acknowledged(1'310, true);
-        check(!line.thin(1'310), "300 ms is inside the ordinary budget");
-        line.published(1'320, 1'315);
-        line.renewed(1'550);
-        line.acknowledged(1'621, true);
-        check(line.thin(1'621) && !line.hurries(), "a late receipt trims one picture without making a still desktop busy");
-        line.published(1'630, 1'622);
-        line.acknowledged(1'950, true);
-        check(!line.thin(1'950), "a consistently long trip alone does not keep the reduced budget");
+        for (int i = 0; i < 20; ++i) {
+            const Time sent = line.heard() + 10, received = sent + (i % 2 ? 310 : 290);
+            line.published(sent, sent - 5);
+            line.renewed(received);
+            line.acknowledged(received, true);
+            check(!line.hurries() && !line.recovering(), "alternating 290 and 310 ms receipts never trigger recovery");
+        }
     }
     const auto fallen = [] { // The last acknowledgment came at 1,200. One picture is on its way since 1,300.
         LineWatch line;

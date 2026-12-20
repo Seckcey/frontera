@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cwchar>
 #include <optional>
+#include <set>
 #include <string>
 
 namespace frontera::secure_console::panel {
@@ -61,6 +62,25 @@ inline constexpr std::uint64_t contact_idle_us = 2'000'000;
 constexpr bool contact_expired(PanelInput input, std::uint64_t last, std::uint64_t now) {
     return input == PanelInput::contact && now >= last && now - last >= contact_idle_us;
 }
+
+// Track every pointer on the panel, even when there is no promoted mouse
+// message. A drag timing out is not evidence that the pen or finger lifted.
+class Contacts {
+public:
+    void hear(UINT message, WPARAM flags) {
+        const auto id = GET_POINTERID_WPARAM(flags);
+        switch (message) {
+        case WM_POINTERDOWN: case WM_POINTERUPDATE: case WM_POINTERUP: case WM_POINTERCAPTURECHANGED:
+            if (message == WM_POINTERUP || message == WM_POINTERCAPTURECHANGED ||
+                IS_POINTER_CANCELED_WPARAM(flags) || !IS_POINTER_INCONTACT_WPARAM(flags)) active_.erase(id);
+            else active_.insert(id);
+            break;
+        }
+    }
+    bool any() const { return !active_.empty(); }
+private:
+    std::set<UINT32> active_;
+};
 
 // ---- where it is
 

@@ -75,6 +75,22 @@ test('renewal gaps count once, including a missed timer, and a stalled picture a
   expect(health.read(307550, 'live').drops).toBe(0);
 });
 
+test('hidden time and replies spanning it do not count as visible renewal gaps', () => {
+  const health = new ConnectionHealth();
+  health.renewed(0, 50);
+  health.renewed(1_700, 50);
+  health.visibility(true, 1_900);
+  health.renewed(6_000, 3_000);
+  expect(health.read(9_000, 'live')).toMatchObject({ state: 'Checking', drops: 1 });
+  health.visibility(false, 9_100);
+  health.renewed(9_200, 500);
+  expect(health.read(9_200, 'live')).toMatchObject({ state: 'Checking', drops: 1 });
+  health.renewed(9_400, 63);
+  expect(health.read(9_400, 'live')).toMatchObject({ state: 'Good', drops: 1 });
+  expect(health.read(9_400, 'paused')).toMatchObject({ state: 'Unsteady', drops: 1 });
+  expect(health.read(9_400, 'live').detail).toContain('Frontera service (not the computer) took 63 ms');
+});
+
 test('quality is a signed viewer preference with exactly one value byte', async () => {
   await sodium.ready;
   const keys = sodium.crypto_sign_keypair();

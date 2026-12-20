@@ -1829,10 +1829,7 @@ void new_beginnings() {
 }
 
 void quality_choices() {
-    {
-        Desk it;
-        it.run(100);
-        const auto frame = *it.acknowledged;
+    const auto request = [](World& it, const staff_console::FrameRef& frame) {
         staff_console::Message move;
         move.op = staff_console::Op::move_tab;
         move.generation = frame.stamp.generation;
@@ -1840,9 +1837,66 @@ void quality_choices() {
         move.frame = frame.id;
         move.down = true;
         it.relay.answer(move);
-        it.relay.answer(move);
+    };
+    {
+        Desk it;
+        it.run(100);
+        const auto frame = *it.acknowledged;
+        request(it, frame);
+        request(it, frame);
         it.run(100);
         check(it.stage.movements == 1 && it.stage.keys.empty(), "a single movement request without an input event");
+    }
+    {
+        Desk it;
+        it.run(100);
+        it.stage.types = false;
+        it.say(World::key("Shift", 16));
+        it.say(World::key("Shift", 16, false));
+        check(it.until([&] { return !it.stage.keys.empty(); }), "input is waiting at the helper");
+        request(it, *it.acknowledged);
+        it.run(60);
+        check(!it.stage.movements && it.stage.typed.empty() && it.stage.keys.size() == 1, "a step cannot overtake a queued key release");
+        it.stage.types = true;
+        it.run(300);
+        check(!it.stage.movements && it.stage.typed.size() == 2 && it.stage.down.empty(), "the move was discarded, the input kept");
+    }
+    {
+        Desk it;
+        it.renewing = false;
+        check(it.until([&] { return it.attempt->suspended(); }), "no renewals, so the desktop is suspended");
+        it.run(100);
+        check(it.acknowledged.has_value(), "the paused picture is still on the screen");
+        request(it, *it.acknowledged);
+        it.run(100);
+        check(!it.stage.movements && it.attempt->suspended() && it.active(), "no tab movement during a suspension");
+        check(it.until([&] { it.port.waiting = 1; return it.attempt->next_wake() - it.port.time.monotonic >= 20; }, 300),
+              "an idle suspended screen with buffered media does not poll every five milliseconds");
+    }
+    {
+        Desk it;
+        it.run(100);
+        auto wrong = *it.acknowledged;
+        wrong.id[20] ^= 1;
+        request(it, wrong);
+        it.run(80);
+        check(!it.stage.movements && it.active(), "the signed frame must be the one shown");
+        const auto old = *it.acknowledged;
+        it.sees->layout = 9;
+        check(it.until([&] { return it.viewer_generation > old.stamp.generation && it.may_type(); }), "a new desktop is shown");
+        request(it, old);
+        it.run(80);
+        check(!it.stage.movements && it.active(), "no late movement on the next desktop");
+    }
+    {
+        World it;
+        it.desktop(wide, high);
+        it.controls = false;
+        it.start().run(500);
+        check(it.acknowledged && !it.told_control, "a view-only desktop was painted");
+        request(it, *it.acknowledged);
+        it.run(80);
+        check(!it.stage.movements && it.active(), "no movement without control");
     }
     using staff_console::Quality;
     const auto choose = [](World& it, const staff_console::FrameRef& frame, Quality quality) {
@@ -1876,6 +1930,13 @@ void quality_choices() {
     choose(it, frame, Quality::text);
     check(it.until([&] { return it.pictures > before; }, 400) && it.script->text_due && it.script->last_quality == Quality::text,
           "Sharper text makes a still, already sharp desktop due before the ordinary refresh");
+    it.run(80);
+    request(it, *it.acknowledged);
+    it.change(0, 3);
+    const auto showing = it.pictures;
+    check(it.until([&] { return it.pictures >= showing + 2; }, 600) && it.stage.movements == 1 &&
+          it.script->last_quality == Quality::text && it.script->last_room > 16 * 1024,
+          "a tab step on a changing desktop keeps Sharper text and the ordinary budget");
     it.run(80);
     choose(it, *it.acknowledged, Quality::faster);
     it.run(200);

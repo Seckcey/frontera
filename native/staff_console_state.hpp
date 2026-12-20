@@ -514,8 +514,6 @@ public:
     // The viewer waits for a fresh picture, or may be waiting. A resting desktop does not let it wait for the next one then.
     bool hurries() const { return suspended_ || viewer_waits_ || small_ || follow_ != 0; }
     void tab_requested() { follow_ = 2; } // Even a declined move needs fresh receipts to resume typing.
-    // Three missing 260 ms renewals are reason to trim the next desktop picture, never to change permission.
-    bool thin(Time now) const { return open_ && (spike_ || follow_ || now - renewed_ >= 780); }
     // The next picture is there to bring typing back, so it has to be small. After one that was too late it is smaller still. The viewer
     // can wait for a reason that nobody sees here, and no picture that takes a second would ever bring it back. So two of those in a row
     // are enough, and it takes two quick ones to end it.
@@ -548,11 +546,6 @@ public:
     // The viewer has painted the picture that was published last. True when he may type again with it: it was begun after the
     // acknowledgment before it, its whole way there and back took less than `recovery_ms`, and everything was let go of.
     bool acknowledged(Time now, bool let_go) {
-        // The regular byte budget backs off above 300 ms. On the first such jump limit one
-        // desktop picture further, without forcing every high-latency connection to stay there.
-        const bool late = published_ && now - *published_ > 300;
-        spike_ = painted_ && late && !last_late_;
-        last_late_ = late;
         if (follow_) --follow_;
         const bool quick = answered_ && now - *answered_ < timing::recovery_ms, slow = recovering() && answered_ && !quick;
         const bool good = suspended_ && let_go && quick && begun_ >= *answered_ && now - renewed_ < timing::slow_ms;
@@ -582,7 +575,6 @@ private:
     explicit LineWatch(Time renewed) : renewed_(renewed) {}
 
     bool open_ = false, painted_ = false, suspended_ = false, viewer_waits_ = false, small_ = false, failed_ = false, gap_ = false;
-    bool spike_ = false, last_late_ = false;
     int follow_ = 0;
     int quicks_ = 0, slows_ = 0; // Answers in a row that came soon after the one before, or late.
     Time heard_ = 0, renewed_ = 0, before_ = 0, begun_ = 0;

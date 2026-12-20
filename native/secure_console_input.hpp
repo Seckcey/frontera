@@ -4,7 +4,7 @@
 // event, and this decides at the very last moment whether it still belongs to the screen that the technician has seen. The
 // media peer only carries events here and can make none. Nothing typed is ever kept, written down or said to anybody.
 //
-// ConsoleInput is the part that types. Every call returns at once, and Windows is asked on a thread of its own. InputLane puts
+// ConsoleInput is the part that types. Calls take short state locks. Windows is asked on a thread of its own. InputLane puts
 // it behind the link to the media peer and keeps the order in which a screen is closed and settled.
 
 #include "secure_console_capture.hpp"
