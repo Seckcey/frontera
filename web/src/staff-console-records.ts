@@ -18,6 +18,17 @@ export type StopCoverage = 'none' | 'local' | 'milepost';
 export type TileFormat = 'jpeg' | 'png';
 const QUALITIES = ['automatic', 'text', 'faster'] as const;
 export type PictureQuality = typeof QUALITIES[number];
+
+// The 1.34 peer marks the first ordinary JPEG with a single FC02-Q=1 comment. Older peers reject
+// op 10. Never infer support from the relay, a previous screen, or bytes inside compressed pixels.
+const QUALITY_OFFER = [0xff, 0xfe, 0, 10, 70, 67, 48, 50, 45, 81, 61, 49];
+export function offersQuality(jpeg: Uint8Array): boolean {
+  if (jpeg.length < 6 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg[2] !== 0xff) return false;
+  const at = jpeg[3] === 0xe0 ? 4 + jpeg[4]! * 256 + jpeg[5]! : 2;
+  return (at === 2 || at >= 6) && jpeg[at + QUALITY_OFFER.length] === 0xff &&
+    QUALITY_OFFER.every((value, i) => jpeg[at + i] === value);
+}
+
 export interface ScreenStamp { readonly generation: number; readonly mapping: number }
 export interface Tile { readonly index: number; readonly format: TileFormat; readonly data: Uint8Array }
 export interface TileRect { readonly left: number; readonly top: number; readonly width: number; readonly height: number }

@@ -2092,7 +2092,7 @@ const consolePage = async (page: Page): Promise<{ posts: URLSearchParams[] }> =>
 
 // A screen of fine lines, so that every pixel is black or white and nothing in between. It is drawn as the host sends it: a whole
 // picture first, and then the same pixels as tiles.
-const showLines = (page: Page, width: number, height: number, turn = 1, sharp = true): Promise<void> => page.evaluate(async ({ width, height, turn, sharp }) => {
+const showLines = (page: Page, width: number, height: number, turn = 1, sharp = true, offer = false): Promise<void> => page.evaluate(async ({ width, height, turn, sharp, offer }) => {
   const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
   const frame = (sequence: number) => new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(sequence)]);
   const acks = () => h.consoleSent().filter((it) => it === 'ack').length;
@@ -2101,7 +2101,10 @@ const showLines = (page: Page, width: number, height: number, turn = 1, sharp = 
   h.console({ op: 'switch', generation: turn, mapping: 0 });
   h.console({ op: 'screen', generation: turn, mapping: turn, kind: 'ordinary', coverage: 'local', width, height, control: true });
   const half = [Math.floor(width / 2), Math.floor(height / 2)] as const;
-  h.console({ op: 'frame', generation: turn, mapping: turn, frame: frame(2 * turn), jpeg: new Uint8Array(await h.makeQuadrantJpeg(...half)) });
+  const jpeg = new Uint8Array(await h.makeQuadrantJpeg(...half));
+  const at = jpeg[3] === 0xe0 ? 4 + new DataView(jpeg.buffer).getUint16(4) : 2;
+  h.console({ op: 'frame', generation: turn, mapping: turn, frame: frame(2 * turn),
+    jpeg: offer ? new Uint8Array([...jpeg.slice(0, at), 255, 254, 0, 10, ...new TextEncoder().encode('FC02-Q=1'), ...jpeg.slice(at)]) : jpeg });
   await until(before + 1);
   if (!sharp) return;
   const crc = (data: Uint8Array): number => {
@@ -2130,7 +2133,7 @@ const showLines = (page: Page, width: number, height: number, turn = 1, sharp = 
     tiles.push({ index, format: 'png', data: await png(left, top, Math.min(512, width - left), Math.min(64, height - top)) });
   h.console({ op: 'tiles', generation: turn, mapping: turn, frame: frame(2 * turn + 1), base: frame(2 * turn), tiles });
   await until(before + 2);
-}, { width, height, turn, sharp });
+}, { width, height, turn, sharp, offer });
 
 // How many pixels of the display differ from the ones on the computer, in the part of the picture that can be seen.
 // `moved`: the whole picture may be one pixel of the display beside the place that the page has asked for.
@@ -2226,6 +2229,25 @@ test('no pixel is mixed with another one when the page is enlarged after it was 
   }
 });
 
+test('a 1.33.10 desktop stays on Automatic and receives only the painted receipt', async ({ page }) => {
+  await consolePage(page);
+  await showLines(page, 800, 600, 1, false);
+  const quality = page.getByRole('combobox', { name: 'Picture quality' });
+  await expect(quality).toBeDisabled();
+  await expect(quality).toHaveValue('automatic');
+  await expect(page.locator('#ft-screen')).toBeVisible();
+  expect(await harness(page, (h) => h.consoleSent())).toEqual(['ack']);
+  await showLines(page, 800, 600, 2, false, true);
+  await quality.selectOption('text');
+  await showLines(page, 800, 600, 3, false);
+  await expect(quality).toBeDisabled();
+  await expect(quality).toHaveValue('automatic');
+  expect(await harness(page, (h) => h.consoleSent())).toEqual(['ack', 'ack', 'quality', 'ack']);
+  await showLines(page, 800, 600, 4, false, true);
+  await expect(quality).toHaveValue('text');
+  expect(await harness(page, (h) => h.consoleSent())).toEqual(['ack', 'ack', 'quality', 'ack', 'ack', 'quality']);
+});
+
 test('the three sizes are one choice, follow the window until somebody chooses, and never move a button', async ({ page }) => {
   await page.setViewportSize({ width: 1_400, height: 900 });
   await consolePage(page);
@@ -2233,7 +2255,8 @@ test('the three sizes are one choice, follow the window until somebody chooses, 
   const quality = page.getByRole('combobox', { name: 'Picture quality' });
   await expect(quality).toBeDisabled();
   await expect(quality.locator('option')).toHaveText(['Automatic', 'Sharper text', 'Faster']);
-  await showLines(page, 1_280, 720);
+  await showLines(page, 1_280, 720, 1, true, true);
+  await expect(quality).toBeEnabled();
   await expect(quality).toHaveValue('automatic');
   await quality.selectOption('text');
   await expect(quality).toHaveValue('text');

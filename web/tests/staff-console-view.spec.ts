@@ -91,10 +91,13 @@ async function say(page: Page, message: 'switch' | 'screen', generation: number,
   await page.evaluate(({ message, generation, mapping, kind, coverage, width, height }) => window.h.view.receive((message === 'switch' ? { op: 'switch', generation, mapping: 0 }
     : { op: 'screen', generation, mapping, kind, coverage, width, height, control: true }) as ConsoleMessage), { message, generation, mapping, kind, coverage, width, height });
 }
-async function picture(page: Page, generation: number, mapping: number, sequence: number, color: string, width = 400, height = 250, answered = false): Promise<void> {
-  await page.evaluate(async ({ generation, mapping, frame, color, width, height }) => {
-    window.h.view.receive({ op: 'frame', generation, mapping, frame: new Uint8Array(frame), jpeg: await window.h.jpeg(width, height, color) });
-  }, { generation, mapping, frame: id(sequence), color, width, height });
+async function picture(page: Page, generation: number, mapping: number, sequence: number, color: string, width = 400, height = 250, answered = false, offer = false): Promise<void> {
+  await page.evaluate(async ({ generation, mapping, frame, color, width, height, offer }) => {
+    const bytes = await window.h.jpeg(width, height, color);
+    const at = bytes[3] === 0xe0 ? 4 + new DataView(bytes.buffer).getUint16(4) : 2;
+    const jpeg = offer ? new Uint8Array([...bytes.slice(0, at), 255, 254, 0, 10, ...new TextEncoder().encode('FC02-Q=1'), ...bytes.slice(at)]) : bytes;
+    window.h.view.receive({ op: 'frame', generation, mapping, frame: new Uint8Array(frame), jpeg });
+  }, { generation, mapping, frame: id(sequence), color, width, height, offer });
   if (answered) await expect.poll(async () => (await look(page)).sent.at(-1)).toBe(`ack ${generation}.${mapping} #${sequence}`);
 }
 // A PNG as Windows writes it: 8 bits for each of red, green and blue, not interlaced, nothing else in it.
@@ -154,10 +157,20 @@ test('quality waits for a painted desktop, survives a switch and never counts as
   expect((await look(page)).sent).toEqual(['ack 1.1 #1']);
   await say(page, 'switch', 2);
   await say(page, 'screen', 2, 2, 'ordinary', 'local');
-  await picture(page, 2, 2, 2, 'blue');
+  await picture(page, 2, 2, 2, 'blue', 400, 250, false, true);
   await expect.poll(async () => (await look(page)).sent.slice(-2)).toEqual(['ack 2.2 #2', 'quality 2.2 #2']);
+  await say(page, 'switch', 3);
+  await say(page, 'screen', 3, 3, 'ordinary', 'local');
+  await picture(page, 3, 3, 3, 'red', 400, 250, true); // 1.33.10, no offer.
+  await page.evaluate(() => window.h.view.quality('text'));
+  await picture(page, 3, 3, 4, 'blue', 400, 250, true, true); // A later comment cannot negotiate.
+  expect((await look(page)).sent.slice(-2)).toEqual(['ack 3.3 #3', 'ack 3.3 #4']);
+  await say(page, 'switch', 4);
+  await say(page, 'screen', 4, 4, 'ordinary', 'local');
+  await picture(page, 4, 4, 5, 'blue', 400, 250, false, true);
+  await expect.poll(async () => (await look(page)).sent.slice(-2)).toEqual(['ack 4.4 #5', 'quality 4.4 #5']);
   await page.evaluate(() => { window.h.view.quality('faster'); window.h.view.quality('faster'); window.h.view.quality('automatic'); });
-  expect(await page.evaluate(() => window.h.sent.flatMap(it => it.op === 'quality' ? [it.quality] : []))).toEqual(['text', 'faster', 'automatic']);
+  expect(await page.evaluate(() => window.h.sent.flatMap(it => it.op === 'quality' ? [it.quality] : []))).toEqual(['text', 'text', 'faster', 'automatic']);
   expect((await look(page)).sent.some(word => word.startsWith('input'))).toBe(false);
 });
 
@@ -1326,6 +1339,32 @@ test('the connection carries screens, pictures, answers and input, each in its o
     expect(messages).toHaveLength(4);
     session.stop();
     expect(session.sendConsole!({ op: 'cleared', ...about }), 'nothing after Stop').toBe(false);
+  });
+});
+
+test('the encrypted connection sends quality only after the offering desktop is acknowledged', async () => {
+  await connect(({ session, host, answers }) => {
+    const marker = [255, 254, 0, 10, ...new TextEncoder().encode('FC02-Q=1')];
+    for (const generation of [1, 2, 3, 4]) {
+      const ordinary = generation !== 4;
+      const stamp = { generation, mapping: generation };
+      const about = { ...stamp, frame: new Uint8Array(id(generation)) };
+      host({ op: 'switch', generation, mapping: 0 });
+      host({ op: 'screen', ...stamp, kind: ordinary ? 'ordinary' : 'locked', coverage: ordinary ? 'local' : 'milepost',
+        width: 800, height: 600, control: true });
+      // The previous viewer's size reader must still reach SOF0 past a JPEG comment.
+      const jpeg = new Uint8Array([255, 216, ...(generation % 2 ? [] : marker), 255, 192, 0, 11, 8, 2, 88, 3, 32, 1, 1, 17, 0, 255, 217]);
+      expect(readJpegSize(jpeg, MAX_SCREEN_DIMENSION)).toEqual({ width: 800, height: 600 });
+      host({ op: 'frame', ...about, jpeg });
+      const choice: ConsoleMessage = { op: 'quality', ...about, quality: 'text' };
+      expect(session.sendConsole!(choice)).toBe(false);
+      expect(session.sendConsole!({ op: 'ack', ...about })).toBe(true);
+      expect(session.sendConsole!(choice)).toBe(generation === 2);
+      const sent = answers();
+      expect(sent.map(it => it.message?.op)).toEqual(generation === 2 ? ['ack', 'quality'] : ['ack']);
+      expect(sent.every(it => it.kind === RecordKind.FrameAck && it.paintedMs === 0)).toBe(true);
+      expect(session.state).toBe('active');
+    }
   });
 });
 

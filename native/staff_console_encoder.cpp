@@ -25,6 +25,20 @@ constexpr std::size_t tile_room = 128 * 1024; // No PNG of one tile is larger, n
 constexpr std::uint32_t rows_at_once = 64;    // Of long work. In between it can be given up.
 constexpr double no_end = std::numeric_limits<double>::infinity();
 
+// A JPEG comment, inside the authenticated picture. Old viewers skip it. The matching viewer never
+// sends op 10 to a peer that did not put this exact offer in the first desktop picture.
+constexpr std::array<std::uint8_t, 12> quality_offer{0xff, 0xfe, 0, 10, 'F', 'C', '0', '2', '-', 'Q', '=', '1'};
+
+void advertise_quality(std::vector<std::uint8_t>& jpeg) {
+    if (jpeg.size() < 6 || jpeg[0] != 0xff || jpeg[1] != 0xd8 || jpeg[2] != 0xff) return;
+    std::size_t at = 2;
+    if (jpeg[3] == 0xe0) { // Leave the JFIF APP0 segment first.
+        at = 4u + 256u * jpeg[4] + jpeg[5];
+        if (at < 6 || at >= jpeg.size() || jpeg[at] != 0xff) return;
+    }
+    jpeg.insert(jpeg.begin() + at, quality_offer.begin(), quality_offer.end());
+}
+
 double steady_ms() {
     LARGE_INTEGER at{}, second{};
     QueryPerformanceCounter(&at);
@@ -220,7 +234,10 @@ public:
         if (shown && !count && !task.due && shown->digests == after->digests) result.outcome = Encoding::unchanged;
         if (shown && count) tiles(task, *shown, room, until, wanted, *after, result);
         if (result.outcome == Encoding::none) {
-            whole(picture, room > whole_overhead_bytes ? room - whole_overhead_bytes : 0, until, wanted, result, task.quality);
+            const bool offer = task.offer_quality && !shown;
+            const auto overhead = whole_overhead_bytes + (offer ? quality_offer.size() : 0);
+            whole(picture, room > overhead ? room - overhead : 0, until, wanted, result, task.quality, offer);
+            if (offer && result.outcome == Encoding::whole) advertise_quality(result.jpeg.raw());
             if (!count) after->sharp[0] = result.width == picture.width() && result.height == picture.height();
         }
         if (result.outcome == Encoding::whole || result.outcome == Encoding::tiles) result.after = after;
@@ -229,7 +246,7 @@ public:
 
     // The room is for the JPEG alone.
     void whole(const Picture& picture, std::size_t room, double until, const std::function<bool()>& wanted, EncodedPicture& result,
-               staff_console::Quality preference = staff_console::Quality::automatic) {
+               staff_console::Quality preference = staff_console::Quality::automatic, bool offer = false) {
         result.outcome = Encoding::oversize;
         if (!room) return;
         if (width_ != picture.width() || height_ != picture.height()) { // Another screen. This guess is for a screen without much on it.
@@ -245,11 +262,12 @@ public:
 
         const auto attempt = [&](std::uint32_t width, std::uint32_t height, float quality, std::size_t& size) {
             Scratch pixels;
-            Jpeg jpeg(room);
+            Jpeg jpeg(room + (offer ? quality_offer.size() : 0)); // Leave space for the comment without reallocating picture bytes.
             ++result.steps;
             if (!shrink(picture, width, height, pixels, go_on)) return Written::stopped;
             const bool text = preference == staff_console::Quality::text && quality >= 0.65f;
-            const auto written = calls_.write({pixels.view(), width, height, TileFormat::jpeg, text ? quality + 0.08f : quality, text}, jpeg.raw(), size, go_on);
+            const auto written = calls_.write({pixels.view(), width, height, TileFormat::jpeg, text ? text_quality(quality) : quality, text},
+                                              std::span(jpeg.raw()).first(room), size, go_on);
             if (written != Written::done) return written;
             SecureZeroMemory(jpeg.raw().data() + size, room - size);
             jpeg.raw().resize(size);
@@ -360,8 +378,9 @@ private:
             std::fill(after.sharp.begin(), after.sharp.end(), std::uint8_t{0});
             return;
         }
-        for (const auto index : order) { // Then whatever the viewer does not have at its own size yet.
-            if (fast) break;
+        const bool changing = !result.tiles.empty();
+        for (const auto index : order) { // Faster defers optional work until the desktop is still.
+            if (fast && changing) break;
             if (after.sharp[index] >= detail) continue;
             const auto added = add(index);
             if (added == Added::over) return result.wipe();

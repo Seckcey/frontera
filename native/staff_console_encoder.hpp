@@ -8,6 +8,7 @@
 #include "staff_console_tiles.hpp"
 #include "staff_peer_records.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -31,6 +32,7 @@ inline constexpr std::uint32_t small_screen_pixels = 1'280 * 800; // Up to here 
 // The last resort is at most this large, upright for an upright screen. It fits into every room that the budget ever gives.
 inline constexpr std::uint32_t emergency_long = 64, emergency_short = 48;
 inline constexpr float emergency_quality = 0.30f;
+constexpr float text_quality(float quality) { return std::min(1.0f, quality + 0.08f); }
 
 inline constexpr int whole_tries = 3;      // Before the last resort, and not begun or gone on with after `whole_work_ms`.
 inline constexpr int whole_work_ms = 150;
@@ -80,6 +82,7 @@ struct EncodeTask {
     bool due = false;                   // Something has to go out, also when the viewer shows exactly this already.
     std::shared_ptr<const Shown> shown; // What the viewer has acknowledged on this screen. Null: only a whole picture can follow.
     staff_console::Quality quality = staff_console::Quality::automatic;
+    bool offer_quality = false;         // Only the first whole picture of an ordinary desktop.
 };
 
 inline constexpr std::size_t whole_overhead_bytes = staff_console::record_overhead_bytes + staff_console::header_bytes + sizeof(staff_console::FrameId);

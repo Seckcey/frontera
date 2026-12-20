@@ -22,6 +22,17 @@ test('the shared console cases are the agreed copy', () => {
   expect(createHash('sha256').update(text).digest('hex')).toBe(SHARED_SHA256);
 });
 
+test('quality needs the exact first JPEG comment with or without an APP0 header', () => {
+  const mark = 'fffe000a464330322d513d31';
+  for (const prefix of ['ffd8', 'ffd8ffe000044142']) {
+    expect(records.offersQuality(unhex(prefix + mark + 'ffdb'))).toBe(true);
+    for (const rest of ['ffdb', mark, mark.slice(0, -2) + '32ffdb', 'ffda0002' + mark + 'ffdb']) {
+      expect(records.offersQuality(unhex(prefix + rest))).toBe(false);
+    }
+  }
+  expect(records.offersQuality(unhex('ffd8ffe0ffff' + mark + 'ffdb'))).toBe(false);
+});
+
 test('quality is a signed viewer preference with exactly one value byte', async () => {
   await sodium.ready;
   const keys = sodium.crypto_sign_keypair();

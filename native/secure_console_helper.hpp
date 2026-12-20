@@ -184,6 +184,7 @@ private:
     Attachment attachment_;
     std::uint32_t helper_ = 0;
     bool ordinary_ = false;
+    bool position_requested_ = false; // A legacy Agent expects Look to end at Keys.
     std::uint32_t breaks_ = 0; // Of the panel, as far as they have been dealt with.
     std::uint32_t breaks_told_ = 0; // The Agent knows about these.
     PanelLoss panel_told_ = PanelLoss::none; // How the Agent was told that the panel ended. It can be told once.

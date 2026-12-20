@@ -7,7 +7,7 @@ import { StaffRenewalReplies } from './staff-renewal-replies';
 import { signConsole } from './staff-console-proof';
 import {
   CONSOLE_FIRST_PICTURE_MS, CONSOLE_LEASE_MS, CONSOLE_OUTSTANDING_MS, CONSOLE_VISIBLE_MS, type ConsoleMessage, decodeConsole, encodeConsole,
-  PAYLOAD_CONSOLE, tilesFit, verifyConsoleManifestPayload,
+  offersQuality, PAYLOAD_CONSOLE, tilesFit, verifyConsoleManifestPayload,
 } from './staff-console-records';
 import type { VerifiedLease } from './tunnel-records';
 /* staff-viewer:end */
@@ -664,6 +664,7 @@ function runTunnelSession(
   let consoleGeneration = 0;
   let consoleMapping = 0; // Zero between screens.
   let consoleScreen: Extract<ConsoleMessage, { op: 'screen' }> | null = null;
+  let consoleQuality = false;
   let consoleScreenAt: number | null = null;
   let consoleReceivedAt: number | null = null; // Of the picture that waits for its answer.
   let consoleLastAt: number | null = null; // Of the last picture, answered or not.
@@ -2099,6 +2100,7 @@ function runTunnelSession(
       return;
     }
     if (message.op === 'frame' || message.op === 'tiles') {
+      if (consoleLastAt === null) consoleQuality = consoleScreen?.kind === 'ordinary' && message.op === 'frame' && offersQuality(message.jpeg);
       expectedRxFrameSeq++;
       consoleReceivedAt = consoleLastAt = now;
       consoleReceived = { generation: message.generation, mapping: message.mapping, frame: new Uint8Array(message.frame) };
@@ -2106,6 +2108,7 @@ function runTunnelSession(
       consoleGeneration = message.generation;
       if (message.op === 'screen') consoleMapping = message.mapping;
       consoleScreen = message.op === 'screen' ? message : null;
+      consoleQuality = false;
       consoleScreenAt = message.op === 'screen' ? now : null;
       consoleReceivedAt = null;
       consoleLastAt = null;
@@ -2129,7 +2132,7 @@ function runTunnelSession(
     // came, and after that nothing else is said about this screen.
     const fits = message.op === 'cleared' ? isPicture(message, consoleLeft) :
       !consoleAsked && (message.op === 'ack' ? consoleReceivedAt !== null && isPicture(message, consoleReceived) :
-        message.op === 'quality' ? consoleScreen?.kind === 'ordinary' && isPicture(message, consoleShown) :
+        message.op === 'quality' ? consoleQuality && consoleScreen?.kind === 'ordinary' && isPicture(message, consoleShown) :
         message.op === 'input' ? isPicture(message, consoleShown) && consolePaintedAt !== null && at >= consolePaintedAt :
         message.op === 'resync' && isPicture(message, consoleReceived));
     const bytes = staffConsole && fits && isForwardingLive() ? encodeConsole(message, 'viewer') : null;

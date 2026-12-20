@@ -2,11 +2,11 @@
 
 ## 1.34.0 candidate
 
-On the shared desktop, drag the words on the Stop tab up or down. The right arrow folds the tab to a narrow button that still says someone is connected. Drag that button to move it, or click once to bring Stop back. For the keyboard, press Ctrl+Alt+F10 and use Up, Down, Home or End. Enter activates the focused button. Only the person at the PC can change the tab. A steady blue edge appears when Windows can exclude it from capture.
+On the shared desktop, drag the words on the Stop tab up or down. The right arrow folds the tab to a narrow button that still says someone is connected. Drag that button to move it, or click once to bring Stop back. For the keyboard, press Ctrl+Alt+F10 (Ctrl+Shift+F10 if the first shortcut is taken) and use Up, Down, Home or End. Enter activates the focused button. Only the person at the PC can change the tab. A steady blue edge appears when Windows can exclude it from capture.
 
-Package the helper with `-ProductVersion 0.1.23`. Install the matching Agent 1.34.0, Westy 0.1.37, console helper and media peer together. Keep the previous viewer until all participating PCs have the new peer. The older peer rejects the new signed quality preference. Revert the viewer first when rolling back.
+Package the helper with `-ProductVersion 0.1.23`. Install the matching Agent 1.34.0, Westy 0.1.37, console helper and media peer together. The viewer and PCs can be updated or rolled back in either order with 1.33.10. The viewer enables quality only after acknowledging the first ordinary desktop JPEG carrying the peer's `FC02-Q=1` comment. Without that offer it sends no preference. Older viewers ignore the comment. The Agent requests a tab position only from helpers with resource 42003. Without a request the helper keeps the original reply length.
 
-Automatic keeps the existing picture settings. Sharper text spends more of the available picture budget on detail. Faster skips optional sharpening and limits picture size. The choice applies to the ordinary desktop. Lock, sign-in, approval and recovery keep their existing settings.
+Automatic keeps the existing picture settings. Sharper text spends more of the available picture budget on detail. Faster limits picture size and defers optional sharpening until the picture is still. The choice applies to the ordinary desktop. Lock, sign-in, approval and recovery keep their existing settings.
 
 ## Picture delivery in Helper 0.1.20
 

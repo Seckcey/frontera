@@ -161,6 +161,8 @@ void layouts() {
                     check(handle->window.right == work.right && frontera::managed_panel::contains(work, handle->window) &&
                           panel::clear_of_corners(*handle, scale(panel::own_corner, dpi)), "the whole handle fits" + at);
                     check(handle->fold.height() >= small_needs->handle.width && handle->fold.width() >= small_needs->handle.height, "rotated text fits" + at);
+                    for (const auto& edge : panel::Glow::edges(work, std::clamp<std::int64_t>(scale(8, dpi), 4, 32)))
+                        check(!frontera::managed_panel::overlaps(handle->fold, edge), "restore never depends on edge z-order" + at);
                 } else check(work.height() < small_needs->handle.width + scale(64, dpi), "only an impossible handle is refused" + at);
             }
         }
@@ -172,6 +174,19 @@ void layouts() {
     const auto relative = [](const Rect& part, const Rect& window) { return Rect{part.left - window.left, part.top - window.top, part.width(), part.height()}; };
     const auto small_needs = *letters->needs(96, true), large_needs = *letters->needs(96, false);
     const auto folded = *panel::dock(works[0], 96, true, small_needs), open = *panel::dock(works[0], 96, false, large_needs);
+    auto full_width = small_needs;
+    full_width.status.width = 110;
+    check(panel::dock({0, 0, 248, 800}, 96, true, full_width).has_value(), "the full compact label fits at 248 DIP");
+    for (const auto width : {248, 260, 284, 295}) {
+        const Rect work{0, 0, width, 800};
+        const auto tab = panel::dock(work, 96, true, small_needs);
+        check(tab && frontera::managed_panel::contains(work, tab->window) && tab->stop.width() == folded.stop.width() &&
+              tab->title.width() >= small_needs.title.width && tab->status.width() >= small_needs.status.width &&
+              panel::clear_of_corners(*tab, 12), "retain the old compact fit with both arrows and the same Stop");
+        check(tab->stop.top == 800 / 3 - tab->stop.height() / 2, "one third is truncated, including a remainder of two");
+        for (int y = 0; y <= 800; ++y)
+            check(panel::center_at(work, panel::anchor_at(work, y)) == y, "every requested center comes back exactly");
+    }
     check(folded.window.width() == 284 && folded.window.height() == 50 && relative(folded.stop, folded.window) == Rect{174, 6, 68, 38} && relative(folded.toggle, folded.window) == Rect{126, 6, 44, 38}, "the small tab is the designed one");
     check(open.window.width() == 420 && open.window.height() == 72 && relative(open.stop, open.window) == Rect{310, 17, 68, 38} && relative(open.toggle, open.window) == Rect{262, 17, 44, 38}, "and so is the large one");
     const auto low = panel::anchor_at(works[0], 774);
@@ -305,8 +320,11 @@ void product(DWORD session) {
     {
         const auto real = session_panel(session, clock_us, [control] { return control->load(); }, [] {});
         for (int i = 0; i < 300 && !proven(real->now(), clock_us()); ++i) { pump(); Sleep(10); }
+        const auto toggle = GetDlgItem(World::window(), panel::toggle_id);
+        SendMessageW(toggle, WM_MOUSEMOVE, 0, MAKELPARAM(6, 6));
         World::press(103);
         World::press(105);
+        SendMessageW(toggle, BM_CLICK, 0, 0);
         check(proven(real->now(), clock_us()) && !real->now().breaks && World::words(103) == L"Show details", "a sent command cannot change the real tab");
     }
     const auto panel = windows_panel({clock_us, [session] { return ordinary_desktop(session); }, [] {}, 8'000'000,
@@ -496,8 +514,13 @@ void covered() {
 void edge() {
     using namespace frontera::secure_console::panel;
     check(local_source({IMDT_MOUSE, IMO_HARDWARE}) && local_source({IMDT_KEYBOARD, IMO_HARDWARE}) &&
+          local_source({IMDT_TOUCHPAD, IMO_HARDWARE}) && !local_source({IMDT_TOUCHPAD, IMO_INJECTED}) &&
+          local_source({IMDT_TOUCH, IMO_HARDWARE}) && local_source({IMDT_PEN, IMO_HARDWARE}) &&
           !local_source({IMDT_MOUSE, IMO_INJECTED}) && !local_source({IMDT_KEYBOARD, IMO_SYSTEM}) &&
           !local_source({IMDT_UNAVAILABLE, IMO_HARDWARE}), "only identified local gestures change the layout");
+    check(!local_source({IMDT_MOUSE, IMO_HARDWARE}, true), "even a hardware hover cannot authorize a sent command");
+    check(!uses_mouse_button(IMDT_TOUCH) && !uses_mouse_button(IMDT_PEN) && uses_mouse_button(IMDT_MOUSE),
+          "a promoted contact does not need a physical mouse switch to stay down");
     for (const auto y : {VK_UP, VK_DOWN, VK_HOME, VK_END}) {
         const Rect work{0, -800, 1200, 0};
         const auto moved = key_anchor(y, work, 144, -400);
@@ -520,6 +543,8 @@ void edge() {
     it.played->local = true;
     drag();
     check(it.now().state == PanelState::starting && it.now().breaks == 1, "proof withdrawn during motion");
+    pass(31'000);
+    it.stays_paused("a clear drag can outlast startup patience and the cover limit");
     SendMessageW(host, WM_LBUTTONUP, 0, MAKELPARAM(18, 15));
     it.shown();
     const auto moved = World::place();
@@ -552,6 +577,9 @@ void edge() {
     auto expected = moved;
     OffsetRect(&expected, 0, 24);
     check(IsWindowVisible(stop) && EqualRect(&restored, &expected), "one click restores at the chosen position");
+    SendMessageW(fold, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 12));
+    SendMessageW(fold, WM_LBUTTONUP, 0, MAKELPARAM(10, 12));
+    check(IsWindowVisible(stop), "the second click of a double click does not undo restore");
     drag();
     check(it.now().state == PanelState::starting, "a new drag withdraws proof");
     it.played->held = false; // No button-up reached the window.

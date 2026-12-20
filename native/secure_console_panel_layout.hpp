@@ -43,9 +43,13 @@ constexpr const wchar_t* handle_text(bool control) {
 }
 
 // Ask while processing the original input, before a button sends WM_COMMAND. The helper runs without UIAccess.
-constexpr bool local_source(INPUT_MESSAGE_SOURCE source) {
-    return source.originId == IMO_HARDWARE && (source.deviceType == IMDT_MOUSE || source.deviceType == IMDT_KEYBOARD ||
-                                               source.deviceType == IMDT_TOUCH || source.deviceType == IMDT_PEN);
+constexpr bool local_source(INPUT_MESSAGE_SOURCE source, bool sent = false) {
+    return !sent && source.originId == IMO_HARDWARE && (source.deviceType == IMDT_MOUSE || source.deviceType == IMDT_KEYBOARD ||
+           source.deviceType == IMDT_TOUCH || source.deviceType == IMDT_PEN || source.deviceType == IMDT_TOUCHPAD);
+}
+
+constexpr bool uses_mouse_button(INPUT_MESSAGE_DEVICE_TYPE device) {
+    return device != IMDT_TOUCH && device != IMDT_PEN;
 }
 
 // ---- where it is
@@ -71,10 +75,10 @@ inline constexpr int own_corner = 12;
 // The requested center belongs to the session. Clamp the actual window, without losing that request on a shorter display.
 inline constexpr std::int64_t anchor_units = 3'000'000;
 constexpr std::int64_t anchor_at(const Rect& work, std::int64_t y) {
-    return (std::clamp(y, work.top, work.bottom) - work.top) * anchor_units / work.height();
+    return ((std::clamp(y, work.top, work.bottom) - work.top) * anchor_units + work.height() - 1) / work.height();
 }
 constexpr std::int64_t center_at(const Rect& work, std::int64_t anchor) {
-    return work.top + (anchor * work.height() + anchor_units / 2) / anchor_units;
+    return work.top + anchor * work.height() / anchor_units;
 }
 constexpr std::optional<std::int64_t> key_anchor(WPARAM key, const Rect& work, unsigned dpi, std::int64_t center) {
     switch (key) {
@@ -92,20 +96,25 @@ constexpr std::optional<Layout> dock(const Rect& work, unsigned dpi, bool folded
     const auto at = [dpi](int dip) { return scale(dip, dpi); };
     const auto stop_width = std::max(at(indicator::stop_width_dip), needs.stop.width + 2 * at(12));
     const auto stop_height = std::max(at(indicator::stop_height_dip), needs.stop.height + 2 * at(8));
-    const auto text_width = std::max(folded ? at(110) : at(238 - bar_width - bar_space), std::max(needs.title.width, needs.status.width));
+    const auto measured = std::max(needs.title.width, needs.status.width);
+    // On a narrow work area spend less room on the two arrows and margins. Keep all the words and the full Stop target.
+    const bool narrow = folded && work.width() < at(12) + at(6) + at(32) + 3 * at(4) + stop_width + at(44) + std::max(at(110), measured) + at(12);
+    const auto text_width = std::max(folded ? at(narrow ? 96 : 110) : at(238 - bar_width - bar_space), measured);
     const auto text_height = std::max(at(folded ? 40 : 48), needs.title.height + needs.status.height);
 
     const auto above = std::max(at(folded ? 6 : 17), (text_height - stop_height) / 2 + at(folded ? 5 : 12));
     if (stop_height + 2 * above > work.height()) return std::nullopt;
-    const auto right = work.right - at(12) - at(6) - at(32) - at(4);
+    const auto arrow = at(narrow ? 24 : 32);
+    const auto gap = at(narrow ? 3 : 4), margin = at(narrow ? 8 : 6);
+    const auto right = work.right - (narrow ? 0 : at(12)) - margin - arrow - gap;
     const auto top = std::clamp(center_at(work, anchor) - stop_height / 2, work.top + above, work.bottom - above - stop_height);
     const Rect stop{right - stop_width, top, right, top + stop_height};
-    const Rect fold{right + at(4), stop.top, right + at(4) + at(32), stop.bottom};
-    const Rect toggle{stop.left - at(4) - at(44), stop.top, stop.left - at(4), stop.bottom};
-    const auto text_right = toggle.left - at(folded ? 4 : 8), text_left = text_right - text_width;
+    const Rect fold{right + gap, stop.top, right + gap + arrow, stop.bottom};
+    const Rect toggle{stop.left - gap - at(narrow ? 24 : 44), stop.top, stop.left - gap, stop.bottom};
+    const auto text_right = toggle.left - (folded ? gap : at(8)), text_left = text_right - text_width;
     const auto text_top = stop.top - (text_height - stop_height) / 2; // Both lines together are as high in the tab as Stop is.
     const auto line = text_top + (text_height + needs.title.height - needs.status.height) / 2;
-    const Rect window{text_left - (folded ? at(12) : at(16) + at(bar_width) + at(bar_space)), stop.top - above, fold.right + at(6), stop.bottom + above};
+    const Rect window{text_left - (folded ? at(narrow ? 5 : 12) : at(16) + at(bar_width) + at(bar_space)), stop.top - above, fold.right + margin, stop.bottom + above};
     const Layout made{window, {text_left, text_top, text_right, line}, {text_left, line, text_right, text_top + text_height}, toggle, stop, fold};
 
     for (const auto& part : {made.title, made.status, made.toggle, made.stop, made.fold})
@@ -118,7 +127,7 @@ constexpr std::optional<Layout> dock(const Rect& work, unsigned dpi, bool folded
 // The four hidden children stay at their verified restore coordinates. Only the fifth button is on the handle.
 constexpr std::optional<Layout> as_handle(const Rect& work, unsigned dpi, Layout tab, Size words, std::int64_t anchor) {
     if (!dpi || !words.width || !words.height || !managed_panel::contains(work, tab.window)) return std::nullopt;
-    const auto inset = scale(6, dpi);
+    const auto inset = scale(8, dpi); // Keep the entire restore target clear of the edge strips even at Home and End.
     const auto width = std::max(scale(40, dpi), words.height + scale(8, dpi) + 2 * inset);
     const auto height = words.width + scale(42, dpi) + 2 * inset;
     if (height > work.height() || width > work.width()) return std::nullopt;
@@ -211,7 +220,11 @@ inline bool arrange(HWND window, const Controls& controls, const Layout& layout,
     SendMessageW(controls.toggle, WM_SETFONT, reinterpret_cast<WPARAM>(fonts.strong), FALSE);
     SendMessageW(controls.stop, WM_SETFONT, reinterpret_cast<WPARAM>(fonts.strong), FALSE);
     SendMessageW(controls.fold, WM_SETFONT, reinterpret_cast<WPARAM>(fonts.fine), FALSE);
-    if (layout.handle) for (const auto item : {controls.title, controls.status, controls.toggle, controls.stop}) ShowWindow(item, SW_HIDE);
+    if (layout.handle) {
+        const auto focus = GetFocus();
+        if (focus == controls.stop || focus == controls.toggle) SetFocus(controls.fold);
+        for (const auto item : {controls.title, controls.status, controls.toggle, controls.stop}) ShowWindow(item, SW_HIDE);
+    }
     DwmFlush(); // All of it goes into the next picture of the screen, so nobody sees it half done.
     if (!move(window, layout.window, 0, 0)) return false;
     const auto left = layout.window.left, top = layout.window.top;

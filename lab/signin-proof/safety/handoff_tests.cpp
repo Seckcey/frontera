@@ -64,6 +64,7 @@ public:
     bool hangs = false;
     std::function<void()> at_close; // Somebody is faster than the end.
     void beat(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.beat = at; }
+    void move(std::uint32_t position) { const std::scoped_lock held(lock_); evidence_.position = position; }
     std::function<bool()> control; // What the real one asks before every proof, and then shows.
     void prove(std::uint64_t at) { const bool says = control && control(); const std::scoped_lock held(lock_); evidence_.control = says; evidence_.state = PanelState::visible; evidence_.at = evidence_.beat = at; evidence_.quiet = interruptions_; ++evidence_.sequence; }
     void doubt() { ++interruptions_; const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::starting; }
@@ -171,13 +172,14 @@ struct World {
     std::vector<AgentMessage> heard;
     LinkId shown{}; // The number of the picture that came last.
 
-    explicit World(bool is_ordinary = true, bool with_panel = true, std::unique_ptr<ConsoleInput> input = nullptr) : ordinary(is_ordinary), gives_panel(with_panel) {
+    explicit World(bool is_ordinary = true, bool with_panel = true, std::unique_ptr<ConsoleInput> input = nullptr, std::uint32_t position = 0) : ordinary(is_ordinary), gives_panel(with_panel) {
         helper_end.from = agent.to = &agent_out;
         helper_end.to = agent.from = &agent_in;
-        helper = std::make_unique<ConsoleHelper>(helper_end, [this](const AgentMessage& open, std::function<bool()> asks) {
+        helper = std::make_unique<ConsoleHelper>(helper_end, [this, position](const AgentMessage& open, std::function<bool()> asks) {
             control = panel->control = std::move(asks);
             ConsoleHelper::Attachment made;
             check(open.session == session, "Open names the session");
+            check(open.panel_position == position, "Open round trips the requested position, including unset");
             auto end = std::make_unique<End<SlotMessage>>();
             end->from = &peer_out;
             end->to = &peer_in;
@@ -201,6 +203,7 @@ struct World {
         open.input_cancel = 4;
         open.role = ordinary ? agent_link::Role::ordinary : agent_link::Role::secure;
         open.session = session;
+        open.panel_position = position;
         agent.send(open);
         step();
     }
@@ -286,6 +289,24 @@ struct World {
 };
 
 void parts() {
+    for (const auto position : {0u, 1u, 1'000'001u, 3'000'001u}) {
+        World it(true, true, nullptr, position);
+        it.panel->move(2'250'001);
+        it.panel->prove(*it.now);
+        it.see();
+        it.helper->step();
+        check(!it.agent_in.empty(), "a moved panel is reported");
+        const auto bytes = it.agent_in.front();
+        it.listen();
+        const auto* look = it.last(AgentOp::look);
+        check(look && look->panel == agent_link::Panel::visible && look->panel_position == (position ? 2'250'001u : 0u),
+              "a position is returned only when Open requested it");
+        auto legacy = *look;
+        legacy.panel_position = 0;
+        const auto old = agent_link::encode(legacy, agent_id, 2);
+        check(old && (position ? bytes.size() == old->size() + 4 : std::equal(bytes.begin(), bytes.end(), old->begin(), old->end())),
+              "a legacy Agent reads every byte through Keys with no trailing word");
+    }
     {
         World it;
         check(it.count(AgentOp::ready) == 1, "an ordinary helper with its panel is ready");

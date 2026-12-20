@@ -57,6 +57,7 @@ export class SyntheticSurface implements HostSurface {
   private x = 0;
   private y = 0;
   private focused = true;
+  private caretVisible = true;
   private pressed = new Set<number>();
   private track?: CanvasTrack;
   private heartbeat?: number;
@@ -83,7 +84,13 @@ export class SyntheticSurface implements HostSurface {
     this.leaseDeadline = performance.now() + ttlMs;
     if (this.track) this.track.enabled = true;
     this.paint();
-    this.heartbeat ??= window.setInterval(() => this.frame(), 500);
+    // The first grant can paint before replaceTrack attaches the sender. With captureStream(0)
+    // requestFrame alone cannot deliver another picture of a completely idle canvas.
+    this.heartbeat ??= window.setInterval(() => {
+      if (!this.track || performance.now() >= this.leaseDeadline) return;
+      this.caretVisible = !this.caretVisible;
+      this.paint();
+    }, 500);
   }
 
   input(event: RemoteInput): void {
@@ -119,6 +126,7 @@ export class SyntheticSurface implements HostSurface {
     this.pressed.clear();
     this.focused = false;
     window.clearInterval(this.heartbeat);
+    this.heartbeat = undefined;
     this.track?.stop();
     this.track = undefined;
     this.activity.textContent = 'Test document sharing ended.';
@@ -196,7 +204,7 @@ export class SyntheticSurface implements HostSurface {
       ctx.fillStyle = '#182931';
       ctx.font = '18px Consolas, monospace';
       ctx.fillText(line, 108, y, 755);
-      if (index === this.line && this.focused) {
+      if (index === this.line && this.focused && this.caretVisible) {
         const x = 108 + ctx.measureText(line.slice(0, this.column)).width;
         ctx.fillStyle = '#087d70';
         ctx.fillRect(x, y - 18, 2, 22);

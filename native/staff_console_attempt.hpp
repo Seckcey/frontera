@@ -169,6 +169,7 @@ private:
     staff_console::FrameId encoding_over_{}; // The picture that the encoder compares with.
     std::size_t encoding_room_ = 0, whole_room_ = 0; // What it may use now, and what the last whole picture could use.
     staff_console::Quality quality_ = staff_console::Quality::automatic;
+    staff_console::Quality encoding_quality_ = staff_console::Quality::automatic, published_quality_ = staff_console::Quality::automatic;
     bool encoding_changes_ = false; // It was told that everything is sharp, so that it sends only what has changed.
 
     staff_console::LineWatch line_;

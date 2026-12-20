@@ -100,10 +100,12 @@ private:
         DispatchMessageW(&message);
     }
 
-    bool local() const {
+    bool local(bool* mouse_button = nullptr) const {
         if (world_.local_input) return world_.local_input();
         INPUT_MESSAGE_SOURCE source{};
-        return GetCurrentInputMessageSource(&source) && panel::local_source(source);
+        if (!GetCurrentInputMessageSource(&source) || !panel::local_source(source, InSendMessage() != FALSE)) return false;
+        if (mouse_button) *mouse_button = panel::uses_mouse_button(source.deviceType);
+        return true;
     }
 
     // Stop always uses Windows' own button behavior. Layout gestures must come from the person at the PC.
@@ -136,14 +138,15 @@ private:
     }
     HWND focused() const {
         const auto it = GetForegroundWindow() == window_ ? GetFocus() : nullptr;
-        return it && (it == controls_.toggle || it == controls_.stop || it == controls_.fold) ? it : nullptr;
+        return it && IsWindowVisible(it) && (it == controls_.toggle || it == controls_.stop || it == controls_.fold) ? it : nullptr;
     }
     // Tells a screen reader whether the tab is folded. It only informs, so it may fail.
     void say_folded() {
         if (!said_aloud_) return;
         VARIANT state{};
         state.vt = VT_I4;
-        state.lVal = STATE_SYSTEM_FOCUSABLE | (folded_ ? STATE_SYSTEM_COLLAPSED : STATE_SYSTEM_EXPANDED) | (focused() == controls_.toggle ? STATE_SYSTEM_FOCUSED : 0);
+        const bool compact = drawn_as_ ? drawn_as_->folded : folded_;
+        state.lVal = STATE_SYSTEM_FOCUSABLE | (compact ? STATE_SYSTEM_COLLAPSED : STATE_SYSTEM_EXPANDED) | (focused() == controls_.toggle ? STATE_SYSTEM_FOCUSED : 0);
         if (SUCCEEDED(said_aloud_->SetHwndProp(controls_.toggle, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, PROPID_ACC_STATE, state)))
             NotifyWinEvent(EVENT_OBJECT_STATECHANGE, controls_.toggle, OBJID_CLIENT, CHILDID_SELF);
     }
@@ -168,15 +171,28 @@ private:
             if (!button_proc_) return false;
         }
         corners_ = panel::round_window(window_, world_.system_corners);
-        hotkey_ = RegisterHotKey(window_, focus_tab, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F10) != FALSE;
-        if (said_aloud_) {
-            said_aloud_->SetHwndPropStr(controls_.fold, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, PROPID_ACC_DESCRIPTION,
-                                         L"Use Up and Down to move the tab. Home and End move it to the top or bottom.");
-            if (hotkey_) said_aloud_->SetHwndPropStr(controls_.fold, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, PROPID_ACC_KEYBOARDSHORTCUT, L"Ctrl+Alt+F10");
-        }
+        register_shortcut();
         notified_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
         power_ = RegisterPowerSettingNotification(window_, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE); // Says right away how it is now.
         return notified_ && power_ && SetTimer(window_, look_timer, 100, nullptr);
+    }
+
+    void register_shortcut() {
+        const wchar_t* shortcut = nullptr;
+        for (const auto other : {MOD_ALT, MOD_SHIFT}) {
+            if (!RegisterHotKey(window_, focus_tab, MOD_CONTROL | other | MOD_NOREPEAT, VK_F10)) continue;
+            hotkey_ = true;
+            shortcut = other == MOD_ALT ? L"Ctrl+Alt+F10" : L"Ctrl+Shift+F10";
+            break;
+        }
+        if (said_aloud_ && (shortcut || !retry_shortcut_)) {
+            if (shortcut) said_aloud_->SetHwndPropStr(controls_.fold, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
+                                                       PROPID_ACC_KEYBOARDSHORTCUT, shortcut);
+            said_aloud_->SetHwndPropStr(controls_.fold, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, PROPID_ACC_DESCRIPTION,
+                shortcut ? L"Use Up and Down to move the tab. Home and End move it to the top or bottom."
+                         : L"Both focus shortcuts are unavailable. Select the tab and use Up, Down, Home or End to move it.");
+        }
+        if (!shortcut) retry_shortcut_ = world_.clock() + 5'000'000;
     }
 
     // ---- what is true right now
@@ -422,6 +438,7 @@ private:
     struct Drag {
         HWND from;
         std::int64_t start, center;
+        bool mouse_button;
         bool moved = false;
     };
 
@@ -477,15 +494,17 @@ private:
             if (drag_ && drag_->from == from) { cancel_drag(); look(); }
             return false;
         }
-        const bool down = message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK;
+        if (message == WM_LBUTTONDBLCLK) return true; // Restoring the tab must not fold it again.
+        const bool down = message == WM_LBUTTONDOWN;
         if (!down && message != WM_MOUSEMOVE && message != WM_LBUTTONUP) return false;
         if (down) {
-            if (!local() || !layout_ || !place_ || placing_ || drag_ || stop_held() || !IsWindowVisible(from)) return true;
+            bool mouse_button = true;
+            if (!local(&mouse_button) || !layout_ || !place_ || placing_ || drag_ || stop_held() || !IsWindowVisible(from)) return true;
             POINT at{static_cast<short>(LOWORD(point)), static_cast<short>(HIWORD(point))};
             if (!ClientToScreen(from, &at)) return true;
             SetCapture(from);
             if (GetCapture() == from) {
-                drag_ = Drag{from, at.y, indicator::center(layout_->window).y};
+                drag_ = Drag{from, at.y, indicator::center(layout_->window).y, mouse_button};
                 if (from != window_) SendMessageW(from, BM_SETSTATE, TRUE, 0);
             }
             return true;
@@ -515,7 +534,10 @@ private:
         if (button == controls_.stop) return lose(PanelLoss::stop);
         if (placing_ || !layout_ || state() == PanelState::lost || drag_ || stop_held() || !IsWindowVisible(button)) return;
         if (button == controls_.fold) handle_ = !layout_->handle;
-        else if (button == controls_.toggle) folded_ = !folded_;
+        else if (button == controls_.toggle) {
+            folded_ = !drawn_as_->folded;
+            place_.reset(); // A forced compact layout may already have the requested flag.
+        }
         else return;
         look();
     }
@@ -523,7 +545,8 @@ private:
     LRESULT dispatch(UINT message, WPARAM wparam, LPARAM lparam) {
         switch (message) {
         case WM_HOTKEY:
-            if (wparam == focus_tab && hotkey_ && ground() && IsWindowVisible(window_) && SetForegroundWindow(window_))
+            if (wparam == focus_tab && hotkey_ && !InSendMessage() && !((GetKeyState(VK_RMENU) | GetAsyncKeyState(VK_RMENU)) & 0x8000) &&
+                ground() && IsWindowVisible(window_) && SetForegroundWindow(window_))
                 SetFocus(controls_.fold);
             return 0;
         case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP: case WM_MOUSEMOVE: case WM_CAPTURECHANGED: case WM_CANCELMODE:
@@ -542,7 +565,8 @@ private:
             const bool layout = button && ((LOWORD(wparam) == panel::toggle_id && button == controls_.toggle) ||
                                            (LOWORD(wparam) == panel::fold_id && button == controls_.fold));
             // Windows calls the second of two quick clicks a double click, and gives no other sign of it.
-            if ((stop || (layout && local())) && (HIWORD(wparam) == BN_CLICKED || HIWORD(wparam) == BN_DOUBLECLICKED)) press(button);
+            if ((stop && (HIWORD(wparam) == BN_CLICKED || HIWORD(wparam) == BN_DOUBLECLICKED)) ||
+                (layout && HIWORD(wparam) == BN_CLICKED && local())) press(button);
             if (!lparam && LOWORD(wparam) == IDOK && focused() == controls_.stop) press(controls_.stop);
             return 0;
         }
@@ -571,7 +595,9 @@ private:
         case WM_TIMER:
             if (wparam == look_timer) {
                 // A background window can miss the release outside its bounds. Never turn a missed release into a click.
-                if (drag_ && (GetCapture() != drag_->from || !primary_down())) cancel_drag();
+                // A promoted touch or pen contact has no physical mouse switch. Up, capture loss and cancel still end it.
+                if (drag_ && (GetCapture() != drag_->from || (drag_->mouse_button && !primary_down()))) cancel_drag();
+                if (!hotkey_ && world_.clock() >= retry_shortcut_) register_shortcut();
                 look();
             }
             if (wparam == doubt_timer) { KillTimer(window_, doubt_timer); look(true); }
@@ -617,6 +643,7 @@ private:
     std::int64_t anchor_ = panel::anchor_units / 3;
     std::optional<Drag> drag_;
     std::uint64_t last_motion_look_ = 0;
+    std::uint64_t retry_shortcut_ = 0;
     panel::Covering covering_;
     std::wstring title_, status_, fold_caption_;
     bool control_ = false; // What the second one says.

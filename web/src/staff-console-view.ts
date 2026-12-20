@@ -3,7 +3,7 @@
 // picture on the canvas. A picture of a screen that is gone is never painted, and no key ever belongs to one.
 
 import type { RemoteInput } from './input';
-import { type ConsoleMessage, MAX_SCREEN_DIMENSION, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
+import { type ConsoleMessage, MAX_SCREEN_DIMENSION, offersQuality, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
 import { type FrameRef, type LineLook, ViewerLine, ViewerScreen } from './staff-console-state';
 import { tilePictureFits } from './staff-console-tiles';
 import { readJpegSize } from './staff-jpeg';
@@ -60,6 +60,7 @@ export interface ConsoleViewOptions {
   readonly onLook: (look: LineLook) => void; // `paused`: nothing is typed. `slow`: the picture is old. `covered`: it must not be seen any more.
   // The computer's screen, and how large the picture of it is that came. Nothing between screens.
   readonly onSize: (screen: PictureSize | null, picture: PictureSize | null) => void;
+  readonly onQuality?: (choice: PictureQuality | null) => void; // Null while the displayed desktop has no offer.
   // How many pixels of the display the picture takes. Without it, as many as the picture has.
   readonly shownAt?: () => PictureSize | null;
   readonly signal: AbortSignal;
@@ -113,6 +114,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let work = 0; // Goes up whenever pending decoding has become worthless.
   let shown: FrameRef | null = null; // The picture on the canvas, after its acknowledgment was sent.
   let choice: PictureQuality = 'automatic', sentChoice: PictureQuality = 'automatic';
+  let canChoose = false;
   let current: { readonly kind: ScreenKind; readonly coverage: StopCoverage; readonly width: number; readonly height: number; readonly control: boolean } | null = null;
   // A desktop can come in parts. They are put together here, where nobody sees a picture that is only half there.
   const behind = document.createElement('canvas');
@@ -227,6 +229,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const drop = (): void => {
     work++;
     shown = null;
+    canChoose = false;
+    options.onQuality?.(null);
     input.releaseFocus();
     options.clearCanvas(canvas);
     behind.width = behind.height = 0;
@@ -414,12 +418,13 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   // Remember the choice across screens. Send it only on a live desktop, after its own painted receipt.
   const quality = (mode: PictureQuality): void => {
     choice = mode;
-    if (closed || !shown || broken || current?.kind !== 'ordinary' || !live() || choice === sentChoice) return;
+    if (closed || !canChoose || !shown || broken || current?.kind !== 'ordinary' || !live() || choice === sentChoice) return;
     if (send({ op: 'quality', generation: shown.generation, mapping: shown.mapping, frame: shown.id, quality: choice })) sentChoice = choice;
   };
 
   const show = async (ref: FrameRef, message: Extract<ConsoleMessage, { op: 'frame' | 'tiles' }>): Promise<void> => {
     const own = work;
+    const offer = !shown && current?.kind === 'ordinary' && message.op === 'frame' && offersQuality(message.jpeg);
     const wanted = (): boolean => !closed && own === work && screen.mayPaint(ref) && live();
     let done = false;
     let drawn = 0;
@@ -435,7 +440,11 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (!answer || !send(answer, drawn)) return lose();
     const answered = performance.now();
     line.painted(drawn, answered);
-    if (!shown) controlSince = drawn;
+    if (!shown) {
+      controlSince = drawn;
+      canChoose = offer;
+      options.onQuality?.(canChoose ? choice : null);
+    }
     const seen = line.look(answered);
     if (seen === 'live' || seen === 'paused') stalled = false; // There is something new to see.
     broken = false;

@@ -303,7 +303,7 @@ void ConsoleAttempt::follow() {
     announced_control_ = permit_->control;
     kind_ = screen.kind;
     if (!transport_->send_screen(screen)) return stop(End::revoked, "screen_not_sent");
-    quality_ = staff_console::Quality::automatic; // A viewer with a preference sends it again after the first desktop ACK.
+    published_quality_ = quality_ = staff_console::Quality::automatic; // The new screen gets its own choice after its first ACK.
     line_.announced(now());
     news.version = permit_->version;
     news.mapping = screen.mapping;
@@ -381,12 +381,13 @@ void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     EncodeTask task;
     const bool ordinary = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary;
     task.tiles = ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
+    task.offer_quality = ordinary && !shown_.shown;
     if (ordinary && !recovers) task.quality = quality_;
     if (task.quality == staff_console::Quality::faster) room = std::min(room, faster_bytes);
     // A screen without tiles gets better only with another whole picture. That is worth it when the last one had filled its room, and
     // there is more room now.
     const bool better = !task.tiles && room > whole_room_ && counts_.last_bytes * 2 >= whole_room_ && judged >= published_at_ + better_ms;
-    const bool due = state_->needs_frame() || line_.hurries() || late || better;
+    const bool due = state_->needs_frame() || line_.hurries() || late || better || (ordinary && !recovers && quality_ != published_quality_);
     task.ref = {scope_, 0, helper_id_, answer.ask.desktop, answer.ask.stamp, answer.ask.context, {}, capture_, GetTickCount64()};
     task.picture = std::move(answer.picture);
     task.room = room;
@@ -395,6 +396,7 @@ void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     // Until typing is back nothing is made sharper, because that would make this picture larger. So the encoder is told that all of it is.
     task.shown = recovers && shown_.shown ? marked(*shown_.shown, std::vector<std::uint8_t>(shown_.shown->sharp.size(), 1)) : shown_.shown;
     encoding_changes_ = recovers;
+    encoding_quality_ = task.quality;
     if (room && left > 0 && encoder_.begin(std::move(task))) {
         encoding_ = true;
         encoding_over_ = shown_.id;
@@ -436,6 +438,7 @@ void ConsoleAttempt::publish(EncodedPicture& made) {
         const auto frame = whole ? transport_->send_console_picture(made.ref.stamp, made.jpeg.view(), picture_nonce_, until, accept)
                                  : transport_->send_console_tiles(made.ref.stamp, std::exchange(made.tiles, {}), encoding_over_, picture_nonce_, until, accept);
         if (frame) {
+            published_quality_ = encoding_quality_; // The choice may have changed while this picture was being made.
             pending_ = Pending{*frame, after};
             published_at_ = sockets_.now().monotonic;
             line_.published(now(), static_cast<Time>(std::floor(begun_)));
@@ -531,8 +534,9 @@ bool ConsoleAttempt::granted(const TransportGrant& grant) {
 bool ConsoleAttempt::console(const staff_console::Message& message, View proof) {
     const staff_console::FrameRef frame{{message.generation, message.mapping}, message.frame};
     if (message.op == staff_console::Op::quality) {
-        if (!stopping_ && permit_ && frame.stamp == state_->stamp() && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary)
-            quality_ = message.quality;
+        // Transport already checked the signature, ordinary screen and painted frame. A permit controls
+        // when we can send pictures, not whether we remember this screen's preference.
+        if (!stopping_ && frame.stamp == state_->stamp()) quality_ = message.quality;
         return true;
     }
     if (message.op == staff_console::Op::ack || message.op == staff_console::Op::input) mind_line(); // A silence that ends with this very message was one.

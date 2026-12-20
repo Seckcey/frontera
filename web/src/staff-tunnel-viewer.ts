@@ -703,7 +703,6 @@ function bootStaffTunnelViewer(): void {
     backLink.textContent = 'Stop and go back'; // Leaving the page ends the session.
     if (sizes) sizes.enable(true);
     else scaleBtn.disabled = false;
-    if (quality) quality.disabled = false;
     syncFullscreenButton();
   };
 
@@ -718,6 +717,12 @@ function bootStaffTunnelViewer(): void {
         if (!cleanedUp) setStatusText(text);
       },
       onFirstPaint: markLive,
+      onQuality: (choice) => {
+        if (!quality || cleanedUp) return;
+        quality.value = choice ?? 'automatic';
+        quality.disabled = choice === null;
+        quality.title = choice ? 'Picture quality on the desktop' : 'Requires a desktop with picture quality support';
+      },
       onLook: (look) => {
         if (look === 'live') return root.removeAttribute('data-line');
         coverText.textContent = look === 'paused' ? PAUSED : SLOW;

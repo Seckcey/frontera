@@ -198,6 +198,7 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         }
         helper_ = message.helper;
         ordinary_ = ordinary; // Only now, when it has its panel as well.
+        position_requested_ = ordinary && message.panel_position != 0;
         agent_link::Message reply;
         reply.op = Op::ready;
         agent_.send(reply);
@@ -359,7 +360,7 @@ void ConsoleHelper::take_looks() {
             news.panel = look->panel.state == PanelState::lost && !look->panel.sequence ? agent_link::Panel::starting : static_cast<agent_link::Panel>(look->panel.state);
             news.panel_sequence = look->panel.sequence;
             news.panel_at = look->panel.at;
-            if (news.panel == agent_link::Panel::visible) news.panel_position = look->panel.position;
+            if (position_requested_ && news.panel == agent_link::Panel::visible) news.panel_position = look->panel.position;
         }
         agent_.send(news);
         if (!same) withdraw(); // The Agent decides about the new one.

@@ -60,6 +60,7 @@ struct Bench {
     std::function<std::optional<Written>(const Image&)> instead; // What the codec says without being asked. `tries` has only the calls before.
     Encode encode;
     staff_console::Quality quality = staff_console::Quality::automatic;
+    bool offer = false;
 
     explicit Bench(int at_once = 0) {
         encode = windows_encoder({[this] { return time; }, [this](const Image& image, std::span<std::uint8_t> into, std::size_t& size, const std::function<bool()>& go_on) {
@@ -85,6 +86,7 @@ struct Bench {
         task.until_ms = GetTickCount64() + 60'000;
         task.tiles = tiles;
         task.quality = quality;
+        task.offer_quality = offer;
         task.due = due;
         task.shown = std::move(shown);
         return encode(task, wanted);
@@ -303,21 +305,44 @@ void preferences() {
     const auto picture = draw(1024, 64, Kind::text);
     Bench bench;
     const auto automatic = bench.make(picture, start, true);
+    bench.offer = true;
+    const auto marked = bench.make(picture, start, true);
+    const auto jpeg = marked.jpeg.view();
+    const std::array<std::uint8_t, 12> offer{255, 254, 0, 10, 'F', 'C', '0', '2', '-', 'Q', '=', '1'};
+    const auto at = jpeg.size() >= 6 && jpeg[3] == 0xe0 ? 4u + jpeg[4] * 256u + jpeg[5] : 2u;
+    check(marked.outcome == Encoding::whole && jpeg.size() + whole_overhead_bytes <= start && at + offer.size() < jpeg.size() &&
+          std::equal(offer.begin(), offer.end(), jpeg.begin() + at) && jpeg[at + offer.size()] == 255 &&
+          testing::decode_jpeg(jpeg).bgr == testing::decode_jpeg(automatic.jpeg.view()).bgr,
+          "old decoders see identical pixels and the desktop offer fits its budget");
+    bench.offer = false;
     bench.quality = Quality::faster;
     const auto still = bench.make(picture, start, true, automatic.after);
-    check(still.outcome == Encoding::unchanged && bench.tries.empty(), "Faster skips optional work");
-    const auto due = bench.make(picture, start, true, automatic.after, true);
+    check(still.outcome == Encoding::tiles && still.after->all_sharp(), "Faster restores native detail once motion stops");
+    check(bench.make(picture, start, true, still.after).outcome == Encoding::unchanged && bench.tries.empty(), "no extra work after refinement");
+    const auto due = bench.make(picture, start, true, still.after, true);
     check(due.outcome == Encoding::tiles && due.tiles.size() == 1, "Faster still refreshes a quiet screen");
     const auto changed = bench.make(draw(1024, 64, Kind::flat), start, true, automatic.after);
     check(changed.outcome == Encoding::tiles && changed.tiles.size() == 2, "Faster never leaves out changed tiles");
+    auto moving = draw(1024, 64, Kind::text);
+    moving.pixels()[0] ^= 1;
+    const auto active = bench.make(moving, start, true, automatic.after);
+    check(active.outcome == Encoding::tiles && active.tiles.size() == 1 && active.tiles[0].index == 0 && !active.after->all_sharp(),
+          "Faster sends only the changed part during motion");
+    const auto quiet = bench.make(moving, start, true, active.after);
+    check(quiet.outcome == Encoding::tiles && quiet.tiles.size() == 1 && quiet.tiles[0].index == 1 && quiet.after->all_sharp(),
+          "Faster supplies the deferred part on the first still pass");
     const auto busy = bench.make(draw(1920, 1080, Kind::noise), staff_console::max_picture_record_bytes, true);
     check(busy.outcome == Encoding::whole && busy.jpeg.size() + whole_overhead_bytes <= faster_bytes, "Faster caps the whole encrypted record");
     bench.quality = Quality::automatic;
     const auto sharp = bench.make(picture, start, true, automatic.after);
     check(sharp.outcome == Encoding::tiles && sharp.after->all_sharp(), "the default still refines");
     bench.quality = Quality::text;
+    check(text_quality(0.93f) == 1.0f && text_quality(1.0f) == 1.0f, "even a higher future step cannot exceed the codec limit");
+    const auto whole = bench.make(picture, most);
+    check(whole.outcome == Encoding::whole && !bench.tries.empty() && bench.tries.front().quality == text_quality(jpeg_steps[0].quality) &&
+          std::all_of(bench.tries.begin(), bench.tries.end(), [](const auto& step) { return step.quality <= 1.0f; }), "Sharper text stays within JPEG quality limits");
     const auto finer = bench.make(picture, start, true, sharp.after);
-    check(finer.outcome == Encoding::tiles && finer.tiles.size() == 2 && finer.tiles.front().format == staff_console::TileFormat::png,
+    check(finer.outcome == Encoding::tiles && finer.tiles.size() == 2 && finer.tiles.front().format == staff_console::TileFormat::png && finer.after->all_sharp(),
           "Sharper text revisits an already refined desktop");
     check(bench.make(picture, start, true, finer.after).outcome == Encoding::unchanged, "only once per choice");
 }

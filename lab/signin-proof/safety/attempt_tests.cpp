@@ -256,6 +256,8 @@ struct Script {
     int asked = 0, blanks = 0; // The second one: without any picture that the viewer has acknowledged.
     std::size_t last_room = 0;
     bool last_due = false, last_tiles = false, last_sharp = false;
+    staff_console::Quality last_quality = staff_console::Quality::automatic;
+    bool offered = false, text_due = false;
     bool fills = false;             // Every whole picture is as large as it may be, like one of a page full of text.
     std::vector<std::size_t> rooms; // Of every picture that was made.
 };
@@ -268,6 +270,9 @@ Encode fake_encoder(std::shared_ptr<Script> script) {
         script->last_due = task.due;
         script->last_tiles = task.tiles;
         script->last_sharp = task.shown && task.shown->all_sharp();
+        script->last_quality = task.quality;
+        script->offered |= task.offer_quality;
+        script->text_due |= task.due && script->last_sharp && task.quality == staff_console::Quality::text;
         EncodedPicture made;
         if (!wanted()) { made.outcome = Encoding::cancelled; return made; }
         if (!script->next.empty()) {
@@ -439,11 +444,11 @@ struct World {
         made.link.fill(3);
         agent.say(made);
     }
-    World& start() {
+    World& start(bool with_permit = true) {
         open();
         begin();
         give_helper(5);
-        permit();
+        if (with_permit) permit();
         relay.join(*attempt->transport());
         host_asked = viewer_asked = port.time.monotonic;
         noticed = visible = port.media.size();
@@ -1816,6 +1821,51 @@ void new_beginnings() {
     }
 }
 
+void quality_choices() {
+    using staff_console::Quality;
+    const auto choose = [](World& it, const staff_console::FrameRef& frame, Quality quality) {
+        staff_console::Message choice;
+        choice.op = staff_console::Op::quality;
+        choice.generation = frame.stamp.generation;
+        choice.mapping = frame.stamp.mapping;
+        choice.frame = frame.id;
+        choice.quality = quality;
+        it.relay.answer(choice);
+    };
+    {
+        World it;
+        it.desktop(wide, high);
+        it.talking = false;
+        it.start(false);
+        staff_console::FrameRef early{{1, 1}, {}};
+        early.id[7] = early.id[8] = 1;
+        choose(it, early, Quality::text);
+        it.run(100);
+        check(it.active() && !it.viewer_mapping && !it.script->asked, "no permit means no painted desktop or choice");
+        it.talking = true;
+        it.permit();
+        check(it.until([&] { return it.may_type(); }) && it.script->offered && it.script->last_quality == Quality::automatic,
+              "a premature preference cannot carry into the first screen");
+    }
+    Desk it;
+    it.run(180);
+    const auto frame = *it.acknowledged;
+    const int before = it.pictures;
+    choose(it, frame, Quality::text);
+    check(it.until([&] { return it.pictures > before; }, 400) && it.script->text_due && it.script->last_quality == Quality::text,
+          "Sharper text makes a still, already sharp desktop due before the ordinary refresh");
+    it.run(80);
+    choose(it, *it.acknowledged, Quality::faster);
+    it.run(200);
+    check(it.script->last_quality == Quality::faster && it.script->last_room <= faster_bytes, "a new choice reaches the encoder");
+    it.sees->layout = 9;
+    check(it.until([&] { return it.viewer_generation > frame.stamp.generation && it.may_type(); }) &&
+          it.script->last_quality == Quality::automatic, "the next desktop starts in Automatic");
+    choose(it, frame, Quality::text);
+    it.run(200);
+    check(it.active() && it.script->last_quality == Quality::automatic && it.stage.typed.empty(), "an old choice settles nothing and is never typed");
+}
+
 // First only looking, then typing as well. The viewer is told with a new screen, whichever way the Agent says it.
 void control_comes_later() {
     for (const bool desk : {false, true}) for (const bool revoked : {false, true}) {
@@ -2482,7 +2532,7 @@ void real_pictures() {
 // Without arguments everything runs. With some, only the groups that they name.
 int main(int count, char** values) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || !crypto::ready()) return 1;
-    const std::vector<std::pair<std::string, void (*)()>> groups{{"whole", whole}, {"permissions", permissions}, {"helpers", helpers}, {"stops", stops}, {"typing", typing}, {"chaos", chaos}, {"real_pictures", real_pictures}, {"silences", silences},
+    const std::vector<std::pair<std::string, void (*)()>> groups{{"quality_choices", quality_choices}, {"whole", whole}, {"permissions", permissions}, {"helpers", helpers}, {"stops", stops}, {"typing", typing}, {"chaos", chaos}, {"real_pictures", real_pictures}, {"silences", silences},
         {"slow_recovery", slow_recovery}, {"bursts", bursts}, {"one_picture_in_the_queue", one_picture_in_the_queue}, {"stops_in_silence", stops_in_silence}, {"late_receipts", late_receipts}, {"new_beginnings", new_beginnings},
         {"control_comes_later", control_comes_later}, {"placements", placements}, {"outcomes", outcomes}, {"reasons", reasons}, {"departures", departures}, {"first_failures", first_failures}, {"pauses", pauses}, {"only_the_viewer_waits", only_the_viewer_waits}, {"slow_lines", slow_lines}, {"long_day", long_day}, {"storms", storms}};
     const std::set<std::string> wanted(values + 1, values + count);
