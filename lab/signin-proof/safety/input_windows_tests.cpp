@@ -229,7 +229,7 @@ struct Session {
         message.body.assign(text.begin(), text.end());
         const auto inner = staff_console::encode(message, staff_console::Direction::viewer_to_host);
         check(inner.has_value(), "a record that a viewer could write");
-        std::vector<std::uint8_t> all{'F', 'V', 'I', '1'};
+        std::vector<std::uint8_t> all(staff_console::proof_magic.begin(), staff_console::proof_magic.end());
         staff_console::detail::write32(all, op == staff_console::Op::input ? static_cast<std::uint32_t>((now_us() - taken_at) / 1'000) : 0);
         all.insert(all.end(), inner->begin(), inner->end());
         all.resize(all.size() + staff_console::signature_bytes, 1);

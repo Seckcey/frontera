@@ -91,7 +91,7 @@ struct Relay {
         host->opened(Lane::media);
         const auto body = "{\"type\":\"frontera-manifest-v2\",\"sid\":\"" + scope.session + "\",\"binding\":\"" + scope.binding + "\",\"purpose\":\"staff\",\"viewerOrigin\":\"" + scope.viewer_origin + "\",\"hostOrigin\":\"" +
             scope.host_origin + "\",\"viewerKx\":\"" + to_base64url(viewer.open) + "\",\"hostKx\":\"" + host->exchange_key() + "\",\"viewerSign\":\"" + to_base64url(viewer_signing.open) + "\",\"hostSign\":\"" +
-            host->signing_key() + "\",\"hardExpiryMs\":" + std::to_string(scope.hard_expiry) + (console ? ",\"payload\":\"frontera_console_v1\"}" : "}");
+            host->signing_key() + "\",\"hardExpiryMs\":" + std::to_string(scope.hard_expiry) + (console ? ",\"payload\":\"frontera_console_v2\"}" : "}");
         host->text(Lane::control, *sign_envelope(body, authority.secret));
         manifest = crypto::sha256(view_of(body));
         digest = to_base64url(manifest);
@@ -124,7 +124,7 @@ struct Relay {
     std::array<std::uint8_t, 16> nonce_of_picture() { std::array<std::uint8_t, 16> made{}; made.fill(static_cast<std::uint8_t>(++nonces_of_pictures ? nonces_of_pictures : ++nonces_of_pictures)); return made; }
     Bytes sign(const staff_console::Message& message, const crypto::SigningPair* by = nullptr) {
         const auto inner = *staff_console::encode(message, staff_console::Direction::viewer_to_host);
-        Bytes proof{'F', 'V', 'I', '1'};
+        Bytes proof(staff_console::proof_magic.begin(), staff_console::proof_magic.end());
         staff_console::detail::write32(proof, message.op == staff_console::Op::input ? painted_ms : 0);
         proof.insert(proof.end(), inner.begin(), inner.end());
         proof.resize(proof.size() + staff_console::signature_bytes);

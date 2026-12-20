@@ -1772,7 +1772,7 @@ test('the overall pre-claim deadline cancels an indefinitely pending authorizati
 
 // ---- a session that follows the Windows screen
 
-const PAYLOAD = 'frontera_console_v1';
+const PAYLOAD = 'frontera_console_v2';
 
 interface ConsoleHarness {
   activate: (allow: boolean) => void;
@@ -1819,7 +1819,7 @@ test('a session that follows the Windows screen starts only when the page and th
     expect(posts.map((it) => it.get('action')), `mark "${mark}"`).toEqual(['stop']);
     expect((await getHarnessSummary(page)).prepareCalls).toBe(0);
   }
-  for (const [mark, payload] of [['console', undefined], ['console', 'frontera_console_v2'], ['console', null], [undefined, PAYLOAD], [undefined, '']] as const) {
+  for (const [mark, payload] of [['console', undefined], ['console', 'frontera_console_v1'], ['console', null], [undefined, PAYLOAD], [undefined, '']] as const) {
     const { posts } = await openWith(page, mark, payload);
     await expect(page.locator('#ft-status'), `${mark} ${payload}`).toHaveText(mismatch);
     expect(posts.map((it) => it.get('action'))).toEqual(['connect', 'progress', 'viewer', 'stop']);
@@ -1861,7 +1861,7 @@ test('Stop can be reached on every screen, and the end says why', async ({ page 
   const screen = (kind: string, coverage: string, turn: number): Promise<void> => page.evaluate(async ({ kind, coverage, turn }) => {
     const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
     h.console({ op: 'switch', generation: turn, mapping: 0 });
-    h.console({ op: 'screen', generation: turn, mapping: turn, kind, coverage, width: 400, height: 250 });
+    h.console({ op: 'screen', generation: turn, mapping: turn, kind, coverage, width: 400, height: 250, control: true });
     h.console({ op: 'frame', generation: turn, mapping: turn, frame: new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(turn)]), jpeg: new Uint8Array(await h.makeQuadrantJpeg(400, 250)) });
   }, { kind, coverage, turn });
 
