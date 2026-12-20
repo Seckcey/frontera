@@ -161,11 +161,13 @@ struct Helper {
                 link.send(news);
             }
         }
-        if (ask && (stopping || now - asked_at >= 20'000)) {
+        // Like the real one, it shows a screen only with leave for that very screen, which is also what opens it for input. Nobody waits for that for ever.
+        const bool may = ask && leave.stamp == ask->stamp && now < leave.until;
+        if (ask && (stopping || now - asked_at >= (may ? 20'000u : 500'000u))) {
             SlotMessage news;
             news.op = SlotOp::answer;
             news.ask = *std::exchange(ask, std::nullopt);
-            if (!stopping && news.ask.context == front) {
+            if (!stopping && may && news.ask.context == front) {
                 const secure_console::SlotHeader header{secure_console::slot_magic, ++publication, news.ask.number, width, height};
                 std::memcpy(memory.data(), &header, sizeof(header));
                 for (std::size_t at = 0; at < std::size_t{width} * height * 4; ++at) memory[secure_console::slot_header_bytes + at] = at % 4 == 3 ? 255 : color_of(front, static_cast<int>(at % 4));
