@@ -278,9 +278,9 @@ public:
         if (desktop == Desktop::other) return agent_link::Keys::unknown;
         if (!seat_.in_front()) {
             interruptions_ = nullptr;
-            if (!seat_.move()) return agent_link::Keys::unknown;
-            interruptions_ = watch_interruptions(seat_.desktop());
+            if (!seat_.move()) return agent_link::Keys::unknown; // For example while the PC is locked. Then the desktop from before comes back without another move.
         }
+        if (!interruptions_) interruptions_ = watch_interruptions(seat_.desktop());
         return keys_held([&] { return access(desktop); }, [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; });
     }
 

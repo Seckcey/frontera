@@ -491,6 +491,32 @@ void watched(int rounds) {
     check(!clear && down && unknown, "never called clear: " + std::to_string(clear));
 }
 
+// A desktop that this program may not open, as while the PC is locked or asks for an approval. Nobody can say anything then, and once the
+// ordinary one is back, it can be watched as before.
+void watched_again() {
+    const HDESK home = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+    SECURITY_DESCRIPTOR nobody{};
+    ACL empty{};
+    check(home && InitializeAcl(&empty, sizeof(empty), ACL_REVISION) && InitializeSecurityDescriptor(&nobody, SECURITY_DESCRIPTOR_REVISION) && SetSecurityDescriptorDacl(&nobody, TRUE, &empty, FALSE), "nobody may open it");
+    SECURITY_ATTRIBUTES closed{sizeof(closed), &nobody, FALSE};
+    const HDESK shut = CreateDesktopW(L"FronteraInputShut", nullptr, nullptr, 0, GENERIC_ALL, &closed);
+    check(shut != nullptr, "a desktop that is shut");
+    struct Back { HDESK to; ~Back() { SwitchDesktop(to); } } back{home};
+    bool before = false, meanwhile = true, after = false;
+    std::thread([&] {
+        const auto keyboard = windows_keys();
+        const auto told = [&] { return keyboard->read(Desktop::standard) != agent_link::Keys::unknown; };
+        before = until(told);
+        meanwhile = !SwitchDesktop(shut) || !until([] { return !in_front(L"Default"); }) || told() || told();
+        SwitchDesktop(home);
+        after = until(told);
+    }).join();
+    CloseDesktop(shut);
+    CloseDesktop(home);
+    check(before && !meanwhile && after, "the keyboard can be watched, then nobody can say anything, and then it can be watched again");
+    std::cout << "a desktop that nobody may open: the keyboard can be watched again afterwards\n";
+}
+
 // What Windows says about a box after a character: that it still has the keyboard, that it is closed, or nothing at all.
 void boxes() {
     Page page;
@@ -540,6 +566,7 @@ int main(int count, char** values) {
         if (focus) {
             typing(count > 2 ? std::stoi(values[2]) : 100);
             watched(count > 2 ? std::stoi(values[2]) : 100);
+            watched_again();
             boxes();
         }
         std::cout << "Frontera input on this Windows (native) passed " << checks << " checks" << (focus ? ", with real keys and clicks" : ", without any key or click") << '\n';
