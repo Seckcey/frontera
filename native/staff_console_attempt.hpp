@@ -69,6 +69,7 @@ public:
     static constexpr double fresh_ms = 250;  // Older facts about Windows allow nothing.
     static constexpr double picture_ms = 500; // How old a picture may get. It also needs leave all the while: a gap ends its screen.
     static constexpr double pace_ms = 100;   // Between two pictures.
+    static constexpr double better_ms = 200; // Between two whole pictures of the same screen, when the second one can only be sharper.
     static constexpr double poll_ms = 5;     // While a helper or the encoder is busy.
     // Events that wait here, and those that the helper has. After a short silence all come at once that were made in it, and the viewer
     // goes on sending for `slow_ms`. They then leave at the rate that the helper takes.
@@ -104,6 +105,7 @@ private:
     void encode(CaptureAnswer& answer, double judged);
     void publish(EncodedPicture& made);
     void mind_line();
+    void hold_input();
     void clean();
     void type();
     void hear_input();
@@ -156,11 +158,14 @@ private:
     Reference shown_;                // Nothing on a new screen, so it begins with a whole picture.
     std::optional<Pending> pending_; // On its way. Nothing else is made or sent meanwhile.
     staff_console::FrameId encoding_over_{}; // The picture that the encoder compares with.
+    std::size_t encoding_room_ = 0, whole_room_ = 0; // What it may use now, and what the last whole picture could use.
 
     staff_console::LineWatch line_;
+    bool helper_knows_ = false; // It has heard of this screen, with the first picture that was painted on it.
     bool let_go_ = true; // After the line has fallen silent: the helper has nothing more to let go of.
     double let_go_by_ = 0;
     bool announced_control_ = false; // What the viewer was told with this screen.
+    std::optional<double> left_by_;  // Until when the helper has to say that everything of the last screen came back.
 
     struct Typed { // One event that still waits for its turn, or the word that a picture was painted. It is wiped when it goes.
         staff_console::FrameRef frame;

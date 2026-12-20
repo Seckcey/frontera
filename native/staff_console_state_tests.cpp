@@ -188,6 +188,16 @@ void silence_is_no_withdrawal() {
     gap.state.suspend();
     check(!gap.state.begin_input(20, gap.frame, 2, 1, Effect::none, 0) && gap.state.stamp().generation == 2, "a number that is missing ends the screen, also in a silence");
 
+    Shown unsent; // One that could not be given to the helper. The next one gets its number, also on another screen.
+    const auto number = unsent.state.begin_input(20, unsent.frame, 1, 1, Effect::down, 7);
+    unsent.state.input_not_sent(number);
+    check(number && unsent.state.restart(21) && !unsent.state.owed() && unsent.state.screen(22), "what never left is owed by nobody");
+    unsent.picture(23, 2);
+    check(unsent.state.begin_input(24, unsent.frame, 1, 1, Effect::none, 0) == number, "and its number is free");
+    const auto next = unsent.state.pass_input(Effect::none, 0);
+    unsent.state.input_not_sent(number);
+    check(next == number + 1 && unsent.state.pass_input(Effect::none, 0) == number + 2, "but never one that is followed by another");
+
     // What was let go of is owed by nobody when the screen changes.
     for (const bool let_go : {true, false}) {
         Shown held;

@@ -251,6 +251,9 @@ public:
         return next_dispatch_;
     }
 
+    // It never left this process, so its number is free again. The helper takes only the next one, also on the next screen.
+    void input_not_sent(std::uint32_t dispatch) { if (dispatches_.erase(dispatch) && dispatch == next_dispatch_) --next_dispatch_; }
+
     // Windows took the event, refused it, or nobody can tell. A key is released only when its release was delivered. `stays` is false
     // for a key that has gone down and is up again already.
     bool complete_input(Time now, const Scope& scope, std::uint32_t dispatch, Delivery delivery, bool stays = true) {

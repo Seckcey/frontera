@@ -100,6 +100,7 @@ void ConsoleAttempt::take(const control::Message& message) {
         hear_input(); // Its last words can still be here.
         // What was still on its way or held down is lost with it. The state knows that, and says so below.
         helper_.reset(); // Its process has ended, so nothing of it can still write to the shared memory.
+        left_by_.reset();
         under_way_.clear();
         typed_.clear();
         helper_id_ = 0;
@@ -300,19 +301,24 @@ void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     const bool later = static_cast<Time>(std::floor(begun_)) >= line_.heard();
     const auto room = stopping_ || pending_ || !later ? 0 : transport_->record_room();
     // The next capture would be as slow as this one. When that would be too late for a resting screen, this one goes out.
-    const bool due = state_->needs_frame() || line_.hurries() || judged + std::max(pace_ms, judged - begun_) >= published_at_ + staff_console::timing::refresh_ms;
+    const bool late = judged + std::max(pace_ms, judged - begun_) >= published_at_ + staff_console::timing::refresh_ms;
     const auto left = picture_until_ - sockets_.now().monotonic; // Leave can end sooner. Then its screen ends as well, and the encoder hears that.
     EncodeTask task;
+    task.tiles = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
+    // A screen without tiles gets better only with another whole picture. That is worth it when the last one had filled its room, and
+    // there is more room now.
+    const bool better = !task.tiles && room > whole_room_ && counts_.last_bytes * 2 >= whole_room_ && judged >= published_at_ + better_ms;
+    const bool due = state_->needs_frame() || line_.hurries() || late || better;
     task.ref = {scope_, 0, helper_id_, answer.ask.desktop, answer.ask.stamp, answer.ask.context, {}, capture_, GetTickCount64()};
     task.picture = std::move(answer.picture);
     task.room = room;
     task.until_ms = GetTickCount64() + static_cast<std::uint64_t>(std::max(left, 0.0));
-    task.tiles = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
     task.due = due;
     task.shown = shown_.shown;
     if (room && left > 0 && encoder_.begin(std::move(task))) {
         encoding_ = true;
         encoding_over_ = shown_.id;
+        encoding_room_ = room;
     } else state_->return_capture(now(), scope_, capture_);
 }
 
@@ -348,6 +354,7 @@ void ConsoleAttempt::publish(EncodedPicture& made) {
             pending_ = Pending{*frame, made.after};
             published_at_ = sockets_.now().monotonic;
             line_.published(now(), static_cast<Time>(std::floor(begun_)));
+            if (whole) whole_room_ = encoding_room_;
             counts_.whole += whole;
             counts_.tiles += count;
             counts_.last_bytes = bytes;
@@ -366,22 +373,31 @@ void ConsoleAttempt::painted(const Typed& word) {
     painted_at_ = word.at;
     const bool silent = line_.suspended();
     const bool goes_on = line_.acknowledged(static_cast<Time>(std::floor(word.at)), let_go_);
-    if (silent && !goes_on) return; // The helper hears only of the picture with which typing goes on.
-    if (silent) state_->resume();
-    if (helper_ && permit_ && permit_->control) helper_->painted(word.frame.stamp, word.proof);
+    if (silent && goes_on) state_->resume();
+    // In a silence the helper hears only of the picture with which typing goes on. But it counts the events of a screen from the first one
+    // on, so it has to know the screen before any of them comes.
+    if (!helper_ || !permit_ || !permit_->control || (silent && !goes_on && helper_knows_)) return;
+    helper_knows_ = helper_->painted(word.frame.stamp, word.proof) || helper_knows_;
+    if (silent && !goes_on) hold_input();
+}
+
+// The helper lets go of everything, and counts no picture from before this for any event.
+void ConsoleAttempt::hold_input() {
+    held_.clear();
+    let_go_ = !(helper_ && helper_->suspend());
+    let_go_by_ = sockets_.now().monotonic + staff_console::timing::local_settle_ms;
 }
 
 // The line can fall silent, and that takes no permission away. The helper lets go of everything, what comes late is never typed, and the
 // screen, the numbers of its events and the picture under its tiles all stay. LineWatch says when typing goes on.
 void ConsoleAttempt::mind_line() {
-    if (stopping_ || !transport_ || !state_->showing()) return;
-    line_.renewed(static_cast<Time>(std::floor(transport_->peer_renewed_at())));
+    if (stopping_ || !transport_) return;
+    line_.renewed(static_cast<Time>(std::floor(transport_->peer_renewed_at()))); // Also between two screens, or the next one would begin with a gap.
+    if (!state_->showing()) return;
     if (line_.suspend(now())) {
         ++counts_.silence;
         state_->suspend();
-        held_.clear();
-        let_go_ = !(helper_ && helper_->suspend());
-        let_go_by_ = sockets_.now().monotonic + staff_console::timing::local_settle_ms;
+        hold_input();
     }
     if (let_go_) return;
     if (helper_ && helper_->let_go()) {
@@ -495,7 +511,7 @@ void ConsoleAttempt::type() {
         if (number) {
             sent = allowed(sockets_.now().monotonic) && permit_->control && helper_ && helper_->dispatch(event.frame.stamp, number, static_cast<std::uint64_t>(cutoff() * 1'000), event.proof); // How old it may be is for the helper to say, which knows when the picture was taken.
             if (sent) under_way_.push_back({number, word.matters, word.effect, word.slot});
-            else state_->complete_input(now(), scope_, number, staff_console::Delivery::refused); // It never left.
+            else state_->input_not_sent(number);
         }
         typed_.pop_front();
         if (!sent && word.matters) pause_input(leaves_down(word));
@@ -528,6 +544,9 @@ void ConsoleAttempt::hear_input() {
         if (answer->delivery == staff_console::Delivery::refused && word.matters) pause_input(leaves_down(word));
     }
     if (helper_->input_lost()) input_lost_ = true;
+    // Also when nothing was held as far as anybody here knows. No other screen opens before the helper has said so.
+    if (left_by_ && helper_->input_settled()) left_by_.reset();
+    if (left_by_ && sockets_.now().monotonic >= *left_by_) input_lost_ = true;
     if (input_lost_ && !stopping_) return stop(End::revoked, "input_unsettled"); // Nobody can say what became of a key, so nobody goes on.
     if (helper_->input_closed() && !stopping_) begin_anew();
 }
@@ -539,8 +558,11 @@ void ConsoleAttempt::leave_screen() {
     shown_ = {};
     pending_.reset();
     line_.left();
+    helper_knows_ = false;
     let_go_ = true; // From here on the helper's word about the whole screen counts.
-    if (helper_) helper_->leave_input();
+    if (!helper_) return;
+    helper_->leave_input();
+    if (!left_by_ && !helper_->input_settled()) left_by_ = sockets_.now().monotonic + staff_console::timing::local_settle_ms;
 }
 
 // The same screen once more, over the same connection. It begins with a whole picture that the technician has to see first, and only
