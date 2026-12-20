@@ -914,24 +914,25 @@ void late_releases() {
     }
 }
 
-// An event that waits keeps what it came with: its picture, and the moment at which it is too late. Leave has to be there without
-// any gap, and then a newer one is as good as the one that it came under.
+// A waiting event expires at its original permit or 250 ms, whichever arrives first. Continuous renewal never extends it.
 void waiting() {
     const auto permit = [](World& it, std::uint64_t lasts) { it.permit(lasts); };
-    const std::tuple<const char*, std::function<void(World&)>, bool, bool> cases[] = { // What happens meanwhile, whether the letter is typed, and whether the screen goes on.
+    struct Case { const char* what; std::function<void(World&)> happens; bool typed, goes_on; std::uint64_t initial = 100'000; };
+    const Case cases[] = { // What happens meanwhile, whether the letter is typed, and whether the screen goes on.
         {"nothing", [](World&) {}, true, true},
         {"another box, and the technician sees that", [](World& it) { show_other_box(*it.stage); check(it.show(), "the new picture is painted"); }, false, false},
-        {"almost a quarter of a second, with leave all the time", [](World& it) { it.pass(249'999); }, true, true},
-        {"a quarter of a second, with leave all the time", [](World& it) { it.pass(250'000); }, false, false},
-        {"leave is renewed just before it ends", [=](World& it) { *it.now += 99'999; permit(it, 100'000); *it.now += 99'999; permit(it, 100'000); }, true, true},
+        {"almost a quarter of a second, with leave all the time", [](World& it) { it.pass(249'999); }, true, true, 300'000},
+        {"a quarter of a second, with leave all the time", [](World& it) { it.pass(250'000); }, false, false, 300'000},
+        {"renewed, before the original cutoff", [=](World& it) { *it.now += 99'999; permit(it, 100'000); }, true, true},
+        {"renewed, at the original cutoff", [=](World& it) { *it.now += 99'999; permit(it, 100'000); ++*it.now; }, false, false},
         {"leave ends", [](World& it) { *it.now += 100'000; }, false, false},
         {"leave ends, and new leave comes at the same moment", [=](World& it) { *it.now += 100'000; permit(it, 100'000); }, false, false},
         {"a withdrawal, and then leave for the next screen", [=](World& it) { it.input->withdraw(); it.permission.stamp = {2, 2}; permit(it, 250'000); }, false, true},
     };
     for (const bool at_the_end : {false, true}) // The letter waits for its turn, or it is the one that is about to be typed.
-        for (const auto& [what, happens, typed, goes_on] : cases) {
+        for (const auto& [what, happens, typed, goes_on, initial] : cases) {
             World it;
-            permit(it, 100'000);
+            permit(it, initial);
             std::atomic<bool> there{false}, go{false};
             it.stage->at = [&, at_the_end, done = false](InputStage here) mutable { if (here == (at_the_end ? InputStage::before_delivery : InputStage::queued) && !std::exchange(done, true)) { there = true; while (!go) Sleep(0); } };
             if (!at_the_end) it.say(World::move(10, 10)); // Nobody misses this one when it is refused.
@@ -1793,7 +1794,9 @@ void lanes() {
         message.dispatch = ++it.dispatched;
         message.until = *it.it.now - 9'000;
         it.hear(std::move(message));
-        check(it.until([&] { return it.count(Op::result) == 1; }) && last(it).outcome == InputOutcome::delivered && it.it.typed() == "+65 -65", "only the Agent's own word to this helper counts");
+        check(it.until([&] { return it.count(Op::result) == 1; }) && it.said.front().op == Op::result &&
+              it.said.front().outcome == InputOutcome::refused && it.count(Op::input_closed) == 1 && it.it.typed().empty(),
+              "an expired peer cutoff shortens the helper permission and ends sensitive typing");
     }
     {
         Lane it(ScreenKind::sign_in);

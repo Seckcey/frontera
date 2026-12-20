@@ -27,7 +27,7 @@ public:
     void reset(double at) {
         sent_.clear();
         receipt_.reset();
-        reference_ = proposal_ = highest_ = {};
+        highest_ = {};
         painted_ = at;
         quiet_ = at;
         changed_ = false;
@@ -41,6 +41,8 @@ public:
     void issued(IssuedPicture picture) {
         if (sent_.size() == capacity) sent_.pop_front();
         highest_ = picture.id;
+        changed_ = true;
+        if (!picture.complete && sent_.size() >= 2) reduce();
         sent_.push_back(picture);
     }
     void completed(const PictureId& id) {
@@ -57,7 +59,6 @@ public:
         const bool gap = found != sent_.begin();
         receipt_ = *found;
         sent_.erase(sent_.begin(), std::next(found));
-        if (id == proposal_) { reference_ = id; proposal_ = {}; }
         const double trip = now - receipt_->ticket.began;
         if (gap || (trip > 400 && ++slow_ >= 2)) reduce();
         else if (trip <= 400) {
@@ -71,7 +72,7 @@ public:
         if (receipt_->bytes * 2 >= target_ && trip > 0)
             rate_ = std::clamp(static_cast<double>(receipt_->bytes) / trip, 1.0, 512.0);
         painted_ = now;
-        changed_ = false;
+        changed_ = !sent_.empty() || acquired_ > receipt_->ticket.began;
         return Result::accepted;
     }
     double input_until(const PictureId& id, double arrived, std::uint32_t dwell) const {
@@ -85,7 +86,11 @@ public:
         target_ = target_ > 16384 ? 16384 : 8192;
         clean_ = slow_ = 0;
     }
-    std::size_t budget() const { return std::min(target_, static_cast<std::size_t>(80 * rate_)); }
+    // Reserve header + tag for every piece, including the last short one.
+    std::size_t budget() const {
+        const auto wire = std::min(target_, static_cast<std::size_t>(80 * rate_));
+        return wire / 1098 * 900 + (wire % 1098 > 198 ? wire % 1098 - 198 : 0);
+    }
     bool room(double now, std::size_t buffered, std::size_t bytes) {
         if (buffered >= 16384 && !waiting_) { reduce(); waiting_ = true; }
         if (waiting_ && buffered >= 4096) return false;
@@ -105,14 +110,11 @@ public:
     bool changed() const { return changed_; }
     double last_source() const { return acquired_; }
     PictureId highest() const { return highest_; }
-    PictureId proposal() const { return proposal_; }
-    PictureId reference() const { return reference_; }
-    void propose(PictureId id) { proposal_ = id; }
 
 private:
     std::deque<IssuedPicture> sent_;
     std::optional<IssuedPicture> receipt_;
-    PictureId reference_{}, proposal_{}, highest_{};
+    PictureId highest_{};
     double painted_{}, acquired_{}, quiet_{}, tokens_ = 40960, rate_ = 512;
     std::size_t target_ = 40960;
     int slow_{}, clean_{};

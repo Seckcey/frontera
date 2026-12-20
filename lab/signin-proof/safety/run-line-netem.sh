@@ -21,7 +21,7 @@ printf '%s\n' '#pragma once' '#include <sodium.h>' '#define SecureZeroMemory sod
 (
     cd "$root"
     "${CXX:-g++}" -std=c++20 -O2 -pthread -I"$work/include" -include cstring -include limits \
-        "$here/line_peer.cpp" native/staff_peer_{transport,records,crypto}.cpp -lsodium -o "$work/line_peer"
+        "$here/line_peer.cpp" native/staff_peer_{transport,records,crypto}.cpp native/staff_{direct_host,rtc_peer}.cpp "$here/played_rtc.cpp" -lsodium -o "$work/line_peer"
     # The loopback-only stand-in has no qualified private interface.
     web/node_modules/.bin/esbuild web/tests/console-line-page.ts --define:qualifiedFronteraProfile=undefined --bundle --platform=browser --target=es2022 --outfile="$work/page.js"
     cd server

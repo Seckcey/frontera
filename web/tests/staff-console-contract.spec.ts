@@ -617,7 +617,7 @@ test('identifiers are copied even when they arrive in a shared Buffer', () => {
 
 test('FC03 ViewerStopped and Ended use the original clocks, exact nested proof and clean settlement',async()=>{
   await sodium.ready;
-  for(const scenario of ['normal','late notice','2500','3000','old debt','rewind','conflict','substitute','negative','forged host','hard expiry']){
+  for(const scenario of ['normal','late notice','2500','sleep','3000','old debt','rewind','conflict','substitute','negative','forged host','hard expiry']){
     const authority=sodium.crypto_sign_keypair(), host=sodium.crypto_sign_keypair(), viewer=sodium.crypto_sign_keypair();
     const session={digest:new Uint8Array(32).fill(9),epoch:0,generation:0,mapping:0};
     const challenge=new Uint8Array(32).fill(8);
@@ -626,12 +626,12 @@ test('FC03 ViewerStopped and Ended use the original clocks, exact nested proof a
       deadline:Math.min(hard,13000),challenge:token},authority.privateKey);
     let clock=0;
     const receipts:Uint8Array[]=[];
-    const stop=new DirectStop(session.digest,hard,{mono:()=>clock,wall:()=>10000+clock},viewer.privateKey.slice(),
+    const stop=new DirectStop(session.digest,hard,{mono:()=>scenario==='sleep'?0:clock,wall:()=>10000+clock},viewer.privateKey.slice(),
       (role,b,s)=>sodium.crypto_sign_verify_detached(s,b,role===Sender.Authority?authority.publicKey:role===Sender.Host?host.publicKey:viewer.publicKey),
       wire=>{receipts.push(wire);return true;});
     stop.begin(true);
     if(scenario!=='late notice')stop.receive(notice());
-    clock=scenario==='2500'?2500:2499;
+    clock=['2500','sleep'].includes(scenario)?2500:2499;
     stop.settled(scenario!=='old debt');
     if(scenario==='rewind')clock--;
     if(scenario==='conflict'){
@@ -639,7 +639,7 @@ test('FC03 ViewerStopped and Ended use the original clocks, exact nested proof a
     }
     stop.receive(notice());
     stop.receive(notice());
-    if(['2500','old debt'].includes(scenario)){expect(receipts).toHaveLength(0);continue;}
+    if(['2500','sleep','old debt'].includes(scenario)){expect(receipts).toHaveLength(0);continue;}
     expect(receipts).toHaveLength(1);
     expect(decodeDirect(receipts[0]!,Sender.Viewer)).toMatchObject({op:Op.ViewerStopped,settled:2499,flags:7});
     const h=signDirect({...session,challenge,role:Sender.Host,op:Op.HostStopped,flags:7,settled:1},

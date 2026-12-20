@@ -15,7 +15,7 @@ bool fresh(DirectSession& v, const RtcDescription& d) {
     const auto unique = [&](const std::string& value) {
         return v.credentials.insert(crypto::sha256({reinterpret_cast<const std::uint8_t*>(value.data()), value.size()})).second;
     };
-    return unique(d.username) && unique(d.password) && v.credentials.insert(crypto::sha256(d.fingerprint)).second;
+    return v.credentials.size() < 384 && unique(d.username) && unique(d.password) && v.credentials.insert(crypto::sha256(d.fingerprint)).second;
 }
 }
 
@@ -104,7 +104,7 @@ void PeerTransport::direct_switch(bool screen, bool rtc) {
     observer_.freeze(true);
     if (!running()) return;
     if (!rtc && v_->trial) {
-        if (!v_->active) {
+        if (!v_->active && v_->trial->local) {
             auto cancel = make_record(Op::abandon, v_->trial->epoch);
             cancel.reason = 5;
             if (!direct_send(std::move(cancel))) return;
@@ -161,7 +161,7 @@ void PeerTransport::direct_abandon(std::uint8_t reason, bool notify) {
         direct_close();
         return;
     }
-    if (notify) {
+    if (notify && v_->trial->local) {
         auto r = make_record(Op::abandon, v_->trial->epoch);
         r.reason = reason;
         if (!direct_send(std::move(r))) return;
@@ -190,7 +190,7 @@ void PeerTransport::direct_signal(const Record& r) {
         t.remote_end = true;
     } else if (r.op == Op::candidate) {
         const auto candidate = candidate_text(r.candidate);
-        if (!t.remote || t.remote_end || t.theirs.size() >= 32 || !candidate_ok(v_->rtc.profile, candidate, false, t.remote->username) ||
+        if (!t.remote || t.remote_end || !t.theirs.empty() || !candidate_ok(v_->rtc.profile, candidate, false, t.remote->username) ||
             !t.theirs.insert(candidate).second || !v_->port->candidate(candidate, t.local->mid)) return direct_abandon(3);
     } else fail("invalid_signal");
 }
@@ -231,7 +231,7 @@ void PeerTransport::direct_event(RtcEvent event) {
     }
     case RtcEvent::candidate: {
         const auto candidate = candidate_text(event.data);
-        if (!t.local || t.local_end || t.own.size() >= 32 || !candidate_ok(v_->rtc.profile, candidate, true, t.local->username) ||
+        if (!t.local || t.local_end || !t.own.empty() || !candidate_ok(v_->rtc.profile, candidate, true, t.local->username) ||
             !t.own.insert(candidate).second) return direct_abandon(3);
         auto r = make_record(Op::candidate, t.epoch);
         r.candidate = std::move(event.data);
@@ -245,7 +245,7 @@ void PeerTransport::direct_event(RtcEvent event) {
         break;
     case RtcEvent::connected: {
         if (!t.remote || t.paired || !candidate_ok(v_->rtc.profile, event.local, true, t.local->username) ||
-            !candidate_ok(v_->rtc.profile, event.remote, false, t.remote->username) ||
+            !candidate_ok(v_->rtc.profile, event.remote, false, t.remote->username, true) ||
             !std::any_of(t.own.begin(), t.own.end(), [&](const auto& value) { return same_candidate(value, event.local); }) ||
             !std::any_of(t.theirs.begin(), t.theirs.end(), [&](const auto& value) { return same_candidate(value, event.remote); })) return direct_abandon(3);
         t.paired = true;
@@ -341,6 +341,13 @@ void PeerTransport::direct_record(const MediaRecord& packet) {
     }
 }
 
+void PeerTransport::input_refused(std::uint32_t sequence) {
+    if (!v_ || !sequence || frozen() || !forwarding()) return;
+    auto reply = make_record(Op::input_refused);
+    reply.request = sequence;
+    direct_send(std::move(reply));
+}
+
 void PeerTransport::pause_direct(std::uint32_t request) {
     if (!v_ || frozen() || !forwarding()) return;
     if (screen_.kind != staff_console::ScreenKind::ordinary) {
@@ -401,7 +408,12 @@ void PeerTransport::direct_ack(const Record& r) {
         } else if (!r.recovery) {
             v_->recovery = id;
             v_->heard = now.monotonic;
-        } else v_->recovery.reset();
+        } else {
+            // A viewer that submitted B holds it until a reliable decision.
+            // Do not leave it waiting if the host-side clocks disagree.
+            pause_direct();
+            return;
+        }
     }
     if (forwarding() && !observer_.console(read->message, r.proof)) refused();
 }
@@ -500,17 +512,11 @@ std::optional<staff_console::FrameRef> PeerTransport::direct_picture(View jpeg, 
         r.base.resize(24);
         r.codec = 1;
         r.config = 1;
-        r.flags = 3;
+        r.flags = 1;
         r.total = static_cast<std::uint32_t>(size);
         r.count = static_cast<std::uint16_t>((size + 899) / 900);
         r.whole_hash = bytes(crypto::sha256(tail.plain));
-        if (v_->window.proposal() != PictureId{}) {
-            auto cancel = make_record(Op::cancel_base);
-            cancel.frame = bytes(v_->window.proposal());
-            if (!direct_send(std::move(cancel))) return {};
-        }
-        v_->window.propose(*id);
-        v_->window.issued({ticket, *id, size, false});
+        v_->window.issued({ticket, *id, size + 198u * r.count, false});
         direct_flush();
     }
     return frame;
@@ -603,14 +609,25 @@ void PeerTransport::direct_control(View wire) {
         by_relay_ = by_relay_ || running();
         leave("remote_stop", false);
         if (phase_ != TransportPhase::stopping) return;
+        drop_media();
         v_->notice = bytes(wire);
         v_->challenge = *r;
         stop_by_ = std::min(stop_by_, now.monotonic + static_cast<double>(static_cast<std::int64_t>(r->deadline) - now.wall));
         if (tell(Evidence::stop, to_base64url(wire))) direct_confirm();
         return;
     }
-    if (r->op != Op::ended || r->ended > static_cast<std::uint64_t>(now.wall) || !v_->challenge ||
-        v_->challenge->challenge != r->challenge || r->ended < v_->challenge->started) return fail("invalid_ended_notice");
+    constexpr const char* reasons[] = {"", "stop_confirmed", "stop_unconfirmed", "join_timeout", "progress_timeout", "lease_expired", "hard_expiry", "lane_dropped"};
+    if (r->op != Op::ended || r->ended > static_cast<std::uint64_t>(now.wall) ||
+        (v_->challenge && (v_->challenge->challenge != r->challenge || r->ended < v_->challenge->started)))
+        return fail("invalid_ended_notice");
+    // A lost control lane can force a signed negative before any Stop
+    // challenge can be issued. Preserve its reason without granting credit.
+    if (!v_->challenge) {
+        if (r->reason == 1) return fail("invalid_ended_notice");
+        by_relay_ = by_relay_ || running();
+        return conclude({reasons[r->reason], r->reason > 2, true, false, manifest_->digest_text,
+                         static_cast<std::int64_t>(r->ended)}, to_base64url(wire));
+    }
     const auto check_proof = [&](Role role, View m, View sig) { return direct_verify(role, m, sig); };
     const bool clean = stopped_sent_ && cleanup_done_ && !cleanup_broken_ && !v_->unclean && !v_->barrier &&
         r->evidence.size() == 298 && crypto::same(View(r->evidence).first(149), v_->receipt) && now.monotonic >= v_->stop_at;
@@ -621,7 +638,6 @@ void PeerTransport::direct_control(View wire) {
     const auto after = port_.now();
     const bool yes = proved && within(hard_, after) && after.monotonic >= now.monotonic && after.wall >= now.wall &&
         after.monotonic < stop_by_ && after.wall - v_->stop_wall < 3000 && after.wall < static_cast<std::int64_t>(v_->challenge->deadline);
-    constexpr const char* reasons[] = {"", "stop_confirmed", "stop_unconfirmed", "join_timeout", "progress_timeout", "lease_expired", "hard_expiry", "lane_dropped"};
     conclude({r->reason == 1 && !yes ? "stop_unconfirmed" : reasons[r->reason], r->reason > 2, true, yes,
         manifest_->digest_text, static_cast<std::int64_t>(r->ended)}, to_base64url(wire));
 }

@@ -103,6 +103,7 @@ def count(plan, record, version, revision, browser):
     completed = stop and end == plan["duration"]
     keys = view["keys"]
     delivered = set()
+    clean_deliveries = set()
     previous = -1
     stale = repeated = 0
     pauses = [[int(fields[1]), fields[2] == "1"] for fields in map(str.split,host) if fields[0]=="pause"]
@@ -127,12 +128,29 @@ def count(plan, record, version, revision, browser):
         age = when - fired
         during_pause = any(a <= fired-start < b for a,b in blocked)
         crossed = any(fired-start < a <= when-start or a <= when-start < b for a,b in host_pauses)
-        stale += int(bool(wrong) or during_pause or crossed or age >= 1000 or age < -10 or
-                     (not duplicate and idx < previous))
+        invalid = bool(wrong) or during_pause or crossed or age >= 1000 or age < -10 or (not duplicate and idx < previous)
+        stale += int(invalid)
+        if not invalid and not duplicate:
+            clean_deliveries.add(idx)
         previous = max(previous, idx)
         delivered.add(idx)
     if completed and (not delivered or len(keys) < end//250-1):
         raise ValueError("keyboard observation missing or test driver starved")
+    if completed and payload == "frontera_console_v3":
+        # Each uninterrupted selection must deliver a visible picture and a
+        # successful action. A pre-measurement bootstrap is not a measured leg.
+        legs = []
+        for ts, name in view.get("routes", []):
+            if not legs or legs[-1][1] != name:
+                legs.append((ts, name))
+        if not legs or (plan.get("viewerUdp") is not None and not route["direct"]):
+            raise ValueError("missing route evidence")
+        for i, (ts, name) in enumerate(legs):
+            lo = max(start, ts)
+            hi = min(start+end, legs[i+1][0] if i+1 < len(legs) else start+end)
+            if lo < hi and (not any(lo <= t < hi for t, _ in view["paints"]) or
+                            not any(lo <= keys[j][0] < hi for j in clean_deliveries)):
+                raise ValueError("incomplete paint or input evidence on " + name)
     looks = view["looks"]
     def visual(select):
         return spans(looks, start, end, "live", select)

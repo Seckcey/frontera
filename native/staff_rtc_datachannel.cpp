@@ -17,6 +17,7 @@ class ChannelPort final : public RtcPort {
     std::mutex lock_;
     std::deque<RtcEvent> events_;
     std::string local_, remote_;
+    RtcProfile profile_;
     std::future<bool> cleanup_;
     bool paired_{}, done_{};
 
@@ -109,7 +110,9 @@ public:
         // The first ordinary desktop can appear well after Hello. Recheck
         // the interface inventory before allowing the library to gather.
         const auto current = private_profile();
-        if (!current.qualified() || current.local != profile.local || current.prefix != profile.prefix) return false;
+        if (!current.qualified() || current.local != profile.local || current.prefix != profile.prefix ||
+            current.interface_index != profile.interface_index || current.pair_pin != profile.pair_pin) return false;
+        profile_ = current;
         rtcInitLogger(RTC_LOG_NONE, nullptr);
         rtcConfiguration config{};
         config.bindAddress = profile.local.c_str();
@@ -134,6 +137,9 @@ public:
         return !closed_ && !failed_ && rtcSetRemoteDescription(pc_, std::string(sdp.begin(), sdp.end()).c_str(), "answer") >= 0;
     }
     bool candidate(std::string_view value, std::string_view mid) override {
+        // Validate the route before giving ICE a destination. In particular,
+        // never send the first check over a different adapter after a VPN change.
+        if (!pilot_route(profile_, value)) return false;
         return !closed_ && !failed_ && rtcAddRemoteCandidate(pc_, std::string(value).c_str(), std::string(mid).c_str()) >= 0;
     }
     std::optional<RtcEvent> next() override {

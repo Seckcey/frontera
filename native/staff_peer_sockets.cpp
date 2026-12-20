@@ -2,6 +2,7 @@
 
 #include <winhttp.h>
 #ifdef FRONTERA_TEST_CERTIFICATE
+#include <cstdio>
 #include <wincrypt.h>
 #endif
 
@@ -168,9 +169,19 @@ struct PeerSockets::Lane_ {
             it->sending = false;
             it->pump();
             break;
-        case WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE:
         case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
-        case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE: it->end(); break;
+#ifdef FRONTERA_TEST_CERTIFICATE
+            if (information && length >= sizeof(WINHTTP_ASYNC_RESULT))
+                std::fprintf(stderr, "Loopback WinHTTP error %lu\n", static_cast<WINHTTP_ASYNC_RESULT*>(information)->dwError);
+#endif
+            it->end(); break;
+        case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
+#ifdef FRONTERA_TEST_CERTIFICATE
+            if (information && length >= sizeof(DWORD))
+                std::fprintf(stderr, "Loopback TLS flags %lu\n", *static_cast<DWORD*>(information));
+#endif
+            it->end(); break;
+        case WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE: it->end(); break;
         default: break;
         }
     }

@@ -49,7 +49,7 @@ const (
 	DirectPauseRequest  DirectOp = 15
 	DirectPause         DirectOp = 16
 	DirectResume        DirectOp = 17
-	DirectCancelBase    DirectOp = 18
+	DirectInputRefused  DirectOp = 18
 	DirectNeedWhole     DirectOp = 19
 	DirectWssFrame      DirectOp = 20
 	DirectAck           DirectOp = 21
@@ -227,8 +227,8 @@ func (r *DirectRecord) layout(c *directCodec) bool {
 		c.fixed(&r.Echo, 24)
 		c.fixed(&r.Frame, 24)
 		return r.Role == DirectHost
-	case DirectCancelBase:
-		c.fixed(&r.Frame, 24)
+	case DirectInputRefused:
+		c.u32(&r.Request)
 		return r.Role == DirectHost
 	case DirectNeedWhole:
 
@@ -393,15 +393,15 @@ func (r DirectRecord) valid(signing bool) bool {
 		return r.Pause > 0
 	case DirectResume:
 		return r.Pause > 0 && directFrame(r.Frame, false) && directFrame(r.Echo, false) && directEarlier(r.Echo, r.Frame)
-	case DirectCancelBase:
-		return directFrame(r.Frame, false)
+	case DirectInputRefused:
+		return r.Request > 0
 	case DirectWssFrame:
 		return r.inner(r.Picture, 3) && directEarlier(r.Echo, r.Picture[13:37])
 	case DirectAck:
 		return r.Lease > 0 && (r.Recovery == 0 || r.Recovery == 1 && r.Pause != 0) && string(r.Proof[:4]) == "FVI2" && !directNonzero(r.Proof[4:8]) && r.inner(r.Proof[8:45], 4) && directNonzero(r.Proof[45:])
 	case DirectPiece:
 		return r.Lease > 0 && directFrame(r.Frame, false) && directGeometry(uint32(r.Width), uint32(r.Height)) &&
-			r.Codec == 1 && r.Config == 1 && (r.Flags == 1 || r.Flags == 3) && !directNonzero(r.Base) &&
+			r.Codec == 1 && r.Config == 1 && r.Flags == 1 && !directNonzero(r.Base) &&
 			r.Total > 37 && r.Total <= 245760 && uint32(r.Count) == (r.Total+899)/900 && r.Part < r.Count &&
 			directNonzero(r.WholeHash) && directEarlier(r.Echo, r.Frame) && len(r.Sealed) == 16+min(900, int(r.Total)-900*int(r.Part))
 	case DirectStop:

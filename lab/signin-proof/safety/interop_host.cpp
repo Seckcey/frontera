@@ -263,10 +263,11 @@ std::deque<std::string> lines;
 } // namespace
 
 int main(int count, char** values) {
-    const bool bridged = count == 3 && std::string_view(values[2]) == "line-pipe";
-    line_run = bridged || (count == 3 && std::string_view(values[2]) == "line");
+    const auto mode = count == 3 ? std::string_view(values[2]) : std::string_view{};
+    const bool bridged = mode == "line-pipe" || mode == "interop-pipe";
+    line_run = mode == "line-pipe" || mode == "line";
     std::array<std::uint8_t, 32> certificate{};
-    if ((count != 2 && !line_run) || std::strlen(values[1]) != 64 || !crypto::ready()) quit("start");
+    if ((count != 2 && !line_run && !bridged) || std::strlen(values[1]) != 64 || !crypto::ready()) quit("start");
     for (std::size_t at = 0; at < 32; ++at) certificate[at] = static_cast<std::uint8_t>(std::stoi(std::string(values[1] + 2 * at, 2), nullptr, 16));
     SocketOptions options;
     options.use_proxy = false;
@@ -277,7 +278,10 @@ int main(int count, char** values) {
     TransportPort& sockets = win ? static_cast<TransportPort&>(*win) : static_cast<TransportPort&>(pipes);
     Agent agent;
     Helper helper;
-    auto attempt = std::make_unique<ConsoleAttempt>(agent, sockets, [&](const control::Message&) { return std::make_unique<SharedHelper>(std::make_unique<End>(helper.wire, false), helper.memory); });
+    const bool v3 = GetEnvironmentVariableW(L"FRONTERA_TEST_V3", nullptr, 0) != 0;
+    auto attempt = std::make_unique<ConsoleAttempt>(agent, sockets, [&](const control::Message&) {
+        return std::make_unique<SharedHelper>(std::make_unique<End>(helper.wire, false), helper.memory);
+    }, windows_encoder(), v3 ? Payload::console_v3 : Payload::console);
 
     std::thread([] { for (std::string line; std::getline(std::cin, line);) { const std::scoped_lock held(reading); lines.push_back(line); } ExitProcess(3); }).detach();
 

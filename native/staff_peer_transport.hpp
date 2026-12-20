@@ -187,6 +187,7 @@ public:
     bool reserve_capture();
     void source_acquired();
     void abort_capture();
+    void input_refused(std::uint32_t sequence);
     void pause_direct(std::uint32_t request = 0);
     TransportPhase phase() const { return phase_; }
     const std::string& reason() const { return reason_; } // Why it ends, as soon as it does. The first reason stays.

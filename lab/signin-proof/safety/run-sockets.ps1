@@ -21,6 +21,7 @@ try {
 
 $start = New-Object Diagnostics.ProcessStartInfo $server, '-test.run=^TestPeerSocketFixture$'
 $start.UseShellExecute = $false
+$start.CreateNoWindow = $true
 $start.RedirectStandardInput = $start.RedirectStandardOutput = $true
 $start.EnvironmentVariables['FRONTERA_PEER_SOCKETS'] = '1'
 $process = [Diagnostics.Process]::Start($start)

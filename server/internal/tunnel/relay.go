@@ -1229,7 +1229,7 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 				h.syncState(h.now())
 				continue
 			}
-			if err := h.writeControl(laneCtx, lc.conn, msg, rem); err != nil {
+			if err := h.writeControl(laneCtx, lc.conn, msg, rem, kind); err != nil {
 				h.mu.Lock()
 				lc.abortSendLocked()
 				h.mu.Unlock()
@@ -1251,6 +1251,9 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 	}()
 
 	frameLim, byteLim, maxFrames, maxBytes := laneRateLimits(lc)
+	// Two Stop requests and two exact-length receipts get independent
+	// capacity. Their existing state, role and signature checks still apply.
+	stopSlots, receiptSlots := 2, 2
 	abortConn := !isCtrl
 	for {
 		typ, raw, err := lc.conn.Read(readCtx)
@@ -1259,9 +1262,20 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 		}
 		now := h.now()
 		binaryProof := isCtrl && h.sess.payload == PayloadConsoleV3 && typ == websocket.MessageBinary
+		reserved := false
+		if isCtrl && h.sess.payload == PayloadConsoleV3 {
+			switch {
+			case binaryProof && len(raw) == 149 && receiptSlots > 0:
+				reserved = true
+				receiptSlots--
+			case typ == websocket.MessageText && len(raw) <= 64 && stopSlots > 0 && isClientStopRequest(raw):
+				reserved = true
+				stopSlots--
+			}
+		}
 		okFrame := (typ == msgType || binaryProof) && len(raw) >= 1 && len(raw) <= lc.maxInFrameBytes &&
-			lc.inFrames.Add(1) <= maxFrames && lc.inBytes.Add(uint64(len(raw))) <= maxBytes &&
-			frameLim.allow(now, 1) && byteLim.allow(now, float64(len(raw)))
+			(reserved || lc.inFrames.Add(1) <= maxFrames && lc.inBytes.Add(uint64(len(raw))) <= maxBytes &&
+				frameLim.allow(now, 1) && byteLim.allow(now, float64(len(raw))))
 		if !okFrame {
 			if isCtrl {
 				if h.recordControlFault(lc, now) {
@@ -1482,12 +1496,16 @@ func (h *sessionHub) forwardMedia(srcRole Role, payload []byte) bool {
 
 // writeControl gives an ordinary frame the time that it has left. One that is still on its way when Stop begins gets no more of
 // Stop's time than any ordinary write always had, so that a silent line cannot hold up the end.
-func (h *sessionHub) writeControl(parent context.Context, conn laneSocket, payload []byte, timeout time.Duration) error {
-	if timeout > writeTimeout {
+func (h *sessionHub) writeControl(parent context.Context, conn laneSocket, payload []byte, timeout time.Duration, kind ctrlFrameKind) error {
+	grace := writeTimeout
+	if h.sess.payload == PayloadConsoleV3 && kind != ctrlFrameStop && kind != ctrlFrameEnded {
+		grace = 250 * time.Millisecond
+	}
+	if timeout > grace {
 		ctx, cancel := context.WithCancel(parent)
 		defer cancel()
 		defer context.AfterFunc(h.mediaCtx, func() { // Over as soon as Stop begins, or the session.
-			left := time.NewTimer(writeTimeout)
+			left := time.NewTimer(grace)
 			defer left.Stop()
 			select {
 			case <-left.C:

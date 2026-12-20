@@ -409,3 +409,60 @@ func TestDatagramFrozenPair(t *testing.T) {
 	}
 	t.Logf("frozen packets down/up %+v", a.counts)
 }
+
+// Virtual time only. A picture counts just once, after every distinct piece
+// arrives and only if a newer complete picture has not overtaken it.
+func TestCompletePictureReplay(t *testing.T) {
+	path := os.Getenv("FRONTERA_PICTURE_PLAN")
+	if path == "" {
+		t.Skip("set FRONTERA_PICTURE_PLAN to a private datagram plan")
+	}
+	for _, size := range []int{40960, 33436, 13414, 6608} {
+		r := readLineRun(t, path)
+		r.start = time.Unix(1, 0)
+		line, err := newDatagramLine(r, datagramFaults{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pieces := (size + 899) / 900
+		counts := make([]int, (r.Duration+99)/100)
+		var painted, submitted, latest int
+		var longest time.Duration
+		last := r.start
+		take := func(at time.Time) {
+			for _, p := range line.drain(at) {
+				id := int(binary.BigEndian.Uint32(p.Data))
+				counts[id-1]++
+				if counts[id-1] == pieces && id > latest {
+					painted++
+					latest = id
+					longest = max(longest, p.At.Sub(last))
+					last = p.At
+				}
+			}
+		}
+		for ms := int64(0); ms+150 < r.Duration; ms += 100 {
+			at := r.start.Add(time.Duration(ms) * time.Millisecond)
+			take(at)
+			for dir := 0; dir < 2; dir++ {
+				r.due(at, 256, dir)
+			}
+			submitted++
+			for off := 0; off < size; off += 900 {
+				packet := make([]byte, min(900, size-off)+198)
+				binary.BigEndian.PutUint32(packet, uint32(submitted))
+				if err := line.send(at, 0, packet, 150*time.Millisecond); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		finish := r.start.Add(time.Duration(r.Duration) * time.Millisecond)
+		take(finish)
+		longest = max(longest, finish.Sub(last))
+		c := line.counts[0]
+		if c.Overflow != 0 || c.Submitted != c.Expired+c.Delivered+c.Dropped || c.Copies != 0 || c.Submitted != uint64(submitted*pieces) || painted == 0 {
+			t.Fatal(c)
+		}
+		t.Logf("payload=%d wire=%d completed=%d/%d longest_gap_ms=%d", size, size+198*pieces, painted, submitted, longest.Milliseconds())
+	}
+}

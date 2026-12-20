@@ -1202,6 +1202,13 @@ func (h *StaffTunnelHandler) applyProgress(ctx context.Context, req staffTunnelR
 	sess := cur.sess
 	sid := cur.scope.rawSessionID()
 	hostReg := cur.hostRegistered()
+	// The Agent commits Begin before waiting for a viewer. Its first matching
+	// Active poll is the pre-media acknowledgement for the launch revision.
+	if hostReg && cur.payload == tunnel.PayloadConsoleV3 && !cur.begun {
+		h.mu.Unlock()
+		h.runRetireWork(work)
+		return staffTunnelResponse{State: "pending"}
+	}
 	h.mu.Unlock()
 	h.runRetireWork(work)
 
@@ -1223,7 +1230,7 @@ func (h *StaffTunnelHandler) applyProgress(ctx context.Context, req staffTunnelR
 			checkNow.Before(h.online.expiresAt) &&
 			(cur.ticket.ExpiresAt.IsZero() || checkNow.Before(cur.ticket.ExpiresAt)) &&
 			(cur.grantExpiry.IsZero() || checkNow.Before(cur.grantExpiry))
-		nowHostReg := stillValid && cur.hostRegistered()
+		nowHostReg := stillValid && cur.hostRegistered() && (cur.payload != tunnel.PayloadConsoleV3 || cur.begun)
 		if nowHostReg {
 			sess = cur.sess
 			sid = cur.scope.rawSessionID()
@@ -1273,7 +1280,7 @@ func (h *StaffTunnelHandler) applyViewer(ctx context.Context, req staffTunnelReq
 	work := h.expireTimestampsLocked(now)
 	cur := h.attempt
 	if !cur.matchesIdentity(req) ||
-		cur.phase != attemptPhaseHostRegistered || cur.sess == nil ||
+		cur.phase != attemptPhaseHostRegistered || cur.sess == nil || (cur.payload == tunnel.PayloadConsoleV3 && !cur.begun) ||
 		!now.Before(cur.grantExpiry) {
 		h.mu.Unlock()
 		h.runRetireWork(work)
