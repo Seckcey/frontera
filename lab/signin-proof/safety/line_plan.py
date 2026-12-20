@@ -137,6 +137,10 @@ def plan(folder, profile, seconds, direction="split", rate="normal", seed=61, mo
                 missed[i] = [lost and down, lost and not down]
     times = [s["at"] for s in slots]
     for i, slot in enumerate(slots):
+        if mode == "datagram":
+            # A successful TCP retry can land in another slot. Keep the
+            # original one-way delay for disposable traffic on the same link.
+            slot["udpDelay"] = slot["delay"].copy()
         for d in (0,1):
             j, rto, wait = i, 250, 0
             while missed[j][d]:
@@ -147,7 +151,7 @@ def plan(folder, profile, seconds, direction="split", rate="normal", seed=61, mo
                 j = bisect_right(times, slot["at"] + wait) - 1
             if wait:
                 slot["retry"][d] = wait
-                if mode == "ordered":
+                if mode in ("ordered", "datagram"):
                     slot["delay"][d] = slots[j]["delay"][d]  # successful retry
     return dict(profile=profile, seed=seed, offset=offset, duration=duration, cycle=period,
                 source=hashlib.sha256(source).hexdigest(), mode=mode, direction=direction,
@@ -165,7 +169,7 @@ if __name__ == "__main__":
     parser.add_argument("--rate", choices=RATES, default="normal")
     parser.add_argument("--direction", choices=SHARES, default="split")
     parser.add_argument("--offset", type=int, help="start ms within source")
-    parser.add_argument("--mode", choices=("ordered","netem"), default="ordered")
+    parser.add_argument("--mode", choices=("ordered","datagram","netem"), default="ordered")
     parser.add_argument("--pipe", action="store_true")
     parser.add_argument("--single", action="store_true")
     args = vars(parser.parse_args())

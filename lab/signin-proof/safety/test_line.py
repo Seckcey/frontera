@@ -53,6 +53,18 @@ class Measurements(unittest.TestCase):
         self.record["Host"].insert(2, "key 5 12110 0")
         self.assertEqual(self.reduce()["raw"]["stale"],1)
 
+    def test_datagram_plan_preserves_both_clocks(self):
+        # The retry lands in a faster slot. Only TCP gets that propagation delay.
+        with patch("line_plan.Path.read_bytes", return_value=b"synthetic"), \
+             patch("line_plan.december20", return_value=[(0, 20), (1, None), (251, 80)]):
+            def slots(mode):
+                return line_plan.plan(".", "dec20", 1, "up", mode=mode)["slots"]
+            mixed, ordered, raw = slots("datagram"), slots("ordered"), slots("netem")
+        self.assertEqual(mixed[1]["retry"], [0, 250])
+        self.assertNotEqual(mixed[1]["delay"], mixed[1]["udpDelay"])
+        self.assertEqual([s.pop("udpDelay") for s in mixed], [s["delay"] for s in raw])
+        self.assertEqual(mixed, ordered)
+
     def test_no_extrapolation_for_an_exception_or_partial_cycle(self):
         self.plan["windows"] = [[1000,6800]]
         self.assertEqual(self.reduce()["rate_omitted"],"exceptional slice")

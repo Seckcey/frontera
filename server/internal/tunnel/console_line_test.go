@@ -30,12 +30,15 @@ var linePriority = func(*exec.Cmd) {}
 type lineSlot struct {
 	At           int64
 	Delay, Retry [2]int64
+	UDPDelay     []int64
+	Loss         []float64
 }
 
 type lineRun struct {
 	Port            string
 	SingleProcess   bool
 	Mode            string
+	Seed            int64
 	Duration, Cycle int64
 	Kbps            [2]int64
 	Slots           []lineSlot
@@ -64,7 +67,7 @@ func readLineRun(t *testing.T, path string) *lineRun {
 		t.Fatal("unknown host socket port")
 	}
 	if r.Duration < 1000 || r.Duration > 600000 || r.Cycle <= 0 || len(r.Slots) == 0 || r.Slots[0].At != 0 ||
-		r.Kbps[0] <= 0 || r.Kbps[1] <= 0 || (r.Mode != "ordered" && r.Mode != "netem") {
+		r.Kbps[0] <= 0 || r.Kbps[1] <= 0 || (r.Mode != "ordered" && r.Mode != "datagram" && r.Mode != "netem") {
 		t.Fatal("invalid line plan")
 	}
 	return r
@@ -273,16 +276,23 @@ func (r *lineRun) due(now time.Time, size, dir int) time.Time {
 	if r.start.IsZero() || now.Before(r.start) {
 		return now
 	}
-	if now.Before(r.free[dir]) {
-		now = r.free[dir]
-	}
-	r.free[dir] = now.Add(time.Duration(size) * time.Second / time.Duration(125*r.Kbps[dir]))
+	now = r.reserveLocked(now, size, dir)
 	ms := now.Sub(r.start).Milliseconds()
 	if ms >= r.Duration {
 		return r.free[dir]
 	}
 	s := r.Slots[sort.Search(len(r.Slots), func(i int) bool { return r.Slots[i].At > ms })-1]
 	return r.free[dir].Add(time.Duration(s.Delay[dir]+s.Retry[dir]) * time.Millisecond)
+}
+
+// Every stream and datagram uses the same serialization clock for this direction.
+// Propagation, TCP retry and UDP loss are applied after reserving wire bytes.
+func (r *lineRun) reserveLocked(now time.Time, size, dir int) time.Time {
+	if now.Before(r.free[dir]) {
+		now = r.free[dir]
+	}
+	r.free[dir] = now.Add(time.Duration(size) * time.Second / time.Duration(125*r.Kbps[dir]))
+	return now
 }
 
 func (r *lineRun) pipe(src, dst net.Conn, dir int, done <-chan struct{}) {
@@ -388,7 +398,7 @@ func (r *lineRun) measure(t *testing.T, tell func(string), words <-chan string, 
 
 func TestConsoleLineFIFO(t *testing.T) {
 	r := &lineRun{start: time.Now(), Duration: 1000, Kbps: [2]int64{4000, 1000},
-		Slots: []lineSlot{{0, [2]int64{10, 20}, [2]int64{200, 0}}, {30, [2]int64{5, 6}, [2]int64{0, 0}}}}
+		Slots: []lineSlot{{At: 0, Delay: [2]int64{10, 20}, Retry: [2]int64{200, 0}}, {At: 30, Delay: [2]int64{5, 6}}}}
 	if got := r.due(r.start, 1250, 1).Sub(r.start); got != 30*time.Millisecond {
 		t.Fatal(got)
 	}
