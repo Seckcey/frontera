@@ -21,9 +21,20 @@ namespace frontera::staff_peer {
 using secure_console::CaptureRef;
 using secure_console::Picture;
 
-// The browser host's own steps, from web/src/staff-tunnel-host-production-encoder.ts. The first result that fits is used.
-struct JpegStep { double scale; float quality; };
-inline constexpr JpegStep jpeg_steps[] = {{1, 0.72f}, {1, 0.50f}, {0.8, 0.50f}, {0.75, 0.32f}, {0.6, 0.28f}, {0.5, 0.31f}, {0.4, 0.35f}, {0.375, 0.30f}, {0.25, 0.30f}};
+// What a whole picture can be, from the best to the smallest. The sizes are about right for screens full of text, and only against each
+// other. What a screen really needs is learned while it is shown.
+struct JpegStep { double scale; float quality; double size; bool small_screens = false; };
+inline constexpr JpegStep jpeg_steps[] = {
+    {1, 0.82f, 1000}, {1, 0.70f, 782, true}, {1, 0.65f, 721}, {1, 0.55f, 630, true}, {0.75, 0.70f, 475}, {0.6, 0.65f, 286}, {0.5, 0.70f, 214}, {0.5, 0.50f, 165},
+    {0.4, 0.55f, 105}, {0.375, 0.45f, 84}, {0.25, 0.50f, 34}, {0.25, 0.30f, 24}, {0.1875, 0.40f, 15.5}, {0.125, 0.35f, 6.4}, {0.0625, 0.30f, 2.1}};
+inline constexpr std::uint32_t small_screen_pixels = 1'280 * 800; // Up to here the steps for small screens count as well.
+// The last resort is at most this large, upright for an upright screen. It fits into every room that the budget ever gives.
+inline constexpr std::uint32_t emergency_long = 64, emergency_short = 48;
+inline constexpr float emergency_quality = 0.30f;
+
+inline constexpr int whole_tries = 3;      // Before the last resort, and not begun or gone on with after `whole_work_ms`.
+inline constexpr int whole_work_ms = 150;
+inline constexpr int whole_reserve_ms = 60; // Kept back for the last resort, also at the end of the picture's own life.
 
 // Bytes that wipe themselves.
 class Jpeg {
@@ -110,12 +121,30 @@ struct EncodedPicture {
     }
 };
 
-// One whole try with nothing but a JPEG of the whole screen. The room is for the JPEG alone.
+// Nothing but a JPEG of the whole screen, without anything remembered. The room is for the JPEG alone.
 EncodedPicture encode_picture(const Picture& picture, std::size_t room, const std::function<bool()>& wanted);
+
+// Three bytes a pixel, blue first, row after row without gaps.
+struct Image {
+    std::span<const std::uint8_t> pixels;
+    std::uint32_t width = 0, height = 0;
+    staff_console::TileFormat format{};
+    float quality = 0;        // Of a JPEG.
+    bool full_color = false;  // JPEG 4:4:4 instead of 4:2:0.
+};
+enum class Written { done, too_large, stopped, failed };
+// Fills `into` and never goes beyond it. `size` is what the whole result needs, also when it was too large.
+Written write_image(const Image& image, std::span<std::uint8_t> into, std::size_t& size, const std::function<bool()>& go_on);
+
+struct EncoderCalls { // Tests replace one to make it slow, or to make it fail.
+    std::function<double()> clock; // Milliseconds that only go forward.
+    std::function<Written(const Image&, std::span<std::uint8_t>, std::size_t&, const std::function<bool()>&)> write = write_image;
+    int hashes_at_once = 0;        // 0: what is fastest on this PC. See the encoder.
+};
 
 // One whole try. It asks between its steps whether the picture is still wanted, and may remember things from one to the next.
 using Encode = std::function<EncodedPicture(const EncodeTask&, const std::function<bool()>& wanted)>;
-Encode windows_encoder();
+Encode windows_encoder(EncoderCalls calls = {});
 
 class PictureEncoder {
 public:
