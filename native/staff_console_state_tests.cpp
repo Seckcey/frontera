@@ -174,7 +174,7 @@ int main(int count, char** values) {
         int traces = 0;
         for (const auto& line : lines) {
             std::istringstream words(line);
-            if (line.starts_with("message ")) continue;
+            if (!staff_console_cases::of_trace(line)) continue;
             if (line.starts_with("trace ")) {
                 std::string type;
                 Time start = 0, hard = 0, grant = 0;

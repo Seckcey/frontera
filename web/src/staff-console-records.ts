@@ -1,8 +1,8 @@
-// frontera_console_v1 messages: ASCII "FC01", opcode (1 byte), generation and mapping (4 bytes each),
+// frontera_console_v2 messages: ASCII "FC02", opcode (1 byte), generation and mapping (4 bytes each),
 // then the fields of that message. Integers use network byte order. These messages travel inside the
-// existing encrypted records. Nothing sends them yet. The same rules are in
-// native/staff_console_protocol.hpp and the Agent's FronteraConsoleContract.cs, and all three run the
-// shared cases in native/staff_console_vectors.txt.
+// existing encrypted records. The same rules are in native/staff_console_protocol.hpp and the Agent's
+// FronteraConsoleContract.cs, and all three run the shared cases in native/staff_console_vectors.txt,
+// which native/staff_console_vectors.py writes.
 
 import type { RemoteInput } from './input';
 import {
@@ -10,33 +10,112 @@ import {
   RECORD_PREFIX_BYTES, type VerifiedManifest, verifyManifestPayload,
 } from './tunnel-records';
 
-export const PAYLOAD_CONSOLE = 'frontera_console_v1'; // The page, the bootstrap and the signed manifest all name a session by it.
+export const PAYLOAD_CONSOLE = 'frontera_console_v2'; // The page, the bootstrap and the signed manifest all name a session by it.
 
 export type ConsoleDirection = 'host' | 'viewer';
 export type ScreenKind = 'locked' | 'sign_in' | 'ordinary' | 'uac' | 'unknown';
 export type StopCoverage = 'none' | 'local' | 'milepost';
+export type TileFormat = 'jpeg' | 'png';
 export interface ScreenStamp { readonly generation: number; readonly mapping: number }
+export interface Tile { readonly index: number; readonly format: TileFormat; readonly data: Uint8Array }
+export interface TileRect { readonly left: number; readonly top: number; readonly width: number; readonly height: number }
 export type ConsoleMessage = ScreenStamp & (
   | { readonly op: 'switch' }
-  | { readonly op: 'screen'; readonly kind: ScreenKind; readonly coverage: StopCoverage; readonly width: number; readonly height: number }
+  | { readonly op: 'screen'; readonly kind: ScreenKind; readonly coverage: StopCoverage; readonly width: number; readonly height: number;
+    readonly control: boolean } // See takesInput.
   | { readonly op: 'frame'; readonly frame: Uint8Array; readonly jpeg: Uint8Array }
   | { readonly op: 'ack'; readonly frame: Uint8Array }
   | { readonly op: 'cleared'; readonly frame: Uint8Array } // Dropped after a switch, with a cleared canvas. Never proof that it was seen.
+  // New parts of the ordinary desktop, over the picture that was acknowledged last, its `base`. All of them are painted, or none.
+  | { readonly op: 'tiles'; readonly frame: Uint8Array; readonly base: Uint8Array; readonly tiles: readonly Tile[] }
+  // Asks for a new screen that begins with a whole picture, and names the last picture that came. It allows nothing. Only for lock,
+  // sign-in and UAC screens after a silent line, and when the picture under tiles is lost.
+  | { readonly op: 'resync'; readonly frame: Uint8Array }
   | { readonly op: 'input'; readonly frame: Uint8Array; readonly sequence: number; readonly elapsedMs: number; readonly input: RemoteInput });
 
-const OPS = ['switch', 'screen', 'frame', 'ack', 'input', 'cleared'] as const;
+const OPS = ['switch', 'screen', 'frame', 'ack', 'input', 'cleared', 'tiles', 'resync'] as const;
 const KINDS = ['locked', 'sign_in', 'ordinary', 'uac', 'unknown'] as const;
 const COVERAGES = ['none', 'local', 'milepost'] as const;
+const TILE_FORMATS = ['jpeg', 'png'] as const; // 1 and 2.
 const HEADER_BYTES = 13;
 const AUTHENTICATION_BYTES = 17;
-export const MAX_CONSOLE_MESSAGE_BYTES = MAX_HOST_MEDIA_BYTES - RECORD_PREFIX_BYTES - AUTHENTICATION_BYTES;
+const RECORD_OVERHEAD_BYTES = RECORD_PREFIX_BYTES + AUTHENTICATION_BYTES;
+export const MAX_CONSOLE_MESSAGE_BYTES = MAX_HOST_MEDIA_BYTES - RECORD_OVERHEAD_BYTES;
 export const MAX_SCREEN_DIMENSION = 16_384;
 export const MAX_SCREEN_PIXELS = 16_777_216; // 64 MiB uncompressed, the existing capture limit.
+
+// The grid of an ordinary desktop: 512 x 64 pixels from the top left, row after row. At the right and at the bottom a tile has what
+// is left of the screen, without padding. A desktop that is wider or higher than this has no tiles, only whole pictures.
+export const TILE_WIDTH = 512;
+export const TILE_HEIGHT = 64;
+export const MAX_TILED_WIDTH = 3_840;
+export const MAX_TILED_HEIGHT = 2_160;
+export const MAX_TILES = 272;
+// The host keeps the encrypted record of every picture within this, also of a whole one. Tiles above it are refused.
+export const MAX_PICTURE_RECORD_BYTES = 245_760;
+const TILES_HEAD_BYTES = 2 * FRAME_ID_BYTES + 2; // With the header and the record around it, 99 bytes.
+const TILE_HEAD_BYTES = 7;
+
+// Times that more than one part keeps, in milliseconds. Other kinds of session have their own, in tunnel-records.ts.
+//
+// Suspended input is a state of its own. Each end suspends it by itself. The viewer does after CONSOLE_SLOW_MS without a newly
+// painted picture, or without any since the screen was announced. The host does after CONSOLE_SLOW_MS without an acknowledged picture
+// or without a renewal from the viewer, whichever comes first. The viewer forgets what is held, the host lets go of it, and nothing
+// is ever typed later. Generation, mapping, the numbers of the events and the picture under the tiles all stay. So it is not
+// withdrawn permission: permission that ends, a covered Stop and another screen still end the generation.
+//
+// On the ordinary desktop input comes back by itself. The late picture is painted, behind the cover if there is one, and
+// acknowledged. The next one has to be begun after the host got that acknowledgment, and painted less than CONSOLE_RECOVERY_MS after
+// the viewer sent it. When this one is acknowledged as well, both leases hold and everything was let go of, the viewer uncovers and
+// takes input again. Otherwise it goes on with the next one. Lock, sign-in and UAC screens need a `resync` instead, and a click
+// before anything is typed.
+export const CONSOLE_LEASE_MS = 10_000; // The longest signed lease.
+export const CONSOLE_OUTSTANDING_MS = 12_000; // A picture without its acknowledgment ends the attempt after this,
+export const CONSOLE_VISIBLE_MS = 12_000; // a painted picture that no other one follows does,
+export const CONSOLE_FIRST_PICTURE_MS = 12_000; // and a screen without any, from its announcement.
+export const CONSOLE_VIEWER_SETTLE_MS = 12_000; // After a screen has ended, for the viewer's `cleared`.
+export const CONSOLE_LOCAL_SETTLE_MS = 2_500; // And for input, helper and peer, which do not need the line.
+export const CONSOLE_SLOW_MS = 1_500; // Input is suspended.
+export const CONSOLE_COVERED_MS = 3_000; // The viewer covers the old picture.
+export const CONSOLE_RECOVERY_MS = 1_000; // See above.
+export const CONSOLE_REFRESH_MS = 1_000; // A desktop at rest still gets a new picture this often.
 
 // Stop may be Milepost-only on the lock and sign-in screens. The desktop and a UAC prompt need the local one.
 export function coverageAllows(kind: ScreenKind, coverage: StopCoverage): boolean {
   if (kind === 'locked' || kind === 'sign_in') return coverage !== 'none';
   return kind !== 'unknown' && coverage === 'local';
+}
+
+// Whether a screen takes keys and clicks. `control` is what the host has announced with it, and a change needs a new screen. A UAC
+// prompt can only be answered at the computer, whatever was announced.
+export const takesInput = (kind: ScreenKind, control: boolean): boolean => control && kind !== 'uac' && kind !== 'unknown';
+
+// How many tiles a desktop of this size has. Zero when it gets whole pictures only.
+export function tileCount(width: number, height: number): number {
+  if (!validScreen(width, height) || width > MAX_TILED_WIDTH || height > MAX_TILED_HEIGHT) return 0;
+  return Math.ceil(width / TILE_WIDTH) * Math.ceil(height / TILE_HEIGHT);
+}
+
+// Where a tile is on such a desktop. Nothing when there is no such tile.
+export function tileRect(width: number, height: number, index: number): TileRect | null {
+  if (!Number.isInteger(index) || index < 0 || index >= tileCount(width, height)) return null;
+  const columns = Math.ceil(width / TILE_WIDTH);
+  const left = (index % columns) * TILE_WIDTH;
+  const top = Math.floor(index / columns) * TILE_HEIGHT;
+  return { left, top, width: Math.min(TILE_WIDTH, width - left), height: Math.min(TILE_HEIGHT, height - top) };
+}
+
+// Whether these tiles belong on what the viewer shows. `acknowledged` is the last picture that it has acknowledged on this screen,
+// and null before the first one. The viewer asks this before it decodes any of them.
+export function tilesFit(
+  message: Extract<ConsoleMessage, { op: 'tiles' }>,
+  screen: Extract<ConsoleMessage, { op: 'screen' }>,
+  acknowledged: Uint8Array | null,
+): boolean {
+  const last = message.tiles.at(-1);
+  return last !== undefined && screen.kind === 'ordinary' && message.generation === screen.generation && message.mapping === screen.mapping
+    && acknowledged !== null && acknowledged.length === message.base.length && message.base.every((byte, at) => byte === acknowledged[at])
+    && last.index < tileCount(screen.width, screen.height);
 }
 
 // The manifest of such a session has this one more signed field, and is otherwise the same. verifyManifestPayload refuses it, as it
@@ -55,7 +134,8 @@ const uint32 = (value: number, min = 0): boolean => Number.isInteger(value) && v
 const dimension = (value: number): boolean => uint32(value, 1) && value <= MAX_SCREEN_DIMENSION;
 export const validScreen = (width: number, height: number): boolean =>
   dimension(width) && dimension(height) && width * height <= MAX_SCREEN_PIXELS;
-const validFrame = (frame: Uint8Array): boolean => decodeFrameAckPayload(frame) !== null;
+const sequenceOf = (frame: Uint8Array): number => decodeFrameAckPayload(frame)?.frameSeq ?? 0;
+const validFrame = (frame: Uint8Array): boolean => sequenceOf(frame) > 0;
 
 // Accepts only the exact text our encoder writes, so two parsers cannot read one input differently.
 function canonicalInput(bytes: Uint8Array): RemoteInput | null {
@@ -65,17 +145,50 @@ function canonicalInput(bytes: Uint8Array): RemoteInput | null {
   return again && again.length === bytes.length && again.every((byte, index) => byte === bytes[index]) ? input : null;
 }
 
+const tilesBytes = (tiles: readonly Tile[]): number => tiles.reduce((size, tile) => size + TILE_HEAD_BYTES + tile.data.length, TILES_HEAD_BYTES);
+
+function validTiles(frame: Uint8Array, base: Uint8Array, tiles: readonly Tile[]): boolean {
+  if (!validFrame(base) || sequenceOf(frame) <= sequenceOf(base) || !tiles.length) return false;
+  let next = 0; // The lowest number that may follow.
+  for (const { index, format, data } of tiles) {
+    if (!Number.isInteger(index) || index < next || index >= MAX_TILES || !TILE_FORMATS.includes(format) || !data.length) return false;
+    next = index + 1;
+  }
+  return HEADER_BYTES + tilesBytes(tiles) + RECORD_OVERHEAD_BYTES <= MAX_PICTURE_RECORD_BYTES;
+}
+
+function readTiles(body: Uint8Array): Tile[] | null {
+  if (body.length < TILES_HEAD_BYTES) return null;
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  const count = view.getUint16(TILES_HEAD_BYTES - 2);
+  if (count > MAX_TILES) return null;
+  const tiles: Tile[] = [];
+  let at = TILES_HEAD_BYTES;
+  for (let number = 0; number < count; number += 1) {
+    if (body.length - at < TILE_HEAD_BYTES) return null;
+    const index = view.getUint16(at);
+    const format = TILE_FORMATS[body[at + 2]! - 1];
+    const size = view.getUint32(at + 3);
+    at += TILE_HEAD_BYTES;
+    if (!format || size > body.length - at) return null;
+    tiles.push({ index, format, data: body.slice(at, at + size) });
+    at += size;
+  }
+  return at === body.length ? tiles : null;
+}
+
 function bodyOf(message: ConsoleMessage): Uint8Array | null {
   switch (message.op) {
     case 'switch': return new Uint8Array();
     case 'screen': {
-      if (!coverageAllows(message.kind, message.coverage) || !validScreen(message.width, message.height)) return null;
-      const body = new Uint8Array(10);
+      if (!coverageAllows(message.kind, message.coverage) || !validScreen(message.width, message.height) || typeof message.control !== 'boolean') return null;
+      const body = new Uint8Array(11);
       body[0] = KINDS.indexOf(message.kind);
       body[1] = COVERAGES.indexOf(message.coverage);
       const view = new DataView(body.buffer);
       view.setUint32(2, message.width);
       view.setUint32(6, message.height);
+      body[10] = message.control ? 1 : 0;
       return body;
     }
     case 'frame': {
@@ -85,8 +198,26 @@ function bodyOf(message: ConsoleMessage): Uint8Array | null {
       body.set(message.jpeg, FRAME_ID_BYTES);
       return body;
     }
+    case 'tiles': {
+      if (!validTiles(message.frame, message.base, message.tiles)) return null;
+      const body = new Uint8Array(tilesBytes(message.tiles));
+      const view = new DataView(body.buffer);
+      body.set(message.frame);
+      body.set(message.base, FRAME_ID_BYTES);
+      view.setUint16(TILES_HEAD_BYTES - 2, message.tiles.length);
+      let at = TILES_HEAD_BYTES;
+      for (const { index, format, data } of message.tiles) {
+        view.setUint16(at, index);
+        body[at + 2] = TILE_FORMATS.indexOf(format) + 1;
+        view.setUint32(at + 3, data.length);
+        body.set(data, at + TILE_HEAD_BYTES);
+        at += TILE_HEAD_BYTES + data.length;
+      }
+      return body;
+    }
     case 'ack':
-    case 'cleared': return validFrame(message.frame) ? message.frame : null;
+    case 'cleared':
+    case 'resync': return validFrame(message.frame) ? message.frame : null;
     case 'input': {
       const text = encodeValidatedInput(message.input);
       if (!text || !canonicalInput(text) || !validFrame(message.frame) || !uint32(message.sequence, 1) || !uint32(message.elapsedMs)) return null;
@@ -101,7 +232,7 @@ function bodyOf(message: ConsoleMessage): Uint8Array | null {
   }
 }
 
-const fromHost = (op: ConsoleMessage['op']): boolean => op === 'switch' || op === 'screen' || op === 'frame';
+const fromHost = (op: ConsoleMessage['op']): boolean => op === 'switch' || op === 'screen' || op === 'frame' || op === 'tiles';
 
 export function encodeConsole(message: ConsoleMessage, direction: ConsoleDirection): Uint8Array | null {
   if (fromHost(message.op) !== (direction === 'host') || !uint32(message.generation, 1) || !uint32(message.mapping)
@@ -109,7 +240,7 @@ export function encodeConsole(message: ConsoleMessage, direction: ConsoleDirecti
   const body = bodyOf(message);
   if (!body || HEADER_BYTES + body.length > MAX_CONSOLE_MESSAGE_BYTES) return null;
   const bytes = new Uint8Array(HEADER_BYTES + body.length);
-  bytes.set([0x46, 0x43, 0x30, 0x31, OPS.indexOf(message.op) + 1]); // "FC01"
+  bytes.set([0x46, 0x43, 0x30, 0x32, OPS.indexOf(message.op) + 1]); // "FC02"
   const view = new DataView(bytes.buffer);
   view.setUint32(5, message.generation);
   view.setUint32(9, message.mapping);
@@ -119,7 +250,7 @@ export function encodeConsole(message: ConsoleMessage, direction: ConsoleDirecti
 
 export function decodeConsole(bytes: Uint8Array, direction: ConsoleDirection): ConsoleMessage | null {
   if (bytes.length < HEADER_BYTES || bytes.length > MAX_CONSOLE_MESSAGE_BYTES
-    || bytes[0] !== 0x46 || bytes[1] !== 0x43 || bytes[2] !== 0x30 || bytes[3] !== 0x31) return null;
+    || bytes[0] !== 0x46 || bytes[1] !== 0x43 || bytes[2] !== 0x30 || bytes[3] !== 0x32) return null;
   const op = OPS[bytes[4]! - 1];
   if (!op || fromHost(op) !== (direction === 'host')) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -129,18 +260,23 @@ export function decodeConsole(bytes: Uint8Array, direction: ConsoleDirection): C
 
   if (op === 'switch') return body.length ? null : { op, ...stamp };
   if (op === 'screen') {
-    if (body.length !== 10) return null;
+    if (body.length !== 11 || body[10]! > 1) return null;
     const kind = KINDS[body[0]!];
     const coverage = COVERAGES[body[1]!];
     const width = view.getUint32(HEADER_BYTES + 2);
     const height = view.getUint32(HEADER_BYTES + 6);
     return kind && coverage && coverageAllows(kind, coverage) && validScreen(width, height)
-      ? { op, ...stamp, kind, coverage, width, height } : null;
+      ? { op, ...stamp, kind, coverage, width, height, control: body[10] === 1 } : null;
   }
   const frame = body.slice(0, FRAME_ID_BYTES);
   if (!validFrame(frame)) return null;
+  if (op === 'tiles') {
+    const base = body.slice(FRAME_ID_BYTES, 2 * FRAME_ID_BYTES);
+    const tiles = readTiles(body);
+    return tiles && validTiles(frame, base, tiles) ? { op, ...stamp, frame, base, tiles } : null;
+  }
   const rest = body.slice(FRAME_ID_BYTES);
-  if (op === 'ack' || op === 'cleared') return rest.length ? null : { op, ...stamp, frame };
+  if (op === 'ack' || op === 'cleared' || op === 'resync') return rest.length ? null : { op, ...stamp, frame };
   if (op === 'frame') return rest.length ? { op, ...stamp, frame, jpeg: rest } : null;
   if (rest.length < 8) return null;
   const sequence = view.getUint32(HEADER_BYTES + FRAME_ID_BYTES);
