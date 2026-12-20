@@ -670,6 +670,7 @@ private:
         std::optional<Strokes> plan(InputDesk& desk, const Event& event, const InputPermit& permit, bool& tap) {
             const auto& action = *event.action;
             const bool ordinary = permit.kind == ScreenKind::ordinary;
+            tap = action.tap(ordinary); // The media peer goes by the same rule.
             const auto& display = permit.layout;
             const auto inside = [&](const Pixel& at) {
                 return at.x >= display.left && at.y >= display.top && std::int64_t{at.x} - display.left < display.width && std::int64_t{at.y} - display.top < display.height;
@@ -694,11 +695,11 @@ private:
                 // Somebody at the computer can have moved it since as well, and then the click would hit something else.
                 const auto at = desk.cursor();
                 if (!ours || ours->dispatch != event.last_move || !at || !inside(*at) || std::abs(at->x - ours->at.x) > 1 || std::abs(at->y - ours->at.y) > 1) return std::nullopt;
-                return Strokes{Stroke{Stroke::Kind::button, action.button, false, false, 0, 0}};
+                Strokes click{Stroke{Stroke::Kind::button, action.button, false, false, 0, 0}};
+                if (tap) click.push_back(Stroke{Stroke::Kind::button, action.button, false, true, 0, 0}); // The page can be gone before the technician's finger is up.
+                return click;
             }
 
-            // A key. On the lock and sign-in screens every one is pressed and let go in one step, so nothing is ever held there.
-            tap = !ordinary || action.character != 0;
             if (desk.modifiers_down(!ordinary)) return std::nullopt; // Together with them it would be another key.
             if (action.character && action.character != U' ') {
                 if (permit.kind == ScreenKind::locked) return std::nullopt; // The curtain takes no password, and nobody knows where one would end up.
@@ -750,6 +751,29 @@ agent_link::Keys keys_held(const std::function<KeyAccess()>& access, const std::
     if (access() != before) return agent_link::Keys::unknown;
     return any ? agent_link::Keys::down : agent_link::Keys::clear;
 }
+
+namespace {
+
+class Paced final : public KeyWatch {
+public:
+    Paced(std::unique_ptr<KeyWatch> watch, std::function<std::uint64_t()> clock) : watch_(std::move(watch)), clock_(std::move(clock)) {}
+    agent_link::Keys read(Desktop desktop) override {
+        if (desktop == Desktop::other) return agent_link::Keys::unknown; // Nobody can say anything there, and that needs no scan.
+        if (ended_ && clock_() - *ended_ < key_pace_us) return agent_link::Keys::not_read;
+        const auto keys = watch_->read(desktop);
+        ended_ = clock_();
+        return keys;
+    }
+
+private:
+    std::unique_ptr<KeyWatch> watch_;
+    std::function<std::uint64_t()> clock_;
+    std::optional<std::uint64_t> ended_; // When the last scan was over, whatever it has said.
+};
+
+} // namespace
+
+std::unique_ptr<KeyWatch> paced_keys(std::unique_ptr<KeyWatch> watch, std::function<std::uint64_t()> clock) { return std::make_unique<Paced>(std::move(watch), std::move(clock)); }
 
 // The layout says which key makes the character. That is checked the other way round as well, with Caps Lock as it is right now,
 // because nobody can see a wrong character in a password.

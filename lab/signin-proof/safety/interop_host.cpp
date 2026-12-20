@@ -241,7 +241,7 @@ int main(int count, char** values) {
         helper.step();
         { // P, a, 7, !, Backspace and Enter after a click, with the Shift that each one needs. Everything else is wrong.
             const std::scoped_lock held(noting);
-            const std::string right = "m+b0m-b0" "+16+80-80-16" "+65-65" "+55-55" "+16+49-49-16" "+8-8" "+13-13";
+            const std::string right = "m+b0-b0m" "+16+80-80-16" "+65-65" "+55-55" "+16+49-49-16" "+8-8" "+13-13";
             for (const auto& [on, all] : noted) if (on > told && (all.size() >= right.size() || !right.starts_with(all))) {
                 std::cout << "typed " << on << (all == right ? " right" : " wrong " + all) << std::endl;
                 told = on;

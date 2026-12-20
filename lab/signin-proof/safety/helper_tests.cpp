@@ -130,7 +130,7 @@ void shared(const char* path) {
         if (which == "C") compare(agent_link::decode(bytes, link, number), agent_link::encode);
         else compare(peer_link::decode(bytes, link, number), peer_link::encode);
     }
-    check(good == 85 && bad == 210 && orders == 23, "the shared cases were read: " + std::to_string(good) + ", " + std::to_string(bad) + ", " + std::to_string(orders));
+    check(good == 87 && bad == 211 && orders == 23, "the shared cases were read: " + std::to_string(good) + ", " + std::to_string(bad) + ", " + std::to_string(orders));
 }
 
 void slot_order() {
@@ -438,7 +438,7 @@ void pictures() {
     check(it.last(AgentOp::ready) && it.helper->started(), "the helper is ready");
     it.run(300'000);
     check(it.last(AgentOp::look)->display == it.layout() && it.last(AgentOp::look)->desktop == Desktop::winlogon && it.count(AgentOp::look) >= 3, "it says what it sees");
-    for (const auto keys : {agent_link::Keys::down, agent_link::Keys::unknown, agent_link::Keys::clear}) {
+    for (const auto keys : {agent_link::Keys::down, agent_link::Keys::unknown, agent_link::Keys::not_read, agent_link::Keys::clear}) {
         it.see(keys);
         it.step();
         check(it.last(AgentOp::look)->look == it.look && it.last(AgentOp::look)->keys == keys, "and with every look whether a key is down");

@@ -93,7 +93,7 @@ int run(const LinkId& link, const std::wstring& name) {
         if (helper.started() && !looking.joinable())
             looking = std::thread([&, number] {
                 SurfaceObserver observer(number);
-                const auto keyboard = windows_keys();
+                const auto keyboard = paced_keys(windows_keys(), shared_now);
                 do {
                     const auto at = shared_now();
                     const auto facts = observer.read();
