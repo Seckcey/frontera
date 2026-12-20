@@ -73,8 +73,23 @@ public:
             }
             shared_->window = window_;
         }
+        // Read one from each queue per pass. Posted mouse/key messages keep their original queue
+        // even when their message number and coordinates match a physical event exactly.
         MSG message{};
-        while (GetMessageW(&message, nullptr, 0, 0) > 0) handle(message);
+        for (;;) {
+            const bool input = PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE | PM_QS_INPUT) != FALSE;
+            if (input) {
+                if (message.message == WM_QUIT) break;
+                handle(message, true);
+            }
+            if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE | PM_QS_POSTMESSAGE | PM_QS_PAINT | PM_QS_SENDMESSAGE)) {
+                if (message.message == WM_QUIT) break;
+                handle(message, false);
+            } else if (!input && MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) {
+                lose(PanelLoss::structure);
+                break;
+            }
+        }
         const std::scoped_lock held(shared_->lock);
         shared_->window = nullptr;
         shared_->evidence.closed = true;
@@ -88,11 +103,15 @@ private:
     }
 
     // Let the button see the original source of movement and activation keys before the dialog manager turns them into commands.
-    void handle(MSG& message) {
-        if ((message.message == WM_KEYDOWN || message.message == WM_KEYUP) && message.hwnd == focused() &&
+    void handle(MSG& message, bool input) {
+        const bool direct_key = (message.message == WM_KEYDOWN || message.message == WM_KEYUP) && message.hwnd == focused() &&
             (message.wParam == VK_UP || message.wParam == VK_DOWN || message.wParam == VK_HOME || message.wParam == VK_END ||
-             message.wParam == VK_RETURN || message.wParam == VK_SPACE)) {
+             message.wParam == VK_RETURN || message.wParam == VK_SPACE);
+        if (direct_key || (panel::pointer_message(message.message) &&
+                    (message.hwnd == window_ || message.hwnd == controls_.toggle || message.hwnd == controls_.fold))) {
+            input_ = input ? &message : nullptr;
             DispatchMessageW(&message);
+            input_ = nullptr;
             return;
         }
         if (window_ && IsDialogMessageW(window_, &message)) return;
@@ -100,12 +119,16 @@ private:
         DispatchMessageW(&message);
     }
 
-    bool local(bool* mouse_button = nullptr) const {
-        if (world_.local_input) return world_.local_input();
+    // Consume the exact dispatch once, before capture, focus, or drawing can reenter a window procedure.
+    PanelInput take_input(HWND to, UINT message, WPARAM wparam, LPARAM lparam) {
+        const auto original = std::exchange(input_, nullptr);
+        const bool sent = InSendMessage() != FALSE;
+        if (sent && world_.local_input) return world_.local_input();
+        const bool queued = original && original->hwnd == to && original->message == message &&
+                            original->wParam == wparam && original->lParam == lparam;
         INPUT_MESSAGE_SOURCE source{};
-        if (!GetCurrentInputMessageSource(&source) || !panel::local_source(source, InSendMessage() != FALSE)) return false;
-        if (mouse_button) *mouse_button = panel::uses_mouse_button(source.deviceType);
-        return true;
+        if (queued && !sent && !GetCurrentInputMessageSource(&source)) return PanelInput::other;
+        return panel::local_source(message, source, queued, sent);
     }
 
     // Stop always uses Windows' own button behavior. Layout gestures must come from the person at the PC.
@@ -114,11 +137,12 @@ private:
         if (!panel) return DefWindowProcW(button, message, wparam, lparam);
         if (button != panel->controls_.stop && panel->pointer(button, message, wparam, lparam)) return 0;
         if (message == WM_KEYDOWN && button == panel->focused()) {
+            const bool local = panel->take_input(button, message, wparam, lparam) == PanelInput::keyboard;
             if (wparam == VK_RETURN || (wparam == VK_SPACE && button != panel->controls_.stop)) {
-                if (button == panel->controls_.stop || (!(lparam & (1L << 30)) && panel->local())) panel->press(button);
+                if (button == panel->controls_.stop || (!(lparam & (1L << 30)) && local)) panel->press(button);
                 return 0;
             }
-            if (panel->key(wparam)) return 0;
+            if (panel->key(wparam, local)) return 0;
         }
         const auto done = CallWindowProcW(panel->button_proc_, button, message, wparam, lparam);
         if (message == WM_MOUSEMOVE && panel->hover_ != button) {
@@ -438,7 +462,8 @@ private:
     struct Drag {
         HWND from;
         std::int64_t start, center;
-        bool mouse_button;
+        PanelInput input;
+        std::uint64_t last_pointer;
         bool moved = false;
     };
 
@@ -464,8 +489,11 @@ private:
         if (!place_ || !layout_ || placing_ || stop_held() || state() == PanelState::lost) return;
         const auto& work = place_->work;
         const auto height = layout_->window.height();
-        const auto top = std::clamp(panel::center_at(work, anchor) - height / 2, work.top, work.bottom - height);
-        const auto dy = top - layout_->window.top;
+        const auto content = layout_->handle ? layout_->fold.height() :
+            std::max(layout_->stop.height(), layout_->status.bottom - layout_->title.top);
+        const auto top = panel::tab_top(work, place_->dpi, anchor, height, content);
+        if (!top) return;
+        const auto dy = *top - layout_->window.top;
         if (!dy) return;
         doubt();
         covering_.interrupted();
@@ -476,16 +504,16 @@ private:
             part->bottom += dy;
         }
         placing_ = true;
-        if (!SetWindowPos(window_, nullptr, static_cast<int>(layout_->window.left), static_cast<int>(top), 0, 0,
+        if (!SetWindowPos(window_, nullptr, static_cast<int>(layout_->window.left), static_cast<int>(*top), 0, 0,
                           request_window::managed_move_flags | SWP_NOSIZE)) place_.reset();
         placing_ = false;
     }
 
-    bool key(WPARAM code) {
+    bool key(WPARAM code, bool local) {
         if (!place_ || !layout_) return false;
         const auto anchor = panel::key_anchor(code, place_->work, place_->dpi, indicator::center(layout_->window).y);
         if (!anchor) return false;
-        if (!drag_ && local()) { slide(*anchor); look(); }
+        if (!drag_ && local) { slide(*anchor); look(); }
         return true;
     }
 
@@ -494,32 +522,41 @@ private:
             if (drag_ && drag_->from == from) { cancel_drag(); look(); }
             return false;
         }
-        if (message == WM_LBUTTONDBLCLK) return true; // Restoring the tab must not fold it again.
-        const bool down = message == WM_LBUTTONDOWN;
-        if (!down && message != WM_MOUSEMOVE && message != WM_LBUTTONUP) return false;
-        if (down) {
-            bool mouse_button = true;
-            if (!local(&mouse_button) || !layout_ || !place_ || placing_ || drag_ || stop_held() || !IsWindowVisible(from)) return true;
+        if (!panel::pointer_message(message)) return false;
+        const auto input = take_input(from, message, buttons, point);
+        if (drag_ && panel::contact_expired(drag_->input, drag_->last_pointer, world_.clock())) {
+            cancel_drag(); // A late up may beat the timer. Never turn it into a click.
+            look();
+        }
+        if (message == WM_MOUSEMOVE && from == controls_.toggle && input == PanelInput::mouse && world_.local_hover)
+            world_.local_hover();
+        // A second down on Details is another click. On the fold button it would undo the first click.
+        if (message == WM_LBUTTONDBLCLK && from != controls_.toggle) return true;
+        if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+            if ((input != PanelInput::mouse && input != PanelInput::contact) || !layout_ || !place_ ||
+                placing_ || drag_ || stop_held() || !IsWindowVisible(from)) return true;
             POINT at{static_cast<short>(LOWORD(point)), static_cast<short>(HIWORD(point))};
             if (!ClientToScreen(from, &at)) return true;
             SetCapture(from);
             if (GetCapture() == from) {
-                drag_ = Drag{from, at.y, indicator::center(layout_->window).y, mouse_button};
+                drag_ = Drag{from, at.y, indicator::center(layout_->window).y, input, world_.clock()};
                 if (from != window_) SendMessageW(from, BM_SETSTATE, TRUE, 0);
             }
             return true;
         }
         if (!drag_ || drag_->from != from) return message == WM_LBUTTONUP;
+        if (input != drag_->input) return true;
+        drag_->last_pointer = world_.clock();
         POINT at{static_cast<short>(LOWORD(point)), static_cast<short>(HIWORD(point))};
         if (message == WM_LBUTTONUP || !(buttons & MK_LBUTTON)) {
             RECT client{};
-            const bool click = message == WM_LBUTTONUP && !drag_->moved && (from != window_ || (layout_ && layout_->handle)) && local() &&
+            const bool click = message == WM_LBUTTONUP && !drag_->moved && (from != window_ || (layout_ && layout_->handle)) &&
                                GetClientRect(from, &client) && PtInRect(&client, at);
             cancel_drag();
             if (click) press(from == window_ ? controls_.fold : from); else look();
             return true;
         }
-        if (!local() || !place_ || !layout_ || (from != window_ && !layout_->handle) || !ClientToScreen(from, &at)) return true;
+        if (!place_ || !layout_ || (from != window_ && !layout_->handle) || !ClientToScreen(from, &at)) return true;
         const auto dy = at.y - drag_->start;
         if (!drag_->moved && std::abs(dy) < panel::scale(4, place_->dpi)) return true;
         if (!std::exchange(drag_->moved, true)) doubt();
@@ -562,11 +599,7 @@ private:
         case WM_COMMAND: {
             const auto button = reinterpret_cast<HWND>(lparam);
             const bool stop = button && LOWORD(wparam) == panel::stop_id && button == controls_.stop;
-            const bool layout = button && ((LOWORD(wparam) == panel::toggle_id && button == controls_.toggle) ||
-                                           (LOWORD(wparam) == panel::fold_id && button == controls_.fold));
-            // Windows calls the second of two quick clicks a double click, and gives no other sign of it.
-            if ((stop && (HIWORD(wparam) == BN_CLICKED || HIWORD(wparam) == BN_DOUBLECLICKED)) ||
-                (layout && HIWORD(wparam) == BN_CLICKED && local())) press(button);
+            if (stop && (HIWORD(wparam) == BN_CLICKED || HIWORD(wparam) == BN_DOUBLECLICKED)) press(button);
             if (!lparam && LOWORD(wparam) == IDOK && focused() == controls_.stop) press(controls_.stop);
             return 0;
         }
@@ -584,7 +617,7 @@ private:
         case close_message: {
             // Windows hands out posted messages before a click that came earlier. Whoever has already pressed Stop is heard first.
             MSG waiting{};
-            for (int count = 0; count < 64 && PeekMessageW(&waiting, nullptr, 0, 0, PM_REMOVE | PM_QS_INPUT); ++count) handle(waiting);
+            for (int count = 0; count < 64 && PeekMessageW(&waiting, nullptr, 0, 0, PM_REMOVE | PM_QS_INPUT); ++count) handle(waiting, true);
             closing_ = true;
             PostQuitMessage(0);
             return 0;
@@ -595,8 +628,9 @@ private:
         case WM_TIMER:
             if (wparam == look_timer) {
                 // A background window can miss the release outside its bounds. Never turn a missed release into a click.
-                // A promoted touch or pen contact has no physical mouse switch. Up, capture loss and cancel still end it.
-                if (drag_ && (GetCapture() != drag_->from || (drag_->mouse_button && !primary_down()))) cancel_drag();
+                // A promoted touch or pen contact has no mouse switch. Bound a lost release by its last local contact.
+                if (drag_ && (GetCapture() != drag_->from || (drag_->input == PanelInput::mouse && !primary_down()) ||
+                              panel::contact_expired(drag_->input, drag_->last_pointer, world_.clock()))) cancel_drag();
                 if (!hotkey_ && world_.clock() >= retry_shortcut_) register_shortcut();
                 look();
             }
@@ -633,6 +667,7 @@ private:
     HWND window_ = nullptr;
     panel::Controls controls_;
     WNDPROC button_proc_ = nullptr;
+    const MSG* input_ = nullptr; // Only for the current dispatch from PM_QS_INPUT.
     HWND hover_ = nullptr; // The button under the mouse.
     ComPtr<IAccPropServices> said_aloud_;
     panel::Drawing drawing_;

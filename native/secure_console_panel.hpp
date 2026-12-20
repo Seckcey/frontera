@@ -67,6 +67,7 @@ public:
 };
 
 enum class PanelTheme : std::uint8_t { windows, light, dark, contrast }; // The first one is whatever Windows is set to.
+enum class PanelInput : std::uint8_t { other, mouse, contact, keyboard };
 
 struct PanelWorld { // Tests replace these, because nobody locks a PC for a test.
     std::function<std::uint64_t()> clock;  // The shared clock.
@@ -78,9 +79,10 @@ struct PanelWorld { // Tests replace these, because nobody locks a PC for a test
     std::function<bool()> control;
     std::function<PanelTheme()> theme; // Only tests have one.
     bool system_corners = true;        // False only in tests: as on a Windows that does not round windows.
-    std::function<bool()> local_input; // Tests can play a physical gesture without taking the real pointer or keyboard.
+    std::function<PanelInput()> local_input; // Only tests play gestures with synchronous messages.
     std::uint32_t position = 0;
     std::function<bool()> primary_down; // Tests can release outside the window without touching a real mouse.
+    std::function<void()> local_hover; // Optional manual test. A physical mouse moved over Details.
 };
 // Shows the panel on a thread of its own. It never takes the keyboard or the mouse from anybody.
 std::unique_ptr<PanelPort> windows_panel(PanelWorld world);

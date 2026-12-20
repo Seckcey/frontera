@@ -1,7 +1,7 @@
 // Tests for the Stop tab on the ordinary desktop. They open the real tab for a few seconds at the edge of this PC's screen, and other
 // small windows above it. Nothing takes the keyboard or the mouse, and nothing is ever clicked with a real one. Whether the
 // desktop is open is played, so nobody has to lock a PC for it, and so is waiting: the clock of the tab can be put forward.
-// Usage: panel_tests, or panel_tests --picture <folder> for pictures of it. They hold the tab and a ground of their own, nothing else.
+// Usage: panel_tests, --after-hover for the manual physical-hover check, or --picture <folder> for pictures of the tab alone.
 
 #include "../../../native/secure_console_observation.hpp"
 #include "../../../native/secure_console_panel.hpp"
@@ -74,14 +74,19 @@ private:
 };
 
 struct World {
-    struct Played { std::atomic<bool> open{true}, hangs{false}, control{true}, local{true}, held{true}; std::atomic<PanelTheme> theme{PanelTheme::light}; std::atomic<int> news{0}; };
+    struct Played {
+        std::atomic<bool> open{true}, hangs{false}, control{true}, held{true};
+        std::atomic<PanelInput> input{PanelInput::mouse};
+        std::atomic<PanelTheme> theme{PanelTheme::light};
+        std::atomic<int> news{0};
+    };
     std::shared_ptr<Played> played = std::make_shared<Played>();
     std::unique_ptr<PanelPort> panel;
 
     explicit World(std::uint64_t patience_us = 8'000'000, bool system_corners = true) {
         panel = windows_panel({clock_us, [played = played] { while (played->hangs) Sleep(5); return played->open.load(); }, [played = played] { ++played->news; }, patience_us,
                                [played = played] { return played->control.load(); }, [played = played] { return played->theme.load(); }, system_corners,
-                               [played = played] { return played->local.load(); }, 0, [played = played] { return played->held.load(); }});
+                               [played = played] { return played->input.load(); }, 0, [played = played] { return played->held.load(); }});
     }
     ~World() { played->hangs = false; }
     PanelEvidence now() const { return panel->now(); }
@@ -100,7 +105,13 @@ struct World {
         return nullptr;
     }
     static std::wstring words(int control) { wchar_t text[64]{}; GetWindowTextW(GetDlgItem(window(), control), text, ARRAYSIZE(text)); return text; }
-    static void press(int id) { SendMessageW(window(), WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(window(), id))); }
+    static void command(int id) { SendMessageW(window(), WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(window(), id))); }
+    static void press(int id) {
+        if (id == panel::stop_id) return command(id);
+        const auto button = GetDlgItem(window(), id);
+        SendMessageW(button, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 12));
+        SendMessageW(button, WM_LBUTTONUP, 0, MAKELPARAM(10, 12));
+    }
     // It has taken back its proof, and says nothing worse.
     void paused(const std::string& what) const { check(until([&] { return now().state != PanelState::visible; }, 250) && now().state == PanelState::starting, what + ": it counts at once, and it is not the end"); }
     void stays_paused(const std::string& what) const { check(!until([&] { return now().state != PanelState::starting; }, 350), what + ": it is neither proven nor over"); }
@@ -156,6 +167,13 @@ void layouts() {
                 const auto anchor = panel::anchor_at(work, y);
                 const auto tab = panel::dock(work, dpi, true, *small_needs, anchor);
                 check(tab && frontera::managed_panel::contains(work, tab->window), "moving never clips the tab" + at);
+                const auto large = panel::dock(work, dpi, false, *large_needs, anchor);
+                check(large && frontera::managed_panel::contains(work, large->window), "moving never clips Details" + at);
+                for (const auto& edge : panel::Glow::edges(work, std::clamp<std::int64_t>(scale(8, dpi), 4, 32))) {
+                    for (const auto& size : {*tab, *large})
+                        for (const auto& part : {size.stop, size.toggle, size.fold, size.title, size.status})
+                            check(!frontera::managed_panel::overlaps(part, edge), "the tab never depends on edge z-order" + at);
+                }
                 const auto handle = panel::as_handle(work, dpi, *tab, small_needs->handle, anchor);
                 if (handle) {
                     check(handle->window.right == work.right && frontera::managed_panel::contains(work, handle->window) &&
@@ -191,8 +209,12 @@ void layouts() {
     check(open.window.width() == 420 && open.window.height() == 72 && relative(open.stop, open.window) == Rect{310, 17, 68, 38} && relative(open.toggle, open.window) == Rect{262, 17, 44, 38}, "and so is the large one");
     const auto low = panel::anchor_at(works[0], 774);
     check(panel::center_at({-1200, -800, 0, 0}, low) == -200, "three quarters down stays three quarters down on a new display");
-    check(panel::dock(works[0], 96, true, small_needs, 0)->window.top == 0 &&
-          panel::dock(works[0], 96, true, small_needs, panel::anchor_units)->window.bottom == 1032, "either limit is reachable");
+    const auto home = panel::dock(works[0], 96, true, small_needs, 0);
+    const auto end = panel::dock(works[0], 96, true, small_needs, panel::anchor_units);
+    check(home && end && home->title.top == 8 && end->status.bottom == 1032 - 8 &&
+          home->window.height() == 50 && end->window.height() == 50, "both safe limits are reachable without resizing");
+    check(!panel::dock({0, 0, 800, 55}, 96, true, small_needs) && panel::dock({0, 0, 800, 56}, 96, true, small_needs),
+          "a compact tab needs room for the words and both glow strips");
     check(folded.title.left - folded.window.left == 12 && folded.title.top - folded.window.top == 5 && folded.title.right - folded.window.left == 122 && folded.status.bottom - folded.window.top == 45, "the words have their place in the small one");
     check(open.title.left - open.window.left == 29 && open.title.top - open.window.top == 12 && open.title.right - open.window.left == 254 && open.status.bottom - open.window.top == 60, "and in the large one, behind the bar");
     check(!panel::dock({0, 0, 380, 700}, 96, false, large_needs) && !panel::dock({0, 0, 800, 60}, 96, false, large_needs) && !panel::dock(Rect{}, 96, true, small_needs) && !panel::dock(works[0], 0, true, small_needs), "a display without room is refused");
@@ -268,6 +290,21 @@ Blocker::Blocker(int over) {
 }
 
 void rules() {
+    // Include a stale physical source for every posted/sent event. These checks run even without a desktop.
+    for (const auto device : {IMDT_UNAVAILABLE, IMDT_MOUSE, IMDT_KEYBOARD, IMDT_TOUCH, IMDT_PEN, IMDT_TOUCHPAD})
+    for (const auto origin : {IMO_UNAVAILABLE, IMO_HARDWARE, IMO_INJECTED, IMO_SYSTEM})
+    for (const auto message : {WM_COMMAND, BM_CLICK, WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_KEYDOWN, WM_KEYUP})
+    for (const bool queued : {false, true}) for (const bool sent : {false, true}) {
+        auto expected = PanelInput::other;
+        if (queued && !sent && origin == IMO_HARDWARE) {
+            if (message == WM_KEYDOWN && device == IMDT_KEYBOARD) expected = PanelInput::keyboard;
+            if (message == WM_MOUSEMOVE || message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP) {
+                if (device == IMDT_MOUSE || device == IMDT_TOUCHPAD) expected = PanelInput::mouse;
+                if (device == IMDT_TOUCH || device == IMDT_PEN) expected = PanelInput::contact;
+            }
+        }
+        check(panel::local_source(message, {device, origin}, queued, sent) == expected, "only the matching local gesture changes layout");
+    }
     PanelEvidence it{PanelState::visible, PanelLoss::none, 1, 1'000'000, 1'000'000, 0};
     check(proven(it, 1'000'000) && proven(it, 1'249'999), "a proof counts for a quarter of a second");
     check(!proven(it, 1'250'000) && !proven(it, 999'999), "not longer, and not before it was made");
@@ -281,6 +318,8 @@ void rules() {
     DWORD session = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &session);
     check(!ordinary_desktop(0) && !ordinary_desktop(session + 1), "another session is never the one");
+    check(!panel::contact_expired(PanelInput::contact, 200, 2'000'199) && panel::contact_expired(PanelInput::contact, 200, 2'000'200) &&
+          !panel::contact_expired(PanelInput::mouse, 200, 31'000'200), "only an idle contact times out at two seconds");
 }
 
 void shows() {
@@ -314,6 +353,78 @@ void shows() {
     check(it.until([&] { return it.now().sequence >= before + 4; }) && it.now().breaks == 1, "a window beside it does not matter");
 }
 
+// Only a panel explicitly marked by this test can be the target of its child process.
+constexpr auto test_panel = L"Frontera.PanelTests.PostHere";
+int post_to_parent(DWORD parent) {
+    HWND host = nullptr;
+    while ((host = FindWindowExW(nullptr, host, console_panel_class, nullptr)) != nullptr) {
+        DWORD process = 0;
+        GetWindowThreadProcessId(host, &process);
+        if (process == parent && GetPropW(host, test_panel) == host) break;
+    }
+    if (!host) return 2;
+    const auto post = [](HWND to, UINT message, WPARAM wparam, LPARAM lparam) {
+        check(to && PostMessageW(to, message, wparam, lparam), "the second process posted the message");
+    };
+    const auto point = MAKELPARAM(10, 12);
+    for (const auto id : {panel::toggle_id, panel::fold_id}) {
+        const auto button = GetDlgItem(host, id);
+        post(host, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(button));
+        post(button, WM_LBUTTONDOWN, MK_LBUTTON, point);
+        post(button, WM_LBUTTONUP, 0, point);
+        post(button, WM_LBUTTONDBLCLK, MK_LBUTTON, point);
+        post(button, WM_LBUTTONUP, 0, point);
+        for (const auto key : {VK_RETURN, VK_SPACE, VK_UP, VK_DOWN, VK_HOME, VK_END}) {
+            post(button, WM_KEYDOWN, key, 1);
+            post(button, WM_KEYUP, key, 0xc0000001);
+        }
+    }
+    post(host, WM_LBUTTONDOWN, MK_LBUTTON, point);
+    post(host, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(10, 92));
+    post(host, WM_LBUTTONUP, 0, point);
+    // Stop is the ordered receipt for the entire batch. It must be heard, and must be the only interruption.
+    post(host, WM_COMMAND, MAKEWPARAM(panel::stop_id, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(host, panel::stop_id)));
+    return 0;
+}
+
+void posted(const PanelPort& real) {
+    const auto before = real.now();
+    const auto host = World::window();
+    const auto at = World::place();
+    check(host && proven(before, clock_us()) && SetPropW(host, test_panel, host), "a proven test tab for the second process");
+    wchar_t path[MAX_PATH]{};
+    const auto count = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    check(count && count < ARRAYSIZE(path), "the test executable has a path");
+    auto arguments = L"\"panel_tests\" --post-to-test " + std::to_wstring(GetCurrentProcessId());
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION child{};
+    check(CreateProcessW(path, arguments.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child),
+          "the second test process started");
+    CloseHandle(child.hThread);
+    DWORD code = 1;
+    const bool finished = WaitForSingleObject(child.hProcess, 5'000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.hProcess, &code);
+    CloseHandle(child.hProcess);
+    RemovePropW(host, test_panel);
+    check(finished && !code, "the second process posted the complete batch");
+    for (int round = 0; round < 300 && real.now().loss != PanelLoss::stop; ++round) { pump(); Sleep(10); }
+    const auto after = real.now();
+    const auto final_place = World::place();
+    check(after.loss == PanelLoss::stop && after.breaks == before.breaks + 1 && real.interruptions() == before.quiet + 1 &&
+          EqualRect(&at, &final_place) && World::words(panel::toggle_id) == L"Show details" && World::words(panel::fold_id) == panel::fold_text,
+          "posted gestures never move or fold the tab, and posted Stop still works");
+}
+
+void after_hover(DWORD session) {
+    const auto hovered = std::make_shared<std::atomic<bool>>(false);
+    PanelWorld world{clock_us, [session] { return ordinary_desktop(session); }, [] {}};
+    world.local_hover = [hovered] { *hovered = true; };
+    const auto real = windows_panel(std::move(world));
+    std::cout << "Move a physical mouse over Details on the test tab without clicking. Waiting up to 30 seconds." << std::endl;
+    for (int round = 0; round < 3'000 && !*hovered; ++round) { pump(); Sleep(10); }
+    check(*hovered, "a physical hover was observed before posting");
+    posted(*real);
+}
+
 // Exactly as the product makes it, in both sizes: who answers for control is asked, and whoever sits there reads it before it counts.
 void product(DWORD session) {
     const auto control = std::make_shared<std::atomic<bool>>(false);
@@ -322,13 +433,16 @@ void product(DWORD session) {
         for (int i = 0; i < 300 && !proven(real->now(), clock_us()); ++i) { pump(); Sleep(10); }
         const auto toggle = GetDlgItem(World::window(), panel::toggle_id);
         SendMessageW(toggle, WM_MOUSEMOVE, 0, MAKELPARAM(6, 6));
+        World::command(103);
+        World::command(105);
         World::press(103);
         World::press(105);
         SendMessageW(toggle, BM_CLICK, 0, 0);
         check(proven(real->now(), clock_us()) && !real->now().breaks && World::words(103) == L"Show details", "a sent command cannot change the real tab");
+        posted(*real);
     }
     const auto panel = windows_panel({clock_us, [session] { return ordinary_desktop(session); }, [] {}, 8'000'000,
-                                      [control] { return control->load(); }, {}, true, [] { return true; }});
+                                      [control] { return control->load(); }, {}, true, [] { return PanelInput::mouse; }, 0, [] { return true; }});
     const auto until = [](auto&& reached) { for (const auto end = GetTickCount64() + 3'000; GetTickCount64() < end; Sleep(1)) { pump(); if (reached()) return true; } return false; };
     const auto fits = [&](bool folded, bool says) { // The proof and the words are the same thing.
         return until([&] { const auto now = panel->now(); return proven(now, clock_us()) && now.control == says; }) && World::words(102) == panel::status_text(folded, says);
@@ -513,14 +627,6 @@ void covered() {
 // Both sizes, and everything else that changes how it looks.
 void edge() {
     using namespace frontera::secure_console::panel;
-    check(local_source({IMDT_MOUSE, IMO_HARDWARE}) && local_source({IMDT_KEYBOARD, IMO_HARDWARE}) &&
-          local_source({IMDT_TOUCHPAD, IMO_HARDWARE}) && !local_source({IMDT_TOUCHPAD, IMO_INJECTED}) &&
-          local_source({IMDT_TOUCH, IMO_HARDWARE}) && local_source({IMDT_PEN, IMO_HARDWARE}) &&
-          !local_source({IMDT_MOUSE, IMO_INJECTED}) && !local_source({IMDT_KEYBOARD, IMO_SYSTEM}) &&
-          !local_source({IMDT_UNAVAILABLE, IMO_HARDWARE}), "only identified local gestures change the layout");
-    check(!local_source({IMDT_MOUSE, IMO_HARDWARE}, true), "even a hardware hover cannot authorize a sent command");
-    check(!uses_mouse_button(IMDT_TOUCH) && !uses_mouse_button(IMDT_PEN) && uses_mouse_button(IMDT_MOUSE),
-          "a promoted contact does not need a physical mouse switch to stay down");
     for (const auto y : {VK_UP, VK_DOWN, VK_HOME, VK_END}) {
         const Rect work{0, -800, 1200, 0};
         const auto moved = key_anchor(y, work, 144, -400);
@@ -535,12 +641,12 @@ void edge() {
         SendMessageW(host, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(18, 15));
         SendMessageW(host, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(18, 95));
     };
-    it.played->local = false;
+    it.played->input = PanelInput::other;
     World::press(105);
     drag();
     SendMessageW(host, WM_LBUTTONUP, 0, MAKELPARAM(18, 15));
     check(it.now().breaks == 0 && World::place().top == first.top && IsWindowVisible(stop), "remote click and drag do nothing");
-    it.played->local = true;
+    it.played->input = PanelInput::mouse;
     drag();
     check(it.now().state == PanelState::starting && it.now().breaks == 1, "proof withdrawn during motion");
     pass(31'000);
@@ -585,7 +691,30 @@ void edge() {
     it.played->held = false; // No button-up reached the window.
     it.shown();
     check(IsWindowVisible(stop) && World::place().top == restored.top + 80, "a release outside ends the drag without a click");
-    it.played->local = false;
+    it.played->input = PanelInput::contact;
+    const auto before_contact = it.now().breaks;
+    drag();
+    check(it.now().state == PanelState::starting, "a promoted touch or pen drag pauses proof without a mouse button");
+    pass(1'100);
+    SendMessageW(host, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(18, 24));
+    pass(1'100);
+    it.stays_paused("recent contact motion extends the drag");
+    const auto dropped = World::place();
+    it.played->input = PanelInput::other;
+    SendMessageW(host, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(18, 98));
+    pass(950);
+    it.shown();
+    const auto after_contact = World::place();
+    check(it.now().breaks == before_contact + 1 && EqualRect(&dropped, &after_contact) && IsWindowVisible(stop),
+          "untrusted motion cannot prolong or move a contact whose release was lost");
+    it.played->input = PanelInput::contact;
+    SendMessageW(fold, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 12));
+    check(SendMessageW(fold, BM_GETSTATE, 0, 0) & BST_PUSHED, "the next contact works");
+    pass(2'001);
+    SendMessageW(fold, WM_LBUTTONUP, 0, MAKELPARAM(10, 12));
+    check(IsWindowVisible(stop) && !(SendMessageW(fold, BM_GETSTATE, 0, 0) & BST_PUSHED) && it.now().breaks == before_contact + 1,
+          "a late release clears the pressed face without folding");
+    it.played->input = PanelInput::other;
     World::press(104);
     it.ends(PanelLoss::stop, "Stop does not depend on input provenance");
 }
@@ -1153,7 +1282,16 @@ void pictures(const std::filesystem::path& folder) {
 int main(int count, char** arguments) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
+        if (count == 3 && std::string_view(arguments[1]) == "--post-to-test") return post_to_parent(std::stoul(arguments[2]));
         if (count == 3 && std::string_view(arguments[1]) == "--picture") { pictures(arguments[2]); return 0; }
+        if (count == 2 && std::string_view(arguments[1]) == "--after-hover") {
+            DWORD session = 0;
+            ProcessIdToSessionId(GetCurrentProcessId(), &session);
+            check(ordinary_desktop(session), "the manual hover check needs an open ordinary desktop");
+            after_hover(session);
+            std::cout << "Physical hover and second-process posts passed.\n";
+            return 0;
+        }
         rules();
         layouts();
         colors();

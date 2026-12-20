@@ -81,8 +81,9 @@ export class SyntheticSurface implements HostSurface {
   }
 
   grant(_sequence: number, ttlMs: number): void {
+    if (!this.track) return; // A late grant after Stop must not restart the heartbeat.
     this.leaseDeadline = performance.now() + ttlMs;
-    if (this.track) this.track.enabled = true;
+    this.track.enabled = true;
     this.paint();
     // The first grant can paint before replaceTrack attaches the sender. With captureStream(0)
     // requestFrame alone cannot deliver another picture of a completely idle canvas.

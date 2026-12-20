@@ -3,6 +3,7 @@
 // The two sizes of the Stop tab and its edge handle. A handle is allowed only where the real tab also fits.
 
 #include "managed_panel_win32.hpp"
+#include "secure_console_panel.hpp"
 
 #include <algorithm>
 #include <cwchar>
@@ -42,14 +43,23 @@ constexpr const wchar_t* handle_text(bool control) {
     return control ? L"Connected \u00b7 Control on \u00b7 Show Stop" : L"Connected \u00b7 View only \u00b7 Show Stop";
 }
 
-// Ask while processing the original input, before a button sends WM_COMMAND. The helper runs without UIAccess.
-constexpr bool local_source(INPUT_MESSAGE_SOURCE source, bool sent = false) {
-    return !sent && source.originId == IMO_HARDWARE && (source.deviceType == IMDT_MOUSE || source.deviceType == IMDT_KEYBOARD ||
-           source.deviceType == IMDT_TOUCH || source.deviceType == IMDT_PEN || source.deviceType == IMDT_TOUCHPAD);
+constexpr bool pointer_message(UINT message) {
+    return message == WM_MOUSEMOVE || message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP;
 }
 
-constexpr bool uses_mouse_button(INPUT_MESSAGE_DEVICE_TYPE device) {
-    return device != IMDT_TOUCH && device != IMDT_PEN;
+// A previous hardware hover must never vouch for a posted or sent message, even with an identical source.
+constexpr PanelInput local_source(UINT message, INPUT_MESSAGE_SOURCE source, bool input_queue, bool sent) {
+    if (!input_queue || sent || source.originId != IMO_HARDWARE) return PanelInput::other;
+    if (message == WM_KEYDOWN && source.deviceType == IMDT_KEYBOARD) return PanelInput::keyboard;
+    if (!pointer_message(message)) return PanelInput::other;
+    if (source.deviceType == IMDT_MOUSE || source.deviceType == IMDT_TOUCHPAD) return PanelInput::mouse;
+    if (source.deviceType == IMDT_TOUCH || source.deviceType == IMDT_PEN) return PanelInput::contact;
+    return PanelInput::other;
+}
+
+inline constexpr std::uint64_t contact_idle_us = 2'000'000;
+constexpr bool contact_expired(PanelInput input, std::uint64_t last, std::uint64_t now) {
+    return input == PanelInput::contact && now >= last && now - last >= contact_idle_us;
 }
 
 // ---- where it is
@@ -80,6 +90,17 @@ constexpr std::int64_t anchor_at(const Rect& work, std::int64_t y) {
 constexpr std::int64_t center_at(const Rect& work, std::int64_t anchor) {
     return work.top + anchor * work.height() / anchor_units;
 }
+// Docking and a live slide must have identical limits. The obstruction check covers the text as well
+// as the buttons. The two lines can extend a pixel beyond Stop, with the odd pixel at the bottom.
+constexpr std::optional<std::int64_t> tab_top(const Rect& work, unsigned dpi, std::int64_t anchor,
+                                               std::int64_t height, std::int64_t content) {
+    const auto above = (height - content + 1) / 2;
+    const auto below = height - content - above;
+    const auto first = work.top + std::max(above, scale(8, dpi)) - above;
+    const auto last = work.bottom - height - (std::max(below, scale(8, dpi)) - below);
+    if (first > last) return std::nullopt;
+    return std::clamp(center_at(work, anchor) - height / 2, first, last);
+}
 constexpr std::optional<std::int64_t> key_anchor(WPARAM key, const Rect& work, unsigned dpi, std::int64_t center) {
     switch (key) {
     case VK_HOME: return 0;
@@ -103,11 +124,12 @@ constexpr std::optional<Layout> dock(const Rect& work, unsigned dpi, bool folded
     const auto text_height = std::max(at(folded ? 40 : 48), needs.title.height + needs.status.height);
 
     const auto above = std::max(at(folded ? 6 : 17), (text_height - stop_height) / 2 + at(folded ? 5 : 12));
-    if (stop_height + 2 * above > work.height()) return std::nullopt;
+    const auto window_top = tab_top(work, dpi, anchor, stop_height + 2 * above, std::max(stop_height, text_height));
+    if (!window_top) return std::nullopt;
     const auto arrow = at(narrow ? 24 : 32);
     const auto gap = at(narrow ? 3 : 4), margin = at(narrow ? 8 : 6);
     const auto right = work.right - (narrow ? 0 : at(12)) - margin - arrow - gap;
-    const auto top = std::clamp(center_at(work, anchor) - stop_height / 2, work.top + above, work.bottom - above - stop_height);
+    const auto top = *window_top + above;
     const Rect stop{right - stop_width, top, right, top + stop_height};
     const Rect fold{right + gap, stop.top, right + gap + arrow, stop.bottom};
     const Rect toggle{stop.left - gap - at(narrow ? 24 : 44), stop.top, stop.left - gap, stop.bottom};

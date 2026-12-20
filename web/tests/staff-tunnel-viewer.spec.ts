@@ -2242,10 +2242,11 @@ test('a 1.33.10 desktop stays on Automatic and receives only the painted receipt
   await showLines(page, 800, 600, 3, false);
   await expect(quality).toBeDisabled();
   await expect(quality).toHaveValue('automatic');
-  expect(await harness(page, (h) => h.consoleSent())).toEqual(['ack', 'ack', 'quality', 'ack']);
+  // Every switch retires the old picture, even when its painted receipt was already sent.
+  expect(await harness(page, (h) => h.consoleSent())).toEqual(['ack', 'cleared', 'ack', 'quality', 'cleared', 'ack']);
   await showLines(page, 800, 600, 4, false, true);
   await expect(quality).toHaveValue('text');
-  expect(await harness(page, (h) => h.consoleSent())).toEqual(['ack', 'ack', 'quality', 'ack', 'ack', 'quality']);
+  expect(await harness(page, (h) => h.consoleSent())).toEqual(['ack', 'cleared', 'ack', 'quality', 'cleared', 'ack', 'cleared', 'ack', 'quality']);
 });
 
 test('the three sizes are one choice, follow the window until somebody chooses, and never move a button', async ({ page }) => {

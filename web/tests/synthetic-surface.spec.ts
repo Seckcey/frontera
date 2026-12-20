@@ -45,6 +45,10 @@ for (const managed of [false, true]) {
       host.stop();
       expect(tick).toBeUndefined();
       expect(track.enabled).toBe(false);
+      host.grant(3, 5_000);
+      expect(tick).toBeUndefined();
+      expect(track.enabled).toBe(false);
+      expect(frames).toHaveLength(2);
     } finally {
       if (original) Object.defineProperty(globalThis, 'window', original);
       else Reflect.deleteProperty(globalThis, 'window');
