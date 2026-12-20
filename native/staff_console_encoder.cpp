@@ -90,13 +90,21 @@ EncodedPicture encode_picture(const Picture& picture, std::size_t room, const st
         Jpeg jpeg(room);
         if (!write_jpeg(factory.Get(), pixels, width, height, quality, jpeg.raw())) continue;
         if (!wanted()) break;
+        result.outcome = Encoding::whole;
         result.jpeg = std::move(jpeg);
         result.width = width;
         result.height = height;
         break;
     }
     wipe(pixels);
+    if (result.outcome != Encoding::whole) result.outcome = wanted() ? Encoding::oversize : Encoding::cancelled;
     return result;
+}
+
+Encode windows_encoder() {
+    return [](const EncodeTask& task, const std::function<bool()>& wanted) {
+        return encode_picture(task.picture, task.room > whole_overhead_bytes ? task.room - whole_overhead_bytes : 0, wanted);
+    };
 }
 
 struct PictureEncoder::Shared {
@@ -106,10 +114,7 @@ struct PictureEncoder::Shared {
     std::mutex lock;
     std::condition_variable changed;
     enum class Phase { idle, wanted, working, done } phase = Phase::idle;
-    CaptureRef ref;
-    Picture picture;
-    std::size_t room = 0;
-    std::uint64_t until_ms = 0;
+    EncodeTask task;
     bool stopping = false, thread_over = false;
     EncodedPicture result;
 
@@ -123,7 +128,7 @@ struct PictureEncoder::Shared {
         return stopping;
     }
     void give_back() {
-        picture.clear();
+        task = {};
         result = {};
         phase = Phase::idle;
         changed.notify_all();
@@ -150,25 +155,25 @@ void PictureEncoder::run(std::shared_ptr<Shared> shared) {
     auto& it = *shared;
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     for (;;) {
-        CaptureRef ref;
-        Picture picture;
-        std::size_t room = 0;
-        std::uint64_t until = 0;
+        EncodeTask task;
         {
             std::unique_lock held(it.lock);
             it.changed.wait(held, [&] { return it.stopping || it.phase == Shared::Phase::wanted; });
             if (it.stopping) break;
             it.phase = Shared::Phase::working;
-            ref = it.ref;
-            picture = std::move(it.picture);
-            room = it.room;
-            until = it.until_ms;
+            task = std::exchange(it.task, {});
         }
+        const auto wanted = [&] { return it.wanted(task.ref, task.until_ms); };
+        const auto began = GetTickCount64();
         EncodedPicture result;
-        if (com) result = it.encode(picture, room, [&] { return it.wanted(ref, until); });
-        picture.clear();
-        if (!it.wanted(ref, until)) result.jpeg.clear();
-        result.ref = ref;
+        if (com) result = it.encode(task, wanted); else result.outcome = Encoding::codec_error;
+        task.picture.clear();
+        if (!wanted()) {
+            result.wipe();
+            result.outcome = GetTickCount64() >= task.until_ms ? Encoding::expired : Encoding::cancelled;
+        }
+        result.ref = task.ref;
+        result.took_ms = static_cast<std::uint32_t>(GetTickCount64() - began);
 
         const std::scoped_lock held(it.lock);
         if (it.stopping) break;
@@ -186,13 +191,10 @@ void PictureEncoder::run(std::shared_ptr<Shared> shared) {
     it.changed.notify_all();
 }
 
-bool PictureEncoder::begin(const CaptureRef& ref, Picture picture, std::size_t room, std::uint64_t until_ms) {
+bool PictureEncoder::begin(EncodeTask task) {
     const std::scoped_lock held(shared_->lock);
-    if (shared_->stopping || shared_->phase != Shared::Phase::idle || !picture || !ref.number) return false;
-    shared_->ref = ref;
-    shared_->picture = std::move(picture);
-    shared_->room = room;
-    shared_->until_ms = until_ms;
+    if (shared_->stopping || shared_->phase != Shared::Phase::idle || !task.picture || !task.ref.number) return false;
+    shared_->task = std::move(task);
     shared_->phase = Shared::Phase::wanted;
     shared_->changed.notify_all();
     return true;

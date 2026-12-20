@@ -101,23 +101,23 @@ void ownership() {
     std::atomic<std::uint32_t> generation{1};
     PictureEncoder encoder([&](const CaptureRef& ref) { return ref.stamp.generation == generation; });
     const auto soon = [] { return GetTickCount64() + 2'000; };
-    check(!encoder.begin(reference(1), {}, 40'000, soon()), "nothing is encoded without a picture");
-    check(encoder.begin(reference(1), draw(640, 400, Kind::text), 40'000, soon()) && !encoder.begin(reference(2), draw(8, 8, Kind::flat), 40'000, soon()), "one picture at a time");
+    check(!encoder.begin({reference(1), {}, 40'000, soon()}), "nothing is encoded without a picture");
+    check(encoder.begin({reference(1), draw(640, 400, Kind::text), 40'000, soon()}) && !encoder.begin({reference(2), draw(8, 8, Kind::flat), 40'000, soon()}), "one picture at a time");
     const auto first = wait(encoder);
     check(first.jpeg && first.ref.number == 1 && !encoder.finished() && encoder.given_back(0), "it is handed over once");
-    check(encoder.begin(reference(2), draw(640, 400, Kind::text), 40'000, GetTickCount64()) && !wait(encoder).jpeg, "a picture whose time is over is dropped, whatever was renewed");
+    check(encoder.begin({reference(2), draw(640, 400, Kind::text), 40'000, GetTickCount64()}) && !wait(encoder).jpeg, "a picture whose time is over is dropped, whatever was renewed");
     generation = 2;
-    check(encoder.begin(reference(3), draw(640, 400, Kind::text), 40'000, soon()) && !wait(encoder).jpeg, "so is one of an earlier screen");
+    check(encoder.begin({reference(3), draw(640, 400, Kind::text), 40'000, soon()}) && !wait(encoder).jpeg, "so is one of an earlier screen");
     for (int round = 0; round < 100; ++round) { // The screen changes somewhere in the middle.
         const auto own = generation.load();
-        check(encoder.begin(reference(4 + round, own), draw(640, 400, Kind::busy, round), 20'000, soon()), "a picture begins");
+        check(encoder.begin({reference(4 + round, own), draw(640, 400, Kind::busy, round), 20'000, soon()}), "a picture begins");
         for (int spin = 0; spin < round * 400; ++spin) YieldProcessor();
         generation = own + 1;
         const auto done = wait(encoder);
         check(!done.jpeg || done.ref.stamp.generation == own, "a picture never changes its screen");
     }
     encoder.stop();
-    check(encoder.given_back(1'000) && !encoder.begin(reference(999), draw(8, 8, Kind::flat), 40'000, soon()) && !encoder.finished(), "nothing works after a Stop");
+    check(encoder.given_back(1'000) && !encoder.begin({reference(999), draw(8, 8, Kind::flat), 40'000, soon()}) && !encoder.finished(), "nothing works after a Stop");
 }
 
 // A codec that hangs. The Stop returns at once, says what is still out, and the owner is never asked again after it has gone.
@@ -126,14 +126,14 @@ void hangs() {
         struct Hung { HANDLE in = CreateEventW(nullptr, TRUE, FALSE, nullptr), out = CreateEventW(nullptr, TRUE, FALSE, nullptr); std::atomic<bool> gone{false}; std::atomic<int> asked_late{0}, over{0}; };
         const auto hung = std::make_shared<Hung>();
         auto encoder = std::make_unique<PictureEncoder>([hung](const CaptureRef&) { if (hung->gone) ++hung->asked_late; return true; },
-            [hung](const Picture& picture, std::size_t room, const std::function<bool()>& wanted) {
+            [hung](const EncodeTask& task, const std::function<bool()>& wanted) {
                 SetEvent(hung->in);
                 WaitForSingleObject(hung->out, INFINITE);
-                auto made = encode_picture(picture, room, wanted);
+                auto made = encode_picture(task.picture, task.room, wanted);
                 ++hung->over;
                 return made;
             });
-        check(encoder->begin(reference(1), draw(320, 200, Kind::text), 40'000, GetTickCount64() + 60'000) && WaitForSingleObject(hung->in, 5'000) == WAIT_OBJECT_0, "a codec hangs");
+        check(encoder->begin({reference(1), draw(320, 200, Kind::text), 40'000, GetTickCount64() + 60'000}) && WaitForSingleObject(hung->in, 5'000) == WAIT_OBJECT_0, "a codec hangs");
         const auto began = GetTickCount64();
         encoder->stop();
         check(GetTickCount64() - began < 100 && !encoder->given_back(50) && !encoder->finished(), "a Stop does not wait for it, and does not call it clean");
@@ -398,7 +398,7 @@ void attempts() {
             Picture drawn;
             drawn.reserve(640, 400);
             std::fill(drawn.pixels().begin(), drawn.pixels().end(), static_cast<std::uint8_t>(current % 16 * 16 + 8));
-            check(encoder.begin(ref, std::move(drawn), it.host->picture_room(), GetTickCount64() + 2'000), "a picture is encoded");
+            check(encoder.begin({ref, std::move(drawn), it.host->picture_room() + whole_overhead_bytes, GetTickCount64() + 2'000}), "a picture is encoded");
             if ((round + step) % 4 == 1) current = 0; // The screen is gone before the encoder is done.
             auto done = wait(encoder);
             state.end_capture(now(), scope, capture, static_cast<bool>(done.jpeg));

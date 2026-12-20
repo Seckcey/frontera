@@ -284,7 +284,7 @@ void ConsoleAttempt::produce() {
                 last_picture_ = print;
                 const CaptureRef ref{scope_, 0, helper_id_, answer->ask.desktop, answer->ask.stamp, answer->ask.context, {}, capture_, GetTickCount64()};
                 const auto left = std::min(picture_until_, cutoff()) - sockets_.now().monotonic;
-                if (worth && left > 0 && encoder_.begin(ref, std::move(answer->picture), room, GetTickCount64() + static_cast<std::uint64_t>(left))) encoding_ = true;
+                if (worth && left > 0 && encoder_.begin({ref, std::move(answer->picture), room + whole_overhead_bytes, GetTickCount64() + static_cast<std::uint64_t>(left)})) encoding_ = true;
                 else state_->return_capture(now(), scope_, capture_);
             }
         }
