@@ -893,7 +893,8 @@ void viewer_stop() {
         }
         it.ends(PanelLoss::stop, late ? "the old Stop is still heard" : "the held Stop is heard");
     }
-    for (const auto message : {WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_POINTERDOWN}) {
+    // Windows delivers no pointer message that a program has made up (error 87), so a finger on Stop needs a real one.
+    for (const auto message : {WM_LBUTTONDOWN, WM_LBUTTONDBLCLK}) {
         World it;
         it.played->held = false;
         it.shown();
@@ -901,9 +902,7 @@ void viewer_stop() {
         const auto button = GetDlgItem(World::window(), panel::stop_id);
         it.panel->move_tab(true, [] { return true; });
         check(it.until([&] { return !it.panel->deciding_step() && World::place(panel::stop_id).top > stop.top; }), "Stop moved");
-        if (message == WM_POINTERDOWN)
-            SendMessageW(button, message, MAKEWPARAM(1, POINTER_MESSAGE_FLAG_INCONTACT), MAKELPARAM(stop.left + 12, stop.top + 12));
-        else SendMessageW(button, message, MK_LBUTTON, MAKELPARAM(12, 12));
+        SendMessageW(button, message, MK_LBUTTON, MAKELPARAM(12, 12));
         it.ends(PanelLoss::stop, "a press routed to the real Stop needs no release while the old position is kept");
     }
 }
