@@ -506,6 +506,12 @@ body:has(#ft-root) {
   transition: opacity 240ms ease;
 }
 
+/* The picture is new, so it is not veiled, and the words are where they hide the least of it. */
+#ft-root[data-line="paused"] #ft-cover {
+  place-items: start center;
+  background: none;
+}
+
 #ft-root[data-line="covered"] #ft-cover {
   background: var(--ft-well);
   transition: none;

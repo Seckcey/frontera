@@ -48,7 +48,7 @@ void (async () => {
   const bootstrap = await (await post('/register', JSON.stringify({ kx: prepared.kx, sign: prepared.sign }))).json() as TunnelBootstrap;
   session = prepared.start(bootstrap, {
     staffViewer: true,
-    staffConsole: { onMessage: view.receive },
+    staffConsole: { onMessage: view.receive, onRenewed: view.renewed },
     onCleanup: () => view.close(),
     onEnd: (status) => say(`ended ${status.signedEnded ? 'signed' : 'unsigned'} ${status.confirmed ? 'confirmed' : 'unconfirmed'} ${status.reason}`),
   });

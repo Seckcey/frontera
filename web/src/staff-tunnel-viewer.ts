@@ -11,7 +11,7 @@ import {
 import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-records';
 import { createStage, type ViewMode } from './staff-console-layout';
 import { CONSOLE_LEASE_MS, PAYLOAD_CONSOLE } from './staff-console-records';
-import { type ConsoleCounts, type ConsoleView, controlStatus, createConsoleView, type PictureSize, SLOW } from './staff-console-view';
+import { type ConsoleCounts, type ConsoleView, controlStatus, createConsoleView, PAUSED, type PictureSize, SLOW } from './staff-console-view';
 import { MAX_FRAME_PIXELS, readJpegSize } from './staff-jpeg';
 import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunnel-input';
 
@@ -85,7 +85,7 @@ function endNumbers(reason: string, numbers: ConsoleNumbers, counts: ConsoleCoun
     local_lease_left_ms: numbers.localLeaseMs, peer_lease_left_ms: numbers.peerLeaseMs, last_question_ms: numbers.askedMs, last_reply_took_ms: numbers.replyMs,
     last_peer_renewal_ms: numbers.peerMs, screen_ms: numbers.screenMs, last_picture_ms: numbers.receivedMs, last_paint_ms: numbers.paintedMs,
     display_gap_ms: numbers.displayGapMs, queued_kib: numbers.queuedKiB, copies_used: numbers.copiesUsed, hidden: numbers.hidden,
-    picture_count: counts.pictures, tile_count: counts.tiles, slow_count: counts.slow, covered_count: counts.covered, resync_count: counts.restarts, failed_picture_count: counts.failed,
+    picture_count: counts.pictures, tile_count: counts.tiles, paused_count: counts.paused, slow_count: counts.slow, covered_count: counts.covered, resync_count: counts.restarts, failed_picture_count: counts.failed,
   };
   return `ended, trigger=${trigger} origin=${trigger === 'remote_stop' ? 'relay' : 'viewer'} ${Object.entries(list).map(([name, value]) => `${name}=${said(value)}`).join(' ')}`;
 }
@@ -644,6 +644,7 @@ function bootStaffTunnelViewer(): void {
     signal: workAbort.signal,
   }) : null;
   const sizes: SizeButtons | null = stage ? createSizeButtons(scaleBtn, stage.choose) : null;
+  const coverText = document.createElement('p');
   const sizeNote = document.createElement('p');
   sizeNote.id = 'ft-size';
   if (stage) {
@@ -654,9 +655,8 @@ function bootStaffTunnelViewer(): void {
     const cover = document.createElement('div');
     cover.id = 'ft-cover';
     cover.setAttribute('aria-hidden', 'true'); // The status line says the same to a screen reader.
-    const said = document.createElement('p');
-    said.textContent = SLOW;
-    cover.append(said);
+    coverText.textContent = SLOW;
+    cover.append(coverText);
     stage.element.append(endNote, cover);
   }
 
@@ -705,8 +705,9 @@ function bootStaffTunnelViewer(): void {
       },
       onFirstPaint: markLive,
       onLook: (look) => {
-        if (look === 'live') root.removeAttribute('data-line');
-        else root.setAttribute('data-line', look);
+        if (look === 'live') return root.removeAttribute('data-line');
+        coverText.textContent = look === 'paused' ? PAUSED : SLOW;
+        root.setAttribute('data-line', look);
       },
       onSize: showSize,
       shownAt: () => stage?.placed() ?? null,
@@ -1181,7 +1182,7 @@ function bootStaffTunnelViewer(): void {
         {
           staffViewer: true,
           onActive: handleTunnelActive,
-          ...(consoleView ? { staffConsole: { onMessage: consoleView.receive } } : { onFrame: handleTunnelFrame }),
+          ...(consoleView ? { staffConsole: { onMessage: consoleView.receive, onRenewed: consoleView.renewed } } : { onFrame: handleTunnelFrame }),
           onCleanup: handleTunnelCleanup,
           onEnd: handleTunnelEnd,
         },

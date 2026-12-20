@@ -438,6 +438,70 @@ test('a screen needs a new beginning when nothing came for 1.5 s, not when a pic
   expect([line.look(2_100), line.silent(2_100), line.next(2_100), line.silent(3_499), line.silent(3_500), line.next(3_500)]).toEqual(['slow', false, 3_000, false, true, null]);
 });
 
+test('a pause has exactly one byte, one or zero, for one screen, and only the host says it', () => {
+  const bytes = (rest: string): Uint8Array => unhex('4643303209' + rest);
+  expect(decodeConsole(bytes('000000030000000201'), 'host')).toEqual({ op: 'paused', generation: 3, mapping: 2, paused: true });
+  expect(decodeConsole(bytes('000000030000000200'), 'host')).toEqual({ op: 'paused', generation: 3, mapping: 2, paused: false });
+  for (const paused of [true, false]) {
+    const message: ConsoleMessage = { op: 'paused', generation: 3, mapping: 2, paused };
+    expect(encodeConsole(message, 'host')).toEqual(bytes(`0000000300000002${paused ? '01' : '00'}`));
+    expect(encodeConsole(message, 'viewer')).toBeNull();
+  }
+  for (const [what, rest] of [['another value', '000000030000000202'], ['no value', '0000000300000002'], ['two values', '00000003000000020101'], ['no screen', '000000030000000001'], ['no generation', '000000000000000201']] as const)
+    expect(decodeConsole(bytes(rest), 'host'), what).toBeNull();
+  expect(decodeConsole(bytes('000000030000000201'), 'viewer')).toBeNull();
+});
+
+test('input also waits while the own renewals are silent, although pictures come', () => {
+  const pictures = (line: ViewerLine, ...times: number[]) => { for (const at of times) line.painted(at, at + 5); };
+  const line = new ViewerLine(0, 0);
+  pictures(line, 100, 600, 1_100);
+  expect([line.look(1_499), line.next(1_100), line.look(1_500), line.silent(1_500)]).toEqual(['live', 1_500, 'paused', true]);
+  pictures(line, 1_600, 2_100);
+  expect(line.look(2_100), 'pictures alone change nothing').toBe('paused');
+  line.renewed(2_200);
+  expect(line.look(2_200), 'and neither does the renewal alone').toBe('paused');
+  pictures(line, 2_300);
+  expect(line.look(2_300), 'the picture before this one was answered after the silence had begun').toBe('live');
+
+  const gap = new ViewerLine(0, 0); // Nobody has looked at the clock in between.
+  pictures(gap, 500, 1_000);
+  gap.renewed(1_600);
+  expect(gap.look(1_600)).toBe('paused');
+  pictures(gap, 1_700);
+  expect(gap.look(1_700), 'the receipt before was sent before the silence was one').toBe('paused');
+  pictures(gap, 1_900);
+  expect(gap.look(1_900)).toBe('live');
+
+  const both = new ViewerLine(0, 0); // Nothing at all comes, and then the pictures are back first.
+  expect([both.look(1_500), both.look(3_000)]).toEqual(['slow', 'covered']);
+  pictures(both, 3_200, 3_400);
+  expect(both.look(3_400), 'the picture is new, and the host still does not hear anything').toBe('paused');
+  both.renewed(3_500);
+  pictures(both, 3_900);
+  expect(both.look(3_900)).toBe('live');
+
+  const next = new ViewerLine(5_000, 3_000); // The silence began on the screen before.
+  expect(next.look(5_000)).toBe('paused');
+  pictures(next, 5_100, 5_300);
+  expect([next.look(5_300), next.silent(5_300)], 'nobody could type here yet, so there is nothing to begin again for').toEqual(['paused', false]);
+});
+
+test('the word of the host counts as long as it stands, and it opens nothing by itself', () => {
+  const line = new ViewerLine(0, 0);
+  line.painted(100, 101);
+  line.paused(true);
+  expect(line.look(110)).toBe('paused');
+  line.renewed(400);
+  line.painted(500, 501);
+  expect(line.look(510)).toBe('paused');
+  line.paused(false);
+  expect(line.look(520)).toBe('live');
+  expect(line.look(2_000), 'the own clock goes on').toBe('slow');
+  line.paused(false);
+  expect(line.look(2_000)).toBe('slow');
+});
+
 test('identifiers are copied even when they arrive in a shared Buffer', () => {
   const first = picture(1, 1, 1, 1);
   const shared = Buffer.from(first.id);

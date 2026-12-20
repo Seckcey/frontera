@@ -475,41 +475,72 @@ export class ConsoleState {
   }
 }
 
-export type LineLook = 'live' | 'slow' | 'covered';
+// `paused`: the pictures are new, and still nothing may be typed, because the host does not hear from this viewer, or says so.
+export type LineLook = 'live' | 'paused' | 'slow' | 'covered';
 
 // What the viewer makes of a line that falls silent, for one screen from its announcement on. Input is only for a `live` one. The
 // caller clears what is held when it is not live any more, and sends nothing of it later.
 export class ViewerLine {
   #fresh: number; // The last picture that showed the screen as it was then, or the announcement.
   #last: number; // The last picture at all. One that waited somewhere on its way shows how the screen was before.
-  #suspended = false;
-  #answered: number | null = null; // When the receipt for such a late picture was sent.
+  #late = false;
+  #answered: number | null = null; // When the receipt for the last picture was sent.
+  #renewed: number | null; // This viewer's own last renewal. Nothing when nobody tells.
+  #heldAt: number | null = null; // Since then there was none for too long, and the host may have stopped listening.
+  #refused = false; // The host has said that it does not listen.
+  #typedOn = false; // Somebody could type on this screen.
 
-  constructor(now: number) { this.#fresh = this.#last = now; }
+  constructor(now: number, renewed: number | null = null) {
+    this.#fresh = this.#last = now;
+    this.#renewed = renewed;
+  }
+
+  // Also after a silence that nobody has looked at meanwhile.
+  renewed(at: number): void {
+    this.#check(at);
+    this.#renewed = at;
+  }
+
+  paused(paused: boolean): void { this.#refused = paused; }
 
   look(now: number): LineLook {
-    if (now - this.#fresh >= CONSOLE_SLOW_MS) this.#suspended = true;
-    return !this.#suspended ? 'live' : now - this.#fresh < CONSOLE_COVERED_MS ? 'slow' : 'covered';
+    this.#check(now);
+    if (this.#late) return now - this.#fresh < CONSOLE_COVERED_MS ? 'slow' : 'covered';
+    return this.#heldAt !== null || this.#refused ? 'paused' : 'live';
   }
 
   // A picture was painted at `at`, and its receipt was sent at `answered`. After a silence the first one is late. The host begins the
-  // next one only when it has that receipt, so if this one is here soon enough, it is new.
+  // next one only when it has that receipt, so if this one is here soon enough, it is new. After a silence of the renewals it goes the
+  // same way, as soon as they are back.
   painted(at: number, answered: number): void {
-    if (this.look(at) === 'live' || (this.#answered !== null && at - this.#answered < CONSOLE_RECOVERY_MS)) {
+    this.#check(at);
+    const before = this.#answered !== null && at - this.#answered < CONSOLE_RECOVERY_MS ? this.#answered : null;
+    if (!this.#late || before !== null) {
       this.#fresh = at;
-      this.#suspended = false;
-      this.#answered = null;
-    } else this.#answered = answered;
+      this.#late = false;
+    }
+    if (before !== null && this.#heldAt !== null && before >= this.#heldAt) this.#heldAt = null; // Without a renewal it is held again at the next look.
+    this.#answered = answered;
     this.#last = at;
+    if (this.look(at) === 'live') this.#typedOn = true;
   }
 
-  // Nothing at all came for this long. A screen that cannot go on by itself then needs a new beginning.
-  silent(now: number): boolean { return this.look(now) !== 'live' && now - this.#last >= CONSOLE_SLOW_MS; }
+  // A screen that cannot go on by itself needs a new beginning now: nothing at all came for too long, or the host has not heard from
+  // this viewer while somebody could type.
+  silent(now: number): boolean {
+    return this.look(now) !== 'live' && (now - this.#last >= CONSOLE_SLOW_MS || (this.#typedOn && this.#heldAt !== null));
+  }
 
   // When one of the answers above changes by itself. Nothing when none of them will.
   next(now: number): number | null {
-    const times = [this.#fresh + CONSOLE_SLOW_MS, this.#fresh + CONSOLE_COVERED_MS, this.#last + CONSOLE_SLOW_MS].filter((time) => time > now);
+    const times = [this.#fresh + CONSOLE_SLOW_MS, this.#fresh + CONSOLE_COVERED_MS, this.#last + CONSOLE_SLOW_MS, (this.#renewed ?? -Infinity) + CONSOLE_SLOW_MS]
+      .filter((time) => time > now);
     return times.length ? Math.min(...times) : null;
+  }
+
+  #check(now: number): void {
+    if (now - this.#fresh >= CONSOLE_SLOW_MS) this.#late = true;
+    if (this.#heldAt === null && this.#renewed !== null && now - this.#renewed >= CONSOLE_SLOW_MS) this.#heldAt = this.#renewed + CONSOLE_SLOW_MS;
   }
 }
 
@@ -555,6 +586,8 @@ export class ViewerScreen {
     this.#pending = copyFrame(message.generation, message.mapping, message.frame);
     return { clear: false, decode: copyFrame(message.generation, message.mapping, message.frame) };
   }
+
+  shows(stamp: ScreenStamp): boolean { return this.#mapping !== 0 && sameStamp(stamp, { generation: this.#generation, mapping: this.#mapping }); }
 
   // Call right before painting. A picture from an earlier screen must not reach the canvas.
   mayPaint(frame: FrameRef): boolean { return this.#pending !== null && sameFrame(frame, this.#pending); }
