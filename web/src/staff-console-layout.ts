@@ -52,19 +52,15 @@ export function createStage({ canvas, onPlace, signal }: StageOptions): Stage {
   const place = (): void => {
     if (!screen || signal.aborted) return;
     const ratio = window.devicePixelRatio || 1;
-    // The frame can begin and end between two pixels of the display, the picture must not. The browser rounds a little, too.
-    const inside = (from: number, to: number): { before: number; size: number } => {
-      const first = Math.ceil(from * ratio - 0.05);
-      return { before: first - from * ratio, size: Math.max(1, Math.floor(to * ratio + 0.05) - first) };
-    };
+    // The browser rounds a little, so a whole pixel can look as if a bit of it were missing.
+    const pixels = (size: number): number => Math.max(1, Math.floor(size * ratio + 0.05));
     const around = element.getBoundingClientRect();
-    const [across, down] = [inside(around.left, around.right), inside(around.top, around.bottom)];
-    at = placeScreen(screen, { width: across.size, height: down.size }, chosen);
+    at = placeScreen(screen, { width: pixels(around.width), height: pixels(around.height) }, chosen);
     element.dataset.mode = at.mode;
     canvas.style.width = `${at.width / ratio}px`;
     canvas.style.height = `${at.height / ratio}px`;
-    canvas.style.left = `${(at.left + across.before) / ratio}px`;
-    canvas.style.top = `${(at.top + down.before) / ratio}px`;
+    canvas.style.left = `${at.left / ratio}px`;
+    canvas.style.top = `${at.top / ratio}px`;
     onPlace(at.mode);
     settle();
   };

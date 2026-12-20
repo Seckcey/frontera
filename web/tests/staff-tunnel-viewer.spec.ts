@@ -2132,10 +2132,11 @@ const showLines = (page: Page, width: number, height: number, turn = 1, sharp = 
 }, { width, height, turn, sharp });
 
 // How many pixels of the display differ from the ones on the computer, in the part of the picture that can be seen.
-async function wrongPixels(page: Page, ratio: number): Promise<{ seen: number; wrong: number }> {
+// `moved`: the whole picture may be one pixel of the display beside the place that the page has asked for.
+async function wrongPixels(page: Page, ratio: number, moved = 0): Promise<{ seen: number; wrong: number }> {
   await page.evaluate(() => { document.getElementById('ft-cover')!.style.display = 'none'; }); // No new pictures come here, so the line counts as silent.
   const shot = (await page.screenshot({ scale: 'device', animations: 'disabled' })).toString('base64');
-  return page.evaluate(async ({ shot, ratio }) => {
+  return page.evaluate(async ({ shot, ratio, moved }) => {
     const bitmap = await createImageBitmap(await (await new Response(Uint8Array.from(atob(shot), (letter) => letter.charCodeAt(0)))).blob());
     const drawing = new OffscreenCanvas(bitmap.width, bitmap.height);
     const context = drawing.getContext('2d')!;
@@ -2143,20 +2144,25 @@ async function wrongPixels(page: Page, ratio: number): Promise<{ seen: number; w
     const canvas = document.getElementById('ft-screen')!.getBoundingClientRect();
     const around = document.getElementById('ft-scroll')!;
     const frame = around.getBoundingClientRect();
-    const [x0, y0] = [Math.round(canvas.left * ratio), Math.round(canvas.top * ratio)];
     const data = context.getImageData(0, 0, bitmap.width, bitmap.height).data;
     const real = document.querySelector<HTMLCanvasElement>('#ft-screen')!;
     const source = real.getContext('2d')!.getImageData(0, 0, real.width, real.height).data;
-    let seen = 0, wrong = 0;
     const bars = [around.offsetWidth - around.clientWidth, around.offsetHeight - around.clientHeight] as const;
     const [right, bottom] = [Math.floor((frame.right - bars[0]) * ratio + 0.05), Math.floor((frame.bottom - bars[1]) * ratio + 0.05)];
     const [left, top] = [Math.ceil(frame.left * ratio - 0.05), Math.ceil(frame.top * ratio - 0.05)];
-    for (let y = Math.max(top, y0); y < Math.min(bottom, y0 + real.height); y++) for (let x = Math.max(left, x0); x < Math.min(right, x0 + real.width); x++) {
-      seen++;
-      if (Math.abs(data[(y * bitmap.width + x) * 4]! - source[((y - y0) * real.width + x - x0) * 4]!) > 8) wrong++; // At the very edge the browser rounds.
-    }
-    return { seen, wrong };
-  }, { shot, ratio });
+    const compare = (x0: number, y0: number): { seen: number; wrong: number } => {
+      let seen = 0, wrong = 0;
+      for (let y = Math.max(top, y0); y < Math.min(bottom, y0 + real.height); y++) for (let x = Math.max(left, x0); x < Math.min(right, x0 + real.width); x++) {
+        seen++;
+        if (Math.abs(data[(y * bitmap.width + x) * 4]! - source[((y - y0) * real.width + x - x0) * 4]!) > 8) wrong++; // At the very edge the browser rounds.
+      }
+      return { seen, wrong };
+    };
+    const tries = [];
+    for (let down = -moved; down <= moved; down++) for (let across = -moved; across <= moved; across++)
+      tries.push(compare(Math.round(canvas.left * ratio) + across, Math.round(canvas.top * ratio) + down));
+    return tries.sort((a, b) => a.wrong - b.wrong)[0]!;
+  }, { shot, ratio, moved });
 }
 
 const boxes = (page: Page) => page.evaluate(() => ['ft-screen', 'ft-fit', 'ft-actual', 'ft-scale', 'ft-fullscreen', 'ft-stop', 'ft-back'].map((id) => JSON.stringify(document.getElementById(id)!.getBoundingClientRect())));
@@ -2201,6 +2207,23 @@ for (const ratio of [1, 1.25, 1.5] as const) {
     }
   });
 }
+
+test('no pixel is mixed with another one when the page is enlarged after it was laid out', async ({ browser }) => {
+  for (const ratio of [1.25, 1.5]) {
+    const context = await browser.newContext({ deviceScaleFactor: ratio, viewport: { width: Math.round(1_601 / ratio), height: Math.round(1_003 / ratio) } });
+    try {
+      const page = await context.newPage();
+      await consolePage(page);
+      await showLines(page, 1_366, 768);
+      expect(await pressed(page)).toEqual(['Actual size']);
+      const { seen, wrong } = await wrongPixels(page, ratio, 1);
+      expect(seen).toBeGreaterThan(1_000_000);
+      expect(wrong, 'only the outermost row and column can end between two pixels of the display').toBeLessThan(1_366 + 768);
+    } finally {
+      await context.close();
+    }
+  }
+});
 
 test('the three sizes are one choice, follow the window until somebody chooses, and never move a button', async ({ page }) => {
   await page.setViewportSize({ width: 1_400, height: 900 });
