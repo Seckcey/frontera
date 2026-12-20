@@ -16,6 +16,8 @@ export type ConsoleDirection = 'host' | 'viewer';
 export type ScreenKind = 'locked' | 'sign_in' | 'ordinary' | 'uac' | 'unknown';
 export type StopCoverage = 'none' | 'local' | 'milepost';
 export type TileFormat = 'jpeg' | 'png';
+const QUALITIES = ['automatic', 'text', 'faster'] as const;
+export type PictureQuality = typeof QUALITIES[number];
 export interface ScreenStamp { readonly generation: number; readonly mapping: number }
 export interface Tile { readonly index: number; readonly format: TileFormat; readonly data: Uint8Array }
 export interface TileRect { readonly left: number; readonly top: number; readonly width: number; readonly height: number }
@@ -34,9 +36,10 @@ export type ConsoleMessage = ScreenStamp & (
   // The host refuses input on the desktop that is shown, because it has not heard from the viewer for too long, or it takes input
   // again. The viewer cannot always see that for itself. It allows nothing: the host decides about every event.
   | { readonly op: 'paused'; readonly paused: boolean }
+  | { readonly op: 'quality'; readonly frame: Uint8Array; readonly quality: PictureQuality }
   | { readonly op: 'input'; readonly frame: Uint8Array; readonly sequence: number; readonly elapsedMs: number; readonly input: RemoteInput });
 
-const OPS = ['switch', 'screen', 'frame', 'ack', 'input', 'cleared', 'tiles', 'resync', 'paused'] as const;
+const OPS = ['switch', 'screen', 'frame', 'ack', 'input', 'cleared', 'tiles', 'resync', 'paused', 'quality'] as const;
 const KINDS = ['locked', 'sign_in', 'ordinary', 'uac', 'unknown'] as const;
 const COVERAGES = ['none', 'local', 'milepost'] as const;
 const TILE_FORMATS = ['jpeg', 'png'] as const; // 1 and 2.
@@ -219,6 +222,10 @@ function bodyOf(message: ConsoleMessage): Uint8Array | null {
       return body;
     }
     case 'paused': return typeof message.paused === 'boolean' ? new Uint8Array([message.paused ? 1 : 0]) : null;
+    case 'quality': {
+      const value = QUALITIES.indexOf(message.quality);
+      return value >= 0 && validFrame(message.frame) ? new Uint8Array([...message.frame, value]) : null;
+    }
     case 'ack':
     case 'cleared':
     case 'resync': return validFrame(message.frame) ? message.frame : null;
@@ -281,6 +288,10 @@ export function decodeConsole(bytes: Uint8Array, direction: ConsoleDirection): C
     return tiles && validTiles(frame, base, tiles) ? { op, ...stamp, frame, base, tiles } : null;
   }
   const rest = body.slice(FRAME_ID_BYTES);
+  if (op === 'quality') {
+    const quality = rest.length === 1 && QUALITIES[rest[0]!];
+    return quality ? { op, ...stamp, frame, quality } : null;
+  }
   if (op === 'ack' || op === 'cleared' || op === 'resync') return rest.length ? null : { op, ...stamp, frame };
   if (op === 'frame') return rest.length ? { op, ...stamp, frame, jpeg: rest } : null;
   if (rest.length < 8) return null;

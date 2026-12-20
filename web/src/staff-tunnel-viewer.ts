@@ -644,6 +644,19 @@ function bootStaffTunnelViewer(): void {
     signal: workAbort.signal,
   }) : null;
   const sizes: SizeButtons | null = stage ? createSizeButtons(scaleBtn, stage.choose) : null;
+  const quality = sizes ? document.createElement('select') : null;
+  if (quality && sizes) {
+    quality.id = 'ft-quality';
+    quality.setAttribute('aria-label', 'Picture quality');
+    quality.title = 'Picture quality on the desktop';
+    quality.disabled = true;
+    quality.append(new Option('Automatic', 'automatic'), new Option('Sharper text', 'text'), new Option('Faster', 'faster'));
+    quality.addEventListener('change', () => {
+      const mode = quality.value;
+      if (mode === 'automatic' || mode === 'text' || mode === 'faster') consoleView?.quality(mode);
+    }, { signal: workAbort.signal });
+    sizes.element.before(quality);
+  }
   const coverText = document.createElement('p');
   const sizeNote = document.createElement('p');
   sizeNote.id = 'ft-size';
@@ -690,6 +703,7 @@ function bootStaffTunnelViewer(): void {
     backLink.textContent = 'Stop and go back'; // Leaving the page ends the session.
     if (sizes) sizes.enable(true);
     else scaleBtn.disabled = false;
+    if (quality) quality.disabled = false;
     syncFullscreenButton();
   };
 
@@ -806,6 +820,7 @@ function bootStaffTunnelViewer(): void {
     stopHadFocus = document.activeElement === stopBtn;
     if (sizes) sizes.enable(false);
     else scaleBtn.disabled = true;
+    if (quality) quality.disabled = true;
     clearTimeout(smallerTimer);
     syncFullscreenButton();
 

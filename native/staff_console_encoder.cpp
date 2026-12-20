@@ -216,11 +216,11 @@ public:
         after->sharp.assign(after->digests.size(), 0);
         const auto* const shown = task.shown && task.shown->width == after->width && task.shown->height == after->height && task.shown->digests.size() == after->digests.size() &&
                                   task.shown->sharp.size() == after->sharp.size() ? task.shown.get() : nullptr;
-        const auto room = std::min(task.room, staff_console::max_picture_record_bytes);
+        const auto room = std::min(task.room, task.quality == staff_console::Quality::faster ? faster_bytes : staff_console::max_picture_record_bytes);
         if (shown && !count && !task.due && shown->digests == after->digests) result.outcome = Encoding::unchanged;
         if (shown && count) tiles(task, *shown, room, until, wanted, *after, result);
         if (result.outcome == Encoding::none) {
-            whole(picture, room > whole_overhead_bytes ? room - whole_overhead_bytes : 0, until, wanted, result);
+            whole(picture, room > whole_overhead_bytes ? room - whole_overhead_bytes : 0, until, wanted, result, task.quality);
             if (!count) after->sharp[0] = result.width == picture.width() && result.height == picture.height();
         }
         if (result.outcome == Encoding::whole || result.outcome == Encoding::tiles) result.after = after;
@@ -228,7 +228,8 @@ public:
     }
 
     // The room is for the JPEG alone.
-    void whole(const Picture& picture, std::size_t room, double until, const std::function<bool()>& wanted, EncodedPicture& result) {
+    void whole(const Picture& picture, std::size_t room, double until, const std::function<bool()>& wanted, EncodedPicture& result,
+               staff_console::Quality preference = staff_console::Quality::automatic) {
         result.outcome = Encoding::oversize;
         if (!room) return;
         if (width_ != picture.width() || height_ != picture.height()) { // Another screen. This guess is for a screen without much on it.
@@ -247,7 +248,8 @@ public:
             Jpeg jpeg(room);
             ++result.steps;
             if (!shrink(picture, width, height, pixels, go_on)) return Written::stopped;
-            const auto written = calls_.write({pixels.view(), width, height, TileFormat::jpeg, quality, false}, jpeg.raw(), size, go_on);
+            const bool text = preference == staff_console::Quality::text && quality >= 0.65f;
+            const auto written = calls_.write({pixels.view(), width, height, TileFormat::jpeg, text ? quality + 0.08f : quality, text}, jpeg.raw(), size, go_on);
             if (written != Written::done) return written;
             SecureZeroMemory(jpeg.raw().data() + size, room - size);
             jpeg.raw().resize(size);
@@ -313,7 +315,9 @@ private:
         };
         std::stable_sort(order.begin(), order.end(), [&](std::uint16_t one, std::uint16_t other) { return away(one) < away(other); });
 
-        const double end = std::min(calls_.clock() + tile_work_ms, until - whole_reserve_ms);
+        const bool text = task.quality == staff_console::Quality::text, fast = task.quality == staff_console::Quality::faster;
+        const std::uint8_t detail = text ? 2 : 1;
+        const double end = std::min(calls_.clock() + (fast ? 30 : tile_work_ms), until - whole_reserve_ms);
         std::size_t used = staff_console::tiles_overhead_bytes;
         Scratch pixels(tile_bytes), png(tile_room), jpeg(tile_room);
         enum class Added { yes, no_room, no_time, over };
@@ -326,13 +330,13 @@ private:
             std::size_t size = 0, other = 0;
             auto written = calls_.write(image, png.raw(), size, wanted);
             const auto* bytes = &png;
-            if (written == Written::done && size > small_png_bytes) {
+            if (written == Written::done && size > (text ? 2 * small_png_bytes : small_png_bytes)) {
                 image.format = TileFormat::jpeg;
-                image.quality = tile_quality;
+                image.quality = text ? 0.92f : tile_quality;
                 image.full_color = true;
                 written = calls_.write(image, jpeg.raw(), other, wanted);
                 if (written == Written::too_large) written = Written::done; // Then the PNG is the smaller one by far.
-                if (written == Written::done && static_cast<double>(size) > png_over_jpeg * static_cast<double>(other)) { bytes = &jpeg; size = other; }
+                if (written == Written::done && static_cast<double>(size) > (text ? 2.0 : png_over_jpeg) * static_cast<double>(other)) { bytes = &jpeg; size = other; }
                 else image.format = TileFormat::png;
             }
             if (written != Written::done) {
@@ -343,7 +347,7 @@ private:
             used += staff_console::tile_overhead_bytes + size;
             const auto data = bytes->view().first(size);
             result.tiles.push_back({index, image.format, {data.begin(), data.end()}});
-            after.sharp[index] = 1;
+            after.sharp[index] = detail;
             return Added::yes;
         };
 
@@ -357,7 +361,8 @@ private:
             return;
         }
         for (const auto index : order) { // Then whatever the viewer does not have at its own size yet.
-            if (after.sharp[index]) continue;
+            if (fast) break;
+            if (after.sharp[index] >= detail) continue;
             const auto added = add(index);
             if (added == Added::over) return result.wipe();
             if (added == Added::no_time || (added == Added::no_room && !result.tiles.empty())) break; // The next picture goes on from here.

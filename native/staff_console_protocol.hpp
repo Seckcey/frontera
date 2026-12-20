@@ -35,7 +35,9 @@ enum class Op : std::uint8_t {
                  // nothing. Only for lock, sign-in and UAC screens after a silent line, and when the picture under tiles is lost.
     paused = 9,  // The host refuses what is typed on this desktop, or takes it again. The viewer cannot see for itself why, see `timing`.
                  // It allows nothing: the host still decides about every event.
+    quality = 10, // A preference for the ordinary desktop. Ends at the media peer. Never an acknowledgment or input.
 };
+enum class Quality : std::uint8_t { automatic, text, faster };
 enum class ScreenKind : std::uint8_t { locked, sign_in, ordinary, uac, unknown };
 enum class Coverage : std::uint8_t { none, local_verified, milepost_only };
 enum class TileFormat : std::uint8_t { jpeg = 1, png = 2 };
@@ -155,6 +157,7 @@ struct Message {
     std::uint32_t elapsed_ms = 0;
     std::vector<std::uint8_t> body; // JPEG for a frame, validated JSON for input.
     std::vector<Tile> tiles; // In the order of their numbers.
+    Quality quality = Quality::automatic;
 };
 
 namespace detail {
@@ -295,6 +298,8 @@ inline bool valid(const Message& message, Direction direction) {
     case Op::cleared:
     case Op::resync:
         return !from_host && valid_frame(message.frame);
+    case Op::quality:
+        return !from_host && valid_frame(message.frame) && message.quality <= Quality::faster;
     case Op::input:
         return !from_host && valid_frame(message.frame) && message.input_sequence && !message.body.empty() &&
                message.body.size() <= max_input_bytes && InputText(message.body).valid();
@@ -373,6 +378,10 @@ inline std::optional<Message> decode(Bytes bytes, Direction direction) {
     case Op::resync:
         if (!take(message.frame) || !rest.empty()) return std::nullopt;
         break;
+    case Op::quality:
+        if (!take(message.frame) || rest.size() != 1) return std::nullopt;
+        message.quality = static_cast<Quality>(rest.front());
+        break;
     case Op::input:
         if (!take(message.frame) || rest.size() < 8) return std::nullopt;
         message.input_sequence = detail::read32(rest, 0);
@@ -405,6 +414,7 @@ inline std::optional<std::vector<std::uint8_t>> encode(const Message& message, D
     if (message.op == Op::paused) out.push_back(message.paused ? 1 : 0);
     if (message.op != Op::screen_switch && message.op != Op::screen && message.op != Op::paused)
         out.insert(out.end(), message.frame.begin(), message.frame.end());
+    if (message.op == Op::quality) out.push_back(static_cast<std::uint8_t>(message.quality));
     if (message.op == Op::tiles) {
         out.insert(out.end(), message.base.begin(), message.base.end());
         detail::write16(out, message.tiles.size());

@@ -1,5 +1,13 @@
 # Private Windows pilot preparation
 
+## 1.34.0 candidate
+
+On the shared desktop, drag the words on the Stop tab up or down. The right arrow folds the tab to a narrow button that still says someone is connected. Drag that button to move it, or click once to bring Stop back. For the keyboard, press Ctrl+Alt+F10 and use Up, Down, Home or End. Enter activates the focused button. Only the person at the PC can change the tab. A steady blue edge appears when Windows can exclude it from capture.
+
+Package the helper with `-ProductVersion 0.1.23`. Install the matching Agent 1.34.0, Westy 0.1.37, console helper and media peer together. Keep the previous viewer until all participating PCs have the new peer. The older peer rejects the new signed quality preference. Revert the viewer first when rolling back.
+
+Automatic keeps the existing picture settings. Sharper text spends more of the available picture budget on detail. Faster skips optional sharpening and limits picture size. The choice applies to the ordinary desktop. Lock, sign-in, approval and recovery keep their existing settings.
+
 ## Picture delivery in Helper 0.1.20
 
 On December 18 a computer renewal expired after 2,734 ms with a 93 KiB

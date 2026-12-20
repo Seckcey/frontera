@@ -2,6 +2,7 @@
 
 #include "secure_console_observation.hpp"
 #include "secure_console_panel_drawing.hpp"
+#include "secure_console_glow.hpp"
 
 #include <initguid.h> // The names in the next one are made here.
 #include <oleacc.h>
@@ -28,6 +29,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr UINT_PTR look_timer = 1, doubt_timer = 2;
 constexpr UINT close_message = WM_APP + 41;
+constexpr int focus_tab = 1;
 
 // What the panel's thread leaves for the others. It outlives both sides, because that thread can hang.
 struct Shared {
@@ -41,12 +43,20 @@ struct Shared {
 // Everything in here happens on the panel's own thread.
 class Panel {
 public:
-    Panel(std::shared_ptr<Shared> shared, PanelWorld world) : shared_(std::move(shared)), world_(std::move(world)) {}
+    Panel(std::shared_ptr<Shared> shared, PanelWorld world) : shared_(std::move(shared)), world_(std::move(world)) {
+        if (world_.position && world_.position <= panel::anchor_units + 1) anchor_ = world_.position - 1;
+    }
     ~Panel() {
         closing_ = true;
+        glow_.clear();
+        if (hotkey_) UnregisterHotKey(window_, focus_tab);
         if (power_) UnregisterPowerSettingNotification(power_);
         if (notified_) WTSUnRegisterSessionNotification(window_);
         if (said_aloud_) said_aloud_->ClearHwndProps(controls_.toggle, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, &PROPID_ACC_STATE, 1);
+        if (said_aloud_ && controls_.fold) {
+            const MSAAPROPID props[]{PROPID_ACC_DESCRIPTION, PROPID_ACC_KEYBOARDSHORTCUT};
+            said_aloud_->ClearHwndProps(controls_.fold, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, props, ARRAYSIZE(props));
+        }
         if (window_) DestroyWindow(window_);
         said_aloud_.Reset();
         if (com_) CoUninitialize();
@@ -77,17 +87,37 @@ private:
         return panel && panel->window_ == window ? panel->dispatch(message, wparam, lparam) : DefWindowProcW(window, message, wparam, lparam);
     }
 
-    // Once the keyboard is on the tab, Tab and the arrows go from one button to the other, and Space and Enter press one.
+    // Let the button see the original source of movement and activation keys before the dialog manager turns them into commands.
     void handle(MSG& message) {
+        if ((message.message == WM_KEYDOWN || message.message == WM_KEYUP) && message.hwnd == focused() &&
+            (message.wParam == VK_UP || message.wParam == VK_DOWN || message.wParam == VK_HOME || message.wParam == VK_END ||
+             message.wParam == VK_RETURN || message.wParam == VK_SPACE)) {
+            DispatchMessageW(&message);
+            return;
+        }
         if (window_ && IsDialogMessageW(window_, &message)) return;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
 
-    // The two buttons are Windows' own. This only hears when the mouse or the keyboard comes and goes, for how they are drawn.
+    bool local() const {
+        if (world_.local_input) return world_.local_input();
+        INPUT_MESSAGE_SOURCE source{};
+        return GetCurrentInputMessageSource(&source) && panel::local_source(source);
+    }
+
+    // Stop always uses Windows' own button behavior. Layout gestures must come from the person at the PC.
     static LRESULT CALLBACK button_proc(HWND button, UINT message, WPARAM wparam, LPARAM lparam) {
         const auto panel = reinterpret_cast<Panel*>(GetWindowLongPtrW(GetParent(button), GWLP_USERDATA));
         if (!panel) return DefWindowProcW(button, message, wparam, lparam);
+        if (button != panel->controls_.stop && panel->pointer(button, message, wparam, lparam)) return 0;
+        if (message == WM_KEYDOWN && button == panel->focused()) {
+            if (wparam == VK_RETURN || (wparam == VK_SPACE && button != panel->controls_.stop)) {
+                if (button == panel->controls_.stop || (!(lparam & (1L << 30)) && panel->local())) panel->press(button);
+                return 0;
+            }
+            if (panel->key(wparam)) return 0;
+        }
         const auto done = CallWindowProcW(panel->button_proc_, button, message, wparam, lparam);
         if (message == WM_MOUSEMOVE && panel->hover_ != button) {
             TRACKMOUSEEVENT leaving{sizeof(leaving), TME_LEAVE, button, 0};
@@ -106,7 +136,7 @@ private:
     }
     HWND focused() const {
         const auto it = GetForegroundWindow() == window_ ? GetFocus() : nullptr;
-        return it && (it == controls_.toggle || it == controls_.stop) ? it : nullptr;
+        return it && (it == controls_.toggle || it == controls_.stop || it == controls_.fold) ? it : nullptr;
     }
     // Tells a screen reader whether the tab is folded. It only informs, so it may fail.
     void say_folded() {
@@ -132,12 +162,18 @@ private:
         if (!window_) return false;
         title_ = panel::title_text(folded_, 0);
         controls_ = panel::make_controls(window_, instance, title_);
-        if (!controls_.title || !controls_.status || !controls_.toggle || !controls_.stop || !drawing_.make()) return false;
-        for (const auto button : {controls_.toggle, controls_.stop}) {
+        if (!controls_.title || !controls_.status || !controls_.toggle || !controls_.stop || !controls_.fold || !drawing_.make()) return false;
+        for (const auto button : {controls_.toggle, controls_.stop, controls_.fold}) {
             button_proc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(button, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(button_proc)));
             if (!button_proc_) return false;
         }
         corners_ = panel::round_window(window_, world_.system_corners);
+        hotkey_ = RegisterHotKey(window_, focus_tab, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F10) != FALSE;
+        if (said_aloud_) {
+            said_aloud_->SetHwndPropStr(controls_.fold, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, PROPID_ACC_DESCRIPTION,
+                                         L"Use Up and Down to move the tab. Home and End move it to the top or bottom.");
+            if (hotkey_) said_aloud_->SetHwndPropStr(controls_.fold, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, PROPID_ACC_KEYBOARDSHORTCUT, L"Ctrl+Alt+F10");
+        }
         notified_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
         power_ = RegisterPowerSettingNotification(window_, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE); // Says right away how it is now.
         return notified_ && power_ && SetTimer(window_, look_timer, 100, nullptr);
@@ -151,7 +187,7 @@ private:
         UINT dpi = 0;
         unsigned text_scale = 0;
         panel::Colors colors;
-        bool folded = false;
+        bool folded = false, handle = false;
         bool operator==(const Place&) const = default;
     };
     std::optional<Place> find_place() const {
@@ -159,7 +195,7 @@ private:
         const auto monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
         if (!monitor || !GetMonitorInfoW(monitor, &info) || !(info.dwFlags & MONITORINFOF_PRIMARY)) return std::nullopt;
         const auto rect = [](const RECT& it) { return Rect{it.left, it.top, it.right, it.bottom}; };
-        const Place place{monitor, rect(info.rcMonitor), rect(info.rcWork), GetDpiForWindow(window_), panel::windows_text_scale(), colors(), folded_};
+        const Place place{monitor, rect(info.rcMonitor), rect(info.rcWork), GetDpiForWindow(window_), panel::windows_text_scale(), colors(), folded_, handle_};
         return place.dpi && managed_panel::contains(place.bounds, place.work) ? std::optional(place) : std::nullopt;
     }
     panel::Colors colors() const {
@@ -173,7 +209,9 @@ private:
     bool ground() const { return display_on_ && !locked_ && world_.ordinary(); }
 
     Check inspect() const {
-        const panel::Expected known{place_->monitor, place_->dpi, corners_, letters_->fonts(), title_, status_, panel::toggle_text(place_->folded), drawn_ == all_drawn};
+        const auto required = layout_->handle ? under_drawn | fold_drawn : all_drawn;
+        const panel::Expected known{place_->monitor, place_->dpi, corners_, letters_->fonts(), title_, status_,
+                                    panel::toggle_text(drawn_as_->folded), fold_caption_, (drawn_ & required) == required};
         return panel::inspect(window_, console_panel_class, this, known, *layout_, controls_);
     }
 
@@ -191,16 +229,27 @@ private:
             return false;
         }
         auto letters = panel::Lettering::make(drawing_.words(), place.dpi, place.text_scale);
-        const auto needs = letters ? letters->needs(place.dpi, place.folded) : std::nullopt;
-        const auto layout = needs ? panel::dock(place.work, place.dpi, place.folded, *needs) : std::nullopt;
+        if (!letters) return false;
+        auto style = place;
+        auto needs = letters->needs(place.dpi, style.folded);
+        auto layout = needs ? panel::dock(place.work, place.dpi, style.folded, *needs, anchor_) : std::nullopt;
+        if (!layout && !style.folded) { // Keep Stop available when details no longer fit after a scale change.
+            style.folded = true;
+            needs = letters->needs(place.dpi, true);
+            if (needs) layout = panel::dock(place.work, place.dpi, true, *needs, anchor_);
+        }
         if (!layout) return false;
-        drawn_as_ = place;
+        if (style.handle) {
+            if (const auto edge = panel::as_handle(place.work, place.dpi, *layout, needs->handle, anchor_)) layout = edge;
+            else style.handle = false;
+        }
+        drawn_as_ = style;
         layout_ = layout;
         std::swap(letters_, letters); // The old fonts go when no control has them any more.
         drawn_ = 0;
         if (corners_ == panel::Corners::system) DwmSetWindowAttribute(window_, DWMWA_BORDER_COLOR, &place.colors.border, sizeof(place.colors.border));
         write_down(world_.clock(), false);
-        SetWindowTextW(controls_.toggle, panel::toggle_text(place.folded));
+        SetWindowTextW(controls_.toggle, panel::toggle_text(style.folded));
         say_folded();
         if (!panel::arrange(window_, controls_, *layout_, letters_->fonts(), corners_, place.dpi)) return false;
         place_ = place;
@@ -209,7 +258,7 @@ private:
 
     // ---- how it is drawn
 
-    static constexpr unsigned under_drawn = 1, all_drawn = 31; // The ground and the four parts.
+    static constexpr unsigned under_drawn = 1, fold_drawn = 32, all_drawn = 63;
 
     void note(unsigned part, bool done) { drawn_ = done ? drawn_ | part : drawn_ & ~part; }
     void draw_under() {
@@ -217,12 +266,14 @@ private:
         const auto dc = BeginPaint(window_, &paint);
         if (layout_ && letters_) {
             const auto on = focused();
-            note(under_drawn, dc && drawing_.under(dc, drawn_as_->colors, *layout_, drawn_as_->dpi, drawn_as_->folded, corners_, on ? on == controls_.stop ? &layout_->stop : &layout_->toggle : nullptr));
+            const auto ring = !on ? nullptr : on == controls_.stop ? &layout_->stop : on == controls_.fold ? &layout_->fold : &layout_->toggle;
+            note(under_drawn, dc && drawing_.under(dc, drawn_as_->colors, *layout_, drawn_as_->dpi, drawn_as_->folded, corners_, ring));
         }
         EndPaint(window_, &paint);
     }
     bool draw_part(const DRAWITEMSTRUCT& item) {
-        const auto part = item.CtlID == panel::title_id ? 2u : item.CtlID == panel::status_id ? 4u : item.CtlID == panel::toggle_id ? 8u : item.CtlID == panel::stop_id ? 16u : 0u;
+        const auto part = item.CtlID == panel::title_id ? 2u : item.CtlID == panel::status_id ? 4u : item.CtlID == panel::toggle_id ? 8u :
+                          item.CtlID == panel::stop_id ? 16u : item.CtlID == panel::fold_id ? fold_drawn : 0u;
         if (!part || !layout_ || !letters_) return false;
         wchar_t text[128]{}; // What the control says, which is what the look compares. Nothing else is ever drawn.
         GetWindowTextW(item.hwndItem, text, ARRAYSIZE(text));
@@ -262,6 +313,7 @@ private:
         }
         world_.news();
         placing_ = true;
+        glow_.clear();
         if (window_) ShowWindow(window_, SW_HIDE);
     }
 
@@ -269,10 +321,12 @@ private:
         {
             const std::scoped_lock held(shared_->lock);
             auto& now = shared_->evidence;
+            if (now.state == PanelState::lost) return;
             now.state = PanelState::visible;
             now.at = at;
             now.quiet = shared_->interruptions; // They all happen on this thread as well.
             now.control = control_;
+            now.position = moved_ || world_.position ? static_cast<std::uint32_t>(anchor_ + 1) : 0;
             ++now.sequence;
         }
         if (!shown_at_) shown_at_ = at;
@@ -298,8 +352,10 @@ private:
         if (!place || !place_ || *place != *place_) { // Another size, color, display, scale or task bar. The tab starts over.
             doubt();
             covering_.interrupted();
+            cancel_drag();
             if (!place || !settle(*place)) return wait(at, PanelLoss::structure);
         }
+        glow_.show(window_, place_->bounds, place_->dpi);
         write_down(at, true);
         const auto seen = inspect();
         if (!ground()) return leave(); // It went away while we looked.
@@ -321,6 +377,7 @@ private:
             if (covering_.found(at)) lose(PanelLoss::covered);
             return;
         }
+        if (drag_ && drag_->moved) return; // Keep the beat and the cover clock, but authorize only the final position.
         if (!covering_.nothing(at)) return;
         waiting_since_ = 0;
         prove(at);
@@ -329,6 +386,8 @@ private:
     // The desktop is not there. That says nothing about the tab, and whatever was in front of it was the lock screen on its way. A
     // display that is merely off excuses nothing.
     void leave() {
+        glow_.clear();
+        cancel_drag();
         const bool open = !locked_ && world_.ordinary();
         if (broken_ && open) return lose(PanelLoss::structure);
         doubt();
@@ -354,27 +413,137 @@ private:
             SetWindowTextW(control, now.c_str());
             if (show) RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         };
-        write(controls_.title, title_, panel::title_text(drawn_as_->folded, shown_for(at)));
+        write(controls_.title, title_, panel::title_text(drawn_as_->folded, layout_->handle ? 0 : shown_for(at)));
         control_ = world_.control && world_.control();
         write(controls_.status, status_, panel::status_text(drawn_as_->folded, control_));
+        write(controls_.fold, fold_caption_, layout_->handle ? panel::handle_text(control_) : panel::fold_text);
+    }
+
+    struct Drag {
+        HWND from;
+        std::int64_t start, center;
+        bool moved = false;
+    };
+
+    bool stop_held() const {
+        return GetCapture() == controls_.stop || (SendMessageW(controls_.stop, BM_GETSTATE, 0, 0) & BST_PUSHED);
+    }
+
+    bool primary_down() const {
+        if (world_.primary_down) return world_.primary_down();
+        return (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0;
+    }
+
+    void cancel_drag() {
+        if (!drag_) return;
+        const auto from = drag_->from;
+        drag_.reset(); // ReleaseCapture can call us again.
+        if (from != window_) SendMessageW(from, BM_SETSTATE, FALSE, 0);
+        if (GetCapture() == from) ReleaseCapture();
+    }
+
+    // Only translate the existing window during a gesture. Its fonts, child coordinates and region do not change.
+    void slide(std::int64_t anchor) {
+        if (!place_ || !layout_ || placing_ || stop_held() || state() == PanelState::lost) return;
+        const auto& work = place_->work;
+        const auto height = layout_->window.height();
+        const auto top = std::clamp(panel::center_at(work, anchor) - height / 2, work.top, work.bottom - height);
+        const auto dy = top - layout_->window.top;
+        if (!dy) return;
+        doubt();
+        covering_.interrupted();
+        anchor_ = anchor;
+        moved_ = true;
+        for (const auto part : {&layout_->window, &layout_->title, &layout_->status, &layout_->toggle, &layout_->stop, &layout_->fold}) {
+            part->top += dy;
+            part->bottom += dy;
+        }
+        placing_ = true;
+        if (!SetWindowPos(window_, nullptr, static_cast<int>(layout_->window.left), static_cast<int>(top), 0, 0,
+                          request_window::managed_move_flags | SWP_NOSIZE)) place_.reset();
+        placing_ = false;
+    }
+
+    bool key(WPARAM code) {
+        if (!place_ || !layout_) return false;
+        const auto anchor = panel::key_anchor(code, place_->work, place_->dpi, indicator::center(layout_->window).y);
+        if (!anchor) return false;
+        if (!drag_ && local()) { slide(*anchor); look(); }
+        return true;
+    }
+
+    bool pointer(HWND from, UINT message, WPARAM buttons, LPARAM point) {
+        if (message == WM_CAPTURECHANGED || message == WM_CANCELMODE) {
+            if (drag_ && drag_->from == from) { cancel_drag(); look(); }
+            return false;
+        }
+        const bool down = message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK;
+        if (!down && message != WM_MOUSEMOVE && message != WM_LBUTTONUP) return false;
+        if (down) {
+            if (!local() || !layout_ || !place_ || placing_ || drag_ || stop_held() || !IsWindowVisible(from)) return true;
+            POINT at{static_cast<short>(LOWORD(point)), static_cast<short>(HIWORD(point))};
+            if (!ClientToScreen(from, &at)) return true;
+            SetCapture(from);
+            if (GetCapture() == from) {
+                drag_ = Drag{from, at.y, indicator::center(layout_->window).y};
+                if (from != window_) SendMessageW(from, BM_SETSTATE, TRUE, 0);
+            }
+            return true;
+        }
+        if (!drag_ || drag_->from != from) return message == WM_LBUTTONUP;
+        POINT at{static_cast<short>(LOWORD(point)), static_cast<short>(HIWORD(point))};
+        if (message == WM_LBUTTONUP || !(buttons & MK_LBUTTON)) {
+            RECT client{};
+            const bool click = message == WM_LBUTTONUP && !drag_->moved && (from != window_ || (layout_ && layout_->handle)) && local() &&
+                               GetClientRect(from, &client) && PtInRect(&client, at);
+            cancel_drag();
+            if (click) press(from == window_ ? controls_.fold : from); else look();
+            return true;
+        }
+        if (!local() || !place_ || !layout_ || (from != window_ && !layout_->handle) || !ClientToScreen(from, &at)) return true;
+        const auto dy = at.y - drag_->start;
+        if (!drag_->moved && std::abs(dy) < panel::scale(4, place_->dpi)) return true;
+        if (!std::exchange(drag_->moved, true)) doubt();
+        slide(panel::anchor_at(place_->work, drag_->center + dy));
+        // Continuous pointer traffic can keep WM_TIMER waiting. Still check the cover and the panel heartbeat.
+        const auto now = world_.clock();
+        if (now - last_motion_look_ >= 100'000) { last_motion_look_ = now; look(); }
+        return true;
     }
 
     void press(HWND button) {
-        if (button == controls_.stop) lose(PanelLoss::stop);
-        if (button != controls_.toggle || state() == PanelState::lost) return;
-        folded_ = !folded_;
+        if (button == controls_.stop) return lose(PanelLoss::stop);
+        if (placing_ || !layout_ || state() == PanelState::lost || drag_ || stop_held() || !IsWindowVisible(button)) return;
+        if (button == controls_.fold) handle_ = !layout_->handle;
+        else if (button == controls_.toggle) folded_ = !folded_;
+        else return;
         look();
     }
 
     LRESULT dispatch(UINT message, WPARAM wparam, LPARAM lparam) {
         switch (message) {
+        case WM_HOTKEY:
+            if (wparam == focus_tab && hotkey_ && ground() && IsWindowVisible(window_) && SetForegroundWindow(window_))
+                SetFocus(controls_.fold);
+            return 0;
+        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP: case WM_MOUSEMOVE: case WM_CAPTURECHANGED: case WM_CANCELMODE:
+            if (pointer(window_, message, wparam, lparam)) return 0;
+            break;
+        case WM_SETCURSOR:
+            if (reinterpret_cast<HWND>(wparam) == window_ && LOWORD(lparam) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+                return TRUE;
+            }
+            break;
         case WM_MOUSEACTIVATE: return request_window::managed_mouse_activate;
         case WM_COMMAND: {
             const auto button = reinterpret_cast<HWND>(lparam);
-            const bool ours = button && ((LOWORD(wparam) == panel::stop_id && button == controls_.stop) || (LOWORD(wparam) == panel::toggle_id && button == controls_.toggle));
+            const bool stop = button && LOWORD(wparam) == panel::stop_id && button == controls_.stop;
+            const bool layout = button && ((LOWORD(wparam) == panel::toggle_id && button == controls_.toggle) ||
+                                           (LOWORD(wparam) == panel::fold_id && button == controls_.fold));
             // Windows calls the second of two quick clicks a double click, and gives no other sign of it.
-            if (ours && (HIWORD(wparam) == BN_CLICKED || HIWORD(wparam) == BN_DOUBLECLICKED)) press(button);
-            if (!lparam && LOWORD(wparam) == IDOK) press(focused()); // Enter. Escape says IDCANCEL, and that is nobody's Stop.
+            if ((stop || (layout && local())) && (HIWORD(wparam) == BN_CLICKED || HIWORD(wparam) == BN_DOUBLECLICKED)) press(button);
+            if (!lparam && LOWORD(wparam) == IDOK && focused() == controls_.stop) press(controls_.stop);
             return 0;
         }
         case WM_DRAWITEM: return draw_part(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam));
@@ -400,7 +569,11 @@ private:
             if (!closing_) { lose(PanelLoss::destroyed); window_ = nullptr; PostQuitMessage(0); }
             return 0;
         case WM_TIMER:
-            if (wparam == look_timer) look();
+            if (wparam == look_timer) {
+                // A background window can miss the release outside its bounds. Never turn a missed release into a click.
+                if (drag_ && (GetCapture() != drag_->from || !primary_down())) cancel_drag();
+                look();
+            }
             if (wparam == doubt_timer) { KillTimer(window_, doubt_timer); look(true); }
             return 0;
         case WM_SHOWWINDOW: case WM_SIZE: case WM_ENABLE: case WM_DISPLAYCHANGE: look(); break;
@@ -437,11 +610,15 @@ private:
     HWND hover_ = nullptr; // The button under the mouse.
     ComPtr<IAccPropServices> said_aloud_;
     panel::Drawing drawing_;
+    panel::Glow glow_;
     std::unique_ptr<panel::Lettering> letters_;
     panel::Corners corners_ = panel::Corners::own;
-    bool folded_ = true; // Only somebody who uses the button changes it.
+    bool folded_ = true, handle_ = false, hotkey_ = false, moved_ = false;
+    std::int64_t anchor_ = panel::anchor_units / 3;
+    std::optional<Drag> drag_;
+    std::uint64_t last_motion_look_ = 0;
     panel::Covering covering_;
-    std::wstring title_, status_;
+    std::wstring title_, status_, fold_caption_;
     bool control_ = false; // What the second one says.
     std::optional<Place> place_, drawn_as_; // The second one stays while the first one is being changed.
     std::optional<panel::Layout> layout_;
@@ -481,12 +658,13 @@ private:
 
 std::unique_ptr<PanelPort> windows_panel(PanelWorld world) { return std::make_unique<WindowsPanel>(std::move(world)); }
 
-std::unique_ptr<PanelPort> session_panel(std::uint32_t session, std::function<std::uint64_t()> clock, std::function<bool()> control, std::function<void()> news) {
+std::unique_ptr<PanelPort> session_panel(std::uint32_t session, std::function<std::uint64_t()> clock, std::function<bool()> control, std::function<void()> news, std::uint32_t position) {
     PanelWorld world;
     world.clock = std::move(clock);
     world.ordinary = [session] { return ordinary_desktop(session); };
     world.news = std::move(news);
     world.control = std::move(control);
+    world.position = position;
     return windows_panel(std::move(world));
 }
 

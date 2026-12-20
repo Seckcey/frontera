@@ -453,6 +453,14 @@ void PeerTransport::console_record(const MediaRecord& record) {
         if (found == pictures_.end() || !crypto::same(found->second.id, message->frame)) return leave("forged_frame_ack", true);
         return answered(found->second.id, frame.stamp, message, record.payload);
     }
+    if (record.kind == RecordKind::frame_ack && message && message->op == Op::quality) {
+        // It can cross a switch. It never clears a debt, refreshes a clock, or reaches the input helper.
+        if (const auto* reason = overdue(port_.now())) return leave(reason, true);
+        if (screen_.kind != staff_console::ScreenKind::ordinary || !painted_at_ ||
+            staff_console::Stamp{message->generation, message->mapping} != stamp_ || message->frame != acknowledged_) return;
+        if (!observer_.console(*message, record.payload)) refused();
+        return;
+    }
     if (record.kind == RecordKind::frame_ack && message && message->op == Op::resync) {
         const staff_console::FrameRef frame{{message->generation, message->mapping}, message->frame};
         if (frame.stamp.generation < stamp_.generation) return; // That screen is gone already, so there is nothing left to do.

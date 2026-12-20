@@ -1,6 +1,6 @@
 // The helper program. The Agent's service starts it inside the console session and gives it one number: its private link. It
-// does nothing without the Agent, writes no file and opens no connection to anywhere else. Its only window is the Stop panel, when it
-// runs for the person who has signed in.
+// does nothing without the Agent, writes no file and opens no connection to anywhere else. Only the ordinary desktop gets
+// the Stop panel and the blue edges.
 
 #include "secure_console_helper.hpp"
 #include "staff_peer_link.hpp"
@@ -76,7 +76,7 @@ int run(const LinkId& link, const std::wstring& name) {
         peer = end.get();
         number = open.helper;
         panel = open.role == agent_link::Role::ordinary;
-        if (panel) made.panel = session_panel(open.session, shared_now, std::move(control), [=] { SetEvent(again); SetEvent(looked); });
+        if (panel) made.panel = session_panel(open.session, shared_now, std::move(control), [=] { SetEvent(again); SetEvent(looked); }, open.panel_position);
         made.peer = std::move(end);
         made.memory = {static_cast<std::uint8_t*>(owned->view), open.section_bytes};
         made.cancelled = [owned] { return WaitForSingleObject(owned->cancel, 0) != WAIT_TIMEOUT; }; // Also when nobody can tell.

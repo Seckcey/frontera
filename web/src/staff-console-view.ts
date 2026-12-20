@@ -3,7 +3,7 @@
 // picture on the canvas. A picture of a screen that is gone is never painted, and no key ever belongs to one.
 
 import type { RemoteInput } from './input';
-import { type ConsoleMessage, MAX_SCREEN_DIMENSION, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
+import { type ConsoleMessage, MAX_SCREEN_DIMENSION, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
 import { type FrameRef, type LineLook, ViewerLine, ViewerScreen } from './staff-console-state';
 import { tilePictureFits } from './staff-console-tiles';
 import { readJpegSize } from './staff-jpeg';
@@ -71,6 +71,7 @@ export interface PictureSize { readonly width: number; readonly height: number }
 export interface ConsoleCounts { pictures: number; tiles: number; paused: number; slow: number; covered: number; restarts: number; failed: number }
 
 export interface ConsoleView {
+  readonly quality: (mode: PictureQuality) => void;
   readonly input: StaffCanvasInputBinding;
   readonly start: () => void; // The connection is up, and the first screen is still to come.
   readonly receive: (message: ConsoleMessage) => void;
@@ -111,6 +112,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let closed = false;
   let work = 0; // Goes up whenever pending decoding has become worthless.
   let shown: FrameRef | null = null; // The picture on the canvas, after its acknowledgment was sent.
+  let choice: PictureQuality = 'automatic', sentChoice: PictureQuality = 'automatic';
   let current: { readonly kind: ScreenKind; readonly coverage: StopCoverage; readonly width: number; readonly height: number; readonly control: boolean } | null = null;
   // A desktop can come in parts. They are put together here, where nobody sees a picture that is only half there.
   const behind = document.createElement('canvas');
@@ -409,6 +411,13 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (shown && behind.width && !halfway) present(); // The parts that are still missing bring it with them.
   };
 
+  // Remember the choice across screens. Send it only on a live desktop, after its own painted receipt.
+  const quality = (mode: PictureQuality): void => {
+    choice = mode;
+    if (closed || !shown || broken || current?.kind !== 'ordinary' || !live() || choice === sentChoice) return;
+    if (send({ op: 'quality', generation: shown.generation, mapping: shown.mapping, frame: shown.id, quality: choice })) sentChoice = choice;
+  };
+
   const show = async (ref: FrameRef, message: Extract<ConsoleMessage, { op: 'frame' | 'tiles' }>): Promise<void> => {
     const own = work;
     const wanted = (): boolean => !closed && own === work && screen.mayPaint(ref) && live();
@@ -439,6 +448,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     }
     followLine();
     refreshStatus();
+    quality(choice);
   };
 
   // The browser can lose what is on a canvas, for example when the graphics driver starts again.
@@ -473,6 +483,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       options.onSize(current, null);
       clearTimeout(explainTimer);
       sequence = 0;
+      sentChoice = 'automatic';
       elapsed = 0;
       began = performance.now();
     }
@@ -519,5 +530,5 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     options.onSize(null, null);
   };
 
-  return Object.freeze({ input, start, receive, renewed, refreshStatus, redraw, counts, close });
+  return Object.freeze({ input, start, receive, renewed, refreshStatus, redraw, quality, counts, close });
 }

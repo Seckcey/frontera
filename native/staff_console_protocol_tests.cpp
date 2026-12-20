@@ -149,6 +149,29 @@ void pauses() {
 
 // What the signature covers is tested with real signatures in lab/signin-proof/safety. This is about the size and the place of things.
 void receipts() {
+    for (const auto mode : {Quality::automatic, Quality::text, Quality::faster}) {
+        Message choice;
+        choice.op = Op::quality;
+        choice.generation = choice.mapping = 1;
+        choice.frame[7] = choice.frame[8] = 1;
+        choice.quality = mode;
+        const auto inner = *encode(choice, Direction::viewer_to_host);
+        check(inner.size() == 38 && inner[4] == 10 && inner.back() == static_cast<unsigned>(mode) &&
+              !decode(inner, Direction::host_to_viewer), "only a viewer can choose a picture quality");
+        std::vector<std::uint8_t> proof(proof_magic.begin(), proof_magic.end());
+        proof.resize(proof_head_bytes);
+        proof.insert(proof.end(), inner.begin(), inner.end());
+        proof.resize(proof.size() + signature_bytes);
+        const auto read = read_proof(proof);
+        check(read && read->message.quality == mode && read->message.frame == choice.frame, "quality is signed over the exact picture");
+        proof[7] = 1;
+        check(!read_proof(proof), "no elapsed input time");
+        proof[7] = 0;
+        proof[proof_head_bytes + inner.size() - 1] = 3;
+        check(!read_proof(proof), "no other preference");
+        proof.pop_back();
+        check(!read_proof(proof), "a preference without a value is not an ACK");
+    }
     for (const auto op : {Op::ack, Op::cleared, Op::resync}) {
         Message answer;
         answer.op = op;

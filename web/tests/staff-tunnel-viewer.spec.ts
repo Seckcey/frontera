@@ -2230,7 +2230,14 @@ test('the three sizes are one choice, follow the window until somebody chooses, 
   await page.setViewportSize({ width: 1_400, height: 900 });
   await consolePage(page);
   for (const button of await page.locator('#ft-sizes > button').all()) await expect(button).toBeDisabled();
+  const quality = page.getByRole('combobox', { name: 'Picture quality' });
+  await expect(quality).toBeDisabled();
+  await expect(quality.locator('option')).toHaveText(['Automatic', 'Sharper text', 'Faster']);
   await showLines(page, 1_280, 720);
+  await expect(quality).toHaveValue('automatic');
+  await quality.selectOption('text');
+  await expect(quality).toHaveValue('text');
+  await quality.selectOption('automatic');
   const box = async () => { const it = (await page.locator('#ft-screen').boundingBox())!; return [it.width, it.height].map(Math.round); };
   expect([await pressed(page), await box()]).toEqual([['Actual size'], [1_280, 720]]);
   const buttons = (await boxes(page)).slice(1);

@@ -29,7 +29,7 @@ interface Harness {
   bitmaps: { made: number; closed: number };
   looks: string[];
   size: (number[] | null)[];
-  view: { start: () => void; receive: (message: ConsoleMessage) => void; renewed: (at: number) => void; counts: Record<string, number>; close: () => void };
+  view: { start: () => void; receive: (message: ConsoleMessage) => void; quality: (mode: 'automatic' | 'text' | 'faster') => void; renewed: (at: number) => void; counts: Record<string, number>; close: () => void };
   jpeg: (width: number, height: number, color: string) => Promise<Uint8Array>;
   releaseDecode: () => void;
   color: () => number[] | null;
@@ -144,6 +144,22 @@ const look = (page: Page) => page.evaluate(() => ({
   color: window.h.color(), status: window.h.status, sent: window.h.sent.map((it) => `${it.op} ${it.generation}.${it.mapping}${'frame' in it ? ` #${it.frame[7]}` : ''}${'sequence' in it ? ` ${it.sequence} ${it.input.type}` : ''}`),
   open: window.h.bitmaps.made - window.h.bitmaps.closed, firstPaints: window.h.firstPaints,
 }));
+
+test('quality waits for a painted desktop, survives a switch and never counts as input', async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => { window.h.view.start(); window.h.view.renewed(performance.now()); window.h.view.quality('text'); });
+  await say(page, 'switch', 1);
+  await say(page, 'screen', 1, 1, 'sign_in');
+  await picture(page, 1, 1, 1, 'red', 400, 250, true);
+  expect((await look(page)).sent).toEqual(['ack 1.1 #1']);
+  await say(page, 'switch', 2);
+  await say(page, 'screen', 2, 2, 'ordinary', 'local');
+  await picture(page, 2, 2, 2, 'blue');
+  await expect.poll(async () => (await look(page)).sent.slice(-2)).toEqual(['ack 2.2 #2', 'quality 2.2 #2']);
+  await page.evaluate(() => { window.h.view.quality('faster'); window.h.view.quality('faster'); window.h.view.quality('automatic'); });
+  expect(await page.evaluate(() => window.h.sent.flatMap(it => it.op === 'quality' ? [it.quality] : []))).toEqual(['text', 'faster', 'automatic']);
+  expect((await look(page)).sent.some(word => word.startsWith('input'))).toBe(false);
+});
 
 test('a screen is shown, controlled and replaced, and nothing of the old one survives', async ({ page }) => {
   await open(page);

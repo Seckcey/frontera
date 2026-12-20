@@ -104,6 +104,7 @@ struct Message {
     bool delivery_doubted = false;                    // account: something went down, or may have, that nobody can account for. Never because of a whole tap
     Panel panel{};                                    // look
     std::uint64_t panel_sequence = 0, panel_at = 0;   // look: the panel's own last proof, and when that was
+    std::uint32_t panel_position = 0;                 // open, visible look: optional vertical position on the ordinary desktop
     Keys keys{};                                      // look: of the same moment and the same desktop, or not read for this one
     PanelEnd panel_end{};                             // panel_end, with the helper, its last look or zero, and the time
     bool on = false;                                  // keep; display: it is being kept on

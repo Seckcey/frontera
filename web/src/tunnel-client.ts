@@ -2129,6 +2129,7 @@ function runTunnelSession(
     // came, and after that nothing else is said about this screen.
     const fits = message.op === 'cleared' ? isPicture(message, consoleLeft) :
       !consoleAsked && (message.op === 'ack' ? consoleReceivedAt !== null && isPicture(message, consoleReceived) :
+        message.op === 'quality' ? consoleScreen?.kind === 'ordinary' && isPicture(message, consoleShown) :
         message.op === 'input' ? isPicture(message, consoleShown) && consolePaintedAt !== null && at >= consolePaintedAt :
         message.op === 'resync' && isPicture(message, consoleReceived));
     const bytes = staffConsole && fits && isForwardingLive() ? encodeConsole(message, 'viewer') : null;

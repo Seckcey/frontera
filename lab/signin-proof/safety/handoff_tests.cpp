@@ -292,6 +292,16 @@ void parts() {
         check(it.picture() && it.empty(), "and shows the open desktop");
         const auto look = *it.last(AgentOp::look);
         check(look.panel == agent_link::Panel::visible && look.panel_sequence && look.panel_at, "the Agent hears about the panel with every look");
+        auto placed = look;
+        placed.panel_position = 2'250'001;
+        const auto moved = agent_link::encode(placed, agent_id, 1);
+        check(moved && agent_link::decode(*moved, agent_id, 1) == placed, "an ordinary tab can name a position");
+        placed.panel_position = 3'000'002;
+        check(!agent_link::encode(placed, agent_id, 1), "nothing past the bottom of the work area");
+        placed.panel_position = 1;
+        placed.panel = agent_link::Panel::none;
+        placed.panel_sequence = placed.panel_at = 0;
+        check(!agent_link::encode(placed, agent_id, 1), "no position for a protected helper");
         check(it.until([&] { return it.last(AgentOp::look)->panel_sequence > look.panel_sequence + 2; }), "again and again");
     }
     for (const bool ordinary : {true, false}) {

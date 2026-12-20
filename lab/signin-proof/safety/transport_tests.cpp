@@ -967,12 +967,17 @@ void console_budget() {
 }
 
 struct Nobody final : TransportObserver { // Says yes to everything.
-    int acknowledged = 0, resyncs = 0;
+    int acknowledged = 0, resyncs = 0, preferences = 0;
     bool evidence(Evidence, std::string_view) override { return true; }
     bool granted(const TransportGrant&) override { return true; }
     bool painted(std::int64_t) override { return false; }
     bool input(View) override { return false; }
-    bool console(const frontera::staff_console::Message& message, View) override { acknowledged += message.op == frontera::staff_console::Op::ack; resyncs += message.op == frontera::staff_console::Op::resync; return true; }
+    bool console(const frontera::staff_console::Message& message, View) override {
+        acknowledged += message.op == frontera::staff_console::Op::ack;
+        resyncs += message.op == frontera::staff_console::Op::resync;
+        preferences += message.op == frontera::staff_console::Op::quality;
+        return true;
+    }
     void clean_up() override {}
     void ended(const TransportEnd&) override {}
 };
@@ -1015,6 +1020,30 @@ struct Screen { // A connection with one desktop on it.
         return host.send_console_tiles(stamp, std::move(parts), base, relay.nonce_of_picture(), port.time.monotonic + 400, [](const auto&) { return true; });
     }
 };
+
+void quality_replies() {
+    using namespace frontera::staff_console;
+    Screen it;
+    const auto first = it.shown();
+    const auto second = it.send(Screen::tiles({0}), first.id);
+    check(second.has_value(), "a picture is outstanding");
+    it.answer(Op::quality, first);
+    check(it.nobody.preferences == 1 && it.nobody.acknowledged == 1 && !it.nobody.resyncs &&
+          !it.send(Screen::tiles({1}), first.id), "quality does not settle the outstanding picture");
+    it.answer(Op::ack, *second);
+    it.announce(2, 2);
+    it.answer(Op::quality, first);
+    check(it.nobody.preferences == 1 && it.nobody.acknowledged == 2 && it.host.phase() == TransportPhase::active, "an old choice cannot cross a switch");
+    Screen locked(ScreenKind::locked);
+    const auto screen = locked.shown();
+    locked.answer(Op::quality, screen);
+    check(!locked.nobody.preferences, "never applied to a lock screen");
+    Screen early;
+    const auto sent = early.relay.show(early.stamp, std::vector<std::uint8_t>(500, 7));
+    check(sent.has_value(), "the first picture is outstanding");
+    early.answer(Op::quality, *sent);
+    check(!early.nobody.preferences && !early.nobody.acknowledged, "the very first picture still needs its own ACK");
+}
 
 // A picture is only offered to an empty queue. Once it is part of the stream, the line has its own time for it.
 void console_queue() {
@@ -1102,6 +1131,7 @@ int main(int count, char** values) {
         long_leases();
         console_budget();
         console_queue();
+        quality_replies();
         console_tiles();
         std::cout << "Frontera peer transport (native) passed " << checks << " checks\n";
         return 0;

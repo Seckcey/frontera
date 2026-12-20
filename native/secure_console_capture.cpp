@@ -1,4 +1,5 @@
 #include "secure_console_capture.hpp"
+#include "secure_console_glow.hpp"
 
 #include <uiautomation.h>
 #include <wrl/client.h>
@@ -142,6 +143,7 @@ public:
         entered_ = *changes;
         wchar_t name[64]{};
         if (!name_of(own_.get(), name) || classify_desktop(name, true) != ref.desktop) return false;
+        ordinary_ = ref.desktop == Desktop::standard;
         // The first connection takes a while. It belongs here, before anything is looked at. Without it there is no focus, and then no
         // page either. A lock screen needs neither.
         if (!reader_) reader_ = std::make_unique<FocusReader>();
@@ -167,16 +169,18 @@ private:
 
     // Windows leaves a protected window out of the copy, or blackens it. Then the copy is not what is on the screen.
     bool anything_protected() const {
-        bool found = false;
+        struct Check { bool ordinary, found; } check{ordinary_, false};
         const BOOL all = EnumDesktopWindows(own_.get(), [](HWND window, LPARAM data) -> BOOL {
+            auto& result = *reinterpret_cast<Check*>(data);
             DWORD affinity = WDA_NONE;
-            if (IsWindowVisible(window) && (!GetWindowDisplayAffinity(window, &affinity) || affinity != WDA_NONE)) *reinterpret_cast<bool*>(data) = true;
+            if (IsWindowVisible(window) && (!GetWindowDisplayAffinity(window, &affinity) || !panel::capture_allows(window, affinity, result.ordinary))) result.found = true;
             return TRUE;
-        }, reinterpret_cast<LPARAM>(&found));
-        return !all || found;
+        }, reinterpret_cast<LPARAM>(&check));
+        return !all || check.found;
     }
 
     DrawingCalls calls_;
+    bool ordinary_ = false;
     std::unique_ptr<FocusReader> reader_;
     DesktopHandle own_;
     std::shared_ptr<DesktopWatch> watch_;

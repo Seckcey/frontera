@@ -50,6 +50,12 @@ constexpr auto walk = [](auto& f, auto& m) {
     const auto yes = [&](auto& value) { return choice(f, value, 1); };
     const auto moment = [&](auto& value) { return f.number(value) && value && value <= max_safe; };
     const auto maybe = [&](auto& value) { return f.number(value) && value <= max_safe; };
+    const auto position = [&](bool ordinary) {
+        if constexpr (requires { f.from; }) {
+            if (f.from.empty()) return true;
+        } else if (!m.panel_position) return true;
+        return ordinary && f.number(m.panel_position) && m.panel_position && m.panel_position <= 3'000'001;
+    };
     const auto walk_panel = [&]() -> bool {
         if (!choice(f, m.panel, 3) || !maybe(m.panel_sequence) || !maybe(m.panel_at) || !m.panel_sequence != !m.panel_at) return false;
         return m.panel == Panel::none ? !m.panel_sequence : m.panel == Panel::starting || m.panel_sequence;
@@ -58,7 +64,8 @@ constexpr auto walk = [](auto& f, auto& m) {
     case Op::open:
         return f.number(m.helper) && m.helper && f.raw(m.peer_link) && any(m.peer_link) && f.number(m.section) && m.section && f.number(m.section_bytes) && m.section_bytes && f.number(m.channel) && m.channel &&
                m.channel != m.section && f.number(m.cancel) && m.cancel && m.cancel != m.section && m.cancel != m.channel && choice(f, m.role, 2) && m.role != Role::none && f.number(m.session) && m.session &&
-               f.number(m.input_cancel) && m.input_cancel && m.input_cancel != m.section && m.input_cancel != m.channel && m.input_cancel != m.cancel;
+               f.number(m.input_cancel) && m.input_cancel && m.input_cancel != m.section && m.input_cancel != m.channel && m.input_cancel != m.cancel &&
+               position(m.role == Role::ordinary);
     case Op::permit:
         return f.number(m.revision) && m.revision && moment(m.look) && moment(m.at) && f.number(m.stamp.generation) && f.number(m.stamp.mapping) && (m.stamp.generation || !m.stamp.mapping) &&
                f.number(m.context) && f.number(m.layout) && (m.layout || !m.stamp.mapping) && f.number(m.page_revision) && (m.stamp.mapping || !m.page_revision) &&
@@ -76,9 +83,11 @@ constexpr auto walk = [](auto& f, auto& m) {
     case Op::look: {
         bool shown = m.display.has_value();
         if (!moment(m.look) || !moment(m.at) || !f.number(m.session) || !choice(f, m.desktop, 2) || !yes(m.ui_access) || !yes(shown)) return false;
-        if (!shown) return walk_panel() && choice(f, m.keys, 3);
-        if constexpr (!std::is_const_v<std::remove_reference_t<decltype(m)>>) if (!m.display) m.display.emplace();
-        return walk_display(f, *m.display) && walk_panel() && choice(f, m.keys, 3);
+        if (shown) {
+            if constexpr (!std::is_const_v<std::remove_reference_t<decltype(m)>>) if (!m.display) m.display.emplace();
+            if (!walk_display(f, *m.display)) return false;
+        }
+        return walk_panel() && choice(f, m.keys, 3) && position(m.panel == Panel::visible);
     }
     case Op::page: return moment(m.sequence) && moment(m.look) && moment(m.at) && f.number(m.page_revision) && choice(f, m.comparison, 3);
     case Op::account:

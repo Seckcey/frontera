@@ -28,7 +28,7 @@ using TileDigest = std::array<std::uint8_t, 32>; // SHA-256.
 struct Shown {
     std::uint32_t width = 0, height = 0;
     std::vector<TileDigest> digests; // One for each tile of the grid. A screen that has no tiles has a single one, of all of it.
-    std::vector<std::uint8_t> sharp; // As many. 1 where the viewer has the tile at its own size.
+    std::vector<std::uint8_t> sharp; // 0 for an overview, 1 for native detail, 2 for a tile sent with Sharper text.
 
     Shown() = default;
     Shown(const Shown&) = delete;

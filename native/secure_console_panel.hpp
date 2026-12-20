@@ -4,7 +4,7 @@
 // Nothing of that desktop is shown to anybody unless the tab has just been proven: its own thread looks at the real window and its
 // buttons, and at everything above them, about ten times a second.
 //
-// It has two sizes and is never hidden. It starts with the small one, and only the person at the PC ever changes that.
+// It starts small. Only the person at the PC moves it or folds it into the labeled button that brings Stop back.
 //
 // The panel permits nothing. It says what it has found out and when. Losing the proof counts at once, for everybody who asks. Every
 // change of its size, its colors, its scale or its display loses it first, so one count of interruptions stands for one such look.
@@ -43,6 +43,7 @@ struct PanelEvidence {
     bool closed = false;        // It was taken down on request, and nothing of this changes any more.
     std::uint64_t quiet = 0;    // The interruptions that there had been at the last proof. It holds for no other number, see PanelPort.
     bool control = false;       // At the last proof the tab said that the technician can control this PC. Nobody types while it says anything else.
+    std::uint32_t position = 0; // A local choice, in memory for this attempt. Never part of permission.
     bool operator==(const PanelEvidence&) const = default;
 };
 
@@ -77,11 +78,14 @@ struct PanelWorld { // Tests replace these, because nobody locks a PC for a test
     std::function<bool()> control;
     std::function<PanelTheme()> theme; // Only tests have one.
     bool system_corners = true;        // False only in tests: as on a Windows that does not round windows.
+    std::function<bool()> local_input; // Tests can play a physical gesture without taking the real pointer or keyboard.
+    std::uint32_t position = 0;
+    std::function<bool()> primary_down; // Tests can release outside the window without touching a real mouse.
 };
 // Shows the panel on a thread of its own. It never takes the keyboard or the mouse from anybody.
 std::unique_ptr<PanelPort> windows_panel(PanelWorld world);
 // The one that the product shows, on the open desktop of this session. It cannot be made without saying who answers for control.
-std::unique_ptr<PanelPort> session_panel(std::uint32_t session, std::function<std::uint64_t()> clock, std::function<bool()> control, std::function<void()> news);
+std::unique_ptr<PanelPort> session_panel(std::uint32_t session, std::function<std::uint64_t()> clock, std::function<bool()> control, std::function<void()> news, std::uint32_t position = 0);
 
 inline constexpr auto console_panel_class = L"Frontera.ConsolePanel";
 

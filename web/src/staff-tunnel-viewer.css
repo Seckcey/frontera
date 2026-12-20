@@ -403,7 +403,30 @@ body:has(#ft-root) {
   padding: 0;
 }
 
-/* Its header has three buttons more. The status line has the room for its longest sentence from the start, and on a smaller window a
+#ft-root #ft-quality {
+  flex: none;
+  min-height: 2.375rem;
+  padding: 0.375rem 0.5rem;
+  border: 1px solid var(--ft-btn-border);
+  border-radius: 0.5rem;
+  color: var(--ft-ink);
+  background-color: var(--ft-btn-bg);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#ft-root #ft-quality:focus-visible {
+  outline: 2px solid var(--ft-focus);
+  outline-offset: 2px;
+}
+
+#ft-root #ft-quality:disabled {
+  cursor: default;
+  opacity: 0.56;
+}
+
+/* The status line has the room for its longest sentence from the start, and on a smaller window a
    row of its own, so that nothing moves when the first picture comes or when the sentence changes. */
 #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
   display: grid;
@@ -413,14 +436,14 @@ body:has(#ft-root) {
   max-width: 100%;
 }
 
-@media (max-width: 88rem) {
+@media (max-width: 97rem) {
   #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
     min-height: 4.2em;
     align-content: center;
   }
 }
 
-@media (max-width: 79rem) {
+@media (max-width: 88rem) {
   #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) > div:has(#ft-status) {
     display: contents;
   }

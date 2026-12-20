@@ -104,10 +104,12 @@ public:
         };
         const auto title = size(folded ? short_title : long_title, strong()), time = folded ? Size{} : size(L"00:00:00", this->time());
         const auto may = size(status_text(folded, true), fine()), only = size(status_text(folded, false), fine()), stop = size(stop_text, strong());
-        for (const auto& one : {title, may, only, stop}) if (!one.width || !one.height) return std::nullopt;
+        const auto sharing = size(handle_text(true), fine()), watching = size(handle_text(false), fine());
+        for (const auto& one : {title, may, only, stop, sharing, watching}) if (!one.width || !one.height) return std::nullopt;
         if (!folded && !time.width) return std::nullopt;
         // Whatever can be done has room, and so has a time of some hours. The tab does not change when those do.
-        return Needs{{title.width + (folded ? 0 : scale(12, dpi) + time.width), title.height}, {std::max(may.width, only.width), std::max(may.height, only.height)}, stop};
+        return Needs{{title.width + (folded ? 0 : scale(12, dpi) + time.width), title.height}, {std::max(may.width, only.width), std::max(may.height, only.height)},
+                     stop, {std::max(sharing.width, watching.width), std::max(sharing.height, watching.height)}};
     }
 
 private:
@@ -163,7 +165,7 @@ public:
                 const auto line = dip(1, dpi), half = line / 2, radius = dip(own_corner, dpi) - half;
                 rounded(D2D1::RectF(half, half, static_cast<float>(all.right) - half, static_cast<float>(all.bottom) - half), radius, colors.border, line);
             }
-            if (!folded) {
+            if (!folded && !layout.handle) {
                 const auto wide = static_cast<float>(scale(bar_width, dpi)), high = static_cast<float>(scale(bar_height, dpi));
                 const auto left = static_cast<float>(layout.title.left - layout.window.left - scale(bar_space, dpi)) - wide, top = static_cast<float>((all.bottom - scale(bar_height, dpi)) / 2);
                 rounded(D2D1::RectF(left, top, left + wide, top + high), wide / 2, colors.accent);
@@ -175,7 +177,7 @@ public:
         });
     }
 
-    // One of the four parts, as Windows asks for it. `hover` is whether the mouse is on it.
+    // One of the parts, as Windows asks for it. `hover` is whether the mouse is on it.
     bool part(const DRAWITEMSTRUCT& item, const Colors& colors, const Lettering& letters, unsigned dpi, bool folded, bool hover, bool focused, std::wstring_view text) {
         const D2D1_SIZE_F size{static_cast<float>(item.rcItem.right - item.rcItem.left), static_cast<float>(item.rcItem.bottom - item.rcItem.top)};
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
@@ -187,7 +189,26 @@ public:
             case toggle_id: {
                 const auto& face = pick(colors.toggle, hover, pressed);
                 button(colors, face, size, toggle_corner, dpi, focused);
-                return arrow(face.text, size, dpi, folded);
+                target_->SetTransform(D2D1::Matrix3x2F::Rotation(-90, {size.width / 2, size.height / 2}));
+                const bool drawn = arrow(face.text, size, dpi, folded);
+                target_->SetTransform(D2D1::Matrix3x2F::Identity());
+                return drawn;
+            }
+            case fold_id: {
+                const auto& face = pick(colors.toggle, hover, pressed);
+                button(colors, face, size, toggle_corner, dpi, focused);
+                if (text == fold_text) return arrow(face.text, size, dpi, false);
+                const auto line = letters.line(text, letters.fine());
+                DWRITE_TEXT_METRICS room{};
+                if (!line || FAILED(line->GetMetrics(&room)) || room.width + dip(40, dpi) > size.height || room.height > size.width) return false;
+                const auto x = size.width / 2, y = size.height / 2, r = dip(4, dpi);
+                if (!arrow(face.text, {size.width, dip(24, dpi)}, dpi, true)) return false;
+                brush_->SetColor(color(colors.contrast ? face.text : colors.accent));
+                target_->FillEllipse(D2D1::Ellipse({x, size.height - dip(12, dpi)}, r, r), brush_.Get());
+                target_->SetTransform(D2D1::Matrix3x2F::Rotation(-90, {x, y}));
+                const bool drawn = put(line.Get(), face.text, {std::round(x - room.width / 2), std::round(y - room.height / 2)});
+                target_->SetTransform(D2D1::Matrix3x2F::Identity());
+                return drawn;
             }
             case stop_id: {
                 const auto& face = pick(colors.stop, hover, pressed);

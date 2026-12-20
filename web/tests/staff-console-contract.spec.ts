@@ -22,6 +22,23 @@ test('the shared console cases are the agreed copy', () => {
   expect(createHash('sha256').update(text).digest('hex')).toBe(SHARED_SHA256);
 });
 
+test('quality is a signed viewer preference with exactly one value byte', async () => {
+  await sodium.ready;
+  const keys = sodium.crypto_sign_keypair();
+  const frame = new Uint8Array(24).fill(1);
+  frame.fill(0, 0, 7);
+  for (const [index, quality] of (['automatic', 'text', 'faster'] as const).entries()) {
+    const message = { op: 'quality', generation: 3, mapping: 4, frame, quality } as const;
+    const bytes = encodeConsole(message, 'viewer')!;
+    expect(bytes).toEqual(new Uint8Array([70, 67, 48, 50, 10, 0, 0, 0, 3, 0, 0, 0, 4, ...frame, index]));
+    expect(decodeConsole(bytes, 'viewer')).toEqual(message);
+    expect(decodeConsole(bytes, 'host')).toBeNull();
+    expect(signConsole(bytes, 0, new Uint8Array(32), keys.privateKey)?.length).toBe(110);
+    expect(signConsole(bytes, 1, new Uint8Array(32), keys.privateKey)).toBeNull();
+    for (const bad of [bytes.slice(0, -1), new Uint8Array([...bytes, 0]), bytes.slice().fill(3, -1)]) expect(decodeConsole(bad, 'viewer')).toBeNull();
+  }
+});
+
 test('console messages accept and refuse the shared cases and encode to the same bytes', () => {
   expect(lines.filter(line => !ofTrace(line) && !/^(message|fits|grid|control|payload|time) /.test(line)), 'no other cases').toEqual([]);
   expect(cases('message').length).toBeGreaterThanOrEqual(178);

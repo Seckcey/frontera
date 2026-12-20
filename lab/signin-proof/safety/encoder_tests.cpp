@@ -59,6 +59,7 @@ struct Bench {
     double time = 0, each = 0; // The clock, and how long each call of the codec takes on it.
     std::function<std::optional<Written>(const Image&)> instead; // What the codec says without being asked. `tries` has only the calls before.
     Encode encode;
+    staff_console::Quality quality = staff_console::Quality::automatic;
 
     explicit Bench(int at_once = 0) {
         encode = windows_encoder({[this] { return time; }, [this](const Image& image, std::span<std::uint8_t> into, std::size_t& size, const std::function<bool()>& go_on) {
@@ -83,6 +84,7 @@ struct Bench {
         task.room = room;
         task.until_ms = GetTickCount64() + 60'000;
         task.tiles = tiles;
+        task.quality = quality;
         task.due = due;
         task.shown = std::move(shown);
         return encode(task, wanted);
@@ -293,6 +295,31 @@ void sizes() {
     check(tiny.jpeg && tiny.width == 1 && tiny.height == 1, "one pixel is a picture too");
     check(encode_picture({}, 4'096, always).outcome == Encoding::invalid_capture && encode_picture(noise, 0, always).outcome == Encoding::oversize && encode_picture(noise, max_host_media_bytes + 1, always).outcome == Encoding::oversize &&
           encode_picture(noise, 300, always).outcome == Encoding::oversize && !encode_picture(noise, 300, always).jpeg, "nothing comes from nothing, or from an impossible room");
+}
+
+// A preference can change detail and work, never what has to be delivered.
+void preferences() {
+    using staff_console::Quality;
+    const auto picture = draw(1024, 64, Kind::text);
+    Bench bench;
+    const auto automatic = bench.make(picture, start, true);
+    bench.quality = Quality::faster;
+    const auto still = bench.make(picture, start, true, automatic.after);
+    check(still.outcome == Encoding::unchanged && bench.tries.empty(), "Faster skips optional work");
+    const auto due = bench.make(picture, start, true, automatic.after, true);
+    check(due.outcome == Encoding::tiles && due.tiles.size() == 1, "Faster still refreshes a quiet screen");
+    const auto changed = bench.make(draw(1024, 64, Kind::flat), start, true, automatic.after);
+    check(changed.outcome == Encoding::tiles && changed.tiles.size() == 2, "Faster never leaves out changed tiles");
+    const auto busy = bench.make(draw(1920, 1080, Kind::noise), staff_console::max_picture_record_bytes, true);
+    check(busy.outcome == Encoding::whole && busy.jpeg.size() + whole_overhead_bytes <= faster_bytes, "Faster caps the whole encrypted record");
+    bench.quality = Quality::automatic;
+    const auto sharp = bench.make(picture, start, true, automatic.after);
+    check(sharp.outcome == Encoding::tiles && sharp.after->all_sharp(), "the default still refines");
+    bench.quality = Quality::text;
+    const auto finer = bench.make(picture, start, true, sharp.after);
+    check(finer.outcome == Encoding::tiles && finer.tiles.size() == 2 && finer.tiles.front().format == staff_console::TileFormat::png,
+          "Sharper text revisits an already refined desktop");
+    check(bench.make(picture, start, true, finer.after).outcome == Encoding::unchanged, "only once per choice");
 }
 
 // The end of its time, a codec that is broken, and somebody who changes his mind.
@@ -894,6 +921,7 @@ int main() {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || !crypto::ready()) return 1;
     try {
         sizes();
+        preferences();
         outcomes();
         tiles();
         ownership();

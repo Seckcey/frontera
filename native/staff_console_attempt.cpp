@@ -303,6 +303,7 @@ void ConsoleAttempt::follow() {
     announced_control_ = permit_->control;
     kind_ = screen.kind;
     if (!transport_->send_screen(screen)) return stop(End::revoked, "screen_not_sent");
+    quality_ = staff_console::Quality::automatic; // A viewer with a preference sends it again after the first desktop ACK.
     line_.announced(now());
     news.version = permit_->version;
     news.mapping = screen.mapping;
@@ -378,7 +379,10 @@ void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     const bool late = judged + std::max(pace_ms, judged - begun_) >= published_at_ + staff_console::timing::refresh_ms;
     const auto left = picture_until_ - sockets_.now().monotonic; // Leave can end sooner. Then its screen ends as well, and the encoder hears that.
     EncodeTask task;
-    task.tiles = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
+    const bool ordinary = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary;
+    task.tiles = ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
+    if (ordinary && !recovers) task.quality = quality_;
+    if (task.quality == staff_console::Quality::faster) room = std::min(room, faster_bytes);
     // A screen without tiles gets better only with another whole picture. That is worth it when the last one had filled its room, and
     // there is more room now.
     const bool better = !task.tiles && room > whole_room_ && counts_.last_bytes * 2 >= whole_room_ && judged >= published_at_ + better_ms;
@@ -526,6 +530,11 @@ bool ConsoleAttempt::granted(const TransportGrant& grant) {
 
 bool ConsoleAttempt::console(const staff_console::Message& message, View proof) {
     const staff_console::FrameRef frame{{message.generation, message.mapping}, message.frame};
+    if (message.op == staff_console::Op::quality) {
+        if (!stopping_ && permit_ && frame.stamp == state_->stamp() && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary)
+            quality_ = message.quality;
+        return true;
+    }
     if (message.op == staff_console::Op::ack || message.op == staff_console::Op::input) mind_line(); // A silence that ends with this very message was one.
     // The helper checks for itself that the viewer has painted a picture of this screen. Only then does it take events for it.
     // Whatever the viewer has typed on the picture before comes first.

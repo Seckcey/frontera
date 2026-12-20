@@ -6,6 +6,7 @@
 #include "../../../native/secure_console_observation.hpp"
 #include "../../../native/secure_console_panel.hpp"
 #include "../../../native/secure_console_panel_drawing.hpp"
+#include "../../../native/secure_console_glow.hpp"
 
 #include <oleacc.h>
 #include <wincodec.h>
@@ -73,13 +74,14 @@ private:
 };
 
 struct World {
-    struct Played { std::atomic<bool> open{true}, hangs{false}, control{true}; std::atomic<PanelTheme> theme{PanelTheme::light}; std::atomic<int> news{0}; };
+    struct Played { std::atomic<bool> open{true}, hangs{false}, control{true}, local{true}, held{true}; std::atomic<PanelTheme> theme{PanelTheme::light}; std::atomic<int> news{0}; };
     std::shared_ptr<Played> played = std::make_shared<Played>();
     std::unique_ptr<PanelPort> panel;
 
     explicit World(std::uint64_t patience_us = 8'000'000, bool system_corners = true) {
         panel = windows_panel({clock_us, [played = played] { while (played->hangs) Sleep(5); return played->open.load(); }, [played = played] { ++played->news; }, patience_us,
-                               [played = played] { return played->control.load(); }, [played = played] { return played->theme.load(); }, system_corners});
+                               [played = played] { return played->control.load(); }, [played = played] { return played->theme.load(); }, system_corners,
+                               [played = played] { return played->local.load(); }, 0, [played = played] { return played->held.load(); }});
     }
     ~World() { played->hangs = false; }
     PanelEvidence now() const { return panel->now(); }
@@ -138,7 +140,8 @@ void layouts() {
             for (const auto& it : {*folded, *open}) {
                 check(frontera::managed_panel::contains(work, it.window) && work.right - it.window.right == scale(12, dpi), "it stands inside, at the right edge" + at);
                 check(it.stop.width() >= scale(68, dpi) && it.stop.height() >= scale(38, dpi) && it.toggle.width() == scale(44, dpi) && it.toggle.height() == it.stop.height(), "no button is smaller than designed" + at);
-                check(it.window.right - it.stop.right == scale(6, dpi) && it.stop.left - it.toggle.right == scale(4, dpi), "the space around them is the designed one" + at);
+                check(it.window.right - it.fold.right == scale(6, dpi) && it.fold.left - it.stop.right == scale(4, dpi) &&
+                      it.stop.left - it.toggle.right == scale(4, dpi), "the space around them is the designed one" + at);
                 check(it.stop.top - it.window.top == it.window.bottom - it.stop.bottom, "Stop is in the middle of its height" + at);
                 const auto third = work.top + work.height() / 3, middle = (it.stop.top + it.stop.bottom) / 2;
                 check(middle - third <= 1 && third - middle <= 1, "one third down" + at);
@@ -148,7 +151,18 @@ void layouts() {
                       needs.stop.width < it.stop.width() && needs.stop.height < it.stop.height(), "every word fits" + at);
             }
             const auto near_to = [&](std::int64_t width, int wanted) { const auto off = width - scale(wanted, dpi); return off >= -3 && off <= 3; };
-            if (percent == 100) check(near_to(folded->window.width(), 248) && near_to(open->window.width(), 384), "and it is as wide as designed" + at);
+            if (percent == 100) check(near_to(folded->window.width(), 284) && near_to(open->window.width(), 420), "including the separate fold button" + at);
+            for (const auto y : {work.top - 500, work.top + work.height() / 2, work.bottom + 500}) {
+                const auto anchor = panel::anchor_at(work, y);
+                const auto tab = panel::dock(work, dpi, true, *small_needs, anchor);
+                check(tab && frontera::managed_panel::contains(work, tab->window), "moving never clips the tab" + at);
+                const auto handle = panel::as_handle(work, dpi, *tab, small_needs->handle, anchor);
+                if (handle) {
+                    check(handle->window.right == work.right && frontera::managed_panel::contains(work, handle->window) &&
+                          panel::clear_of_corners(*handle, scale(panel::own_corner, dpi)), "the whole handle fits" + at);
+                    check(handle->fold.height() >= small_needs->handle.width && handle->fold.width() >= small_needs->handle.height, "rotated text fits" + at);
+                } else check(work.height() < small_needs->handle.width + scale(64, dpi), "only an impossible handle is refused" + at);
+            }
         }
         const auto wide = [&](std::wstring_view text, IDWriteTextFormat* format) { DWRITE_TEXT_METRICS room{}; letters->line(text, format)->GetMetrics(&room); return room.width; };
         check(wide(panel::long_title, letters->strong()) + wide(panel::time_text(35'999), letters->time()) < static_cast<float>(large_needs->title.width), "many hours have room as well" + at);
@@ -158,8 +172,12 @@ void layouts() {
     const auto relative = [](const Rect& part, const Rect& window) { return Rect{part.left - window.left, part.top - window.top, part.width(), part.height()}; };
     const auto small_needs = *letters->needs(96, true), large_needs = *letters->needs(96, false);
     const auto folded = *panel::dock(works[0], 96, true, small_needs), open = *panel::dock(works[0], 96, false, large_needs);
-    check(folded.window.width() == 248 && folded.window.height() == 50 && relative(folded.stop, folded.window) == Rect{174, 6, 68, 38} && relative(folded.toggle, folded.window) == Rect{126, 6, 44, 38}, "the small tab is the designed one");
-    check(open.window.width() == 384 && open.window.height() == 72 && relative(open.stop, open.window) == Rect{310, 17, 68, 38} && relative(open.toggle, open.window) == Rect{262, 17, 44, 38}, "and so is the large one");
+    check(folded.window.width() == 284 && folded.window.height() == 50 && relative(folded.stop, folded.window) == Rect{174, 6, 68, 38} && relative(folded.toggle, folded.window) == Rect{126, 6, 44, 38}, "the small tab is the designed one");
+    check(open.window.width() == 420 && open.window.height() == 72 && relative(open.stop, open.window) == Rect{310, 17, 68, 38} && relative(open.toggle, open.window) == Rect{262, 17, 44, 38}, "and so is the large one");
+    const auto low = panel::anchor_at(works[0], 774);
+    check(panel::center_at({-1200, -800, 0, 0}, low) == -200, "three quarters down stays three quarters down on a new display");
+    check(panel::dock(works[0], 96, true, small_needs, 0)->window.top == 0 &&
+          panel::dock(works[0], 96, true, small_needs, panel::anchor_units)->window.bottom == 1032, "either limit is reachable");
     check(folded.title.left - folded.window.left == 12 && folded.title.top - folded.window.top == 5 && folded.title.right - folded.window.left == 122 && folded.status.bottom - folded.window.top == 45, "the words have their place in the small one");
     check(open.title.left - open.window.left == 29 && open.title.top - open.window.top == 12 && open.title.right - open.window.left == 254 && open.status.bottom - open.window.top == 60, "and in the large one, behind the bar");
     check(!panel::dock({0, 0, 380, 700}, 96, false, large_needs) && !panel::dock({0, 0, 800, 60}, 96, false, large_needs) && !panel::dock(Rect{}, 96, true, small_needs) && !panel::dock(works[0], 0, true, small_needs), "a display without room is refused");
@@ -270,7 +288,8 @@ void shows() {
 
     int parts = 0;
     for (HWND child = nullptr; (child = FindWindowExW(World::window(), child, nullptr, nullptr)) != nullptr;) ++parts;
-    check(parts == 4 && World::words(102) == L"Can see and control this PC" && World::words(103) == L"Hide details" && World::words(104) == L"Stop", "two lines and two buttons, and nothing that nobody can see");
+    check(parts == 5 && World::words(102) == L"Can see and control this PC" && World::words(103) == L"Hide details" && World::words(104) == L"Stop" &&
+          World::words(105) == L"Fold tab", "two lines, details, Stop and fold");
     it.played->control = false;
     check(it.until([] { return World::words(102) == L"Can see this PC"; }, 400) && it.now().breaks == 1, "who can only look is called that, and that is no interruption");
 
@@ -283,7 +302,15 @@ void shows() {
 // Exactly as the product makes it, in both sizes: who answers for control is asked, and whoever sits there reads it before it counts.
 void product(DWORD session) {
     const auto control = std::make_shared<std::atomic<bool>>(false);
-    const auto panel = session_panel(session, clock_us, [control] { return control->load(); }, [] {});
+    {
+        const auto real = session_panel(session, clock_us, [control] { return control->load(); }, [] {});
+        for (int i = 0; i < 300 && !proven(real->now(), clock_us()); ++i) { pump(); Sleep(10); }
+        World::press(103);
+        World::press(105);
+        check(proven(real->now(), clock_us()) && !real->now().breaks && World::words(103) == L"Show details", "a sent command cannot change the real tab");
+    }
+    const auto panel = windows_panel({clock_us, [session] { return ordinary_desktop(session); }, [] {}, 8'000'000,
+                                      [control] { return control->load(); }, {}, true, [] { return true; }});
     const auto until = [](auto&& reached) { for (const auto end = GetTickCount64() + 3'000; GetTickCount64() < end; Sleep(1)) { pump(); if (reached()) return true; } return false; };
     const auto fits = [&](bool folded, bool says) { // The proof and the words are the same thing.
         return until([&] { const auto now = panel->now(); return proven(now, clock_us()) && now.control == says; }) && World::words(102) == panel::status_text(folded, says);
@@ -342,7 +369,7 @@ void comes_and_goes() {
 
 // Something in front of it interrupts, and ends it only when that goes on.
 void covered() {
-    for (const int part : {0, 101, 102, 103, 104}) { // All of it, and each part by itself.
+    for (const int part : {0, 101, 102, 103, 104, 105}) { // All of it, and each part by itself.
         World it;
         it.shown();
         const auto name = "covered at " + std::to_string(part);
@@ -359,7 +386,7 @@ void covered() {
         check(it.now().at >= gone + 95'000, name + ": one look is not enough to go on");
         check(it.now().loss == PanelLoss::none, name + ": it goes on");
     }
-    for (const int part : {0, 101, 102, 103, 104}) {
+    for (const int part : {0, 101, 102, 103, 104, 105}) {
         World it;
         it.shown();
         const Cover above(World::place(part));
@@ -422,6 +449,21 @@ void covered() {
         pass(10'000);
         it.ends(PanelLoss::covered, "folding does not start the clock again");
     }
+    {
+        World it;
+        it.shown();
+        World::press(105);
+        it.shown();
+        const auto handle = GetDlgItem(World::window(), 105);
+        SendMessageW(handle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 12));
+        const Cover above(World::place());
+        it.paused("a covered handle");
+        pass(20'000);
+        SendMessageW(handle, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(10, 42));
+        it.stays_paused("a moving handle that is still partly covered");
+        pass(10'000);
+        it.ends(PanelLoss::covered, "a drag does not restart the original cover clock");
+    }
     { // The lock screen comes while something is in front of it.
         World it;
         it.shown();
@@ -451,6 +493,122 @@ void covered() {
 }
 
 // Both sizes, and everything else that changes how it looks.
+void edge() {
+    using namespace frontera::secure_console::panel;
+    check(local_source({IMDT_MOUSE, IMO_HARDWARE}) && local_source({IMDT_KEYBOARD, IMO_HARDWARE}) &&
+          !local_source({IMDT_MOUSE, IMO_INJECTED}) && !local_source({IMDT_KEYBOARD, IMO_SYSTEM}) &&
+          !local_source({IMDT_UNAVAILABLE, IMO_HARDWARE}), "only identified local gestures change the layout");
+    for (const auto y : {VK_UP, VK_DOWN, VK_HOME, VK_END}) {
+        const Rect work{0, -800, 1200, 0};
+        const auto moved = key_anchor(y, work, 144, -400);
+        check(moved && center_at(work, *moved) == (y == VK_HOME ? -800 : y == VK_END ? 0 : y == VK_UP ? -436 : -364), "keyboard steps scale with the display");
+    }
+    check(!key_anchor(VK_RETURN, {0, 0, 1280, 800}, 96, 100), "activation cannot move the tab");
+    World it;
+    it.shown();
+    const HWND host = World::window(), fold = GetDlgItem(host, 105), stop = GetDlgItem(host, 104);
+    const auto first = World::place();
+    const auto drag = [host] {
+        SendMessageW(host, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(18, 15));
+        SendMessageW(host, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(18, 95));
+    };
+    it.played->local = false;
+    World::press(105);
+    drag();
+    SendMessageW(host, WM_LBUTTONUP, 0, MAKELPARAM(18, 15));
+    check(it.now().breaks == 0 && World::place().top == first.top && IsWindowVisible(stop), "remote click and drag do nothing");
+    it.played->local = true;
+    drag();
+    check(it.now().state == PanelState::starting && it.now().breaks == 1, "proof withdrawn during motion");
+    SendMessageW(host, WM_LBUTTONUP, 0, MAKELPARAM(18, 15));
+    it.shown();
+    const auto moved = World::place();
+    check(moved.top == first.top + 80 && moved.right == first.right && it.now().breaks == 1, "vertical movement, one interruption");
+    World::press(105);
+    it.shown();
+    const auto small = World::place();
+    check(it.now().breaks == 2 && !IsWindowVisible(stop) && IsWindowVisible(fold) && small.right - small.left < moved.right - moved.left &&
+          World::words(105) == handle_text(true) && it.now().control, "only a proven, labeled handle counts");
+    SendMessageW(fold, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 12));
+    SendMessageW(fold, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(10, 36));
+    check(it.now().state == PanelState::starting, "moving the handle withdraws proof too");
+    SendMessageW(fold, WM_CANCELMODE, 0, 0);
+    it.shown();
+    check(!IsWindowVisible(stop) && World::place().top == small.top + 24 && it.now().breaks == 3,
+          "a canceled drag leaves the handle where it was dropped and never clicks it");
+    it.played->control = false;
+    check(it.until([&] { return !it.now().control && World::words(105) == handle_text(false); }), "view only is visible on the handle too");
+    {
+        const Cover cover(World::place(105));
+        it.paused("covered handle");
+        pass(4'000);
+        it.stays_paused("covered handle");
+    }
+    it.shown();
+    SendMessageW(fold, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 12));
+    SendMessageW(fold, WM_LBUTTONUP, 0, MAKELPARAM(10, 12));
+    it.shown();
+    const auto restored = World::place();
+    auto expected = moved;
+    OffsetRect(&expected, 0, 24);
+    check(IsWindowVisible(stop) && EqualRect(&restored, &expected), "one click restores at the chosen position");
+    drag();
+    check(it.now().state == PanelState::starting, "a new drag withdraws proof");
+    it.played->held = false; // No button-up reached the window.
+    it.shown();
+    check(IsWindowVisible(stop) && World::place().top == restored.top + 80, "a release outside ends the drag without a click");
+    it.played->local = false;
+    World::press(104);
+    it.ends(PanelLoss::stop, "Stop does not depend on input provenance");
+}
+
+void handle_damage() {
+    for (const int id : {104, 105}) {
+        World it;
+        it.shown();
+        World::press(105);
+        it.shown();
+        EnableWindow(GetDlgItem(World::window(), id), FALSE);
+        it.ends(PanelLoss::structure, "neither restore nor the hidden Stop may be disabled");
+    }
+    World it;
+    it.shown();
+    SendMessageW(GetDlgItem(World::window(), 104), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 12));
+    World::press(105);
+    World::press(103);
+    check(IsWindowVisible(GetDlgItem(World::window(), 104)) && World::words(103) == L"Show details",
+          "never hide or move a held Stop, even when details would need more room");
+    SendMessageW(GetDlgItem(World::window(), 104), WM_LBUTTONUP, 0, MAKELPARAM(12, 12));
+    it.ends(PanelLoss::stop, "held Stop still wins");
+}
+
+void glow() {
+    using panel::Glow;
+    check((Glow::pixel(0, 8) >> 24) > (Glow::pixel(4, 8) >> 24) && (Glow::pixel(7, 8) >> 24) < 4, "the blue edge fades inwards");
+    const auto strips = Glow::edges({-800, 0, 0, 600}, 8);
+    for (std::size_t i = 0; i < strips.size(); ++i) {
+        check(frontera::managed_panel::contains({-800, 0, 0, 600}, strips[i]) && std::min(strips[i].width(), strips[i].height()) == 8, "only a narrow strip");
+        for (std::size_t j = 0; j < i; ++j) check(!frontera::managed_panel::overlaps(strips[i], strips[j]), "no double glow at the corners");
+    }
+    World it;
+    it.shown();
+    const auto host = World::window();
+    check(!panel::capture_allows(host, WDA_EXCLUDEFROMCAPTURE, true) && !panel::capture_allows(host, WDA_MONITOR, true), "no exemption for the tab or another protected window");
+    const auto strip = [] { return panel::glow_windows.front().load(); };
+    if (const auto edge = strip()) {
+        DWORD affinity = WDA_NONE;
+        const auto flags = GetWindowLongPtrW(edge, GWL_EXSTYLE);
+        check(GetWindowDisplayAffinity(edge, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE &&
+              panel::capture_allows(edge, affinity, true) && !panel::capture_allows(edge, WDA_NONE, true) &&
+              !panel::capture_allows(edge, affinity, false), "a glow is only ever exempt on an ordinary desktop with verified exclusion");
+        check((flags & WS_EX_NOACTIVATE) && (flags & WS_EX_TRANSPARENT) && (flags & WS_EX_LAYERED) &&
+              SendMessageW(edge, WM_NCHITTEST, 0, 0) == HTTRANSPARENT, "never takes a click or focus");
+        it.played->open = false;
+        check(it.until([] { return std::all_of(panel::glow_windows.begin(), panel::glow_windows.end(),
+                                                [](const auto& slot) { return slot.load() == nullptr; }); }), "no glow when the ordinary desktop goes away");
+    } else std::cout << "SKIPPED: Windows did not supply capture exclusion. Check on a supported display.\n";
+}
+
 void folds() {
     const auto size = [](int wide, int high) { const auto at = World::place(); return at.right - at.left == scale(wide, GetDpiForWindow(World::window())) && at.bottom - at.top == scale(high, GetDpiForWindow(World::window())); };
     const auto same = [](const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; };
@@ -459,15 +617,15 @@ void folds() {
     const bool usual = panel::windows_text_scale() == 100 && GetDpiForWindow(World::window()) % 96 == 0; // Otherwise the sizes are rounded, or follow the words.
     const auto stop = World::place(104), toggle = World::place(103);
     const auto in_place = [&] { return same(World::place(104), stop) && same(World::place(103), toggle); };
-    check(!usual || size(248, 50), "it starts small");
+    check(!usual || size(284, 50), "it starts small");
     check(World::words(101) == L"IT support" && World::words(102) == L"View + control" && World::words(103) == L"Show details" && IsWindowVisible(World::window()), "and says what it is");
     World::press(103);
     it.shown();
-    check(it.now().breaks == 1 && (!usual || size(384, 72)) && in_place(), "the button makes it large, that is an interruption, and neither button has moved");
+    check(it.now().breaks == 1 && (!usual || size(420, 72)) && in_place(), "the button makes it large, that is an interruption, and neither button has moved");
     check(World::words(101).starts_with(L"IT support connected ") && World::words(102) == L"Can see and control this PC" && World::words(103) == L"Hide details", "and it says more");
     World::press(103);
     it.shown();
-    check(it.now().breaks == 2 && (!usual || size(248, 50)) && in_place() && World::words(103) == L"Show details", "and small again");
+    check(it.now().breaks == 2 && (!usual || size(284, 50)) && in_place() && World::words(103) == L"Show details", "and small again");
 
     for (const auto theme : {PanelTheme::dark, PanelTheme::contrast, PanelTheme::windows, PanelTheme::light}) { // What Windows is set to can be the same as one of these.
         const auto before = it.now();
@@ -668,7 +826,7 @@ void ends() {
         World::press(103);
         for (const auto end = GetTickCount64() + 400; IsWindowVisible(World::window()) && GetTickCount64() < end; Sleep(1)) SetWindowTextW(GetDlgItem(World::window(), 101), L"Help");
     });
-    for (const int part : {101, 102, 103, 104}) { // Whatever happens to a single one of its parts.
+    for (const int part : {101, 102, 103, 104, 105}) { // Whatever happens to a single one of its parts.
         const auto name = " part " + std::to_string(part);
         const auto it = [part] { return GetDlgItem(World::window(), part); };
         one(PanelLoss::structure, "a disabled" + name, [&] { EnableWindow(it(), FALSE); });
@@ -916,6 +1074,9 @@ void pictures(const std::filesystem::path& folder) {
         World::press(103);
         it.shown();
         ground.picture(World::window(), folder / ("real-" + name + "-expanded.png"));
+        World::press(105);
+        it.shown();
+        ground.picture(World::window(), folder / ("real-" + name + "-handle.png"));
         check(proven(it.now(), clock_us()), "and it is proven while the picture is taken");
     }
     // The colors of two of the contrast themes that come with Windows 11, so this PC does not have to change to one.
@@ -979,6 +1140,9 @@ int main(int count, char** arguments) {
         product(session);
         comes_and_goes();
         covered();
+        edge();
+        handle_damage();
+        glow();
         folds();
         undisturbed();
         own_corners();
