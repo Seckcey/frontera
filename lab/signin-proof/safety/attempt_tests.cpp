@@ -1630,6 +1630,23 @@ void late_receipts() {
         for (const auto& news : it.agent.heard) paid = paid || (news.op == Op::settled && (news.kinds & 8) && news.generation == before);
         check(paid, "and the Agent hears that the old picture is gone");
     }
+    for (int offset = 0; offset < 150; offset += 10) { // A slow capture is under way just when the late answer comes. It shows something new, and still it is not the one that is sent: see view().
+        Desk it;
+        const auto generation = it.viewer_generation;
+        it.change(1);
+        check(it.until([&] { return it.picture_travels(); }), "a picture is on its way");
+        it.lines.hush(viewer_side, true);
+        it.stage.takes_ms = 150;
+        it.run(1'700);
+        it.change(2, 2);
+        check(it.until([&] { return it.stage.asked > it.stage.given; }), "a capture begins all the same");
+        it.run(offset);
+        const auto under_way = it.stage.asked;
+        const bool still = it.stage.asked > it.stage.given;
+        it.lines.hush(viewer_side, false);
+        check(it.until([&] { return it.goes_on(); }) && (!still || it.stage.asked > under_way), "it goes on with one that was begun after the answer");
+        it.same_screen(generation, "after that");
+    }
     for (int round = 0; round < 40; ++round) { // The screen changes at every point of a picture's way. An answer that crosses that counts for nothing.
         Desk it(40);
         const auto before = it.viewer_generation;
