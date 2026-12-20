@@ -5,10 +5,13 @@ type Reply = { readonly wire: string; readonly lease: string; readonly nonce: st
 
 // Match the whole accepted pair, including the next challenge. A repeated
 // sequence or nonce is never enough to suppress a frame. Entries age out after
-// 16 renewals (over four seconds at the fastest supported rate). An older
-// replay must pass normal signature and outstanding challenge checks again.
+// as many renewals as the caller asks for (16 are over four seconds at the
+// fastest supported rate). An older replay must pass normal signature and
+// outstanding challenge checks again.
 export class StaffRenewalReplies {
   private readonly accepted = new Map<string, Lane>();
+
+  constructor(private readonly limit: number) {}
 
   read(wire: string, lane: Lane): Reply | 'duplicate' | 'invalid' {
     if (wire.length > MAX_AUTHORITY_WIRE_BYTES || !wire.startsWith('FR1\n') ||
@@ -28,7 +31,7 @@ export class StaffRenewalReplies {
 
   // The caller must have verified and committed this lease first.
   remember(reply: Reply): void {
-    if (this.accepted.size >= 16) this.accepted.delete(this.accepted.keys().next().value!);
+    if (this.accepted.size >= this.limit) this.accepted.delete(this.accepted.keys().next().value!);
     this.accepted.set(reply.wire, reply.lane);
   }
 }

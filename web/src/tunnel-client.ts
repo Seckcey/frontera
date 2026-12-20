@@ -5,7 +5,11 @@ import { type Role } from './protocol';
 import { StaffLeaseClock } from './staff-lease-clock';
 import { StaffRenewalReplies } from './staff-renewal-replies';
 import { signConsole } from './staff-console-proof';
-import { type ConsoleMessage, decodeConsole, encodeConsole, PAYLOAD_CONSOLE, verifyConsoleManifestPayload } from './staff-console-records';
+import {
+  CONSOLE_FIRST_PICTURE_MS, CONSOLE_LEASE_MS, CONSOLE_OUTSTANDING_MS, CONSOLE_VISIBLE_MS, type ConsoleMessage, decodeConsole, encodeConsole,
+  PAYLOAD_CONSOLE, tilesFit, verifyConsoleManifestPayload,
+} from './staff-console-records';
+import type { VerifiedLease } from './tunnel-records';
 /* staff-viewer:end */
 import {
   ACK_PACE_MS,
@@ -133,6 +137,25 @@ export interface RenewalObservation {
   };
 }
 
+/* staff-viewer:begin */
+// How a session that follows the Windows screen stood when it ended, whatever the reason. Milliseconds, and -1 for what never was.
+// Only for whoever looks into it afterwards. Nothing is decided by these.
+export interface ConsoleNumbers {
+  readonly localLeaseMs: number; // What was left of the two signed leases.
+  readonly peerLeaseMs: number;
+  readonly askedMs: number; // Since this viewer asked for its last renewal,
+  readonly replyMs: number; // how long the last answer took,
+  readonly peerMs: number; // and since the computer's last renewal came.
+  readonly screenMs: number; // Since the screen was announced, and since its last picture came and was painted.
+  readonly receivedMs: number;
+  readonly paintedMs: number;
+  readonly displayGapMs: number;
+  readonly queuedKiB: number;
+  readonly copiesUsed: number;
+  readonly hidden: boolean;
+}
+/* staff-viewer:end */
+
 export interface TunnelCallbacks {
   readonly staffViewer?: true;
   /* staff-viewer:begin */
@@ -145,7 +168,7 @@ export interface TunnelCallbacks {
   readonly onGrant?: (sequence: number, ttlRemainingMs: number) => void;
   readonly onFrame?: (frame: TunnelFrame) => boolean | void | Promise<boolean | void>;
   readonly onInput?: (input: RemoteInput) => void;
-  readonly onCleanup?: (trigger?: string, renewal?: RenewalObservation) => boolean | void | Promise<boolean | void>;
+  readonly onCleanup?: (trigger?: string, renewal?: RenewalObservation, numbers?: ConsoleNumbers) => boolean | void | Promise<boolean | void>;
   readonly onEnd?: (status: TunnelEndStatus) => void;
   /* production-host:begin */
   readonly hostProof?: HostProofCallbacks;
@@ -288,6 +311,18 @@ interface ActiveViewerFrame extends ViewerFrameCandidate {
   settled: boolean;
   painting: boolean;
 }
+
+/* staff-viewer:begin */
+// A signed lease of a session that follows the Windows screen may last longer, so that a line can fall silent for some seconds.
+// Everything else about it is checked as for every other.
+function verifyConsoleLeasePayload(parsed: Record<string, unknown>, ...rest: Tail<Parameters<typeof verifyLeasePayload>>): VerifiedLease | null {
+  const { ttlMs } = parsed;
+  if (!isSafePositiveInt(ttlMs) || ttlMs > CONSOLE_LEASE_MS) return null;
+  const lease = verifyLeasePayload({ ...parsed, ttlMs: Math.min(ttlMs, MAX_LEASE_TTL_MS) }, ...rest);
+  return lease && { ...lease, ttlMs };
+}
+type Tail<T extends unknown[]> = T extends [unknown, ...infer Rest] ? Rest : never;
+/* staff-viewer:end */
 
 function copyToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const buffer = new ArrayBuffer(bytes.byteLength);
@@ -610,7 +645,10 @@ function runTunnelSession(
   // The relay accepts four responses per second. Leave a scheduling margin
   // above 250 ms and keep one real authority challenge outstanding at most.
   const viewerPaceMs = 260;
-  const paired = role === 'viewer' && callbacks.staffViewer ? new StaffRenewalReplies() : null;
+  // When only the control lane was silent, everything that came over the other one meanwhile comes again. So it remembers as many as
+  // the longest lease has room for.
+  const paired = role === 'viewer' && callbacks.staffViewer
+    ? new StaffRenewalReplies(callbacks.staffConsole ? Math.ceil(CONSOLE_LEASE_MS / viewerPaceMs) + 1 : 16) : null;
   let signedMs = 0;
   let replyMs = 0;
   let copiesUsed = 0;
@@ -624,15 +662,37 @@ function runTunnelSession(
   const staffConsole = role === 'viewer' ? callbacks.staffConsole : undefined;
   let consoleGeneration = 0;
   let consoleMapping = 0; // Zero between screens.
+  let consoleScreen: Extract<ConsoleMessage, { op: 'screen' }> | null = null;
   let consoleScreenAt: number | null = null;
-  let consoleReceivedAt: number | null = null;
+  let consoleReceivedAt: number | null = null; // Of the picture that waits for its answer.
+  let consoleLastAt: number | null = null; // Of the last picture, answered or not.
   let consolePaintedAt: number | null = null;
+  let consoleAsked = false; // For a new beginning of this screen. Its pictures count for nothing any more.
+  let consoleNumbers: ConsoleNumbers | undefined;
   type ConsolePicture = Pick<Extract<ConsoleMessage, { op: 'ack' }>, 'generation' | 'mapping' | 'frame'>;
   let consoleReceived: ConsolePicture | null = null; // The last picture of this screen, answered or not.
   let consoleShown: ConsolePicture | null = null; // The last one that was acknowledged. Input names this one.
   let consoleLeft: ConsolePicture | null = null; // The last one of the screen before, until it is cleared.
   const isPicture = (message: ConsolePicture, picture: ConsolePicture | null): boolean => picture !== null &&
     message.generation === picture.generation && message.mapping === picture.mapping && message.frame.every((byte, at) => byte === picture.frame[at]);
+  // The numbers at the first moment of the end. Afterwards the leases and the sockets are gone.
+  const noteConsoleEnd = (): void => {
+    if (!staffConsole || consoleNumbers) return;
+    const now = performance.now();
+    const bounded = (ms: number) => Math.max(0, Math.min(99_999, Math.round(ms)));
+    const since = (at: number | null) => at === null ? -1 : bounded(now - at);
+    consoleNumbers = {
+      localLeaseMs: hasLocalLease ? bounded(localRemainingMs()) : -1, peerLeaseMs: hasPeerLease ? bounded(peerRemainingMs()) : -1,
+      askedMs: since(firstChallengeSent ? lastChallengeSentMonoMs : null), replyMs: hasLocalLease ? replyMs : -1, peerMs: since(hasPeerLease ? lastPeerCommit : null),
+      screenMs: since(consoleScreenAt), receivedMs: since(consoleLastAt), paintedMs: since(consolePaintedAt),
+      displayGapMs: viewerTick === null ? -1 : bounded(Math.max(worstDisplayGap, now - lastDisplayAt)),
+      queuedKiB: bounded(Math.ceil(((controlWs?.bufferedAmount ?? 0) + (mediaWs?.bufferedAmount ?? 0)) / 1024)),
+      copiesUsed, hidden: typeof document !== 'undefined' && document.hidden,
+    };
+  };
+  // Which of the limits for pictures has passed.
+  const lateConsolePicture = (): string => consoleAsked ? 'resync_timeout' : consoleReceivedAt !== null ? 'frame_timeout' :
+    consolePaintedAt === null ? 'first_frame_timeout' : 'picture_stale';
   // Keep the first observation local to the viewer. These values do not
   // participate in any deadline, signed outcome or network message.
   const observeRenewal = (source: RenewalObservation['source'], now: number, start: number, until: number): void => {
@@ -905,8 +965,8 @@ function runTunnelSession(
     // Each screen counts for itself. Between screens there is nothing to see.
     if (staffConsole) {
       if (consoleScreenAt === null) return null;
-      const by = consolePaintedAt === null ? consoleScreenAt + FIRST_FRAME_BUDGET_MS : consolePaintedAt + VISIBLE_FRAME_TIMEOUT_MS;
-      return consoleReceivedAt === null ? by : Math.min(by, consoleReceivedAt + OUTSTANDING_FRAME_TIMEOUT_MS);
+      const by = consolePaintedAt === null ? consoleScreenAt + CONSOLE_FIRST_PICTURE_MS : consolePaintedAt + CONSOLE_VISIBLE_MS;
+      return consoleReceivedAt === null ? by : Math.min(by, consoleReceivedAt + CONSOLE_OUTSTANDING_MS);
     }
     /* staff-viewer:end */
     let earliest: number | null = null;
@@ -973,7 +1033,7 @@ function runTunnelSession(
       const res = callbacks.onCleanup(
         /* staff-viewer:begin */
         role === 'viewer' && callbacks.staffViewer ? endStatus?.reason ?? initialStopReason : undefined,
-        renewalObservation
+        renewalObservation, consoleNumbers
         /* staff-viewer:end */
       );
       if (isPromiseLike(res)) {
@@ -1047,6 +1107,9 @@ function runTunnelSession(
 
   const finalizeTerminal = (status: TunnelEndStatus/* production-host:begin */, rawEndedEvidence?: string/* production-host:end */): void => {
     if (terminal) return;
+    /* staff-viewer:begin */
+    noteConsoleEnd();
+    /* staff-viewer:end */
     terminal = true;
     revokeGeneration++;
     state = status.state;
@@ -1260,6 +1323,9 @@ function runTunnelSession(
 
   const enterStopping = (reason: string, requestControlStop: boolean): void => {
     if (isStoppingOrTerminal()) return;
+    /* staff-viewer:begin */
+    noteConsoleEnd();
+    /* staff-viewer:end */
     state = 'stopping';
     initialStopReason = reason;
     revokeGeneration++;
@@ -1386,7 +1452,7 @@ function runTunnelSession(
       }
       const livenessDeadline = nextFrameLivenessMonoDeadline();
       if (livenessDeadline !== null && nowMono >= livenessDeadline) {
-        enterStopping('progress_timeout', true);
+        enterStopping(/* staff-viewer:begin */staffConsole ? lateConsolePicture() : /* staff-viewer:end */'progress_timeout', true);
       }
     }
   };
@@ -1721,7 +1787,7 @@ function runTunnelSession(
     if (!verifiedEnv) return false;
 
     const minSeq = isInitialReady ? 0 : peerLeaseSeq;
-    const lease = verifyLeasePayload(
+    const lease = (/* staff-viewer:begin */staffConsole ? verifyConsoleLeasePayload : /* staff-viewer:end */verifyLeasePayload)(
       verifiedEnv.parsed,
       manifest.digestB64,
       peerRole,
@@ -1762,7 +1828,7 @@ function runTunnelSession(
     }
 
     const wallRem = wallDeadline - recvWall;
-    const cappedRem = Math.min(lease.ttlMs, MAX_LEASE_TTL_MS, wallRem);
+    const cappedRem = Math.min(lease.ttlMs, /* staff-viewer:begin */staffConsole ? CONSOLE_LEASE_MS : /* staff-viewer:end */MAX_LEASE_TTL_MS, wallRem);
     if (cappedRem < 1) return false;
 
     const monoDeadline = Math.min(recvMono + cappedRem, cfg.hardExpiryMonoDeadline);
@@ -2022,22 +2088,26 @@ function runTunnelSession(
       message.op === 'switch' ? message.generation > consoleGeneration :
       message.generation === consoleGeneration && (
         message.op === 'screen' ? consoleScreenAt === null && message.mapping > consoleMapping :
-        message.op === 'frame' && consoleScreenAt !== null && message.mapping === consoleMapping && consoleReceivedAt === null &&
-          decodeFrameAckPayload(message.frame)?.frameSeq === expectedRxFrameSeq));
+        (message.op === 'frame' || message.op === 'tiles') && consoleScreen !== null && message.mapping === consoleMapping && consoleReceivedAt === null &&
+          decodeFrameAckPayload(message.frame)?.frameSeq === expectedRxFrameSeq &&
+          (message.op === 'frame' || tilesFit(message, consoleScreen, consoleShown?.frame ?? null))));
     if (!staffConsole || !message || !follows) {
       enterStopping('invalid_console_message', true);
       return;
     }
-    if (message.op === 'frame') {
+    if (message.op === 'frame' || message.op === 'tiles') {
       expectedRxFrameSeq++;
-      consoleReceivedAt = now;
+      consoleReceivedAt = consoleLastAt = now;
       consoleReceived = { generation: message.generation, mapping: message.mapping, frame: new Uint8Array(message.frame) };
     } else {
       consoleGeneration = message.generation;
       if (message.op === 'screen') consoleMapping = message.mapping;
+      consoleScreen = message.op === 'screen' ? message : null;
       consoleScreenAt = message.op === 'screen' ? now : null;
       consoleReceivedAt = null;
+      consoleLastAt = null;
       consolePaintedAt = null;
+      consoleAsked = false;
       if (message.op === 'switch') consoleLeft = consoleReceived ?? consoleLeft;
       consoleReceived = consoleShown = null;
     }
@@ -2052,9 +2122,12 @@ function runTunnelSession(
   const sendConsole = (message: ConsoleMessage, at = performance.now()): boolean => {
     // Whatever the page believes: only the picture that waits can be acknowledged, only the one that was acknowledged takes
     // input, and only the last one of the screen before is cleared, once. Something done before a picture was painted was meant for
-    // the one before it, and nobody takes it for that one any more.
-    const fits = message.op === 'ack' ? consoleReceivedAt !== null && isPicture(message, consoleReceived) :
-      message.op === 'input' ? isPicture(message, consoleShown) && consolePaintedAt !== null && at >= consolePaintedAt : message.op === 'cleared' && isPicture(message, consoleLeft);
+    // the one before it, and nobody takes it for that one any more. A new beginning is asked for once, with the last picture that
+    // came, and after that nothing else is said about this screen.
+    const fits = message.op === 'cleared' ? isPicture(message, consoleLeft) :
+      !consoleAsked && (message.op === 'ack' ? consoleReceivedAt !== null && isPicture(message, consoleReceived) :
+        message.op === 'input' ? isPicture(message, consoleShown) && consolePaintedAt !== null && at >= consolePaintedAt :
+        message.op === 'resync' && isPicture(message, consoleReceived));
     const bytes = staffConsole && fits && isForwardingLive() ? encodeConsole(message, 'viewer') : null;
     if (!bytes || !manifest || !signSecret) return false;
     // The PC compares this time with its own, so an event that waited somewhere on its way is never typed late.
@@ -2069,6 +2142,7 @@ function runTunnelSession(
       return false;
     }
     if (message.op === 'cleared') consoleLeft = null;
+    if (message.op === 'resync') consoleAsked = true;
     if (message.op === 'ack') {
       consoleShown = consoleReceived;
       consolePaintedAt = at;
@@ -2497,7 +2571,7 @@ function runTunnelSession(
           finalizeUnconfirmedNow('invalid_lease');
           return;
         }
-        const stoppingLease = verifyLeasePayload(
+        const stoppingLease = (/* staff-viewer:begin */staffConsole ? verifyConsoleLeasePayload : /* staff-viewer:end */verifyLeasePayload)(
           verified.parsed,
           manifest.digestB64,
           role,
@@ -2518,7 +2592,7 @@ function runTunnelSession(
       const settledManifest = manifest;
       const drainOnDeadlineStop = (): void => {
         if (!isTerminal() && getState() === 'stopping' && drainingChallenge) {
-          const drained = verifyLeasePayload(
+          const drained = (/* staff-viewer:begin */staffConsole ? verifyConsoleLeasePayload : /* staff-viewer:end */verifyLeasePayload)(
             verified.parsed,
             settledManifest.digestB64,
             role,
@@ -2545,7 +2619,7 @@ function runTunnelSession(
       }
 
       const challengeSnapshot = inflightChallenge;
-      const lease = verifyLeasePayload(
+      const lease = (/* staff-viewer:begin */staffConsole ? verifyConsoleLeasePayload : /* staff-viewer:end */verifyLeasePayload)(
         verified.parsed,
         settledManifest.digestB64,
         role,
@@ -2608,7 +2682,7 @@ function runTunnelSession(
       }
 
       const sentMonoMs = challengeSnapshot.sentMonoMs;
-      const monoSinceSent = sentMonoMs + Math.min(lease.ttlMs, MAX_LEASE_TTL_MS);
+      const monoSinceSent = sentMonoMs + Math.min(lease.ttlMs, /* staff-viewer:begin */staffConsole ? CONSOLE_LEASE_MS : /* staff-viewer:end */MAX_LEASE_TTL_MS);
       const monoFromRecvWall = recvMono + (wallDeadline - recvWall);
       const monoFromCommitWall = commitMono + (wallDeadline - commitWall);
       const monoDeadline = Math.min(
@@ -2976,7 +3050,7 @@ function runTunnelSession(
         ? Math.max(0, remainingPictureBytes() - txStream.encryptedByteLength(FRAME_ID_BYTES))
         : undefined,
       /* production-host:end */
-      canSendInput: role === 'viewer' && live && viewerFirstFramePainted/* staff-viewer:begin */ && (!staffConsole || consoleShown !== null)/* staff-viewer:end */,
+      canSendInput: role === 'viewer' && live && viewerFirstFramePainted/* staff-viewer:begin */ && (!staffConsole || (consoleShown !== null && !consoleAsked))/* staff-viewer:end */,
       end: endStatus,
     });
   };

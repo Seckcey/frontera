@@ -12,7 +12,7 @@ import (
 	"github.com/Seckcey/frontera/server/internal/tunnel"
 )
 
-const staffTunnelConsolePayload = "frontera_console_v1"
+const staffTunnelConsolePayload = "frontera_console_v2"
 
 // A PC that offers sessions which follow its Windows screen, against the real broker.
 type consoleWorld struct {
