@@ -65,6 +65,10 @@ enum class Role : std::uint8_t { none, secure, ordinary };
 enum class Panel : std::uint8_t { none, starting, visible, lost };
 enum class PanelEnd : std::uint8_t { none, stop, closed, covered, broken, hung, destroyed };
 
+// Whether any key or mouse button is down in this session, whoever holds it. Never which one. Windows gives the same answer for a key
+// that is up and for a question that it refuses, so "clear" is said only when it can not have refused.
+enum class Keys : std::uint8_t { unknown, down, clear };
+
 // What became of the one event that wakes a display.
 enum class Wake : std::uint8_t { none, sent, late, other_screen, screen_saver, unknown, refused, display_on, unlocked };
 
@@ -96,9 +100,10 @@ struct Message {
     bool work_settled = false, inputs_released = false, private_wiped = false, shared_returned = false; // account
     std::uint32_t last_dispatch = 0, started = 0, ended = 0; // account: how many events there were. Never which ones
     std::uint16_t held = 0;                           // account: keys and buttons that are still down
-    bool delivery_doubted = false;                    // account: nobody can say what became of one of them
+    bool delivery_doubted = false;                    // account: something went down, or may have, that nobody can account for. Never because of a whole tap
     Panel panel{};                                    // look
     std::uint64_t panel_sequence = 0, panel_at = 0;   // look: the panel's own last proof, and when that was
+    Keys keys{};                                      // look: of the same moment and the same desktop
     PanelEnd panel_end{};                             // panel_end, with the helper, its last look or zero, and the time
     bool on = false;                                  // keep; display: it is being kept on
     Wake woken{};                                     // display
@@ -118,9 +123,19 @@ private:
 
 } // namespace agent_link
 
-// What became of one key or click. Delivered means that Windows took all of it while the screen was still the same one. Refused
-// means that Windows was certainly not given any of it. Everything else is unknown.
+// What became of one key or click. Refused means that Windows has certainly taken none of it. Delivered means that Windows has taken it
+// and that nothing is down because of it, except a key or button that is meant to be held. Unknown means that something may still be down.
 enum class InputOutcome : std::uint8_t { none, delivered, refused, unknown };
+
+// Where it ended up, which is another question. It is only asked about what was delivered. Anything but the first one ends the screen,
+// and says nothing about any key.
+enum class InputPlacement : std::uint8_t {
+    same,       // The same page has the same box as before, or there was nothing to ask.
+    closed,     // The page or the whole desktop is gone, as after the last digit of a PIN.
+    changed,    // Another box or control has the keyboard now.
+    unanswered, // Nobody has said it in time, or Windows took only a part.
+    withdrawn,  // It was taken back while somebody still asked.
+};
 
 namespace peer_link { // FHP1
 
@@ -131,12 +146,14 @@ enum class Op : std::uint8_t {
     paint,       // From the peer: the viewer has signed that this very picture was painted.
     dispatch,    // From the peer: one event that the viewer has signed.
     fence,       // From the peer: it has left this screen, and that was the last event it sent.
+    suspend,     // From the peer: the line is silent. Everything that is held is let go, and no picture from before counts for an event any more. The screen stays.
     answer = 65, // From the helper: the picture lies in the shared memory under this number, or there is none.
     wiped,       // From the helper: the memory is empty again.
     closing,     // From the helper: it takes no more requests. One that crossed this gets no answer, and there is no picture of it.
     result,      // From the helper: what became of one event. Every one has a result, in their order.
     input_closed, // From the helper: this screen gets no more events. One that crossed this is refused.
     released,    // From the helper, after its input_closed and the peer's fence: whether everything that was held is let go.
+    suspended,   // From the helper, once for each suspend: whether that is done. Every event up to the one that it names has had its result.
 };
 
 struct Message {
@@ -146,10 +163,11 @@ struct Message {
     std::uint64_t until = 0;       // answer: when this picture ends, from the leave that it was begun with. Zero without one. dispatch: the end of the leave under which the peer has sent it. It limits nothing in the helper, which has its own from the Agent.
     LinkId nonce{};                // answer: random, made by the helper for this one picture. Zero without one.
     records::Buffer proof;         // paint, dispatch: exactly what the viewer has signed, see staff_console_proof.hpp
-    staff_console::Stamp stamp;    // paint and dispatch: the one in the proof. fence, result, input_closed, released
-    std::uint32_t dispatch = 0;    // dispatch, result; fence and released: the last one that was sent on this link, or zero
+    staff_console::Stamp stamp;    // paint and dispatch: the one in the proof. fence, suspend, result, input_closed, released, suspended
+    std::uint32_t dispatch = 0;    // dispatch, result; fence, suspend and released: the last one that was sent on this link, or zero; suspended: the one in its suspend
     InputOutcome outcome{};        // result
-    bool work_settled = false, inputs_released = false, delivery_doubted = false; // released
+    InputPlacement placement{};    // result
+    bool work_settled = false, inputs_released = false, delivery_doubted = false; // released; suspended has the last two
     bool operator==(const Message&) const = default;
 };
 
@@ -160,7 +178,7 @@ std::optional<Message> decode(std::span<const std::uint8_t> bytes, const LinkId&
 //
 // Input has an order of its own next to that. A screen gets input from the first paint that names it. Either side can leave it, the
 // helper with input_closed and the peer with its fence. Both are always said, and the helper's released is the end of it. Only then
-// can another screen get input.
+// can another screen get input. In between the peer can suspend it, one time after another. Leaving it waits for no answer to that.
 class Order {
 public:
     bool next(const Message& message);
@@ -176,7 +194,8 @@ private:
     bool closing_ = false, crossed_ = false, done_ = false;
 
     staff_console::Stamp screen_; // The last one with input.
-    bool painted_ = false, closed_ = false, fenced_ = false, settled_ = true;
+    bool painted_ = false, closed_ = false, fenced_ = false, settled_ = true, suspending_ = false;
+    std::uint32_t suspended_at_ = 0; // The last event before it.
     std::uint32_t sent_ = 0, answered_ = 0; // Events. Their numbers go on from one helper to the next, so the first one here can be any.
 };
 

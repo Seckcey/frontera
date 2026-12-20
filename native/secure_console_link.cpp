@@ -76,9 +76,9 @@ constexpr auto walk = [](auto& f, auto& m) {
     case Op::look: {
         bool shown = m.display.has_value();
         if (!moment(m.look) || !moment(m.at) || !f.number(m.session) || !choice(f, m.desktop, 2) || !yes(m.ui_access) || !yes(shown)) return false;
-        if (!shown) return walk_panel();
+        if (!shown) return walk_panel() && choice(f, m.keys, 2);
         if constexpr (!std::is_const_v<std::remove_reference_t<decltype(m)>>) if (!m.display) m.display.emplace();
-        return walk_display(f, *m.display) && walk_panel();
+        return walk_display(f, *m.display) && walk_panel() && choice(f, m.keys, 2);
     }
     case Op::page: return moment(m.sequence) && moment(m.look) && moment(m.at) && f.number(m.page_revision) && choice(f, m.comparison, 3);
     case Op::account:
@@ -145,10 +145,14 @@ constexpr auto walk = [](auto& f, auto& m) {
         return f.number(m.dispatch) && m.dispatch && f.number(m.until) && m.until && m.until <= max_safe && f.number(size) && size <= staff_console::max_signed_input_bytes && f.bytes(m.proof, size) &&
                proves(staff_console::Op::input);
     }
-    case Op::fence: return screen() && f.number(m.dispatch);
-    case Op::result: return screen() && f.number(m.dispatch) && m.dispatch && choice(f, m.outcome, 3) && m.outcome != InputOutcome::none;
+    case Op::fence:
+    case Op::suspend: return screen() && f.number(m.dispatch);
+    case Op::result:
+        return screen() && f.number(m.dispatch) && m.dispatch && choice(f, m.outcome, 3) && m.outcome != InputOutcome::none && choice(f, m.placement, 4) &&
+               (m.placement == InputPlacement::same || m.outcome == InputOutcome::delivered);
     case Op::input_closed: return screen();
     case Op::released: return screen() && f.number(m.dispatch) && yes(m.work_settled) && yes(m.inputs_released) && yes(m.delivery_doubted);
+    case Op::suspended: return screen() && f.number(m.dispatch) && yes(m.inputs_released) && yes(m.delivery_doubted);
     case Op::give_back:
     case Op::wiped: return f.number(m.publication) && m.publication != 0;
     case Op::done:
@@ -167,7 +171,7 @@ bool Order::enters(staff_console::Stamp stamp) {
     if (!settled_) return stamp == screen_;
     if (stamp.generation < screen_.generation || stamp.mapping <= screen_.mapping) return false;
     screen_ = stamp;
-    painted_ = closed_ = fenced_ = settled_ = false;
+    painted_ = closed_ = fenced_ = settled_ = suspending_ = false;
     return true;
 }
 
@@ -200,7 +204,7 @@ bool Order::next(const Message& message) {
         return closing_ = true;
     case Op::done: return closing_ && phase_ == Phase::idle ? done_ = true : false;
     case Op::paint:
-        if (closing_) return true; // On its way when the helper closed, like the two below. Nobody hears of them any more.
+        if (closing_) return true; // On its way when the helper closed, like the three below. Nobody hears of them any more.
         if (!publication_ || !enters(message.stamp) || fenced_) return false;
         return painted_ = true;
     case Op::dispatch:
@@ -213,6 +217,14 @@ bool Order::next(const Message& message) {
         if (closing_) return true;
         if (!enters(message.stamp) || message.dispatch != sent_) return false;
         return !std::exchange(fenced_, true);
+    case Op::suspend:
+        if (closing_) return true;
+        if (!enters(message.stamp) || fenced_ || suspending_ || message.dispatch != sent_) return false;
+        suspended_at_ = message.dispatch;
+        return suspending_ = true;
+    case Op::suspended:
+        if (settled_ || message.stamp != screen_ || message.dispatch != suspended_at_ || answered_ < suspended_at_) return false;
+        return std::exchange(suspending_, false);
     case Op::input_closed: return !closing_ && enters(message.stamp) && !std::exchange(closed_, true);
     case Op::result:
         if (settled_ || message.stamp != screen_ || answered_ == sent_ || message.dispatch != answered_ + 1) return false;

@@ -157,10 +157,10 @@ void ConsoleHelper::refresh() {
                    ordinary_ ? std::function<std::uint64_t()>([panel = attachment_.panel] { return panel->interruptions(); }) : nullptr});
 }
 
-void ConsoleHelper::looked(const std::optional<SurfaceFacts>& facts, std::uint64_t at) {
+void ConsoleHelper::looked(const std::optional<SurfaceFacts>& facts, std::uint64_t at, agent_link::Keys keys) {
     const auto panel = attachment_.panel ? attachment_.panel->now() : PanelEvidence{}; // Set once, before the first look.
     const std::scoped_lock held(looks_lock_);
-    if (arrived_.size() < 64) arrived_.push_back(facts ? std::optional(Look{*facts, at, panel}) : std::nullopt);
+    if (arrived_.size() < 64) arrived_.push_back(facts ? std::optional(Look{*facts, at, panel, keys}) : std::nullopt);
 }
 
 // ---- what happens
@@ -349,6 +349,7 @@ void ConsoleHelper::take_looks() {
         news.desktop = look->facts.desktop;
         news.ui_access = look->facts.ui_access;
         news.display = look->facts.layout;
+        news.keys = look->keys;
         if (ordinary_) {
             // One that was lost without ever being proven has no proof to name. The Agent hears that it is gone in any case.
             news.panel = look->panel.state == PanelState::lost && !look->panel.sequence ? agent_link::Panel::starting : static_cast<agent_link::Panel>(look->panel.state);
@@ -471,7 +472,8 @@ void ConsoleHelper::begin_capture() {
     leave_until_ = limit();
 }
 
-// After a withdrawal, once everything has ended. A part that never ends is named, not left out.
+// After a withdrawal, once everything has ended. A part that never ends is named, not left out. A question about the keyboard that never
+// comes back is named as well, but nobody waits for it: the keys are accounted for without it. The Agent then replaces this helper.
 void ConsoleHelper::account() {
     if (!owes_account_) return;
     const bool idle = !working_ && capture_.given_back(0) && (!display_ || display_->idle());
@@ -485,7 +487,7 @@ void ConsoleHelper::account() {
     news.stamp = last_stamp_;
     news.capture = number_;
     news.publication = publication_;
-    news.work_settled = idle && input.work_settled;
+    news.work_settled = idle && input.work_settled && !input.stuck;
     news.inputs_released = input.inputs_released;
     news.last_dispatch = input.last_dispatch;
     news.started = input.started;

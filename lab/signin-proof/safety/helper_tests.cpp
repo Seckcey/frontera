@@ -57,7 +57,7 @@ std::string describe(const AgentMessage& m) {
     case AgentOp::revoke: f("revision", m.revision); break;
     case AgentOp::look: {
         f("look", m.look)("at", m.at)("session", m.session)("desktop", static_cast<int>(m.desktop))("uiaccess", m.ui_access);
-        const auto panel = [&] { f("panel", static_cast<int>(m.panel))("panelsequence", m.panel_sequence)("panelat", m.panel_at); };
+        const auto panel = [&] { f("panel", static_cast<int>(m.panel))("panelsequence", m.panel_sequence)("panelat", m.panel_at)("keys", static_cast<int>(m.keys)); };
         if (!m.display) { f("display", "none"); panel(); break; }
         std::vector<std::uint8_t> name;
         for (const wchar_t unit : m.display->monitor) { name.push_back(static_cast<std::uint8_t>(unit >> 8)); name.push_back(static_cast<std::uint8_t>(unit)); }
@@ -81,9 +81,10 @@ std::string describe(const SlotMessage& m) {
     if (m.op >= SlotOp::paint && m.op != SlotOp::answer && m.op != SlotOp::wiped) {
         f("generation", m.stamp.generation)("mapping", m.stamp.mapping);
         if (m.op == SlotOp::paint || m.op == SlotOp::dispatch) f("proof", hex(m.proof));
-        if (m.op == SlotOp::fence || m.op == SlotOp::released) f("last", m.dispatch);
-        if (m.op == SlotOp::result) f("dispatch", m.dispatch)("outcome", static_cast<int>(m.outcome));
-        if (m.op == SlotOp::released) f("work", m.work_settled)("inputs", m.inputs_released)("doubted", m.delivery_doubted);
+        if (m.op == SlotOp::fence || m.op == SlotOp::suspend || m.op == SlotOp::released || m.op == SlotOp::suspended) f("last", m.dispatch);
+        if (m.op == SlotOp::result) f("dispatch", m.dispatch)("outcome", static_cast<int>(m.outcome))("placement", static_cast<int>(m.placement));
+        if (m.op == SlotOp::released) f("work", m.work_settled);
+        if (m.op == SlotOp::released || m.op == SlotOp::suspended) f("inputs", m.inputs_released)("doubted", m.delivery_doubted);
         return f.out.str();
     }
     if (m.op == SlotOp::ask || m.op == SlotOp::answer)
@@ -129,7 +130,7 @@ void shared(const char* path) {
         if (which == "C") compare(agent_link::decode(bytes, link, number), agent_link::encode);
         else compare(peer_link::decode(bytes, link, number), peer_link::encode);
     }
-    check(good == 76 && bad == 189 && orders == 23, "the shared cases were read");
+    check(good == 85 && bad == 210 && orders == 23, "the shared cases were read: " + std::to_string(good) + ", " + std::to_string(bad) + ", " + std::to_string(orders));
 }
 
 void slot_order() {
@@ -197,6 +198,28 @@ void slot_order() {
     lane("the same screen again", {closed, put(SlotOp::fence, 1, 1), put(SlotOp::released, 1, 1), paint}, 3);
     lane("the same mapping again", {closed, put(SlotOp::fence, 1, 1), put(SlotOp::released, 1, 1), put(SlotOp::paint, 2, 1)}, 3);
     lane("closing before it is settled", {paint, end}, 1);
+
+    // A silent line.
+    const auto hush = [&](std::uint32_t last) { return put(SlotOp::suspend, 1, 1, last); };
+    const auto quiet = [&](std::uint32_t last) { return put(SlotOp::suspended, 1, 1, last); };
+    lane("silent two times, and then the screen is left", {paint, one, came, hush(1), quiet(1), paint, two, hush(2), came_two, quiet(2), fence, closed, back, put(SlotOp::paint, 2, 2)}, 14);
+    lane("an event that was sent before the answer", {paint, one, hush(1), two, came, quiet(1), came_two}, 7);
+    lane("left without waiting for the answer", {paint, hush(0), put(SlotOp::fence, 1, 1), closed, quiet(0), put(SlotOp::released, 1, 1)}, 6);
+    lane("left, and it was never answered", {paint, hush(0), put(SlotOp::fence, 1, 1), closed, put(SlotOp::released, 1, 1), put(SlotOp::paint, 2, 2), put(SlotOp::suspend, 2, 2)}, 7);
+    lane("silent on a screen that nobody has painted yet", {hush(0), quiet(0), paint, one}, 4);
+    lane("silent while the helper closes the screen", {paint, closed, hush(0), quiet(0), put(SlotOp::fence, 1, 1), put(SlotOp::released, 1, 1)}, 6);
+    lane("silent when the helper has closed", {end, hush(0), say(SlotOp::done, {}, 0)}, 3);
+    lane("silent again before the answer", {paint, hush(0), hush(0)}, 2);
+    lane("silent after the fence", {paint, put(SlotOp::fence, 1, 1), hush(0)}, 2);
+    lane("silent on another screen", {paint, put(SlotOp::suspend, 2, 2)}, 1);
+    lane("silent on one from before", {closed, put(SlotOp::fence, 1, 1), put(SlotOp::released, 1, 1), hush(0)}, 3);
+    lane("a silence that counts wrong", {paint, one, hush(2)}, 2);
+    lane("an answer that nobody asked for", {paint, quiet(0)}, 1);
+    lane("an answer that comes twice", {paint, hush(0), quiet(0), quiet(0)}, 3);
+    lane("an answer for another number", {paint, one, hush(1), came, quiet(0)}, 4);
+    lane("an answer before the result", {paint, one, hush(1), quiet(1)}, 3);
+    lane("an answer of another screen", {paint, hush(0), put(SlotOp::suspended, 1, 2)}, 2);
+    lane("an answer after the end", {paint, hush(0), put(SlotOp::fence, 1, 1), closed, put(SlotOp::released, 1, 1), quiet(0)}, 5);
     peer_link::Order without;
     check(!without.next(paint), "a paint without any picture");
 }
@@ -349,8 +372,8 @@ struct World {
         listen();
         return *this;
     }
-    void see() {
-        helper->looked(SurfaceFacts{++look, 0, 2, 5, desktop(), layout(), false}, *now);
+    void see(agent_link::Keys keys = agent_link::Keys::clear) {
+        helper->looked(SurfaceFacts{++look, 0, 2, 5, desktop(), layout(), false}, *now, keys);
         last_look = *now;
     }
     AgentMessage permission(bool shown = true, std::uint64_t lasts = 250'000) {
@@ -415,6 +438,11 @@ void pictures() {
     check(it.last(AgentOp::ready) && it.helper->started(), "the helper is ready");
     it.run(300'000);
     check(it.last(AgentOp::look)->display == it.layout() && it.last(AgentOp::look)->desktop == Desktop::winlogon && it.count(AgentOp::look) >= 3, "it says what it sees");
+    for (const auto keys : {agent_link::Keys::down, agent_link::Keys::unknown, agent_link::Keys::clear}) {
+        it.see(keys);
+        it.step();
+        check(it.last(AgentOp::look)->look == it.look && it.last(AgentOp::look)->keys == keys, "and with every look whether a key is down");
+    }
     for (int round = 0; round < 12; ++round) {
         const auto answer = it.picture();
         check(answer.has_value(), "an answer arrives");

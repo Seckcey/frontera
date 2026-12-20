@@ -1,4 +1,4 @@
-// What the input thread asks Windows, and the only place where a helper types, clicks or lets go. It decides nothing. All of the
+// What the input's threads ask Windows, and the only place where a helper types, clicks or lets go. It decides nothing. All of the
 // rules are in secure_console_input.cpp.
 
 #include "secure_console_input.hpp"
@@ -30,6 +30,41 @@ bool name_of(HDESK desktop, wchar_t (&name)[64]) {
     DWORD bytes = 0;
     return desktop && GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name) - sizeof(wchar_t), &bytes);
 }
+
+// Puts its thread on the desktop that has the input, and back again at the end.
+class InputSeat {
+public:
+    explicit InputSeat(ACCESS_MASK rights) : rights_(rights) {}
+    ~InputSeat() { if (before_) SetThreadDesktop(before_); }
+    InputSeat(const InputSeat&) = delete;
+    InputSeat& operator=(const InputSeat&) = delete;
+
+    bool in_front() const {
+        const DesktopHandle input(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS));
+        wchar_t wanted[64]{}, own[64]{};
+        return own_ && name_of(input.get(), wanted) && name_of(own_.get(), own) && CompareStringOrdinal(wanted, -1, own, -1, TRUE) == CSTR_EQUAL;
+    }
+    bool move() {
+        DesktopHandle next(OpenInputDesktop(0, FALSE, rights_));
+        if (!next) return false;
+        if (!before_) before_ = GetThreadDesktop(GetCurrentThreadId());
+        if (!SetThreadDesktop(next.get())) return false;
+        own_ = std::move(next);
+        return true;
+    }
+    bool is(Desktop desktop) const {
+        wchar_t name[64]{};
+        BOOL input = FALSE;
+        DWORD bytes = 0;
+        return name_of(own_.get(), name) && GetUserObjectInformationW(own_.get(), UOI_IO, &input, sizeof(input), &bytes) && classify_desktop(name, input != FALSE) == desktop;
+    }
+    HDESK desktop() const { return own_.get(); }
+
+private:
+    ACCESS_MASK rights_;
+    DesktopHandle own_;
+    HDESK before_ = nullptr;
+};
 
 // This session has the physical console, and it is locked, open or without anybody, exactly as the permission says. The Agent
 // judges the same with more behind it. This only makes sure that nothing of it has changed on the way here.
@@ -116,25 +151,8 @@ private:
 class WindowsDesk final : public InputDesk {
 public:
     WindowsDesk() { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); } // Places are in real pixels.
-    ~WindowsDesk() override {
-        reader_.reset();
-        if (before_) SetThreadDesktop(before_);
-    }
 
-    bool enter(Desktop desktop) override {
-        if (!in_front()) {
-            reader_.reset();
-            DesktopHandle next(OpenInputDesktop(0, FALSE, typing_rights));
-            if (!next) return false;
-            if (!before_) before_ = GetThreadDesktop(GetCurrentThreadId());
-            if (!SetThreadDesktop(next.get())) return false;
-            own_ = std::move(next);
-        }
-        wchar_t name[64]{};
-        BOOL input = FALSE;
-        DWORD bytes = 0;
-        return name_of(own_.get(), name) && GetUserObjectInformationW(own_.get(), UOI_IO, &input, sizeof(input), &bytes) && classify_desktop(name, input != FALSE) == desktop;
-    }
+    bool enter(Desktop desktop) override { return (seat_.in_front() || seat_.move()) && seat_.is(desktop); }
 
     bool settled(const InputPermit& permit) override {
         if (!enter(permit.desktop)) return false;
@@ -142,20 +160,13 @@ public:
         return facts && facts->session == permit.session && facts->desktop == permit.desktop && facts->layout == permit.layout && as_permitted(permit);
     }
 
-    std::optional<FocusShape> focus(const LayoutIdentity& layout) override {
-        if (!reader_) reader_ = std::make_unique<FocusReader>();
-        return reader_->read(layout);
-    }
-
-    FocusReading after(const LayoutIdentity& layout) override { return reader_ ? reader_->after(layout) : FocusReading{}; }
-
     std::unique_ptr<Keyboard> keyboard() override {
         GUITHREADINFO info{sizeof(info)};
         if (!GetGUIThreadInfo(0, &info)) return nullptr;
         const HWND target = info.hwndFocus ? info.hwndFocus : info.hwndActive ? info.hwndActive : GetForegroundWindow();
         const DWORD thread = target ? GetWindowThreadProcessId(target, nullptr) : 0;
         layout_ = thread ? GetKeyboardLayout(thread) : nullptr;
-        return layout_ ? std::make_unique<WindowsKeyboard>(layout_, caps_lock(own_.get())) : nullptr;
+        return layout_ ? std::make_unique<WindowsKeyboard>(layout_, caps_lock(seat_.desktop())) : nullptr;
     }
 
     bool reachable(bool pointer) override {
@@ -193,12 +204,6 @@ public:
     }
 
 private:
-    bool in_front() const {
-        const DesktopHandle input(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS));
-        wchar_t wanted[64]{}, own[64]{};
-        return own_ && name_of(input.get(), wanted) && name_of(own_.get(), own) && CompareStringOrdinal(wanted, -1, own, -1, TRUE) == CSTR_EQUAL;
-    }
-
     // Windows can have left and right exchanged for somebody who uses the other hand. The technician means the first button, and
     // not the one on the left.
     static std::uint16_t turned(std::uint16_t button) { return GetSystemMetrics(SM_SWAPBUTTON) && button != 1 ? static_cast<std::uint16_t>(2 - button) : button; }
@@ -238,15 +243,56 @@ private:
         return false;
     }
 
-    DesktopHandle own_;
-    HDESK before_ = nullptr;
-    std::unique_ptr<FocusReader> reader_; // Connected to the desktop that this thread is on.
+    InputSeat seat_{typing_rights};
     HKL layout_ = nullptr;
     std::array<std::uint16_t, 3> pressed_{0, 1, 2};
+};
+
+class WindowsFocus final : public FocusSource {
+public:
+    WindowsFocus() { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+
+    std::optional<FocusShape> read(Desktop desktop, const LayoutIdentity& layout) override {
+        if (!seat_.in_front()) {
+            reader_.reset();
+            if (!seat_.move()) return std::nullopt;
+        }
+        if (!seat_.is(desktop)) return std::nullopt;
+        if (!reader_) reader_ = std::make_unique<FocusReader>();
+        return reader_->read(layout);
+    }
+
+    // Only on the desktop where the box was read. On another one nobody knows anything about it.
+    FocusReading after(Desktop desktop, const LayoutIdentity& layout) override {
+        return reader_ && seat_.in_front() && seat_.is(desktop) ? reader_->after(layout) : FocusReading{};
+    }
+
+private:
+    InputSeat seat_{typing_rights};
+    std::unique_ptr<FocusReader> reader_; // Connected to the desktop that this thread is on, so it goes first.
+};
+
+class WindowsKeys final : public KeyWatch {
+public:
+    // Windows says the same about a key that is up and about one that it will not speak of: to a thread on another desktop, without
+    // the right to watch keys, or while a program in front stands higher than this one. All of that is looked at before and after.
+    agent_link::Keys read(Desktop desktop) override {
+        if (desktop == Desktop::other || (!seat_.in_front() && !seat_.move())) return agent_link::Keys::unknown;
+        return keys_held([&] { return seat_.in_front() && seat_.is(desktop) && takes_our_input(GetForegroundWindow()); }, [](int key) -> std::optional<bool> {
+            SetLastError(ERROR_SUCCESS);
+            const bool down = (GetAsyncKeyState(key) & 0x8000) != 0;
+            return down || GetLastError() == ERROR_SUCCESS ? std::optional(down) : std::nullopt;
+        });
+    }
+
+private:
+    InputSeat seat_{DESKTOP_READOBJECTS | DESKTOP_HOOKCONTROL};
 };
 
 } // namespace
 
 std::unique_ptr<InputDesk> windows_input_desk() { return std::make_unique<WindowsDesk>(); }
+std::unique_ptr<FocusSource> windows_focus() { return std::make_unique<WindowsFocus>(); }
+std::unique_ptr<KeyWatch> windows_keys() { return std::make_unique<WindowsKeys>(); }
 
 } // namespace frontera::secure_console

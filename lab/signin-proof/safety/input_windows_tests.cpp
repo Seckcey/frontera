@@ -54,7 +54,7 @@ void reading() {
         }
         const Stroke unknown{Stroke::Kind::button, 3, false, false, 0, 0};
         check(!desk->send({&unknown, 1}), "there is no fourth button");
-        const auto nothing = desk->after({});
+        const auto nothing = windows_focus()->after(Desktop::standard, {});
         check(!nothing.shape && !nothing.answered && !nothing.closed, "and nothing is known about a box that nobody has looked at");
 
         const auto facts = SurfaceObserver(5).read();
@@ -99,6 +99,29 @@ void reading() {
         for (const int named : {8, 13, 16, 32, 35, 36, 37, 38, 39, 40, 46}) check((keyboard->scan(static_cast<std::uint16_t>(named)) & 0xFF) != 0, "and the keys without a character");
         std::cout << "this layout makes " << possible << " characters with one key and Shift\n";
         check(possible >= 60, "enough for a password");
+    }).join();
+}
+
+// Whether anything is down on this keyboard, as the helper asks it with every look. What it says stays here: nobody hears that from a test.
+void watching() {
+    std::thread([] {
+        const auto facts = SurfaceObserver(5).read();
+        check(facts.has_value(), "Windows says what is in front");
+        const auto keyboard = windows_keys();
+        for (const auto elsewhere : {Desktop::other, Desktop::standard, Desktop::winlogon})
+            if (elsewhere == Desktop::other || elsewhere != facts->desktop) check(keyboard->read(elsewhere) == agent_link::Keys::unknown, "nobody can say anything about another desktop");
+        constexpr int rounds = 200;
+        int told = 0;
+        std::uint64_t slowest = 0, all = 0;
+        for (int round = 0; round < rounds; ++round) {
+            const auto began = now_us();
+            if (keyboard->read(facts->desktop) != agent_link::Keys::unknown) ++told;
+            const auto took = now_us() - began;
+            all += took;
+            slowest = std::max(slowest, took);
+        }
+        std::cout << "the keyboard could be watched in " << told << " of " << rounds << " looks, " << all / rounds << " us each, the slowest " << slowest << " us\n";
+        check(all / rounds < 10'000, "and a look at it takes a small part of the pace of the looks");
     }).join();
 }
 
@@ -160,8 +183,6 @@ struct HookedDesk final : InputDesk { // The real one, held up where the test wa
     explicit HookedDesk(std::shared_ptr<Hooks> on) : hooks(std::move(on)) {}
     bool enter(Desktop desktop) override { return real->enter(desktop); }
     bool settled(const InputPermit& permit) override { return real->settled(permit); }
-    std::optional<FocusShape> focus(const LayoutIdentity& layout) override { return real->focus(layout); }
-    FocusReading after(const LayoutIdentity& layout) override { return real->after(layout); }
     std::unique_ptr<Keyboard> keyboard() override { return real->keyboard(); }
     bool reachable(bool pointer) override { return real->reachable(pointer); }
     bool modifiers_down(bool shift_too) override { return real->modifiers_down(shift_too); }
@@ -175,12 +196,13 @@ struct HookedDesk final : InputDesk { // The real one, held up where the test wa
 // signed is not the question here.
 struct Session {
     std::shared_ptr<Hooks> hooks = std::make_shared<Hooks>();
-    std::unique_ptr<ConsoleInput> input = console_input([on = hooks] { return std::make_unique<HookedDesk>(on); }, now_us, [](const auto&, auto, const auto&) { return true; });
+    std::unique_ptr<ConsoleInput> input = console_input([on = hooks] { return std::make_unique<HookedDesk>(on); }, windows_focus, now_us, [](const auto&, auto, const auto&) { return true; });
     ProtectedCapture capture{windows_screen_source(), [](const CaptureRef&) { return true; }};
     InputPermit permission;
     staff_console::FrameId frame{};
     std::uint32_t number = 0, sequence = 0, dispatches = 0;
     std::uint64_t taken_at = 0;
+    InputPlacement placement{}; // Of the last event.
 
     void next_screen() {
         const auto facts = SurfaceObserver(5).read();
@@ -238,7 +260,7 @@ struct Session {
     InputOutcome say(const std::string& text) {
         renew();
         input->dispatch({++dispatches, proof(staff_console::Op::input, text), now_us()});
-        for (const auto end = GetTickCount64() + 5'000; GetTickCount64() < end; Sleep(0)) if (const auto result = input->completed()) { check(result->dispatch == dispatches, "its own result"); return result->outcome; }
+        for (const auto end = GetTickCount64() + 5'000; GetTickCount64() < end; Sleep(0)) if (const auto result = input->completed()) { check(result->dispatch == dispatches, "its own result"); placement = result->placement; return result->outcome; }
         throw std::runtime_error("an event never ended");
     }
     InputAccount settle() {
@@ -358,7 +380,8 @@ void typing(int rounds) {
                     check(!here.downs && here.ups <= (stage < 4 ? 0 : 1), "Windows was asked once or never, " + when + ", way " + std::to_string(way) + ", round " + std::to_string(round) + ": " + std::to_string(here.downs) + " down, " + std::to_string(here.ups) + " up");
                     arrived += here.ups;
                 } else if (stage < 4) check(outcome == InputOutcome::refused && here.empty() && account.inputs_released && !account.delivery_doubted, "nothing was typed after a switch, " + when);
-                else check(outcome != InputOutcome::delivered, "nobody vouches for an event, " + when);
+                else if (round % 2) check(outcome == InputOutcome::delivered && one.placement == InputPlacement::closed && account.inputs_released && !account.delivery_doubted, "Windows had taken a whole character, and its desktop was gone, " + when);
+                else check(outcome == InputOutcome::unknown && account.held == 1 && !account.inputs_released && account.delivery_doubted, "a key that went down there may still be down, " + when);
                 doubted += account.delivery_doubted;
                 check(SwitchDesktop(home) && until([] { return in_front(L"Default"); }), "back");
                 check(until([&] { return GetForegroundWindow() == here.handle; }), "and our window has the keyboard");
@@ -427,30 +450,31 @@ void boxes() {
     std::exception_ptr wrong;
     std::thread([&] {
         try {
-            const auto desk = windows_input_desk();
+            const auto source = windows_focus();
             const auto facts = SurfaceObserver(5).read();
-            check(facts && facts->layout && desk->enter(Desktop::standard), "the ordinary desktop is in front");
+            check(facts && facts->layout && facts->desktop == Desktop::standard, "the ordinary desktop is in front");
             const auto& layout = *facts->layout;
+            const auto after = [&] { return source->after(Desktop::standard, layout); };
             std::optional<FocusShape> first;
-            const auto look = [&] { page.ask(Page::focus, 0, page.box); return until([&] { first = desk->focus(layout); return first && first->edit && first->masked && !first->identity.empty(); }); };
+            const auto look = [&] { page.ask(Page::focus, 0, page.box); return until([&] { first = source->read(Desktop::standard, layout); return first && first->edit && first->masked && !first->identity.empty(); }); };
             check(look(), "a box for a password has the keyboard. Start this from a window in front");
-            auto now = desk->after(layout);
+            auto now = after();
             check(now.shape && now.shape->process == first->process && now.shape->identity == first->identity, "and still has it");
             page.ask(Page::focus, 0, page.button);
-            now = desk->after(layout);
+            now = after();
             check(now.shape && now.shape->process == first->process && !now.shape->edit && now.answered && !now.closed, "then a button of the same page has it");
             check(look(), "the box again");
             PostMessageW(page.handle, Page::hang, 2'500, 0);
             Sleep(50);
-            now = desk->after(layout);
+            now = after();
             check(!now.answered && !now.closed, "a page that does not answer says nothing, whatever Windows says for it");
             page.ask(Page::focus, 0, page.button); // Waits until the page is back.
             page.ask(Page::enable, 0, page.box);
-            check(desk->after(layout).closed, "a box that is shut says so");
+            check(after().closed, "a box that is shut says so");
             page.ask(Page::enable, 1, page.box);
-            check(!desk->after(layout).closed, "an open one does not");
+            check(!after().closed, "an open one does not");
             page.ask(Page::destroy, 0, page.box);
-            check(desk->after(layout).closed, "and one that is gone is closed as well");
+            check(after().closed, "and one that is gone is closed as well");
         } catch (...) { wrong = std::current_exception(); }
     }).join();
     if (wrong) std::rethrow_exception(wrong);
@@ -463,6 +487,7 @@ int main(int count, char** values) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
         reading();
+        watching();
         const bool focus = count >= 2 && std::string(values[1]) == "--focus";
         if (count != 1 && !focus) throw std::runtime_error("Nothing, or --focus <rounds> on the isolated test machine");
         if (focus) {

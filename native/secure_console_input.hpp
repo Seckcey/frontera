@@ -50,13 +50,15 @@ struct InputPicture {
 struct SignedAck { std::span<const std::uint8_t> proof; };
 struct InputDispatch { std::uint32_t dispatch = 0; std::span<const std::uint8_t> proof; std::uint64_t arrived = 0; }; // On the shared clock, from before anything was done with it.
 struct InputFence { staff_console::Stamp stamp; std::uint32_t last_dispatch = 0; };
-struct InputResult { staff_console::Stamp stamp; std::uint32_t dispatch = 0; InputOutcome outcome = InputOutcome::refused; };
+struct InputResult { staff_console::Stamp stamp; std::uint32_t dispatch = 0; InputOutcome outcome = InputOutcome::refused; InputPlacement placement = InputPlacement::same; };
 
 // Over this helper's whole life. Only numbers, never which keys.
 struct InputAccount {
-    bool work_settled = true, inputs_released = true, delivery_doubted = false;
+    bool work_settled = true, inputs_released = true;
+    bool delivery_doubted = false; // Something went down, or may have, and nobody can account for it. A whole tap never does that, wherever its character went.
     std::uint32_t last_dispatch = 0, started = 0, finished = 0; // The last one that it heard of, how many Windows was asked for, and how many of these have an end.
     std::uint16_t held = 0;
+    bool stuck = false; // A question about the keyboard has been out for so long that it will never come back. This helper is of no more use, and nobody waits for it.
 };
 
 class ConsoleInput {
@@ -67,6 +69,7 @@ public:
     virtual bool painted(const SignedAck& ack) = 0;        // True when this very picture is now the one that events may belong to.
     virtual bool dispatch(const InputDispatch& event) = 0; // False when it was refused at once. It has a result in either case.
     virtual void withdraw() = 0;                           // Nothing more is typed from here on, and everything that is held is let go.
+    virtual void suspend() = 0;                            // Everything that is held is let go, and only a picture that begins after this counts for an event again. The screen stays.
     virtual void fence(const InputFence& fence) = 0;       // The last event that the peer has sent for this screen.
     virtual std::optional<InputResult> completed() = 0;    // Once for each event, in their order.
     virtual InputAccount account() const = 0;
@@ -103,7 +106,7 @@ std::optional<Strokes> strokes_for(const Keyboard& keyboard, char32_t character)
 
 struct Pixel { std::int32_t x = 0, y = 0; bool operator==(const Pixel&) const = default; };
 
-// Where a test may hold an event up, and change the screen meanwhile.
+// Where a test may hold an event up, and change the screen meanwhile. After delivery the books are written already.
 enum class InputStage { queued, before_validation, after_validation, before_delivery, after_delivery };
 
 // Windows, as far as input needs it. Made, used and destroyed on the input's own thread.
@@ -112,8 +115,6 @@ public:
     virtual ~InputDesk() = default;
     virtual bool enter(Desktop desktop) = 0; // This thread belongs to the desktop that has the input, and it is this one.
     virtual bool settled(const InputPermit& permit) = 0; // That, and the console, the session, its lock and the display are still as the permit has them.
-    virtual std::optional<FocusShape> focus(const LayoutIdentity& layout) = 0;
-    virtual FocusReading after(const LayoutIdentity& layout) = 0; // The same once more, when a character went into the box that focus has found.
     virtual std::unique_ptr<Keyboard> keyboard() = 0;    // Of the window that has the keyboard. Null when nobody can say.
     virtual bool reachable(bool pointer) = 0;            // The window in front, or the one under the pointer, takes input from a program like this one.
     virtual bool modifiers_down(bool shift_too) = 0;     // Ctrl, Alt, the Windows key or Shift are down, whoever holds them.
@@ -123,13 +124,35 @@ public:
     virtual void reached(InputStage) {}
 };
 
+// What has the keyboard on a sign-in page. Nobody can say how long Windows and the page take for that, and some answers never come. So
+// this is made, used and destroyed on a thread of its own, and whoever asks waits only for as long as he likes.
+class FocusSource {
+public:
+    virtual ~FocusSource() = default;
+    virtual std::optional<FocusShape> read(Desktop desktop, const LayoutIdentity& layout) = 0;
+    virtual FocusReading after(Desktop desktop, const LayoutIdentity& layout) = 0; // The same once more, when a character went into the box that was read last.
+};
+
+// Whether any key or mouse button of this session is down, whoever holds it. One of three words leaves this, and never which key it was.
+// It belongs to one thread, and moves that thread to the desktop that has the input.
+class KeyWatch {
+public:
+    virtual ~KeyWatch() = default;
+    virtual agent_link::Keys read(Desktop desktop) = 0; // Nobody can say it when the input is on another desktop than this one.
+};
+std::unique_ptr<KeyWatch> windows_keys();
+// All of them, for as long as Windows would really tell. Down gives nothing for a key that Windows refuses to speak of.
+agent_link::Keys keys_held(const std::function<bool()>& readable, const std::function<std::optional<bool>(int key)>& down);
+
 using Verify = std::function<bool(const staff_console::Key32& signer, staff_console::Bytes text, const std::array<std::uint8_t, staff_console::signature_bytes>& signature)>;
 // The real check, with libsodium. It is the only thing in the helper that needs the library.
 bool signed_by(const staff_console::Key32& signer, staff_console::Bytes text, const std::array<std::uint8_t, staff_console::signature_bytes>& signature);
 
 using MakeDesk = std::function<std::unique_ptr<InputDesk>()>;
-std::unique_ptr<ConsoleInput> console_input(MakeDesk make, std::function<std::uint64_t()> clock, Verify verify);
+using MakeFocus = std::function<std::unique_ptr<FocusSource>()>;
+std::unique_ptr<ConsoleInput> console_input(MakeDesk make, MakeFocus focus, std::function<std::uint64_t()> clock, Verify verify);
 std::unique_ptr<InputDesk> windows_input_desk();
+std::unique_ptr<FocusSource> windows_focus();
 
 // ---- behind the link to the media peer
 
@@ -146,12 +169,13 @@ public:
     void withdraw(std::uint64_t now);
     void step(std::uint64_t now);           // Says what there is to say.
     bool settled() const { return !open_; } // Every screen that had input was closed and settled, also with the peer.
-    bool busy() const { return open_ && (closing_ || !input_->account().work_settled); }
+    bool busy() const { return open_ && (closing_ || suspended_ || !input_->account().work_settled); }
     InputAccount account() const { return input_->account(); }
     void stop(std::uint64_t now);
 
 private:
     void begin(staff_console::Stamp stamp);
+    static bool settles(const InputAccount& account, std::uint64_t waited);
 
     std::unique_ptr<ConsoleInput> input_;
     Say say_;
@@ -160,6 +184,8 @@ private:
     bool closing_ = false, closed_told_ = false, fenced_ = false, stopped_ = false;
     std::uint32_t last_ = 0;
     std::uint64_t closing_at_ = 0;
+    std::optional<std::uint32_t> suspended_; // The peer waits to hear that everything is let go. The last event that it had sent by then.
+    std::uint64_t suspended_at_ = 0;
 };
 
 } // namespace frontera::secure_console

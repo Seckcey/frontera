@@ -83,7 +83,7 @@ int run(const LinkId& link, const std::wstring& name) {
         made.input_cancelled = [owned] { return WaitForSingleObject(owned->input_cancel, 0) != WAIT_TIMEOUT; };
         made.owner = owned;
         return made;
-    }, windows_screen_source(), shared_now, windows_display(), console_input(windows_input_desk, shared_now, signed_by));
+    }, windows_screen_source(), shared_now, windows_display(), console_input(windows_input_desk, windows_focus, shared_now, signed_by));
 
     std::uint64_t told = 0;
     std::thread looking;
@@ -93,9 +93,11 @@ int run(const LinkId& link, const std::wstring& name) {
         if (helper.started() && !looking.joinable())
             looking = std::thread([&, number] {
                 SurfaceObserver observer(number);
+                const auto keyboard = windows_keys();
                 do {
                     const auto at = shared_now();
-                    helper.looked(observer.read(), at);
+                    const auto facts = observer.read();
+                    helper.looked(facts, at, facts ? keyboard->read(facts->desktop) : agent_link::Keys::unknown);
                     SetEvent(looked);
                     const HANDLE either[] = {ended, again};
                     // With a panel, a look follows each of its proofs, so that both are equally fresh. Without news it goes on by itself.
