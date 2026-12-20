@@ -33,6 +33,8 @@ enum class Op : std::uint8_t {
     tiles = 7,   // New parts of the ordinary desktop, over the picture that was acknowledged last. All of them are painted, or none.
     resync = 8,  // The viewer asks for a new screen that begins with a whole picture, and names the last picture it got. It allows
                  // nothing. Only for lock, sign-in and UAC screens after a silent line, and when the picture under tiles is lost.
+    paused = 9,  // The host refuses what is typed on this desktop, or takes it again. The viewer cannot see for itself why, see `timing`.
+                 // It allows nothing: the host still decides about every event.
 };
 enum class ScreenKind : std::uint8_t { locked, sign_in, ordinary, uac, unknown };
 enum class Coverage : std::uint8_t { none, local_verified, milepost_only };
@@ -68,6 +70,10 @@ static_assert(tiles_overhead_bytes == record_overhead_bytes + header_bytes + 2 *
 // viewer sent it. When this one is acknowledged as well, both leases hold and everything was let go of, the viewer uncovers and
 // takes input again. Otherwise it goes on with the next one. Lock, sign-in and UAC screens need a `resync` instead, and a click
 // before anything is typed.
+//
+// The host can notice a silence that the viewer does not: pictures go on, and only the viewer's renewals are missing. So it says on the
+// desktop that it has `paused`, as soon as it refuses what is typed, and says so again when that is over. Until then the viewer sends
+// nothing, and keeps nothing for later.
 namespace timing {
 
 inline constexpr int lease_ms = 10'000;         // The longest signed lease.
@@ -142,6 +148,7 @@ struct Message {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     bool control = false; // Of a screen, see takes_input.
+    bool paused = false;  // Of that message: now, or no longer.
     FrameId frame{};
     FrameId base{}; // The picture that tiles are laid over.
     std::uint32_t input_sequence = 0;
@@ -274,6 +281,8 @@ inline bool valid(const Message& message, Direction direction) {
     switch (message.op) {
     case Op::screen_switch:
         return from_host;
+    case Op::paused: // Both are right by themselves. Whether it is about what the viewer shows is another question, see pause_fits.
+        return from_host;
     case Op::screen:
         return from_host && coverage_allows(message.kind, message.coverage) && valid_screen(message.width, message.height);
     case Op::frame:
@@ -304,6 +313,11 @@ inline bool tiles_fit(const Message& tiles, const Message& screen, const FrameId
            tiles.tiles.back().index < tile_count(screen.width, screen.height);
 }
 
+// Whether the host means the desktop that the viewer shows. Anything else is ignored, like every word about a screen that is gone.
+inline bool pause_fits(const Message& paused, const Message& screen) {
+    return paused.op == Op::paused && screen.op == Op::screen && screen.kind == ScreenKind::ordinary && paused.generation == screen.generation && paused.mapping == screen.mapping;
+}
+
 inline std::optional<Message> decode(Bytes bytes, Direction direction) {
     if (bytes.size() < header_bytes || bytes.size() > max_message_bytes || !std::equal(message_magic.begin(), message_magic.end(), bytes.begin())) return std::nullopt;
     Message message;
@@ -329,6 +343,10 @@ inline std::optional<Message> decode(Bytes bytes, Direction direction) {
         message.width = detail::read32(rest, 2);
         message.height = detail::read32(rest, 6);
         message.control = rest[10] == 1;
+        break;
+    case Op::paused:
+        if (rest.size() != 1 || rest[0] > 1) return std::nullopt;
+        message.paused = rest[0] == 1;
         break;
     case Op::frame:
         if (!take(message.frame)) return std::nullopt;
@@ -384,7 +402,8 @@ inline std::optional<std::vector<std::uint8_t>> encode(const Message& message, D
         detail::write32(out, message.height);
         out.push_back(message.control ? 1 : 0);
     }
-    if (message.op != Op::screen_switch && message.op != Op::screen)
+    if (message.op == Op::paused) out.push_back(message.paused ? 1 : 0);
+    if (message.op != Op::screen_switch && message.op != Op::screen && message.op != Op::paused)
         out.insert(out.end(), message.frame.begin(), message.frame.end());
     if (message.op == Op::tiles) {
         out.insert(out.end(), message.base.begin(), message.base.end());

@@ -117,6 +117,36 @@ void limits() {
     check(!encode(tiles, Direction::host_to_viewer), "and so is another format");
 }
 
+// The host only speaks about the desktop that is being shown. Everything else is nothing to the viewer.
+void pauses() {
+    Message screen, paused;
+    screen.op = Op::screen;
+    screen.kind = ScreenKind::ordinary;
+    screen.generation = paused.generation = 3;
+    screen.mapping = paused.mapping = 2;
+    paused.op = Op::paused;
+    for (const bool now : {true, false}) {
+        paused.paused = now;
+        const auto bytes = encode(paused, Direction::host_to_viewer);
+        check(bytes && bytes->size() == 14 && bytes->back() == (now ? 1 : 0) && decode(*bytes, Direction::host_to_viewer)->paused == now, "one byte says which of the two it is");
+        check(pause_fits(paused, screen), "it is about this desktop");
+    }
+    for (const auto kind : {ScreenKind::locked, ScreenKind::sign_in, ScreenKind::uac, ScreenKind::unknown}) {
+        auto other = screen;
+        other.kind = kind;
+        check(!pause_fits(paused, other), "another kind of screen begins anew instead");
+    }
+    for (const auto& [generation, mapping] : {std::pair{2u, 2u}, {4u, 2u}, {3u, 1u}, {3u, 3u}}) {
+        auto other = paused;
+        other.generation = generation;
+        other.mapping = mapping;
+        check(!pause_fits(other, screen), "another screen is not meant");
+    }
+    auto switching = screen;
+    switching.op = Op::screen_switch;
+    check(!pause_fits(paused, switching) && !pause_fits(screen, screen), "nor is there one between two screens");
+}
+
 // What the signature covers is tested with real signatures in lab/signin-proof/safety. This is about the size and the place of things.
 void receipts() {
     for (const auto op : {Op::ack, Op::cleared, Op::resync}) {
@@ -173,10 +203,11 @@ int main(int count, char** values) {
                 check(times.contains(name) && times.at(name) == value, line);
             } else check(false, "Unknown case: " + line);
         }
-        check(accepted >= 35 && refused >= 130 && seen["fits"] >= 14 && seen["grid"] >= 15 && seen["control"] == 10 && seen["payload"] == 1 &&
+        check(accepted >= 43 && refused >= 147 && seen["fits"] >= 14 && seen["grid"] >= 15 && seen["control"] == 10 && seen["payload"] == 1 &&
               seen["time"] == static_cast<int>(times.size()), "the shared cases were read");
         whole_grids();
         limits();
         receipts();
+        pauses();
     });
 }
