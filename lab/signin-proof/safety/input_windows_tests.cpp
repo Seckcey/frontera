@@ -297,6 +297,16 @@ bool hears(Window& window) {
     return heard;
 }
 
+// What was pressed before a desktop changed can arrive here long after it came back. Keys arrive in their order, so once this one has,
+// nothing of before is left, and counting can begin again.
+void drain(Window& window) {
+    INPUT keys[2]{};
+    for (auto& key : keys) { key.type = INPUT_KEYBOARD; key.ki.wVk = 'Z'; }
+    keys[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    check(SendInput(2, keys, sizeof(INPUT)) == 2 && until([&] { return window.read().find_first_of(L"zZ") != std::wstring::npos; }), "our own window keeps up");
+    window.clear();
+}
+
 void typing(int rounds) {
     const HDESK home = OpenInputDesktop(0, FALSE, GENERIC_ALL);
     wchar_t name[64]{};
@@ -350,6 +360,7 @@ void typing(int rounds) {
             int doubted = 0, arrived = 0;
             for (int round = 0; round < rounds; ++round) {
                 check(until([&] { return GetForegroundWindow() == here.handle; }), "our window has the keyboard again");
+                drain(here);
                 Session one; // A doubt is for good, so each round has a helper of its own.
                 one.next_screen();
                 if (letting_go) check(one.say(key("Shift", 16)) == InputOutcome::delivered && until([&] { return here.downs == 1; }), "a key is held");

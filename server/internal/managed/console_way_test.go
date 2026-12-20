@@ -72,27 +72,36 @@ func (w *way) command(word, rest string) error {
 	return nil
 }
 
-// due is when something that is sent now arrives, if the line does not go silent before.
-func (w *way) due(now time.Time) time.Time {
+// due is when something that is sent now arrives, if the line does not go silent again before. What is sent into a silence begins its
+// way at the end of it.
+func (w *way) due(lane string, now time.Time) time.Time {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if end := w.silent[lane]; end.After(now) {
+		now = end
+	}
 	if now.Before(w.lateUntil) {
 		now = now.Add(w.extra)
 	}
 	return now.Add(w.delay)
 }
 
-func (w *way) silence(lane string) time.Duration {
+// held is how long the lane is still silent, and how much later than that everything arrives which it has held back.
+func (w *way) held(lane string) (left, after time.Duration) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return time.Until(w.silent[lane])
+	end := w.silent[lane]
+	if end.Before(w.lateUntil) {
+		after = w.extra
+	}
+	return time.Until(end), after
 }
 
 // wait lets a call to Milepost wait for the line, there and back.
 func (w *way) wait(lane string) {
-	time.Sleep(time.Until(w.due(time.Now())))
-	for left := w.silence(lane); left > 0; left = w.silence(lane) {
-		time.Sleep(left)
+	time.Sleep(time.Until(w.due(lane, time.Now())))
+	for left, after := w.held(lane); left > 0; left, after = w.held(lane) {
+		time.Sleep(left + after)
 	}
 }
 
@@ -138,14 +147,14 @@ func (s *waySocket) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	made := &wayConn{Conn: conn, way: s.way, gone: make(chan struct{}), in: newWayQueue(), out: newWayQueue()}
+	made := &wayConn{Conn: conn, way: s.way, lane: s.lane, gone: make(chan struct{}), in: newWayQueue(), out: newWayQueue()}
 	go made.pass(s.way, s.lane, made.out, func(b []byte) error { _, err := conn.Write(b); return err })
 	go made.pass(s.way, s.lane, made.in, nil)
 	go func() { // Everything that arrives goes into the queue first.
 		for {
 			b := make([]byte, 16<<10)
 			n, err := conn.Read(b)
-			if !made.in.put(wayPiece{data: b[:n], due: s.way.due(time.Now()), err: err}, made.gone) || err != nil {
+			if !made.in.put(wayPiece{data: b[:n], due: s.way.due(s.lane, time.Now()), err: err}, made.gone) || err != nil {
 				return
 			}
 		}
@@ -220,10 +229,37 @@ func (q *wayQueue) take(gone chan struct{}) (wayPiece, bool) {
 type wayConn struct {
 	net.Conn
 	way     *way
+	lane    string
 	gone    chan struct{}
 	once    sync.Once
 	in, out *wayQueue
 	rest    []byte
+}
+
+// until waits for that moment. False once the connection is closed.
+func (c *wayConn) until(when time.Time) bool {
+	if left := time.Until(when); left > 0 {
+		select {
+		case <-time.After(left):
+		case <-c.gone:
+			return false
+		}
+	}
+	return true
+}
+
+// heard waits while the lane is silent, and after that for what "late" has added, because what was held back arrives late as well.
+// It has to be asked right before anything arrives: a silence can begin while a piece still waits for something else.
+func (c *wayConn) heard(w *way, lane string) bool {
+	for {
+		left, after := w.held(lane)
+		if left <= 0 {
+			return true
+		}
+		if !c.until(time.Now().Add(left + after)) {
+			return false
+		}
+	}
 }
 
 // pass brings one piece after another to the other end of the line.
@@ -234,13 +270,8 @@ func (c *wayConn) pass(w *way, lane string, q *wayQueue, write func([]byte) erro
 		if !ok {
 			return
 		}
-		time.Sleep(time.Until(p.due))
-		for left := w.silence(lane); left > 0; left = w.silence(lane) {
-			select {
-			case <-time.After(left):
-			case <-c.gone:
-				return
-			}
+		if !c.until(p.due) || !c.heard(w, lane) {
+			return
 		}
 		w.mu.Lock()
 		rate := w.rate
@@ -250,18 +281,32 @@ func (c *wayConn) pass(w *way, lane string, q *wayQueue, write func([]byte) erro
 		}
 		if rate > 0 {
 			free = free.Add(time.Duration(len(p.data)) * time.Second / time.Duration(rate))
-			time.Sleep(time.Until(free))
+			if !c.until(free) {
+				return
+			}
 		}
 		if write == nil {
-			select {
-			case q.ready <- p:
-			case <-c.gone:
-				return
+			for handed := false; !handed; {
+				if !c.heard(w, lane) { // Whoever reads can come much later than the piece, and the line can have gone silent since.
+					return
+				}
+				select {
+				case q.ready <- p:
+					handed = true
+				case <-time.After(time.Millisecond):
+				case <-c.gone:
+					return
+				}
 			}
 			if p.err != nil {
 				return
 			}
-		} else if write(p.data) != nil {
+			continue
+		}
+		if !c.heard(w, lane) {
+			return
+		}
+		if write(p.data) != nil {
 			_ = c.Close()
 			return
 		}
@@ -296,7 +341,7 @@ func (c *wayConn) Write(b []byte) (int, error) {
 	}
 	for done := 0; done < len(b); { // In pieces as they go over a line, so that a limit is felt inside a picture as well.
 		n := min(len(b)-done, 16<<10)
-		if !c.out.put(wayPiece{data: append([]byte(nil), b[done:done+n]...), due: c.way.due(time.Now())}, c.gone) {
+		if !c.out.put(wayPiece{data: append([]byte(nil), b[done:done+n]...), due: c.way.due(c.lane, time.Now())}, c.gone) {
 			return done, net.ErrClosed
 		}
 		done += n
@@ -411,6 +456,29 @@ func TestWayLosesNothingAndGoesSilent(t *testing.T) {
 	}
 	if took := trip(media, 200_000, 21); took < 380*time.Millisecond { // 200 ms each way at 1 MB/s.
 		t.Errorf("a limited lane took only %v", took)
+	}
+	// A silence that begins in the middle of a slow transfer holds back what has not arrived yet, in both directions.
+	if err := w.command("limit", "4000"); err != nil { // 250 ms for 125,000 bytes, one way.
+		t.Fatal(err)
+	}
+	for mark, delay := range []time.Duration{100 * time.Millisecond, 350 * time.Millisecond} { // On the way there, and on the way back.
+		done := make(chan time.Duration, 1)
+		began := time.Now()
+		go func() { done <- trip(media, 125_000, byte(30+mark)) }()
+		time.Sleep(delay)
+		if err := w.command("freeze", "media 800"); err != nil {
+			t.Fatal(err)
+		}
+		if took := <-done; took < delay+800*time.Millisecond {
+			t.Errorf("a message crossed a silence that began after %v: %v", delay, time.Since(began))
+		}
+	}
+	// What a silence has held back arrives later than its end, if the line is said to be late then.
+	if err := errors.Join(w.command("limit", "0"), w.command("freeze", "all 300"), w.command("late", "400 900")); err != nil {
+		t.Fatal(err)
+	}
+	if took := trip(control, 100, 40); took < 1000*time.Millisecond {
+		t.Errorf("a late line took only %v", took)
 	}
 	for _, wrong := range []string{"freeze nothing 100", "freeze media", "freeze media -1", "late 5", "limit fast"} {
 		word, rest, _ := strings.Cut(wrong, " ")

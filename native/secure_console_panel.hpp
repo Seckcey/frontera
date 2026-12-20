@@ -4,7 +4,7 @@
 // Nothing of that desktop is shown to anybody unless the tab has just been proven: its own thread looks at the real window and its
 // buttons, and at everything above them, about ten times a second.
 //
-// It has two sizes and is never hidden. It starts with the large one, folds by itself once, and then stays as the person leaves it.
+// It has two sizes and is never hidden. It starts with the small one, and only the person at the PC ever changes that.
 //
 // The panel permits nothing. It says what it has found out and when. Losing the proof counts at once, for everybody who asks. Every
 // change of its size, its colors, its scale or its display loses it first, so one count of interruptions stands for one such look.

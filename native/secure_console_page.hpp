@@ -50,7 +50,9 @@ struct PageReport {
 
 class PageComparer {
 public:
-    static constexpr std::uint64_t gap_ms = 250;
+    // Between two comparisons anything may have happened after this long. A slower computer needs a quarter of a second for one at
+    // 1920x1080, and before every key the helper looks again at what matters most. The Agent has the same limit.
+    static constexpr std::uint64_t gap_ms = 1'000;
 
     PageComparer() = default;
     ~PageComparer() { forget(); }

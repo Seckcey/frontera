@@ -390,13 +390,30 @@ func writeIntegrationJSON(out http.ResponseWriter, code int, body any) {
 // ---- what the technician does
 
 func (w *integration) commands() {
-	path, done := filepath.Join(w.dir, "commands.txt"), 0
-	for over := time.Now().Add(time.Hour); time.Now().Before(over); time.Sleep(50 * time.Millisecond) {
+	over := make(chan struct{})
+	defer close(over)
+	go w.follow("line.txt", over, nil) // What happens to the lines does not wait until a text is typed to its end.
+	w.follow("commands.txt", over, func() {
 		if w.page != nil {
 			if text, err := w.page.text("document.getElementById('ft-status')?.textContent ?? ''"); err == nil && text != w.lastUI {
 				w.lastUI = text
 				w.say("page: " + text)
 			}
+		}
+	})
+}
+
+// follow does what is written into a file, line after line, until it says "quit" or the test is over.
+func (w *integration) follow(file string, over chan struct{}, look func()) {
+	path, done := filepath.Join(w.dir, file), 0
+	for end := time.Now().Add(time.Hour); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		select {
+		case <-over:
+			return
+		default:
+		}
+		if look != nil {
+			look()
 		}
 		content, err := os.ReadFile(path)
 		if err != nil {
@@ -414,8 +431,10 @@ func (w *integration) commands() {
 			word, rest, _ := strings.Cut(line, " ")
 			if err := w.command(word, rest); err != nil {
 				w.say("FAILED " + word + ": " + err.Error())
-			} else {
+			} else if look != nil {
 				w.say("did " + strconv.Itoa(done+1) + " " + word)
+			} else {
+				w.say("line: " + line)
 			}
 		}
 	}
@@ -476,6 +495,16 @@ func (w *integration) command(word, rest string) error {
 			time.Sleep(60 * time.Millisecond)
 		}
 		return nil
+	case "hold", "let", "drag": // "hold key ArrowDown", "let key ArrowDown", "hold mouse 500 400", "drag mouse 520 410", "let mouse 520 410".
+		what, rest, _ := strings.Cut(rest, " ")
+		if what == "key" {
+			return w.page.half(rest, word == "hold")
+		}
+		var x, y float64
+		if _, err := fmt.Sscan(rest, &x, &y); err != nil || what != "mouse" {
+			return errors.New("a key or a place is missing")
+		}
+		return w.page.mouse("ft-screen", x/1000, y/1000, map[string]string{"hold": "mousePressed", "let": "mouseReleased", "drag": "mouseMoved"}[word])
 	case "blur":
 		_, err := w.page.text("document.activeElement.blur(), ''")
 		return err
@@ -608,6 +637,16 @@ func (p *browserPage) picture() ([]byte, error) {
 }
 
 func (p *browserPage) click(id string, x, y float64) error {
+	for _, kind := range []string{"mouseMoved", "mousePressed", "mouseReleased"} {
+		if err := p.mouse(id, x, y, kind); err != nil {
+			return err
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	return nil
+}
+
+func (p *browserPage) mouse(id string, x, y float64, kind string) error {
 	where, err := p.text("(() => { const r = document.getElementById('" + id + "').getBoundingClientRect(); return [r.left, r.top, r.width, r.height].join(' '); })()")
 	if err != nil {
 		return err
@@ -616,17 +655,32 @@ func (p *browserPage) click(id string, x, y float64) error {
 	if _, err := fmt.Sscan(where, &left, &top, &width, &height); err != nil || width == 0 {
 		return errors.New("it is not on the page")
 	}
-	for _, kind := range []string{"mouseMoved", "mousePressed", "mouseReleased"} {
-		event := map[string]any{"type": kind, "x": left + x*width, "y": top + y*height}
-		if kind != "mouseMoved" {
-			event["button"], event["clickCount"] = "left", 1
-		}
-		if _, err := p.call("Input.dispatchMouseEvent", event); err != nil {
-			return err
-		}
-		time.Sleep(60 * time.Millisecond)
+	event := map[string]any{"type": kind, "x": left + x*width, "y": top + y*height}
+	if kind != "mouseMoved" {
+		event["button"], event["clickCount"] = "left", 1
 	}
-	return nil
+	_, err = p.call("Input.dispatchMouseEvent", event)
+	return err
+}
+
+// half presses a named key or a small letter, or lets go of it.
+func (p *browserPage) half(name string, down bool) error {
+	code, text := integrationKeys[name], ""
+	if len(name) == 1 && name[0] >= 'a' && name[0] <= 'z' {
+		code, text = int(name[0])-32, name
+	}
+	if code == 0 {
+		return errors.New("unknown key")
+	}
+	event := map[string]any{"type": "keyUp", "key": name, "windowsVirtualKeyCode": code}
+	if down {
+		event["type"] = "keyDown"
+		if text != "" {
+			event["text"] = text
+		}
+	}
+	_, err := p.call("Input.dispatchKeyEvent", event)
+	return err
 }
 
 var integrationKeys = map[string]int{"Enter": 13, "Escape": 27, "Backspace": 8, "Tab": 9, "ArrowLeft": 37, "ArrowUp": 38, "ArrowRight": 39, "ArrowDown": 40, "Delete": 46, "Home": 36, "End": 35, "Space": 32}

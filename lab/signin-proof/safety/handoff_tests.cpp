@@ -235,7 +235,7 @@ struct World {
         const auto inner = staff_console::encode(made, staff_console::Direction::viewer_to_host);
         check(inner.has_value(), "a record that a viewer could write");
         std::vector<std::uint8_t> all(staff_console::proof_magic.begin(), staff_console::proof_magic.end());
-        all.resize(staff_console::proof_head_bytes);
+        all.resize(all.size() + 4); // Painted just now.
         all.insert(all.end(), inner->begin(), inner->end());
         all.resize(all.size() + staff_console::signature_bytes, 1);
         return all;

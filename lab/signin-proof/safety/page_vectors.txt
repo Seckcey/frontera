@@ -77,8 +77,8 @@ step 100 small field 0 1 changed 2
 step 100 small field 0 1 same 2
 case a_gap
 step 0 a field 0 1 initial 1
-step 250 a field 0 1 same 1
-step 251 a field 0 1 unclear 1
+step 1000 a field 0 1 same 1
+step 1001 a field 0 1 unclear 1
 step 100 a field 0 1 unclear 1
 again
 step 100 a field 0 1 initial 2

@@ -55,8 +55,9 @@ struct Layout {
 
 // The colored bar in front of the words of the large size, and the space behind it.
 inline constexpr int bar_width = 3, bar_height = 22, bar_space = 10;
-// Windows 11 rounds a window by this much, and never by more. An older one rounds nothing, and there the tab cuts its own corners.
-inline constexpr int system_corner = 8, own_corner = 12;
+// The tab cuts its own corners like this where Windows does not round them. Windows 11 does, by as much as it likes, and nobody can
+// see by how much. So every part of the tab is clear of this larger arc in any case.
+inline constexpr int own_corner = 12;
 
 // Larger words make it larger, Stop too, and nothing is ever smaller than it was designed. Stop does not depend on the size of the tab.
 constexpr std::optional<Layout> dock(const Rect& work, unsigned dpi, bool folded, const Needs& needs) {
@@ -93,21 +94,6 @@ constexpr bool clear_of_corners(const Layout& layout, std::int64_t radius) {
     }
     return true;
 }
-
-// ---- when it folds
-
-// It folds by itself once, five seconds after it could first be seen. After that, and after anybody has used the button, it stays as
-// the person leaves it.
-struct Fold {
-    static constexpr std::uint64_t after_us = 5'000'000;
-    bool folded = false, decided = false;
-
-    constexpr void use() { folded = !folded; decided = true; }
-    constexpr void pass(std::uint64_t seen_us) {
-        if (decided || seen_us < after_us) return;
-        folded = decided = true;
-    }
-};
 
 // ---- when something is in front of it
 
@@ -151,8 +137,8 @@ inline Controls make_controls(HWND window, HINSTANCE instance, const std::wstrin
     const auto child = [&](const wchar_t* kind, const wchar_t* text, DWORD style, int id) {
         return CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
     };
-    return {child(L"STATIC", title.c_str(), SS_OWNERDRAW, title_id), child(L"STATIC", status_text(false, true), SS_OWNERDRAW, status_id),
-            child(L"BUTTON", toggle_text(false), BS_OWNERDRAW | WS_TABSTOP, toggle_id), child(L"BUTTON", stop_text, BS_OWNERDRAW | WS_TABSTOP, stop_id)};
+    return {child(L"STATIC", title.c_str(), SS_OWNERDRAW, title_id), child(L"STATIC", status_text(true, true), SS_OWNERDRAW, status_id),
+            child(L"BUTTON", toggle_text(true), BS_OWNERDRAW | WS_TABSTOP, toggle_id), child(L"BUTTON", stop_text, BS_OWNERDRAW | WS_TABSTOP, stop_id)};
 }
 
 // How the corners of this window become round. `system` is what Windows 11 does itself: smooth, and the window stays whole.
@@ -210,7 +196,7 @@ inline bool control_is(HWND child, HWND parent, int id, bool button, std::wstrin
 
 // The window is whole where Windows rounds it, and otherwise cut exactly as it should be. Either way every part is clear of its corners.
 inline bool corners_are(HWND window, const Layout& layout, Corners corners, unsigned dpi) {
-    if (!clear_of_corners(layout, scale(corners == Corners::system ? system_corner : own_corner, dpi))) return false;
+    if (!clear_of_corners(layout, scale(own_corner, dpi))) return false;
     managed_panel::RegionScratch actual;
     if (!actual.get()) return false;
     const int kind = GetWindowRgn(window, actual.get());

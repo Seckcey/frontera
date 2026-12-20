@@ -1,12 +1,16 @@
-// Tests for turning one picture into a JPEG that fits: size, quality steps, ownership, hung calls, and a whole attempt with the
-// real state machine, the real connection logic and a viewer played by the test. Drawn pictures only.
+// Tests for turning one capture into what fits: whole pictures, tiles, time, ownership, hung calls, and a whole attempt with the real
+// state machine, the real connection logic and a viewer played by the test. Drawn pictures only.
 
 #include "../../../native/staff_console_encoder.hpp"
 #include "fake_viewer.hpp"
 
+#include <bcrypt.h>
+
 #include <atomic>
+#include <cmath>
 #include <iostream>
 #include <random>
+#include <set>
 #include <stdexcept>
 
 using namespace frontera;
@@ -24,7 +28,7 @@ void check(bool passed, const std::string& what) {
     ++checks;
 }
 
-enum class Kind { flat, text, busy, noise };
+enum class Kind { flat, text, busy, noise, photo, checkers };
 Picture draw(std::uint32_t width, std::uint32_t height, Kind kind, int seed = 0) {
     Picture picture;
     check(picture.reserve(width, height), "a picture is drawn");
@@ -38,6 +42,8 @@ Picture draw(std::uint32_t width, std::uint32_t height, Kind kind, int seed = 0)
             pixel[0] = kind == Kind::flat ? 120 : kind == Kind::text ? (ink ? 20 : 245) : static_cast<std::uint8_t>(value);
             pixel[1] = kind == Kind::flat ? 60 : kind == Kind::text ? (ink ? 20 : 245) : static_cast<std::uint8_t>(value >> 8);
             pixel[2] = kind == Kind::flat ? 30 : kind == Kind::text ? (ink ? 20 : 245) : static_cast<std::uint8_t>(value >> 16);
+            if (kind == Kind::photo) for (int part = 0; part < 3; ++part) pixel[part] = static_cast<std::uint8_t>(120 + part * 20 + 60 * std::sin((x + seed) / 97.0) * std::cos(y / 61.0) + random() % 9);
+            if (kind == Kind::checkers) for (int part = 0; part < 3; ++part) pixel[part] = static_cast<std::uint8_t>((x + y + seed) % 2 ? 255 : part == 2 ? 200 : 0);
             pixel[3] = static_cast<std::uint8_t>(random()); // Never used, so it may be anything.
         }
     return picture;
@@ -45,46 +51,466 @@ Picture draw(std::uint32_t width, std::uint32_t height, Kind kind, int seed = 0)
 
 constexpr auto always = [] { return true; };
 
-void sizes() {
-    const std::size_t rooms[] = {32 * 1024 - 73, 40 * 1024 - 73, 48 * 1024 - 73};
-    for (const auto& [width, height] : {std::pair{1920u, 1080u}, {1280u, 800u}, {1080u, 1920u}})
-        for (const auto kind : {Kind::flat, Kind::text, Kind::busy, Kind::noise})
-            for (const auto room : rooms) {
-                const auto picture = draw(width, height, kind);
-                const auto began = GetTickCount64();
-                const auto made = encode_picture(picture, room, always);
-                const auto spent = GetTickCount64() - began;
-                if (!made.jpeg) { check(kind == Kind::noise && made.steps == 9, "only pure noise may not fit at all"); continue; }
-                check(made.jpeg.size() <= room && made.steps >= 1 && made.steps <= 9, "a picture fits its room");
-                const auto& step = jpeg_steps[made.steps - 1];
-                check(made.width == static_cast<std::uint32_t>(width * step.scale) && made.height == static_cast<std::uint32_t>(height * step.scale), "at one of the known sizes");
-                const auto back = decode_jpeg(made.jpeg.view());
-                check(back.width == made.width && back.height == made.height, "and can be read");
-                // Even a plain full HD picture takes 33 KB at full size, so the smallest room makes it step down.
-                if (kind == Kind::flat) check((made.steps == 1 || (made.steps <= 3 && room < 33 * 1024 && width * height > 1'100'000)) && std::abs(back.bgr[0] - 120) < 4 && std::abs(back.bgr[1] - 60) < 4 && std::abs(back.bgr[2] - 30) < 4, "a simple screen keeps its full size and its colors: step " + std::to_string(made.steps) + ", " + std::to_string(back.bgr[0]) + " " + std::to_string(back.bgr[1]) + " " + std::to_string(back.bgr[2]));
-                check(spent < 2'000, "in time");
-                if (width == 1920) std::cout << "1920x1080 " << (kind == Kind::flat ? "plain" : kind == Kind::text ? "text" : kind == Kind::busy ? "busy" : "noise") << " in " << room / 1024 + 1 << " KiB: " << made.width << "x" << made.height << ", " << made.jpeg.size() << " bytes, " << spent << " ms\n";
-            }
-    // The first step that fits is the one used.
-    const auto picture = draw(1280, 800, Kind::text);
-    int last = 10;
-    std::size_t before = 0;
-    for (std::size_t room = 8 * 1024; room <= 256 * 1024; room *= 2) {
-        const auto made = encode_picture(picture, room, always);
-        const int steps = made.jpeg ? made.steps : 10;
-        check(steps <= last && (!made.jpeg || made.jpeg.size() >= before / 8), "more room never gives a worse picture");
-        last = steps;
-        before = made.jpeg.size();
+// ---- What a codec is asked for and how long it takes, without a real clock.
+
+struct Bench {
+    struct Try { std::uint32_t width, height; float quality; std::size_t size; Written written; };
+    std::vector<Try> tries;
+    double time = 0, each = 0; // The clock, and how long each call of the codec takes on it.
+    std::function<std::optional<Written>(const Image&)> instead; // What the codec says without being asked. `tries` has only the calls before.
+    Encode encode;
+
+    explicit Bench(int at_once = 0) {
+        encode = windows_encoder({[this] { return time; }, [this](const Image& image, std::span<std::uint8_t> into, std::size_t& size, const std::function<bool()>& go_on) {
+            const auto other = instead ? instead(image) : std::nullopt;
+            const auto written = other ? *other : write_image(image, into, size, go_on);
+            if (other == Written::too_large) size = into.size() + 1;
+            time += each;
+            tries.push_back({image.width, image.height, image.quality, size, written});
+            return written;
+        }, at_once});
     }
-    check(last <= 3 && encode_picture(draw(1280, 800, Kind::flat), 40 * 1024 - 73, always).steps == 1, "and enough room gives a good one, not step " + std::to_string(last));
+    Bench(const Bench&) = delete;
+    Bench& operator=(const Bench&) = delete;
+
+    EncodedPicture make(const Picture& picture, std::size_t room, bool tiles = false, std::shared_ptr<const Shown> shown = {}, bool due = false, const std::function<bool()>& wanted = always) {
+        tries.clear();
+        EncodeTask task;
+        if (picture) {
+            check(task.picture.reserve(picture.width(), picture.height()), "a picture is copied");
+            std::copy(picture.pixels().begin(), picture.pixels().end(), task.picture.pixels().begin());
+        }
+        task.room = room;
+        task.until_ms = GetTickCount64() + 60'000;
+        task.tiles = tiles;
+        task.due = due;
+        task.shown = std::move(shown);
+        return encode(task, wanted);
+    }
+};
+
+constexpr std::size_t least = 32 * 1024, start = 40 * 1024, most = staff_console::max_picture_record_bytes; // What the budget gives.
+
+// Everything in a JPEG in front of its pixels: no metadata, one plain frame, and how much color detail there is.
+void inspect_jpeg(std::span<const std::uint8_t> jpeg, std::uint32_t width, std::uint32_t height, int sampling) {
+    check(jpeg.size() > 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8 && jpeg[jpeg.size() - 2] == 0xFF && jpeg[jpeg.size() - 1] == 0xD9, "a JPEG begins and ends as one");
+    bool frame = false;
+    std::size_t at = 2;
+    for (; jpeg[at + 1] != 0xDA; at += 2 + (jpeg[at + 2] << 8 | jpeg[at + 3])) {
+        const auto kind = jpeg[at + 1];
+        check(at + 20 < jpeg.size() && jpeg[at] == 0xFF, "a JPEG is made of its parts");
+        check(kind == 0xE0 || kind == 0xDB || kind == 0xC4 || kind == 0xC0 || kind == 0xDD, "nothing but what a picture needs: " + std::to_string(kind));
+        if (kind != 0xC0) continue;
+        frame = true;
+        check((jpeg[at + 5] << 8 | jpeg[at + 6]) == static_cast<int>(height) && (jpeg[at + 7] << 8 | jpeg[at + 8]) == static_cast<int>(width), "its own size is right");
+        check(jpeg[at + 9] == 3 && jpeg[at + 11] == sampling && jpeg[at + 14] == 0x11 && jpeg[at + 17] == 0x11, "with the color detail that was asked for");
+    }
+    check(frame && at <= 2'048, "and its headers are small");
+}
+
+void inspect_png(std::span<const std::uint8_t> png) {
+    const std::set<std::string> known{"IHDR", "sRGB", "gAMA", "IDAT", "IEND"};
+    std::string last;
+    std::size_t at = 8;
+    while (at + 12 <= png.size()) {
+        last.assign(png.begin() + at + 4, png.begin() + at + 8);
+        check(known.contains(last), "a PNG has only the parts that the viewer takes: " + last);
+        at += 12 + (std::size_t{png[at]} << 24 | std::size_t{png[at + 1]} << 16 | std::size_t{png[at + 2]} << 8 | png[at + 3]);
+    }
+    check(at == png.size() && last == "IEND" && png[24] == 8 && png[25] == 2 && !png[28], "eight bits, RGB, in one pass, and nothing behind it");
+}
+
+void inspect_whole(const EncodedPicture& made, const Picture& from, std::size_t room) {
+    check(made.outcome == Encoding::whole && made.jpeg && made.tiles.empty() && made.jpeg.size() + whole_overhead_bytes <= room, "a whole picture fits its room, outcome " + std::to_string(static_cast<int>(made.outcome)));
+    const auto part = [](std::uint32_t side, double scale) { return std::max(1u, static_cast<std::uint32_t>(side * scale + 1e-9)); };
+    const bool known = std::any_of(std::begin(jpeg_steps), std::end(jpeg_steps), [&](const JpegStep& step) { return made.width == part(from.width(), step.scale) && made.height == part(from.height(), step.scale); });
+    check(made.emergency ? made.width <= 64 && made.height <= 64 && (made.width <= 48 || made.height <= 48) : known, "at one of the known sizes");
+    inspect_jpeg(made.jpeg.view(), made.width, made.height, 0x22);
+    const auto back = decode_jpeg(made.jpeg.view());
+    check(back.width == made.width && back.height == made.height, "and can be read");
+}
+
+// The viewer: it lays tiles over what it has, all or none, and can say what is really on its canvas.
+struct Canvas {
+    std::uint32_t width = 0, height = 0;
+    std::vector<std::uint8_t> bgr;
+    std::shared_ptr<const Shown> shown;
+    int lossless = 0, lossy = 0;
+
+    void take(const EncodedPicture& made, const Picture& from, std::size_t room) {
+        const auto count = staff_console::tile_count(from.width(), from.height());
+        check(made.after && made.after->width == from.width() && made.after->height == from.height() && made.after->digests.size() == count && made.after->sharp.size() == count, "what the viewer shows then is described");
+        if (made.outcome == Encoding::whole) {
+            inspect_whole(made, from, room);
+            check(std::none_of(made.after->sharp.begin(), made.after->sharp.end(), [](auto one) { return one != 0; }), "a whole picture makes nothing sharp");
+            width = from.width();
+            height = from.height();
+            bgr.assign(std::size_t{width} * height * 3, 0);
+            shown = made.after;
+            return;
+        }
+        check(made.outcome == Encoding::tiles && shown && !made.jpeg && !made.tiles.empty(), "tiles come over a picture");
+        staff_console::Message message;
+        message.op = staff_console::Op::tiles;
+        message.generation = message.mapping = 1;
+        message.frame[7] = 2;
+        message.base[7] = 1;
+        message.frame[9] = message.base[9] = 1;
+        message.tiles = made.tiles;
+        const auto bytes = staff_console::encode(message, staff_console::Direction::host_to_viewer);
+        check(bytes && bytes->size() + staff_console::record_overhead_bytes <= room && staff_console::decode(*bytes, staff_console::Direction::host_to_viewer), "they are a valid message that fits its room");
+        std::set<std::uint32_t> sent;
+        for (const auto& tile : made.tiles) {
+            const auto part = staff_console::tile_rect(width, height, tile.index);
+            check(part.has_value(), "a tile is on the screen");
+            sent.insert(tile.index);
+            lay(tile, *part, from);
+        }
+        for (std::uint32_t index = 0; index < count; ++index) {
+            const bool same = made.after->digests[index] == shown->digests[index];
+            check(sent.contains(index) ? made.after->sharp[index] == 1 : same && made.after->sharp[index] == shown->sharp[index], "whatever was not sent shows the same as before");
+        }
+        shown = made.after;
+    }
+
+    void lay(const staff_console::Tile& tile, const staff_console::TileRect& part, const Picture& from) {
+        const bool png = tile.format == staff_console::TileFormat::png;
+        if (png) inspect_png(tile.data); else inspect_jpeg(tile.data, part.width, part.height, 0x11);
+        const auto back = decode_jpeg(tile.data);
+        check(back.width == part.width && back.height == part.height, "with its real size");
+        std::uint64_t off = 0;
+        std::vector<std::uint8_t> own;
+        for (std::uint32_t y = 0; y < part.height; ++y)
+            for (std::uint32_t x = 0; x < part.width; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    const auto is = back.bgr[(std::size_t{y} * part.width + x) * 3 + c];
+                    own.push_back(from.pixels()[(std::size_t{part.top + y} * width + part.left + x) * 4 + c]);
+                    off += std::abs(is - own.back());
+                    bgr[(std::size_t{part.top + y} * width + part.left + x) * 3 + c] = is;
+                }
+        check(png ? off == 0 : off < std::uint64_t{part.width} * part.height * 3 * 50, "and the right pixels, exactly those of the screen as a PNG");
+        ++(png ? lossless : lossy);
+        if (png && tile.data.size() <= small_png_bytes) return;
+        std::vector<std::uint8_t> other(200'000); // The other format, for the rule between the two.
+        std::size_t size = 0;
+        check(write_image({own, part.width, part.height, png ? staff_console::TileFormat::jpeg : staff_console::TileFormat::png, tile_quality, png}, other, size, always) == Written::done, "the other format works as well");
+        const double as_png = static_cast<double>(png ? tile.data.size() : size), as_jpeg = static_cast<double>(png ? size : tile.data.size());
+        check(png ? as_png <= 1.25 * as_jpeg : as_png > 8'192 && as_png > 1.25 * as_jpeg, "the smaller one is taken, with an advantage for the exact one");
+    }
+
+    bool equals(const Picture& from) const {
+        for (std::size_t at = 0; at < bgr.size() / 3; ++at) for (int c = 0; c < 3; ++c) if (bgr[at * 3 + c] != from.pixels()[at * 4 + c]) return false;
+        return true;
+    }
+};
+
+// Whole pictures: the ladder, what it remembers, and the last resort.
+void sizes() {
+    constexpr std::pair<Kind, const char*> kinds[] = {{Kind::flat, "plain"}, {Kind::text, "text"}, {Kind::busy, "busy"}, {Kind::noise, "noise"}, {Kind::photo, "photo"}, {Kind::checkers, "checkers"}};
+    for (const auto& [width, height] : {std::pair{1920u, 1080u}, {1280u, 800u}, {1080u, 1920u}, {2560u, 1440u}, {3840u, 2160u}})
+        for (const auto& [kind, name] : kinds) {
+            const auto picture = draw(width, height, kind);
+            for (const auto room : {least, start, most}) {
+                Bench bench;
+                const auto made = bench.make(picture, room);
+                inspect_whole(made, picture, room);
+                check(made.steps == static_cast<int>(bench.tries.size()) && made.steps <= whole_tries + 2 && made.after && made.after->digests.size() == 1, "in three tries, or with the last resort after them");
+                const auto again = bench.make(picture, room, false, {}, true);
+                inspect_whole(again, picture, room);
+                check(again.width >= made.width && !again.emergency, "what was learned never makes the next picture worse");
+                if (width == 1920) std::cout << "1920x1080 " << name << " in " << room / 1024 << " KiB: " << made.width << "x" << made.height << ", " << made.jpeg.size() << " bytes, " << made.steps << " tries" << (made.emergency ? ", last resort" : "")
+                                             << ". Then " << again.width << "x" << again.height << ", " << again.jpeg.size() << " bytes, " << again.steps << " tries\n";
+                if (kind == Kind::flat && room >= start && width <= 1920) {
+                    const auto back = decode_jpeg(made.jpeg.view());
+                    check(made.width == width && std::abs(back.bgr[0] - 120) < 4 && std::abs(back.bgr[1] - 60) < 4 && std::abs(back.bgr[2] - 30) < 4, "a simple screen keeps its full size and its colors");
+                }
+            }
+        }
+
+    const auto text = draw(1920, 1080, Kind::text);
+    Bench learned;
+    (void)learned.make(text, start);
+    check(learned.tries[0].width == 960 && learned.tries[0].quality == 0.50f, "a screen nobody knows begins at half its size");
+    for (int turn = 0; turn < 4; ++turn) (void)learned.make(text, start);
+    const auto settled = learned.make(text, start);
+    check(settled.steps == 1, "and what has fitted once is the first thing tried: " + std::to_string(settled.steps));
+    const auto smaller = learned.make(text, least), larger = learned.make(text, most);
+    check(smaller.steps <= 2 && smaller.width <= settled.width && larger.width >= settled.width, "also with another room");
+    std::uint32_t last = 0;
+    for (std::size_t room = 8 * 1024; room <= most; room *= 2) { // Each with nothing remembered.
+        Bench own;
+        const auto made = own.make(text, room);
+        check(made.width >= last, "more room never gives a smaller picture");
+        last = made.width;
+    }
+    for (const auto& [width, height, extra] : {std::tuple{1280u, 800u, true}, {1024u, 768u, true}, {1366u, 768u, false}, {1920u, 1080u, false}}) {
+        const auto picture = draw(width, height, Kind::text);
+        std::set<float> qualities;
+        for (std::size_t room = 20'000; room <= most; room += 9'000) {
+            Bench own;
+            for (int turn = 0; turn < 3; ++turn) {
+                (void)own.make(picture, room);
+                for (const auto& one : own.tries) if (one.width == width) qualities.insert(one.quality);
+            }
+        }
+        check(extra == (qualities.contains(0.70f) || qualities.contains(0.55f)), "only small screens have two more steps at their own size");
+    }
+    { // A picture that is suddenly much harder. Each miss is learned from, and something always comes out.
+        const auto easy = draw(1920, 1080, Kind::flat), hard = draw(1920, 1080, Kind::noise);
+        Bench own;
+        for (int turn = 0; turn < 3; ++turn) (void)own.make(easy, start);
+        inspect_whole(own.make(hard, least), hard, least);
+        (void)own.make(easy, start);
+        check(own.make(easy, start).width == 1920, "and back again");
+    }
+
+    // Every shape, also the longest ones, in the smallest room. Also on a PC so slow that the first try takes all the time there is.
+    for (const auto& [width, height] : {std::pair{1u, 1u}, {2u, 1u}, {1u, 3u}, {7u, 5u}, {63u, 49u}, {16'384u, 1u}, {1u, 16'384u}, {16'384u, 1'024u}, {1'024u, 16'384u}, {4'096u, 4'096u}, {3'841u, 2'160u}, {641u, 2'161u}})
+        for (const auto kind : {Kind::noise, Kind::checkers}) {
+            const auto picture = draw(width, height, kind);
+            Bench own, slow;
+            inspect_whole(own.make(picture, least, true), picture, least); // Without anything shown, tiles have nothing to lie on.
+            slow.each = 400;
+            inspect_whole(slow.make(picture, least), picture, least);
+            check(slow.tries.size() <= 3, "a slow PC makes one try and the last resort");
+        }
+    const auto noise = draw(1280, 800, Kind::noise);
+    for (const bool upright : {false, true}) {
+        const auto picture = upright ? draw(800, 1280, Kind::noise) : draw(1280, 800, Kind::noise);
+        Bench misses;
+        misses.instead = [&](const Image&) { return misses.tries.size() < 3 ? std::optional(Written::too_large) : std::nullopt; };
+        const auto rescued = misses.make(picture, least);
+        inspect_whole(rescued, picture, least);
+        check(!rescued.emergency && rescued.steps == 4 && rescued.width == picture.width() / 16, "after three misses comes the smallest step");
+        Bench worst;
+        worst.instead = [&](const Image& image) { return image.width * image.height > 64 * 48 ? std::optional(Written::too_large) : std::nullopt; };
+        const auto resort = worst.make(picture, least);
+        inspect_whole(resort, picture, least);
+        check(resort.emergency && resort.steps == 5 && resort.width == (upright ? 40u : 64u) && resort.height == (upright ? 64u : 40u) && resort.jpeg.size() < 4'096, "then the last resort, which is tiny and says what it is");
+    }
+
     const auto tiny = encode_picture(draw(1, 1, Kind::flat), 4'096, always);
     check(tiny.jpeg && tiny.width == 1 && tiny.height == 1, "one pixel is a picture too");
-    check(!encode_picture({}, 4'096, always).jpeg && !encode_picture(picture, 0, always).jpeg && !encode_picture(picture, max_host_media_bytes + 1, always).jpeg, "nothing comes from nothing, or from an impossible room");
+    check(encode_picture({}, 4'096, always).outcome == Encoding::invalid_capture && encode_picture(noise, 0, always).outcome == Encoding::oversize && encode_picture(noise, max_host_media_bytes + 1, always).outcome == Encoding::oversize &&
+          encode_picture(noise, 300, always).outcome == Encoding::oversize && !encode_picture(noise, 300, always).jpeg, "nothing comes from nothing, or from an impossible room");
+}
 
-    for (int allowed = 0; allowed < 12; ++allowed) { // It asks before every step, and stops at once.
+// The end of its time, a codec that is broken, and somebody who changes his mind.
+void outcomes() {
+    const auto text = draw(1920, 1080, Kind::text), noise = draw(1920, 1080, Kind::noise), photo = draw(1920, 1080, Kind::photo);
+    Bench bench;
+    check(bench.make({}, start).outcome == Encoding::invalid_capture && bench.tries.empty(), "a capture without pixels is none");
+    for (const std::size_t room : {std::size_t{0}, std::size_t{1}, whole_overhead_bytes, whole_overhead_bytes + 200}) {
+        const auto made = bench.make(text, room);
+        check(made.outcome == Encoding::oversize && !made.jpeg && !made.after, "a room that takes nothing is said to be one");
+    }
+    EncodeTask old;
+    old.picture = draw(64, 64, Kind::flat);
+    old.room = start;
+    old.until_ms = GetTickCount64();
+    check(bench.encode(old, always).outcome == Encoding::expired, "a capture whose time is over is not begun");
+    EncodedPicture hurried;
+    do { // Again if this PC was busy just then.
+        old.until_ms = GetTickCount64() + 29;
+        hurried = bench.encode(old, always);
+    } while (hurried.outcome == Encoding::expired);
+    check(hurried.outcome == Encoding::whole && hurried.emergency && hurried.steps == 1, "with hardly any time left only the last resort is made");
+
+    for (const double each : {10.0, 40.0, 60.0, 149.0, 151.0, 1'000.0}) { // How long one call of the codec takes.
+        const auto before = std::min<std::size_t>(3, static_cast<std::size_t>(std::ceil(150 / each)));
+        Bench slow;
+        slow.each = each;
+        slow.instead = [&](const Image&) { return slow.tries.size() < before ? std::optional(Written::too_large) : std::nullopt; };
+        inspect_whole(slow.make(noise, start), noise, start);
+        check(slow.tries.size() > before && slow.tries.size() <= before + 2, "no try begins after 150 ms: " + std::to_string(slow.tries.size()));
+    }
+
+    const auto shown = bench.make(text, most, true).after;
+    for (const bool tiles : {false, true})
+        for (std::size_t broken = 0;; ++broken) {
+            Bench own;
+            own.instead = [&](const Image&) { return own.tries.size() == broken ? std::optional(Written::failed) : std::nullopt; };
+            const auto made = own.make(text, start, tiles, tiles ? shown : nullptr);
+            if (own.tries.size() <= broken) { check(broken > 0 && made.outcome == (tiles ? Encoding::tiles : Encoding::whole), "without a fault it works"); break; }
+            check(made.outcome == Encoding::codec_error && !made.jpeg && made.tiles.empty() && !made.after && own.tries.size() == broken + 1, "a broken codec is never taken for a picture that does not fit");
+        }
+
+    // Nobody wants it any more, at every single question on each way through. Nothing is left, and nothing more is begun.
+    const std::vector<std::tuple<const Picture*, std::size_t, bool, bool, Encoding>> ways{
+        {&noise, least, false, false, Encoding::whole}, {&text, most, true, true, Encoding::tiles}, {&photo, start, true, false, Encoding::whole}, {&photo, least, true, true, Encoding::whole}};
+    for (const auto& [picture, room, tiles, with, expected] : ways) {
         int asked = 0;
-        const auto stopped = encode_picture(draw(640, 400, Kind::noise), 2'000, [&] { return asked++ < allowed; });
-        check(!stopped.jpeg && asked <= allowed + 1, "a picture nobody wants any more is dropped at the next step");
+        Bench own;
+        check(own.make(*picture, room, tiles, with ? shown : nullptr, true, [&] { ++asked; return true; }).outcome == expected, "each way leads where it should");
+        const int all = asked;
+        check(all > 30, "it asks often: " + std::to_string(all));
+        for (int allowed = 0; allowed < all; ++allowed) {
+            Bench again;
+            asked = 0;
+            const auto made = again.make(*picture, room, tiles, with ? shown : nullptr, true, [&] { return asked++ < allowed; });
+            check(made.outcome == Encoding::cancelled && !made.jpeg && made.tiles.empty() && !made.after && asked <= allowed + 4, "a picture nobody wants any more is dropped at the next step: " + std::to_string(allowed) + " of " + std::to_string(all) + ", asked " + std::to_string(asked));
+        }
+    }
+}
+
+TileDigest plain_digest(const Picture& picture, const staff_console::TileRect& part) {
+    std::vector<std::uint8_t> bytes;
+    for (std::uint32_t y = 0; y < part.height; ++y) for (std::uint32_t x = 0; x < part.width; ++x) for (int c = 0; c < 3; ++c) bytes.push_back(picture.pixels()[(std::size_t{part.top + y} * picture.width() + part.left + x) * 4 + c]);
+    TileDigest digest{};
+    check(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, bytes.data(), static_cast<ULONG>(bytes.size()), digest.data(), static_cast<ULONG>(digest.size())) >= 0, "Windows hashes");
+    return digest;
+}
+
+// Shows one capture until all of it is sharp, as the media service does. Says how many pictures that took.
+int settle(Bench& bench, Canvas& canvas, const Picture& picture, std::size_t room) {
+    for (int turn = 0; turn < 400; ++turn) {
+        const auto made = bench.make(picture, room, true, canvas.shown);
+        if (made.outcome == Encoding::unchanged) {
+            check(canvas.shown->all_sharp() && !made.after && made.tiles.empty() && bench.tries.empty(), "nothing is left to send only when all of it is sharp, and then no codec is called");
+            return turn;
+        }
+        canvas.take(made, picture, room);
+    }
+    throw std::runtime_error("A screen never became sharp");
+}
+
+void tiles() {
+    int screens = 0; // Every size up to the largest one, with odd edges.
+    for (const std::uint32_t width : {1u, 2u, 511u, 512u, 513u, 1'280u, 1'917u, 1'920u, 2'560u, 3'839u, 3'840u})
+        for (const std::uint32_t height : {1u, 63u, 64u, 65u, 800u, 1'022u, 1'080u, 1'440u, 2'159u, 2'160u}) {
+            const auto picture = draw(width, height, ++screens % 7 ? Kind::text : Kind::photo);
+            Bench bench;
+            Canvas canvas;
+            settle(bench, canvas, picture, most);
+            check(canvas.lossy || canvas.equals(picture), "every pixel of the screen arrives");
+        }
+    check(screens == 110, "all sizes were tried");
+    for (const auto& [width, height] : {std::pair{3'841u, 2'160u}, {3'840u, 2'161u}, {2'160u, 3'840u}}) { // Larger ones have whole pictures only.
+        const auto picture = draw(width, height, Kind::text);
+        Bench bench;
+        const auto first = bench.make(picture, most, true);
+        check(first.after->digests.size() == 1 && bench.make(picture, most, true, first.after).outcome == Encoding::unchanged && bench.make(picture, most, true, first.after, true).outcome == Encoding::whole, "a screen without a grid is one thing");
+    }
+
+    for (const int at_once : {0, 1, 2, 3, 8}) { // The digests are the same ones, however they are made, and the fourth byte of a pixel means nothing.
+        auto picture = draw(1'917, 1'022, Kind::busy);
+        Bench bench(at_once);
+        const auto shown = bench.make(picture, most, true).after;
+        for (std::uint32_t index = 0; index < shown->digests.size(); ++index) check(shown->digests[index] == plain_digest(picture, *staff_console::tile_rect(1'917, 1'022, index)), "a digest is that of the pixels");
+        for (std::size_t at = 3; at < picture.pixels().size(); at += 4) picture.pixels()[at] ^= 0x55;
+        check(bench.make(picture, most, true).after->digests == shown->digests, "and of nothing else");
+    }
+
+    for (const auto& [width, height] : {std::pair{1'920u, 1'080u}, {1'917u, 1'022u}}) { // A page at rest. Then one pixel changes in each corner of some tiles.
+        auto picture = draw(width, height, Kind::text);
+        Bench bench;
+        Canvas canvas;
+        canvas.take(bench.make(picture, start, true), picture, start);
+        const auto second = bench.make(picture, start, true, canvas.shown);
+        check(second.outcome == Encoding::tiles, "the sharp parts follow the first picture at once, although nothing has changed");
+        canvas.take(second, picture, start);
+        std::cout << width << "x" << height << " text: sharp after " << settle(bench, canvas, picture, start) + 2 << " pictures of 40 KiB\n";
+        check(canvas.equals(picture) && !canvas.lossy, "text arrives exactly as it is on the screen");
+        const auto count = static_cast<std::uint32_t>(canvas.shown->digests.size()), columns = (width - 1) / 512 + 1;
+        const auto due = bench.make(picture, start, true, canvas.shown, true);
+        check(due.outcome == Encoding::tiles && due.tiles.size() == 1 && due.tiles[0].index == count - 1 && bench.tries.size() == 1, "a screen at rest is proved with one small tile");
+        canvas.take(due, picture, start);
+        for (const auto index : {0u, columns - 1, count - columns, count - 1, count / 2}) {
+            const auto part = *staff_console::tile_rect(width, height, index);
+            for (const auto& [x, y] : {std::pair{0u, 0u}, {part.width - 1, 0u}, {0u, part.height - 1}, {part.width - 1, part.height - 1}}) {
+                picture.pixels()[(std::size_t{part.top + y} * width + part.left + x) * 4 + (x + y) % 3] ^= 1;
+                const auto made = bench.make(picture, least, true, canvas.shown);
+                check(made.outcome == Encoding::tiles && made.tiles.size() == 1 && made.tiles[0].index == index, "one changed pixel is one tile");
+                canvas.take(made, picture, least);
+                check(canvas.equals(picture), "and arrives");
+            }
+        }
+    }
+
+    { // What has changed goes before everything else, and the middle before the edges.
+        auto picture = draw(1'920, 1'080, Kind::busy);
+        Bench bench;
+        Canvas canvas;
+        canvas.take(bench.make(picture, most, true), picture, most);
+        picture.pixels()[0] ^= 0xFF; // Top left, the last tile that would be refined.
+        const auto made = bench.make(picture, most, true, canvas.shown);
+        check(made.outcome == Encoding::tiles && made.tiles.size() > 3 && made.tiles.size() < 60 && made.tiles[0].index == 0, "the changed tile goes with the first ones: " + std::to_string(made.tiles.size()));
+        canvas.take(made, picture, most);
+        const auto away = [](std::uint32_t index) { const auto part = *staff_console::tile_rect(1'920, 1'080, index); return std::hypot(part.left + part.width / 2.0 - 960, part.top + part.height / 2.0 - 540); };
+        double farthest = 0, nearest = 1e9;
+        for (std::uint32_t index = 1; index < 68; ++index) if (canvas.shown->sharp[index]) farthest = std::max(farthest, away(index)); else nearest = std::min(nearest, away(index));
+        check(farthest <= nearest, "and the others are from the middle outwards");
+    }
+
+    { // A page that scrolls, then stops. Whole pictures while too much changes, and sharp soon after.
+        Bench bench;
+        Canvas canvas;
+        for (int step = 0; step < 8; ++step) { // Everything is another page each time.
+            const auto picture = draw(1'920, 1'080, step % 2 ? Kind::busy : Kind::text, step);
+            const auto made = bench.make(picture, start, true, canvas.shown);
+            check(made.outcome == Encoding::whole, "more changes than room are a whole picture");
+            canvas.take(made, picture, start);
+        }
+        const auto page = draw(1'920, 1'080, Kind::text);
+        settle(bench, canvas, page, start);
+        check(canvas.equals(page), "and the page becomes sharp once it rests, also in a small room");
+        auto moved = draw(1'920, 1'080, Kind::text);
+        std::copy(moved.pixels().begin() + 1'920 * 4 * 9, moved.pixels().end(), moved.pixels().begin()); // Nine rows further.
+        const auto made = bench.make(moved, most, true, canvas.shown);
+        check(made.outcome == Encoding::tiles && made.tiles.size() >= 60, "with enough room all of a scrolled page goes out sharp at once");
+        canvas.take(made, moved, most);
+        check(canvas.equals(moved), "with every pixel");
+    }
+
+    for (const auto& [kind, name] : {std::pair{Kind::noise, "noise"}, {Kind::checkers, "checkers"}, {Kind::photo, "photo"}}) { // The hard ones.
+        const auto picture = draw(1'920, 1'080, kind);
+        Bench bench;
+        Canvas canvas;
+        const int pictures = settle(bench, canvas, picture, most);
+        check(kind == Kind::checkers ? !canvas.lossy : canvas.lossy > 0, "noise and photographs go out as JPEG, patterns as they are");
+        std::cout << "1920x1080 " << name << ": sharp after " << pictures << " pictures of 240 KiB, " << canvas.lossless << " tiles as PNG, " << canvas.lossy << " as JPEG\n";
+        if (kind != Kind::noise) continue; // No single tile of pure noise fits the smallest room.
+        const auto first = bench.make(picture, least, true).after;
+        check(bench.make(picture, least, true, first).outcome == Encoding::unchanged && bench.make(picture, least, true, first, true).outcome == Encoding::whole, "a tile that fits nowhere never stops the screen");
+    }
+
+    { // Time: what has to go out within 80 ms does, or a whole picture. What can wait stops there.
+        auto picture = draw(1'920, 1'080, Kind::text);
+        Bench bench;
+        bench.each = 7;
+        Canvas canvas;
+        canvas.take(bench.make(picture, start, true), picture, start);
+        const auto some = bench.make(picture, most, true, canvas.shown);
+        check(some.outcome == Encoding::tiles && some.tiles.size() == 12, "refining stops after 80 ms: " + std::to_string(some.tiles.size()));
+        canvas.take(some, picture, most);
+        const auto change = [&](std::uint32_t count) { for (std::uint32_t index = 0; index < count; ++index) { const auto part = *staff_console::tile_rect(1'920, 1'080, index); picture.pixels()[(std::size_t{part.top} * 1'920 + part.left) * 4] ^= 1; } };
+        change(12);
+        const auto just = bench.make(picture, most, true, canvas.shown);
+        check(just.outcome == Encoding::tiles && just.tiles.size() == 12, "twelve changes of seven milliseconds are in time");
+        canvas.take(just, picture, most);
+        change(13);
+        const auto late = bench.make(picture, most, true, canvas.shown);
+        check(late.outcome == Encoding::whole && late.tiles.empty(), "thirteen are not, and never go out in part");
+        canvas.take(late, picture, most);
+    }
+
+    { // What the viewer shows is of another size, or of a screen without tiles. Then there is nothing to lay tiles over.
+        const auto picture = draw(1'280, 800, Kind::text);
+        Bench bench;
+        const auto other = bench.make(draw(1'280, 801, Kind::text), most, true).after, whole = bench.make(picture, most).after;
+        for (const auto& shown : {std::shared_ptr<const Shown>{}, other, whole, std::shared_ptr<const Shown>(std::make_shared<Shown>())}) check(bench.make(picture, most, true, shown).outcome == Encoding::whole, "then a whole picture comes first");
+    }
+
+    { // Lock and sign-in screens: whole pictures, and nothing while nothing changes.
+        auto picture = draw(1'920, 1'080, Kind::flat);
+        Bench bench;
+        const auto first = bench.make(picture, most);
+        check(first.after && first.after->digests.size() == 1 && first.after->all_sharp(), "a protected screen is one thing, and sharp at its own size");
+        check(bench.make(picture, most, false, first.after).outcome == Encoding::unchanged && bench.tries.empty(), "the same screen is not sent again");
+        check(bench.make(picture, most, false, first.after, true).outcome == Encoding::whole, "unless it is due");
+        picture.pixels()[picture.pixels().size() - 2] ^= 1;
+        const auto next = bench.make(picture, most, false, first.after);
+        check(next.outcome == Encoding::whole && next.after->digests != first.after->digests, "or one pixel is another");
     }
 }
 
@@ -101,13 +527,14 @@ void ownership() {
     std::atomic<std::uint32_t> generation{1};
     PictureEncoder encoder([&](const CaptureRef& ref) { return ref.stamp.generation == generation; });
     const auto soon = [] { return GetTickCount64() + 2'000; };
+    const auto dropped = [&](Encoding why) { const auto done = wait(encoder); return done.outcome == why && !done.jpeg && done.tiles.empty() && !done.after; };
     check(!encoder.begin({reference(1), {}, 40'000, soon()}), "nothing is encoded without a picture");
     check(encoder.begin({reference(1), draw(640, 400, Kind::text), 40'000, soon()}) && !encoder.begin({reference(2), draw(8, 8, Kind::flat), 40'000, soon()}), "one picture at a time");
     const auto first = wait(encoder);
     check(first.jpeg && first.ref.number == 1 && !encoder.finished() && encoder.given_back(0), "it is handed over once");
-    check(encoder.begin({reference(2), draw(640, 400, Kind::text), 40'000, GetTickCount64()}) && !wait(encoder).jpeg, "a picture whose time is over is dropped, whatever was renewed");
+    check(encoder.begin({reference(2), draw(640, 400, Kind::text), 40'000, GetTickCount64()}) && dropped(Encoding::expired), "a picture whose time is over is dropped, whatever was renewed");
     generation = 2;
-    check(encoder.begin({reference(3), draw(640, 400, Kind::text), 40'000, soon()}) && !wait(encoder).jpeg, "so is one of an earlier screen");
+    check(encoder.begin({reference(3), draw(640, 400, Kind::text), 40'000, soon()}) && dropped(Encoding::cancelled), "so is one of an earlier screen");
     for (int round = 0; round < 100; ++round) { // The screen changes somewhere in the middle.
         const auto own = generation.load();
         check(encoder.begin({reference(4 + round, own), draw(640, 400, Kind::busy, round), 20'000, soon()}), "a picture begins");
@@ -118,6 +545,40 @@ void ownership() {
     }
     encoder.stop();
     check(encoder.given_back(1'000) && !encoder.begin({reference(999), draw(8, 8, Kind::flat), 40'000, soon()}) && !encoder.finished(), "nothing works after a Stop");
+}
+
+// Tiles on the encoder's own thread, and never two pictures in work at once.
+void alone() {
+    std::atomic<int> working{0}, together{0};
+    const auto real = windows_encoder();
+    PictureEncoder encoder([](const CaptureRef&) { return true; }, [&](const EncodeTask& task, const std::function<bool()>& wanted) {
+        if (++working > 1) ++together;
+        auto made = real(task, wanted);
+        --working;
+        return made;
+    });
+    std::atomic<bool> over{false}, busy{false};
+    std::atomic<int> refused{0};
+    std::thread other([&] { // Somebody who pushes in while a picture is in work.
+        while (!over) {
+            Picture picture;
+            if (busy && picture.reserve(8, 8)) refused += !encoder.begin({reference(100'000), std::move(picture), 1, GetTickCount64() + 60'000});
+        }
+    });
+    Canvas canvas;
+    for (std::uint32_t number = 1; number <= 40;) {
+        const auto changed = [&] { auto picture = draw(640, 400, Kind::text); picture.pixels()[number * 4] ^= 0x80; return picture; };
+        if (!encoder.begin({reference(number), changed(), start, GetTickCount64() + 60'000, true, true, canvas.shown})) { (void)encoder.finished(); continue; } // The other one was in time for once.
+        busy = true;
+        const auto done = wait(encoder);
+        busy = false;
+        check(done.ref.number == number, "a picture is its own");
+        canvas.take(done, changed(), start);
+        ++number;
+    }
+    over = true;
+    other.join();
+    check(!together && refused > 40 && canvas.lossless >= 14 + 38, "one at a time, whoever asks: " + std::to_string(refused) + ", " + std::to_string(canvas.lossless));
 }
 
 // A codec that hangs. The Stop returns at once, says what is still out, and the owner is never asked again after it has gone.
@@ -433,7 +894,10 @@ int main() {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || !crypto::ready()) return 1;
     try {
         sizes();
+        outcomes();
+        tiles();
         ownership();
+        alone();
         hangs();
         records();
         limits();
