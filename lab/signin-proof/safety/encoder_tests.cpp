@@ -22,7 +22,7 @@ using testing::view_of;
 
 namespace {
 
-std::atomic<int> checks = 0;
+int checks = 0;
 void check(bool passed, const std::string& what) {
     if (!passed) throw std::runtime_error(what);
     ++checks;
@@ -560,7 +560,10 @@ void alone() {
     std::atomic<bool> over{false}, busy{false};
     std::atomic<int> refused{0};
     std::thread other([&] { // Somebody who pushes in while a picture is in work.
-        while (!over) if (busy) refused += !encoder.begin({reference(100'000), draw(8, 8, Kind::flat), 1, GetTickCount64() + 60'000}); else YieldProcessor();
+        while (!over) {
+            Picture picture;
+            if (busy && picture.reserve(8, 8)) refused += !encoder.begin({reference(100'000), std::move(picture), 1, GetTickCount64() + 60'000});
+        }
     });
     Canvas canvas;
     for (std::uint32_t number = 1; number <= 40;) {
