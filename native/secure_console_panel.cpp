@@ -1,7 +1,9 @@
 #include "secure_console_panel.hpp"
 
-#include "secure_console_panel_layout.hpp"
+#include "secure_console_panel_drawing.hpp"
 
+#include <initguid.h> // The names in the next one are made here.
+#include <oleacc.h>
 #include <wtsapi32.h>
 
 #include <algorithm>
@@ -13,6 +15,7 @@
 #include <thread>
 
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "oleacc.lib")
 #pragma comment(lib, "wtsapi32.lib")
 
 namespace frontera::secure_console {
@@ -20,6 +23,7 @@ namespace {
 
 using managed_panel::Check;
 using managed_panel::Rect;
+using Microsoft::WRL::ComPtr;
 
 constexpr UINT_PTR look_timer = 1, doubt_timer = 2;
 constexpr UINT close_message = WM_APP + 41;
@@ -41,8 +45,10 @@ public:
         closing_ = true;
         if (power_) UnregisterPowerSettingNotification(power_);
         if (notified_) WTSUnRegisterSessionNotification(window_);
+        if (said_aloud_) said_aloud_->ClearHwndProps(controls_.toggle, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, &PROPID_ACC_STATE, 1);
         if (window_) DestroyWindow(window_);
-        if (font_) DeleteObject(font_);
+        said_aloud_.Reset();
+        if (com_) CoUninitialize();
     }
 
     void run() {
@@ -57,10 +63,7 @@ public:
             shared_->window = window_;
         }
         MSG message{};
-        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) handle(message);
         const std::scoped_lock held(shared_->lock);
         shared_->window = nullptr;
         shared_->evidence.closed = true;
@@ -73,20 +76,67 @@ private:
         return panel && panel->window_ == window ? panel->dispatch(message, wparam, lparam) : DefWindowProcW(window, message, wparam, lparam);
     }
 
+    // Once the keyboard is on the tab, Tab and the arrows go from one button to the other, and Space and Enter press one.
+    void handle(MSG& message) {
+        if (window_ && IsDialogMessageW(window_, &message)) return;
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+
+    // The two buttons are Windows' own. This only hears when the mouse or the keyboard comes and goes, for how they are drawn.
+    static LRESULT CALLBACK button_proc(HWND button, UINT message, WPARAM wparam, LPARAM lparam) {
+        const auto panel = reinterpret_cast<Panel*>(GetWindowLongPtrW(GetParent(button), GWLP_USERDATA));
+        if (!panel) return DefWindowProcW(button, message, wparam, lparam);
+        const auto done = CallWindowProcW(panel->button_proc_, button, message, wparam, lparam);
+        if (message == WM_MOUSEMOVE && panel->hover_ != button) {
+            TRACKMOUSEEVENT leaving{sizeof(leaving), TME_LEAVE, button, 0};
+            if (TrackMouseEvent(&leaving)) panel->hover(button);
+        }
+        if (message == WM_MOUSELEAVE && panel->hover_ == button) panel->hover(nullptr);
+        if (message == WM_SETFOCUS || message == WM_KILLFOCUS) panel->keyboard_moved();
+        return done;
+    }
+    void hover(HWND button) {
+        for (const auto changed : {std::exchange(hover_, button), button}) if (changed) InvalidateRect(changed, nullptr, FALSE);
+    }
+    void keyboard_moved() {
+        RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        say_folded();
+    }
+    HWND focused() const {
+        const auto it = GetForegroundWindow() == window_ ? GetFocus() : nullptr;
+        return it && (it == controls_.toggle || it == controls_.stop) ? it : nullptr;
+    }
+    // Tells a screen reader whether the tab is folded. It only informs, so it may fail.
+    void say_folded() {
+        if (!said_aloud_) return;
+        VARIANT state{};
+        state.vt = VT_I4;
+        state.lVal = STATE_SYSTEM_FOCUSABLE | (fold_.folded ? STATE_SYSTEM_COLLAPSED : STATE_SYSTEM_EXPANDED) | (focused() == controls_.toggle ? STATE_SYSTEM_FOCUSED : 0);
+        if (SUCCEEDED(said_aloud_->SetHwndProp(controls_.toggle, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, PROPID_ACC_STATE, state)))
+            NotifyWinEvent(EVENT_OBJECT_STATECHANGE, controls_.toggle, OBJID_CLIENT, CHILDID_SELF);
+    }
+
     bool make() {
+        com_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+        if (com_) CoCreateInstance(CLSID_AccPropServices, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&said_aloud_));
         const auto instance = GetModuleHandleW(nullptr);
         WNDCLASSW type{};
         type.hInstance = instance;
         type.lpfnWndProc = proc;
         type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        type.hbrBackground = GetSysColorBrush(COLOR_INFOBK);
         type.lpszClassName = console_panel_class;
         if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
         window_ = request_window::create_host(instance, console_panel_class, L"Frontera", true, this);
         if (!window_) return false;
-        title_ = panel::title_text(0);
+        title_ = panel::title_text(false, 0);
         controls_ = panel::make_controls(window_, instance, title_);
-        if (!controls_.title || !controls_.status || !controls_.stop) return false;
+        if (!controls_.title || !controls_.status || !controls_.toggle || !controls_.stop || !drawing_.make()) return false;
+        for (const auto button : {controls_.toggle, controls_.stop}) {
+            button_proc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(button, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(button_proc)));
+            if (!button_proc_) return false;
+        }
+        corners_ = panel::round_window(window_, world_.system_corners);
         notified_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
         power_ = RegisterPowerSettingNotification(window_, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE); // Says right away how it is now.
         return notified_ && power_ && SetTimer(window_, look_timer, 100, nullptr);
@@ -94,10 +144,13 @@ private:
 
     // ---- what is true right now
 
-    struct Place {
+    struct Place { // Everything that the look of the tab depends on.
         HMONITOR monitor = nullptr;
         Rect bounds{}, work{};
         UINT dpi = 0;
+        unsigned text_scale = 0;
+        panel::Colors colors;
+        bool folded = false, hours = false; // After an hour the time needs more room.
         bool operator==(const Place&) const = default;
     };
     std::optional<Place> find_place() const {
@@ -105,16 +158,25 @@ private:
         const auto monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
         if (!monitor || !GetMonitorInfoW(monitor, &info) || !(info.dwFlags & MONITORINFOF_PRIMARY)) return std::nullopt;
         const auto rect = [](const RECT& it) { return Rect{it.left, it.top, it.right, it.bottom}; };
-        const Place place{monitor, rect(info.rcMonitor), rect(info.rcWork), GetDpiForWindow(window_)};
+        const Place place{monitor, rect(info.rcMonitor), rect(info.rcWork), GetDpiForWindow(window_), panel::windows_text_scale(), colors(), fold_.folded, !fold_.folded && shown_for(world_.clock()) >= 3'600};
         return place.dpi && managed_panel::contains(place.bounds, place.work) ? std::optional(place) : std::nullopt;
+    }
+    panel::Colors colors() const {
+        switch (world_.theme ? world_.theme() : PanelTheme::windows) {
+        case PanelTheme::light: return panel::light_colors;
+        case PanelTheme::dark: return panel::dark_colors;
+        case PanelTheme::contrast: return panel::contrast_colors(GetSysColor);
+        default: return panel::windows_colors();
+        }
     }
     bool ground() const { return display_on_ && !locked_ && world_.ordinary(); }
 
     Check inspect() const {
-        return panel::inspect(window_, console_panel_class, this, place_->monitor, place_->dpi, font_, *layout_, controls_, title_);
+        const panel::Expected known{place_->monitor, place_->dpi, corners_, letters_->fonts(), title_, status_, panel::toggle_text(place_->folded), drawn_ == all_drawn};
+        return panel::inspect(window_, console_panel_class, this, known, *layout_, controls_);
     }
 
-    // Puts the panel into the corner of the display that is there now. False when there is no room or Windows refused.
+    // Puts the tab at the edge of the display that is there now. False when there is no room or Windows refused.
     bool settle(const Place& place) {
         placing_ = true;
         const bool done = put(place);
@@ -127,19 +189,43 @@ private:
             SetWindowPos(window_, nullptr, static_cast<int>(place.work.left), static_cast<int>(place.work.top), 1, 1, request_window::managed_move_flags);
             return false;
         }
-        const HFONT font = managed_panel::create_font(place.dpi);
-        if (!font) return false;
-        const auto old = std::exchange(font_, font);
-        const auto dc = GetDC(window_);
-        layout_ = dc ? panel::verified_layout(place.work, place.dpi, dc, font_, title_) : std::nullopt;
-        if (dc) ReleaseDC(window_, dc);
-        const bool done = layout_ && panel::arrange(window_, controls_, *layout_, font_);
-        if (old) {
-            if (!done) for (const auto child : {controls_.title, controls_.status, controls_.stop}) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE); // None keeps the one that goes.
-            DeleteObject(old);
-        }
-        if (!done) return false;
+        auto letters = panel::Lettering::make(drawing_.words(), place.dpi, place.text_scale);
+        const auto needs = letters ? letters->needs(place.dpi, place.folded, shown_for(world_.clock())) : std::nullopt;
+        const auto layout = needs ? panel::dock(place.work, place.dpi, place.folded, *needs) : std::nullopt;
+        if (!layout) return false;
+        drawn_as_ = place;
+        layout_ = layout;
+        std::swap(letters_, letters); // The old fonts go when no control has them any more.
+        drawn_ = 0;
+        if (corners_ == panel::Corners::system) DwmSetWindowAttribute(window_, DWMWA_BORDER_COLOR, &place.colors.border, sizeof(place.colors.border));
+        write_down(world_.clock(), false);
+        SetWindowTextW(controls_.toggle, panel::toggle_text(place.folded));
+        say_folded();
+        if (!panel::arrange(window_, controls_, *layout_, letters_->fonts(), corners_, place.dpi)) return false;
         place_ = place;
+        return true;
+    }
+
+    // ---- how it is drawn
+
+    static constexpr unsigned under_drawn = 1, all_drawn = 31; // The ground and the four parts.
+
+    void note(unsigned part, bool done) { drawn_ = done ? drawn_ | part : drawn_ & ~part; }
+    void draw_under() {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(window_, &paint);
+        if (layout_ && letters_) {
+            const auto on = focused();
+            note(under_drawn, dc && drawing_.under(dc, drawn_as_->colors, *layout_, drawn_as_->dpi, drawn_as_->folded, corners_, on ? on == controls_.stop ? &layout_->stop : &layout_->toggle : nullptr));
+        }
+        EndPaint(window_, &paint);
+    }
+    bool draw_part(const DRAWITEMSTRUCT& item) {
+        const auto part = item.CtlID == panel::title_id ? 2u : item.CtlID == panel::status_id ? 4u : item.CtlID == panel::toggle_id ? 8u : item.CtlID == panel::stop_id ? 16u : 0u;
+        if (!part || !layout_ || !letters_) return false;
+        wchar_t text[128]{}; // What the control says, which is what the look compares. Nothing else is ever drawn.
+        GetWindowTextW(item.hwndItem, text, ARRAYSIZE(text));
+        note(part, drawing_.part(item, drawn_as_->colors, *letters_, drawn_as_->dpi, drawn_as_->folded, hover_ == item.hwndItem, focused() == item.hwndItem, text));
         return true;
     }
 
@@ -191,15 +277,13 @@ private:
         world_.news();
     }
 
-    static PanelLoss named(Check check) { return check == Check::structural ? PanelLoss::structure : PanelLoss::covered; }
-
-    // Certain, and not only a look that did not succeed.
-    static bool certain(Check check) { return check == Check::covered || check == Check::structural; }
-
-    // Looks once, and decides. A doubt gets one second look a moment later, which is `again`. A window that is certainly above the
-    // panel ends it, also when it is gone by then. That waits for the second look as well, for one reason only: Windows can be about to
-    // lock itself or to ask for an approval, and then the panel is covered before anybody is told why. That is nobody's Stop. Nothing is
-    // allowed in between in any case.
+    // Looks once, and decides.
+    //
+    // Something that does not belong to the tab as it was made ends it. That waits for a second look a moment later, which is `again`,
+    // for one reason only: Windows can be about to lock itself or to ask for an approval, and nobody has been told yet. Nothing is
+    // allowed in between in any case, and it ends as well when everything is right again by then.
+    //
+    // Something that is in front of it, or that keeps a click from it, only interrupts. It ends the tab when that goes on for too long.
     void look(bool again = false) {
         if (placing_ || state() == PanelState::lost) return;
         const auto at = world_.clock();
@@ -208,71 +292,105 @@ private:
             shared_->evidence.beat = at;
         }
         if (!ground()) return leave();
+        // Nobody finds the button gone under the finger. It folds a moment later then.
+        if (shown_at_ && state() == PanelState::visible && !GetCapture()) fold_.pass(at - shown_at_);
         const auto place = find_place();
-        if (!place || !place_ || *place != *place_) { // Another display, scale or task bar. The panel goes to its new corner and starts over.
+        if (!place || !place_ || *place != *place_) { // Another size, color, display, scale or task bar. The tab starts over.
             doubt();
-            if (!certain(failed_)) forgive(); // What was certain before it moved still is.
-            if (!place || !settle(*place)) return wait(at, Check::structural);
+            covering_.interrupted();
+            if (!place || !settle(*place)) return wait(at, PanelLoss::structure);
         }
-        tell_time(at);
+        write_down(at, true);
         const auto seen = inspect();
         if (!ground()) return leave(); // It went away while we looked.
-        if (failed_ != Check::clear) {
-            if (certain(seen) && !certain(failed_)) failed_ = seen;
-            if (!again) return;
-            const auto first = forgive();
-            if (certain(first) || seen != Check::clear) return lose(named(certain(first) ? first : seen));
-        } else if (seen != Check::clear && state() == PanelState::visible) {
-            doubt();
-            failed_ = seen;
-            if (!SetTimer(window_, doubt_timer, managed_panel::staff_hit_settle_ms, nullptr)) lose(named(seen));
+        if (broken_) {
+            if (again) lose(PanelLoss::structure);
             return;
         }
-        if (seen != Check::clear) return wait(at, seen);
+        if (seen == Check::structural) {
+            if (state() != PanelState::visible && !covering_.open()) return wait(at, PanelLoss::structure);
+            doubt();
+            broken_ = true;
+            if (!SetTimer(window_, doubt_timer, managed_panel::staff_hit_settle_ms, nullptr)) lose(PanelLoss::structure);
+            return;
+        }
+        if (seen != Check::clear) {
+            if (state() == PanelState::visible) doubt();
+            if (!shown_at_) return wait(at, PanelLoss::covered); // Nobody has ever seen it. That has its own, shorter time.
+            waiting_since_ = 0;
+            if (covering_.found(at)) lose(PanelLoss::covered);
+            return;
+        }
+        if (!covering_.nothing(at)) return;
         waiting_since_ = 0;
         prove(at);
     }
 
-    // The desktop is not there. That says nothing about the panel. A display that is merely off excuses nothing that was certain.
+    // The desktop is not there. That says nothing about the tab, and whatever was in front of it was the lock screen on its way. A
+    // display that is merely off excuses nothing.
     void leave() {
-        if (certain(failed_) && !locked_ && world_.ordinary()) return lose(named(failed_));
+        const bool open = !locked_ && world_.ordinary();
+        if (broken_ && open) return lose(PanelLoss::structure);
         doubt();
-        forgive();
-        waiting_since_ = 0;
-    }
-    Check forgive() {
         KillTimer(window_, doubt_timer);
-        return std::exchange(failed_, Check::clear);
+        broken_ = false;
+        waiting_since_ = 0;
+        if (open) covering_.interrupted(); else covering_ = {};
     }
     // An open desktop, and no proof yet.
-    void wait(std::uint64_t at, Check why) {
+    void wait(std::uint64_t at, PanelLoss why) {
         if (!waiting_since_) waiting_since_ = at;
-        else if (at - waiting_since_ >= world_.patience_us) lose(named(why));
+        else if (at - waiting_since_ >= world_.patience_us) lose(why);
     }
 
-    // How long it has been shown. It only informs, and it makes a quiet desktop change once a second.
-    void tell_time(std::uint64_t at) {
-        const auto title = panel::title_text(shown_at_ ? (at - shown_at_) / 1'000'000 : 0);
-        if (title == title_) return;
-        title_ = title;
-        SetWindowTextW(controls_.title, title_.c_str());
-        RedrawWindow(controls_.title, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    std::uint64_t shown_for(std::uint64_t at) const { return shown_at_ && at > shown_at_ ? (at - shown_at_) / 1'000'000 : 0; }
+
+    // How long it has been shown, and what the technician may do. Both only inform, so they change in place. The time also makes a
+    // quiet desktop change once a second while the tab is large.
+    void write_down(std::uint64_t at, bool show) {
+        const auto write = [show](HWND control, std::wstring& now, std::wstring text) {
+            if (now == text) return;
+            now = std::move(text);
+            SetWindowTextW(control, now.c_str());
+            if (show) RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        };
+        write(controls_.title, title_, panel::title_text(drawn_as_->folded, shown_for(at)));
+        write(controls_.status, status_, panel::status_text(drawn_as_->folded, !world_.control || world_.control()));
+    }
+
+    void press(HWND button) {
+        if (button == controls_.stop) lose(PanelLoss::stop);
+        if (button != controls_.toggle || state() == PanelState::lost) return;
+        fold_.use();
+        look();
     }
 
     LRESULT dispatch(UINT message, WPARAM wparam, LPARAM lparam) {
         switch (message) {
         case WM_MOUSEACTIVATE: return request_window::managed_mouse_activate;
-        case WM_COMMAND:
-            if (HIWORD(wparam) == BN_CLICKED && LOWORD(wparam) == panel::stop_id && reinterpret_cast<HWND>(lparam) == controls_.stop) lose(PanelLoss::stop);
+        case WM_COMMAND: {
+            const auto button = reinterpret_cast<HWND>(lparam);
+            const bool ours = button && ((LOWORD(wparam) == panel::stop_id && button == controls_.stop) || (LOWORD(wparam) == panel::toggle_id && button == controls_.toggle));
+            // Windows calls the second of two quick clicks a double click, and gives no other sign of it.
+            if (ours && (HIWORD(wparam) == BN_CLICKED || HIWORD(wparam) == BN_DOUBLECLICKED)) press(button);
+            if (!lparam && LOWORD(wparam) == IDOK) press(focused()); // Enter. Escape says IDCANCEL, and that is nobody's Stop.
             return 0;
+        }
+        case WM_DRAWITEM: return draw_part(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam));
+        case WM_PAINT: draw_under(); return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_CTLCOLORBTN: case WM_CTLCOLORSTATIC:
+            if (drawn_as_) SetDCBrushColor(reinterpret_cast<HDC>(wparam), drawn_as_->colors.surface);
+            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+        case WM_NCCALCSIZE: return 0; // The tab has no frame of the old kind, and nothing draws one.
+        case WM_NCPAINT: return 0;
+        case WM_NCACTIVATE: return TRUE;
+        case WM_ACTIVATE: keyboard_moved(); return 0;
         case WM_CLOSE: lose(PanelLoss::closed); return 0;
         case close_message: {
             // Windows hands out posted messages before a click that came earlier. Whoever has already pressed Stop is heard first.
             MSG waiting{};
-            for (int count = 0; count < 64 && PeekMessageW(&waiting, nullptr, 0, 0, PM_REMOVE | PM_QS_INPUT); ++count) {
-                TranslateMessage(&waiting);
-                DispatchMessageW(&waiting);
-            }
+            for (int count = 0; count < 64 && PeekMessageW(&waiting, nullptr, 0, 0, PM_REMOVE | PM_QS_INPUT); ++count) handle(waiting);
             closing_ = true;
             PostQuitMessage(0);
             return 0;
@@ -314,13 +432,21 @@ private:
     const PanelWorld world_;
     HWND window_ = nullptr;
     panel::Controls controls_;
-    HFONT font_ = nullptr;
-    std::wstring title_;
-    std::optional<Place> place_;
+    WNDPROC button_proc_ = nullptr;
+    HWND hover_ = nullptr; // The button under the mouse.
+    ComPtr<IAccPropServices> said_aloud_;
+    panel::Drawing drawing_;
+    std::unique_ptr<panel::Lettering> letters_;
+    panel::Corners corners_ = panel::Corners::own;
+    panel::Fold fold_;
+    panel::Covering covering_;
+    std::wstring title_, status_;
+    std::optional<Place> place_, drawn_as_; // The second one stays while the first one is being changed.
     std::optional<panel::Layout> layout_;
     HPOWERNOTIFY power_ = nullptr;
-    bool notified_ = false, display_on_ = false, locked_ = false, placing_ = false, closing_ = false;
-    Check failed_ = Check::clear; // What the first look found, while the second one is due.
+    bool notified_ = false, display_on_ = false, locked_ = false, placing_ = false, closing_ = false, com_ = false;
+    bool broken_ = false; // The first look found something that does not belong to the tab, and the second one is due.
+    unsigned drawn_ = 0;  // Every part whose last drawing has succeeded.
     std::uint64_t waiting_since_ = 0, shown_at_ = 0;
 };
 

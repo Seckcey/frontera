@@ -1,11 +1,13 @@
 #pragma once
 
-// What the Stop panel of the open desktop looks like, and how one look proves it: two lines of text and one button. It has the
-// place and the size of the panel of the attended sessions, whose files belong to a program that is already accepted, so they are
-// only read here. Everything that is on this panel is looked at, and one part that does not fit is enough for a no.
+// Where everything on the Stop tab is, what it says, and how one look proves it. The tab stands at the right edge of the screen and
+// has two sizes, and Stop and the button that folds the tab are at the same place in both. Everything that is on it is looked at,
+// and one part that does not fit is enough for a no.
 
 #include "managed_panel_win32.hpp"
 
+#include <algorithm>
+#include <cwchar>
 #include <optional>
 #include <string>
 
@@ -13,73 +15,227 @@ namespace frontera::secure_console::panel {
 
 using managed_panel::Check;
 using managed_panel::Rect;
+using managed_panel::scale;
 
-inline constexpr int title_id = 101, status_id = 102, stop_id = 104;
-inline constexpr auto status_text = L"Can see and control this PC", stop_text = managed_panel::stop_caption;
+inline constexpr int title_id = 101, status_id = 102, toggle_id = 103, stop_id = 104;
+inline constexpr auto stop_text = managed_panel::stop_caption;
 
-// How long the panel has been there. It only informs.
-inline std::wstring title_text(std::uint64_t seconds) {
-    const auto counted = managed_panel::staff_title(seconds);
-    return std::wstring(L"IT support connected ") + (counted.data() + counted.size() - 6);
+// ---- what it says
+
+inline constexpr std::wstring_view long_title = L"IT support connected", short_title = L"IT support";
+
+// How long the tab has been there. It only informs.
+inline std::wstring time_text(std::uint64_t seconds) {
+    wchar_t text[32]{};
+    if (seconds < 3'600) swprintf_s(text, L"%02llu:%02llu", seconds / 60, seconds % 60);
+    else swprintf_s(text, L"%llu:%02llu:%02llu", seconds / 3'600, seconds / 60 % 60, seconds % 60);
+    return text;
 }
+inline std::wstring title_text(bool folded, std::uint64_t seconds) {
+    return folded ? std::wstring(short_title) : std::wstring(long_title) + L" " + time_text(seconds);
+}
+constexpr const wchar_t* status_text(bool folded, bool control) {
+    return folded ? (control ? L"View + control" : L"View only") : (control ? L"Can see and control this PC" : L"Can see this PC");
+}
+// It is only drawn as an arrow. These words are for whoever has the screen read out.
+constexpr const wchar_t* toggle_text(bool folded) { return folded ? L"Show details" : L"Hide details"; }
+
+// ---- where it is
+
+struct Size {
+    std::int64_t width = 0, height = 0;
+    constexpr bool operator==(const Size&) const = default;
+};
+struct Needs { Size title, status, stop; }; // The room that the words take up with the fonts of this very screen.
 
 struct Layout {
-    Rect window, client, title, status, stop;
+    Rect window, title, status, toggle, stop;
     constexpr bool operator==(const Layout&) const = default;
 };
 
-// Both lines reach up to Stop.
-constexpr std::optional<Layout> dock(const Rect& work, unsigned dpi, managed_panel::Insets frame) {
-    const auto shared = managed_panel::dock(work, dpi, false, frame);
-    if (!shared) return std::nullopt;
-    Layout made{shared->window, shared->client, shared->title, shared->status, shared->stop};
-    made.title.right = made.status.right = shared->toggle.right;
-    if (!managed_panel::contains(made.client, made.title) || !managed_panel::contains(made.client, made.status) || !managed_panel::contains(made.client, made.stop) ||
-        managed_panel::overlaps(made.title, made.stop) || managed_panel::overlaps(made.status, made.stop) || managed_panel::overlaps(made.title, made.status)) return std::nullopt;
+// The colored bar in front of the words of the large size, and the space behind it.
+inline constexpr int bar_width = 3, bar_height = 22, bar_space = 10;
+// Windows 11 rounds a window by this much, and never by more. An older one rounds nothing, and there the tab cuts its own corners.
+inline constexpr int system_corner = 8, own_corner = 12;
+
+// Larger words make it larger, Stop too, and nothing is ever smaller than it was designed. Stop does not depend on the size of the tab.
+constexpr std::optional<Layout> dock(const Rect& work, unsigned dpi, bool folded, const Needs& needs) {
+    if (!dpi || !work.nonempty()) return std::nullopt;
+    const auto at = [dpi](int dip) { return scale(dip, dpi); };
+    const auto stop_width = std::max(at(indicator::stop_width_dip), needs.stop.width + 2 * at(12));
+    const auto stop_height = std::max(at(indicator::stop_height_dip), needs.stop.height + 2 * at(8));
+    const auto text_width = std::max(folded ? at(110) : at(238 - bar_width - bar_space), std::max(needs.title.width, needs.status.width));
+    const auto text_height = std::max(at(folded ? 40 : 48), needs.title.height + needs.status.height);
+
+    const auto right = work.right - at(12) - at(6), top = work.top + work.height() / 3 - stop_height / 2;
+    const Rect stop{right - stop_width, top, right, top + stop_height};
+    const Rect toggle{stop.left - at(4) - at(44), stop.top, stop.left - at(4), stop.bottom};
+    const auto text_right = toggle.left - at(folded ? 4 : 8), text_left = text_right - text_width;
+    const auto text_top = stop.top - (text_height - stop_height) / 2; // Both lines together are as high in the tab as Stop is.
+    const auto line = text_top + (text_height + needs.title.height - needs.status.height) / 2;
+    const auto above = std::max(at(folded ? 6 : 17), (text_height - stop_height) / 2 + at(folded ? 5 : 12));
+    const Rect window{text_left - (folded ? at(12) : at(16) + at(bar_width) + at(bar_space)), stop.top - above, right + at(6), stop.bottom + above};
+    const Layout made{window, {text_left, text_top, text_right, line}, {text_left, line, text_right, text_top + text_height}, toggle, stop};
+
+    for (const auto& part : {made.title, made.status, made.toggle, made.stop})
+        if (!managed_panel::contains(window, part)) return std::nullopt;
+    if (!managed_panel::contains(work, window) || managed_panel::overlaps(made.title, made.status) || managed_panel::overlaps(made.title, toggle) ||
+        managed_panel::overlaps(made.status, toggle) || managed_panel::overlaps(toggle, stop)) return std::nullopt;
     return made;
 }
 
-// Nothing when a word would be cut off with this very font.
-inline std::optional<Layout> verified_layout(const Rect& work, unsigned dpi, HDC dc, HFONT font, const std::wstring& title) {
-    RECT frame{};
-    if (!dc || !font || !AdjustWindowRectExForDpi(&frame, request_window::managed_style, FALSE, request_window::managed_ex_style, dpi)) return std::nullopt;
-    const auto plan = dock(work, dpi, {-frame.left, -frame.top, frame.right, frame.bottom});
-    const auto before = plan ? SelectObject(dc, font) : nullptr;
-    if (!before || before == HGDI_ERROR) return std::nullopt;
-    const auto fits = [dc](std::wstring_view text, const Rect& into) {
-        SIZE size{};
-        return GetTextExtentPoint32W(dc, text.data(), static_cast<int>(text.size()), &size) && size.cx > 0 && size.cy > 0 && size.cx <= into.width() && size.cy <= into.height();
-    };
-    const bool all = fits(title, plan->title) && fits(status_text, plan->status) && fits(stop_text, plan->stop);
-    SelectObject(dc, before);
-    return all ? plan : std::nullopt;
+// No round corner takes a pixel of anything that has to be seen or pressed. A part is clear of it when its own corner is inside the arc.
+constexpr bool clear_of_corners(const Layout& layout, std::int64_t radius) {
+    for (const auto& part : {layout.title, layout.status, layout.toggle, layout.stop}) {
+        const auto x = radius - std::min(part.left - layout.window.left, layout.window.right - part.right);
+        const auto y = radius - std::min(part.top - layout.window.top, layout.window.bottom - part.bottom);
+        if (x > 0 && y > 0 && x * x + y * y > radius * radius) return false;
+    }
+    return true;
 }
 
-struct Controls { HWND title = nullptr, status = nullptr, stop = nullptr; };
+// ---- when it folds
+
+// It folds by itself once, five seconds after it could first be seen. After that, and after anybody has used the button, it stays as
+// the person leaves it.
+struct Fold {
+    static constexpr std::uint64_t after_us = 5'000'000;
+    bool folded = false, decided = false;
+
+    constexpr void use() { folded = !folded; decided = true; }
+    constexpr void pass(std::uint64_t seen_us) {
+        if (decided || seen_us < after_us) return;
+        folded = decided = true;
+    }
+};
+
+// ---- when something is in front of it
+
+// One time of being covered. It begins with the first look that finds something, and only a whole second of steady proof ends it. So
+// something that comes and goes does not start the clock again.
+class Covering {
+public:
+    static constexpr std::uint64_t limit_us = 30'000'000, agree_us = 100'000, steady_us = 1'000'000;
+
+    constexpr bool open() const { return open_; }
+    // Something is in front. True when it has been for too long.
+    constexpr bool found(std::uint64_t at) {
+        if (!std::exchange(open_, true)) since_ = at;
+        interrupted();
+        return at - since_ >= limit_us;
+    }
+    // Nothing is in front. True when that counts: at once when nothing ever was, otherwise with the second such look.
+    constexpr bool nothing(std::uint64_t at) {
+        if (!open_) return true;
+        if (!clear_since_) clear_since_ = at;
+        if (!steady_since_ && at - *clear_since_ >= agree_us) steady_since_ = at;
+        if (!steady_since_) return false;
+        if (at - *steady_since_ >= steady_us) *this = {};
+        return true;
+    }
+    // The proof is gone for another reason, so both looks have to come again.
+    constexpr void interrupted() { clear_since_.reset(); steady_since_.reset(); }
+
+private:
+    bool open_ = false;
+    std::uint64_t since_ = 0;
+    std::optional<std::uint64_t> clear_since_, steady_since_;
+};
+
+// ---- how it is put there
+
+struct Controls { HWND title = nullptr, status = nullptr, toggle = nullptr, stop = nullptr; };
+struct Fonts { HFONT strong = nullptr, fine = nullptr; }; // The title and both buttons have the strong one.
 
 inline Controls make_controls(HWND window, HINSTANCE instance, const std::wstring& title) {
     const auto child = [&](const wchar_t* kind, const wchar_t* text, DWORD style, int id) {
         return CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
     };
-    return {child(L"STATIC", title.c_str(), SS_LEFT, title_id), child(L"STATIC", status_text, SS_LEFT, status_id), child(L"BUTTON", stop_text, BS_PUSHBUTTON, stop_id)};
+    return {child(L"STATIC", title.c_str(), SS_OWNERDRAW, title_id), child(L"STATIC", status_text(false, true), SS_OWNERDRAW, status_id),
+            child(L"BUTTON", toggle_text(false), BS_OWNERDRAW | WS_TABSTOP, toggle_id), child(L"BUTTON", stop_text, BS_OWNERDRAW | WS_TABSTOP, stop_id)};
 }
 
-// Puts every part where it belongs and shows the panel, without taking the keyboard from anybody.
-inline bool arrange(HWND window, const Controls& controls, const Layout& layout, HFONT font) {
-    const auto move = [](HWND it, const Rect& to, const Rect& origin) {
-        return SetWindowPos(it, nullptr, static_cast<int>(to.left - origin.left), static_cast<int>(to.top - origin.top), static_cast<int>(to.width()), static_cast<int>(to.height()),
+// How the corners of this window become round. `system` is what Windows 11 does itself: smooth, and the window stays whole.
+enum class Corners { system, own };
+
+inline HRGN corner_region(const Rect& window, unsigned dpi) {
+    const auto across = static_cast<int>(2 * scale(own_corner, dpi));
+    return CreateRoundRectRgn(0, 0, static_cast<int>(window.width()) + 1, static_cast<int>(window.height()) + 1, across, across); // Without its last row and column.
+}
+
+inline Corners round_window(HWND window, bool system) {
+    const auto wanted = DWMWCP_ROUND;
+    return system && SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &wanted, sizeof(wanted))) ? Corners::system : Corners::own;
+}
+
+// Puts every part where it belongs and shows the tab, without taking the keyboard from anybody.
+inline bool arrange(HWND window, const Controls& controls, const Layout& layout, const Fonts& fonts, Corners corners, unsigned dpi) {
+    const auto move = [](HWND it, const Rect& to, std::int64_t left, std::int64_t top) {
+        return SetWindowPos(it, nullptr, static_cast<int>(to.left - left), static_cast<int>(to.top - top), static_cast<int>(to.width()), static_cast<int>(to.height()),
                             request_window::managed_move_flags) != FALSE;
     };
-    for (const auto child : {controls.title, controls.status, controls.stop}) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    return move(controls.title, layout.title, layout.client) && move(controls.status, layout.status, layout.client) && move(controls.stop, layout.stop, layout.client) && move(window, layout.window, {}) &&
-           SetWindowPos(window, nullptr, 0, 0, 0, 0, request_window::managed_show_flags) && RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    SendMessageW(controls.title, WM_SETFONT, reinterpret_cast<WPARAM>(fonts.strong), FALSE);
+    SendMessageW(controls.status, WM_SETFONT, reinterpret_cast<WPARAM>(fonts.fine), FALSE);
+    SendMessageW(controls.toggle, WM_SETFONT, reinterpret_cast<WPARAM>(fonts.strong), FALSE);
+    SendMessageW(controls.stop, WM_SETFONT, reinterpret_cast<WPARAM>(fonts.strong), FALSE);
+    DwmFlush(); // All of it goes into the next picture of the screen, so nobody sees it half done.
+    if (!move(window, layout.window, 0, 0)) return false;
+    const auto left = layout.window.left, top = layout.window.top;
+    if (!move(controls.title, layout.title, left, top) || !move(controls.status, layout.status, left, top) || !move(controls.toggle, layout.toggle, left, top) ||
+        !move(controls.stop, layout.stop, left, top)) return false;
+    if (corners == Corners::own) {
+        const HRGN region = corner_region(layout.window, dpi);
+        if (!region) return false;
+        if (!SetWindowRgn(window, region, TRUE)) { DeleteObject(region); return false; } // Otherwise it belongs to Windows now.
+    }
+    return SetWindowPos(window, nullptr, 0, 0, 0, 0, request_window::managed_show_flags) && RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
 }
 
-// One complete look, with the rules and in the order of managed_panel::inspect and classify: first everything that the panel is,
-// then what lies above it, and at last whether a click on Stop reaches Stop.
-inline Check inspect(HWND window, std::wstring_view type, const void* owner, HMONITOR monitor, UINT dpi, HFONT font, const Layout& layout, const Controls& controls, const std::wstring& title) {
-    if (!request_window::panel_identity(window, type, owner) || !managed_panel::visible_window(window) || GetDpiForWindow(window) != dpi ||
-        MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != monitor) return Check::structural;
+// ---- how it is proven
+
+// What managed_panel::control_is asks, for a control that the tab draws itself. In addition nothing may be cut off from it.
+inline bool control_is(HWND child, HWND parent, int id, bool button, std::wstring_view text, HFONT font) {
+    if (!request_window::local_window(child, button ? L"Button" : L"Static") || GetParent(child) != parent ||
+        GetDlgCtrlID(child) != id || GetDlgItem(parent, id) != child || !IsWindowVisible(child) || !IsWindowEnabled(child)) return false;
+    const auto style = GetWindowLongPtrW(child, GWL_STYLE);
+    constexpr auto required = WS_CHILD | WS_VISIBLE;
+    if ((style & required) != required || (style & (WS_DISABLED | WS_MINIMIZE)) ||
+        (GetWindowLongPtrW(child, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE))) return false;
+    if (button ? (style & BS_TYPEMASK) != BS_OWNERDRAW : (style & SS_TYPEMASK) != SS_OWNERDRAW) return false;
+    wchar_t caption[128]{};
+    RECT cut{};
+    return GetWindowTextW(child, caption, ARRAYSIZE(caption)) > 0 && std::wstring_view(caption) == text &&
+        reinterpret_cast<HFONT>(SendMessageW(child, WM_GETFONT, 0, 0)) == font && GetWindowRgnBox(child, &cut) == ERROR;
+}
+
+// The window is whole where Windows rounds it, and otherwise cut exactly as it should be. Either way every part is clear of its corners.
+inline bool corners_are(HWND window, const Layout& layout, Corners corners, unsigned dpi) {
+    if (!clear_of_corners(layout, scale(corners == Corners::system ? system_corner : own_corner, dpi))) return false;
+    managed_panel::RegionScratch actual;
+    if (!actual.get()) return false;
+    const int kind = GetWindowRgn(window, actual.get());
+    if (corners == Corners::system) return kind == ERROR; // It has none.
+    const HRGN wanted = corner_region(layout.window, dpi);
+    const bool same = wanted && kind == COMPLEXREGION && EqualRgn(actual.get(), wanted);
+    if (wanted) DeleteObject(wanted);
+    return same;
+}
+
+// What the tab knows about itself, next to its place.
+struct Expected {
+    HMONITOR monitor = nullptr;
+    UINT dpi = 0;
+    Corners corners = Corners::own;
+    Fonts fonts;
+    std::wstring_view title, status, toggle;
+    bool drawn = false; // Every part has been drawn since it was put there, and the last time without a fault.
+};
+
+// One complete look, with the rules and in the order of managed_panel::inspect and classify: first everything that the tab is, then
+// what lies above it, and at last whether a click on one of the buttons reaches it.
+inline Check inspect(HWND window, std::wstring_view type, const void* owner, const Expected& known, const Layout& layout, const Controls& controls) {
+    if (!known.drawn || !request_window::panel_identity(window, type, owner) || !managed_panel::visible_window(window) || GetDpiForWindow(window) != known.dpi ||
+        MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != known.monitor) return Check::structural;
     const auto bounds = [](HWND item, Rect& into) {
         RECT rect{};
         if (!GetWindowRect(item, &rect)) return false;
@@ -88,15 +244,29 @@ inline Check inspect(HWND window, std::wstring_view type, const void* owner, HMO
     };
     Layout actual{};
     RECT client{};
-    if (!GetClientRect(window, &client) || !bounds(window, actual.window) || !bounds(controls.title, actual.title) || !bounds(controls.status, actual.status) || !bounds(controls.stop, actual.stop)) return Check::structural;
+    if (!GetClientRect(window, &client) || !bounds(window, actual.window) || !bounds(controls.title, actual.title) || !bounds(controls.status, actual.status) ||
+        !bounds(controls.toggle, actual.toggle) || !bounds(controls.stop, actual.stop)) return Check::structural;
     POINT origin{client.left, client.top}, end{client.right, client.bottom};
     if (!ClientToScreen(window, &origin) || !ClientToScreen(window, &end)) return Check::structural;
-    actual.client = {origin.x, origin.y, end.x, end.y};
-    if (actual != layout || !managed_panel::control_is(controls.title, window, title_id, false, title, font) || !managed_panel::control_is(controls.status, window, status_id, false, status_text, font) ||
-        !managed_panel::control_is(controls.stop, window, stop_id, true, stop_text, font)) return Check::structural;
+    const Rect inside{origin.x, origin.y, end.x, end.y}; // The tab has no frame, so this is all of it.
+    if (actual != layout || inside != layout.window || !corners_are(window, layout, known.corners, known.dpi) ||
+        !control_is(controls.title, window, title_id, false, known.title, known.fonts.strong) || !control_is(controls.status, window, status_id, false, known.status, known.fonts.fine) ||
+        !control_is(controls.toggle, window, toggle_id, true, known.toggle, known.fonts.strong) || !control_is(controls.stop, window, stop_id, true, stop_text, known.fonts.strong))
+        return Check::structural;
 
-    const auto middle = indicator::center(actual.stop);
-    const bool hit = WindowFromPoint({static_cast<LONG>(middle.x), static_cast<LONG>(middle.y)}) == controls.stop;
+    // The middle and four points close to the corners.
+    const auto reached = [&](const Rect& part, auto&& found) {
+        const auto in = scale(4, known.dpi);
+        const auto middle = indicator::center(part);
+        for (const auto& point : {middle, indicator::Point{part.left + in, part.top + in}, {part.right - 1 - in, part.top + in}, {part.left + in, part.bottom - 1 - in}, {part.right - 1 - in, part.bottom - 1 - in}})
+            if (!found(POINT{static_cast<LONG>(point.x), static_cast<LONG>(point.y)})) return false;
+        return true;
+    };
+    const auto pressed = [](HWND button) { return [button](POINT at) { return WindowFromPoint(at) == button; }; };
+    // A line of text lets every click through, so Windows is asked which part of the tab is on top there.
+    const auto read = [&](HWND line) { return [window, line, origin](POINT at) { return ChildWindowFromPointEx(window, {at.x - origin.x, at.y - origin.y}, CWP_SKIPINVISIBLE) == line; }; };
+    const bool hit = reached(actual.stop, pressed(controls.stop)) && reached(actual.toggle, pressed(controls.toggle)) &&
+                     reached(actual.title, read(controls.title)) && reached(actual.status, read(controls.status));
     const auto frame = [](HWND item) -> std::optional<Rect> {
         RECT value{};
         if (FAILED(DwmGetWindowAttribute(item, DWMWA_EXTENDED_FRAME_BOUNDS, &value, sizeof(value)))) return std::nullopt;
@@ -107,9 +277,8 @@ inline Check inspect(HWND window, std::wstring_view type, const void* owner, HMO
         if (FAILED(DwmGetWindowAttribute(item, DWMWA_CLOAKED, &value, sizeof(value)))) return std::nullopt;
         return value != 0;
     };
-    // The shared scan knows three places that nothing may cover. This panel has two, so Stop is named twice and none is left empty.
     const Rect text{actual.title.left, actual.title.top, actual.status.right, actual.status.bottom};
-    const auto scan = managed_panel::scan_windows_above(window, {text, actual.stop, actual.stop}, frame, cloaked);
+    const auto scan = managed_panel::scan_windows_above(window, {text, actual.toggle, actual.stop}, frame, cloaked);
     if (scan == managed_panel::Scan::covered) return Check::covered;
     if (scan != managed_panel::Scan::clear) return Check::uncertain;
     return hit ? Check::clear : Check::missed;

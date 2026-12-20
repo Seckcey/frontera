@@ -1,10 +1,13 @@
 #pragma once
 
-// The small Stop panel on the ordinary desktop. Whoever sits at the PC sees that the screen is shared and can end it there. Nothing of
-// that desktop is shown to anybody unless the panel has just been proven: its own thread looks at the real window and its
+// The small Stop tab at the edge of the ordinary desktop. Whoever sits at the PC sees that the screen is shared and can end it there.
+// Nothing of that desktop is shown to anybody unless the tab has just been proven: its own thread looks at the real window and its
 // buttons, and at everything above them, about ten times a second.
 //
-// The panel permits nothing. It says what it has found out and when. Losing the proof counts at once, for everybody who asks.
+// It has two sizes and is never hidden. It starts with the large one, folds by itself once, and then stays as the person leaves it.
+//
+// The panel permits nothing. It says what it has found out and when. Losing the proof counts at once, for everybody who asks. Every
+// change of its size, its colors, its scale or its display loses it first, so one count of interruptions stands for one such look.
 
 #include <atomic>
 #include <cstdint>
@@ -24,7 +27,7 @@ enum class PanelLoss : std::uint8_t {
     none,
     stop,      // Somebody pressed Stop.
     closed,    // Its window was asked to close.
-    covered,   // Something was above it, for however short a time.
+    covered,   // Something was above it or kept clicks from it, for 30 seconds with no whole second in between.
     structure, // It was hidden, disabled, moved or changed, or it could not be made.
     silent,    // Its thread has said nothing for too long. Only the helper can find that out.
     destroyed,
@@ -61,11 +64,18 @@ public:
     virtual void close() = 0;
 };
 
+enum class PanelTheme : std::uint8_t { windows, light, dark, contrast }; // The first one is whatever Windows is set to.
+
 struct PanelWorld { // Tests replace these, because nobody locks a PC for a test.
     std::function<std::uint64_t()> clock;  // The shared clock.
     std::function<bool()> ordinary;        // This is the open desktop of this session, and it has the input.
     std::function<void()> news;            // There is something new. Called on the panel's thread.
     std::uint64_t patience_us = 8'000'000; // How long it may take to be proven on an open desktop, for example while Windows is still building it.
+    // Whether the technician may type and click in this connection at all. The tab says so, and without this it says yes. It is not
+    // about whether that rests for a moment. Asked on the panel's thread, about ten times a second.
+    std::function<bool()> control;
+    std::function<PanelTheme()> theme; // Only tests have one.
+    bool system_corners = true;        // False only in tests: as on a Windows that does not round windows.
 };
 // Shows the panel on a thread of its own. It never takes the keyboard or the mouse from anybody.
 std::unique_ptr<PanelPort> windows_panel(PanelWorld world);
