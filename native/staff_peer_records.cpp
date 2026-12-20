@@ -1,5 +1,6 @@
 #include "staff_peer_records.hpp"
 #include "staff_console_protocol.hpp"
+#include "staff_direct_contract.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -91,6 +92,7 @@ private:
         if (take('.') && !digits()) return false;
         if (take('e') || take('E')) { if (!take('+')) take('-'); if (!digits()) return false; }
         value.kind = JsonValue::Kind::number;
+        value.whole = text_.substr(from, at_ - from).find_first_not_of("0123456789") == std::string_view::npos;
         const auto parsed = std::from_chars(text_.data() + from, text_.data() + at_, value.number);
         if (parsed.ec != std::errc{}) value.number = std::numeric_limits<double>::infinity(); // Valid JSON, but never a number we use.
         return true;
@@ -216,6 +218,12 @@ const std::string* JsonObject::text(std::string_view name) const {
     return value && value->kind == JsonValue::Kind::text ? &value->text : nullptr;
 }
 
+bool JsonObject::whole_numbers() const {
+    return std::all_of(fields_.begin(), fields_.end(), [](const auto& entry) {
+        return entry.second.kind != JsonValue::Kind::number || entry.second.whole;
+    });
+}
+
 std::optional<std::int64_t> JsonObject::positive(std::string_view name) const {
     const auto* value = find(name);
     if (!value || value->kind != JsonValue::Kind::number || !(value->number >= 1) || value->number > static_cast<double>(max_safe_integer) ||
@@ -301,9 +309,9 @@ ServerMessage read_server_message(std::string_view raw) {
     return {};
 }
 
-std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now, bool console) {
+std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now, bool console, bool v3) {
     const auto& fields = envelope.fields;
-    const bool shape = console ? fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs", "payload"}) && is(fields, "payload", staff_console::payload_name)
+    const bool shape = console ? fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs", "payload"}) && is(fields, "payload", v3 ? direct::payload : staff_console::payload_name)
                                : fields.exactly({"type", "sid", "binding", "purpose", "viewerOrigin", "hostOrigin", "viewerKx", "hostKx", "viewerSign", "hostSign", "hardExpiryMs"});
     if (!shape ||
         !is(fields, "type", "frontera-manifest-v2") || !is(fields, "sid", expected.session) || !is(fields, "binding", expected.binding) || !is(fields, "purpose", "staff") ||
@@ -317,7 +325,7 @@ std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportS
     for (std::size_t left = 0; left < std::size(keys); ++left)
         for (std::size_t right = left + 1; right < std::size(keys); ++right) if (keys[left] == keys[right]) return std::nullopt;
     const auto exchange = key_from(*viewer_exchange), signing = key_from(*viewer_signing);
-    if (!exchange || !signing) return std::nullopt;
+    if (!exchange || !signing || (v3 && !crypto::valid_signer(*signing))) return std::nullopt;
     const auto digest = crypto::sha256(envelope.body);
     return Manifest{digest, to_base64url(digest), *exchange, *signing};
 }
@@ -378,7 +386,7 @@ std::optional<MediaRecord> RecordReceiver::open(View packet) {
     if (packet.size() < record_prefix_bytes + crypto::stream_extra_bytes || packet.size() > max_packet_ || packet[0] != 2 || packet[1] != static_cast<std::uint8_t>(direction_) ||
         packet[2] < 1 || packet[2] > 5) return std::nullopt;
     const auto index = read_number(packet.data() + 3), lease = read_number(packet.data() + 11);
-    if (!index || *index != expected_ || !lease || *lease < 1) return std::nullopt;
+    if (!index || *index >= max_safe_integer || *index != expected_ || !lease || *lease < 1) return std::nullopt;
     MediaRecord record(static_cast<RecordKind>(packet[2]), *index, *lease);
     if (!stream_.open(record.payload, packet.subspan(record_prefix_bytes), context_of(manifest_, direction_, record.kind, *index, *lease))) return std::nullopt;
     ++expected_;

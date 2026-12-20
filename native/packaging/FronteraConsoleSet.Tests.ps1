@@ -35,6 +35,7 @@ $alone = Join-Path $root 'alone'
 $null = New-Item -ItemType Directory -Path $signed, $alone
 try {
     foreach ($name in 'Frontera.Peer.exe', 'Frontera.Console.exe') { Write-Trailer (Join-Path $unsigned $name) (Join-Path $signed $name) }
+    Copy-Item -LiteralPath (Join-Path $unsigned 'Frontera-RTC-NOTICES.txt') -Destination $signed
     Copy-Item -LiteralPath (Join-Path $unsigned 'libsodium-LICENSE.txt') -Destination $signed
     $expected = { param($agent, $peer, $helper) "agent $agent peer $peer helper $helper" }
     $agent = 'a' * 64

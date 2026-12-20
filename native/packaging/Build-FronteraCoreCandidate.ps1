@@ -399,11 +399,12 @@ function New-CoreCandidate($Receipt, $Spec, $Console) {
             [Frontera.Packaging.NativeReview]::CreateNewDirectory($consoleBin)
             foreach ($entry in @('FronteraPeerExe', 'Frontera.Peer.exe'), @('FronteraConsoleExe', 'Frontera.Console.exe'),
                 @('FronteraConsoleManifest', 'frontera-console.json'), @('FronteraConsoleCatalog', 'frontera-console.cat'),
-                @('FronteraSodiumLicense', 'libsodium-LICENSE.txt')) {
+                @('FronteraSodiumLicense', 'libsodium-LICENSE.txt'), @('FronteraRtcNotices', 'Frontera-RTC-NOTICES.txt')) {
                 $members[$entry[0]] = Copy-CoreInput $Console[$entry[1]] (Join-Path $consoleBin $entry[1]) (Get-CoreHash $Console[$entry[1]])
             }
+            $helperVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($members['FronteraConsoleExe'].Path).ProductVersion
+            Assert-MpFronteraVersion $Spec.AgentVersion $Spec.CompanionVersion $helperVersion $true
             $consoleDefine = @('-d', "FronteraConsoleBin=$consoleBin")
-            $sizeLimit = 60000000
         }
         Assert-MpSharpSnmpPublisher $members['SharpSnmpLibDll'].Path
         $null = & $Spec.RustDeskVerifier -Path $members['RustDeskSetup'].Path -ExpectedSha256 $Spec.RustDeskPin
@@ -526,6 +527,10 @@ $agentProject = Get-CoreLocalPath (Join-Path $mpRoot 'agent/EightWestAgent/Eight
 $companionProject = Get-CoreLocalPath (Join-Path $mpRoot 'agent/WestyDesktop/WestyDesktop.csproj')
 $agentVersion = Get-CoreVersion $agentProject
 $companionVersion = Get-CoreVersion $companionProject
+if ($agentVersion -eq '1.40.0' -and !$consoleRoots.Count) { throw 'The forward build requires the complete console set.' }
+if ($agentVersion -eq '1.40.1' -and ($companionVersion -cne '0.1.44' -or $consoleRoots.Count)) {
+    throw 'Recovery must use the matching pre-console set.'
+}
 $noticePaths = [ordered]@{
     CodexRuntimeLicense = 'agent/EndpointRuntime/upstream/LICENSE'
     CodexRuntimeNotice = 'agent/EndpointRuntime/upstream/NOTICE'

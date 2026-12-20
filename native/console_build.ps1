@@ -32,9 +32,9 @@ $fronteraConsolePrograms = @(
         Name = 'Frontera.Peer.exe'; Subsystem = 'CONSOLE'; Sodium = $true
         Sources = @('staff_peer_main', 'staff_peer_crypto', 'staff_console_attempt', 'staff_console_attempt_run', 'staff_console_encoder',
                     'staff_peer_control', 'staff_peer_control_pipe', 'staff_peer_records', 'staff_peer_sockets', 'staff_peer_transport',
-                    'staff_shared_helper') + $fronteraShared
+                    'staff_direct_host', 'staff_rtc_peer', 'staff_rtc_profile', 'staff_rtc_datachannel', 'staff_shared_helper') + $fronteraShared
         Resources = @()
-        Libraries = @('winhttp.lib', 'crypt32.lib', 'windowscodecs.lib') + $fronteraWindows
+        Libraries = @('winhttp.lib', 'crypt32.lib', 'windowscodecs.lib', 'iphlpapi.lib', 'ws2_32.lib', 'secur32.lib', 'ncrypt.lib') + $fronteraWindows
     }
 )
 
@@ -78,19 +78,26 @@ public static class FronteraConsoleResource
 }
 
 # Builds both into <Output>\console, next to the license of libsodium, and returns the paths of the programs.
-function New-FronteraConsolePrograms([string] $SodiumDirectory, [string[]] $Flags, [string] $Output) {
+function New-FronteraConsolePrograms([string] $SodiumDirectory, [string[]] $Flags, [string] $Output, [string] $RtcDirectory, [string] $RtcInventorySha256) {
     if ($Flags -match 'FIXTURE|TEST') { throw 'The product is never built with a fixture or test define.' }
     $SodiumDirectory = [IO.Path]::GetFullPath($SodiumDirectory)
     $console = Join-Path $Output 'console'
     $work = Join-Path $Output 'console-work'
     New-Item -ItemType Directory -Force -Path $console, $work | Out-Null
     $library = Copy-FronteraSodium $SodiumDirectory $work
+    $kit = Join-Path $work ('rtc-' + [guid]::NewGuid().ToString('N'))
+    $rtcLibraries = @(Copy-FronteraRtc $RtcDirectory $RtcInventorySha256 $kit)
+    Copy-Item -LiteralPath "$kit\Frontera-RTC-NOTICES.txt" -Destination $console -Force
     Push-Location -LiteralPath $work
     try {
         foreach ($program in $fronteraConsolePrograms) {
             $sources = @($program.Sources | ForEach-Object { Join-Path $PSScriptRoot "$_.cpp" })
             $compile = @($Flags) + '/permissive-' + "/d1trimfile:$PSScriptRoot"
             $link = @($program.Libraries)
+            if ($program.Name -ceq 'Frontera.Peer.exe') {
+                $compile += '/DRTC_STATIC', '/DRTC_ENABLE_MEDIA=0', '/DRTC_ENABLE_WEBSOCKET=0', "/I$kit\include"
+                $link += $rtcLibraries
+            }
             if ($program.Sodium) {
                 $compile += '/DSODIUM_STATIC', "/I$(Join-Path $SodiumDirectory 'include')"
                 $link += $library
@@ -106,4 +113,33 @@ function New-FronteraConsolePrograms([string] $SodiumDirectory, [string[]] $Flag
     } finally { Pop-Location }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'notices\libsodium-LICENSE.txt') -Destination $console -Force
     return @($fronteraConsolePrograms | ForEach-Object { Join-Path $console $_.Name })
+}
+
+# The kit digest is an input from the reviewed build, never read from a sibling checksum file.
+function Copy-FronteraRtc([string]$Source, [string]$Digest, [string]$Destination) {
+    if (!$Source -or $Digest -cnotmatch '^[0-9a-f]{64}$' -or (Test-Path -LiteralPath $Destination)) { throw 'Missing or invalid RTC build inputs.' }
+    $null = New-Item -ItemType Directory -Path $Destination,"$Destination\include\rtc","$Destination\lib"
+    $manifest = "$Destination\rtc-inventory.json"
+    Copy-Item -LiteralPath "$Source\rtc-inventory.json" -Destination $manifest
+    if ((Get-FileHash -LiteralPath $manifest).Hash -ine $Digest) { throw 'RTC inventory mismatch.' }
+    $info = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    if ($info.profile -cne 'FC03-data-only-v1' -or $info.arch -cne 'x64' -or $info.crt -cne 'MT' -or $info.toolset -cne '14.52.37025' -or
+        $info.toolset -cne $env:VCToolsVersion -or $info.recipe_sha256 -ine (Get-FileHash -LiteralPath "$PSScriptRoot\Build-FronteraRtc.ps1").Hash -or
+        $info.sources.libdatachannel.revision -cne 'af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc' -or
+        $info.sources.openssl.revision -cne '938b2b47eb2a7c2d12fd0f23aa14b560249883ca') { throw 'Wrong RTC build profile.' }
+    $sources = 'libdatachannel','openssl','libjuice','usrsctp','plog'
+    if (Compare-Object -CaseSensitive $sources @($info.sources.PSObject.Properties.Name)) { throw 'RTC source list mismatch.' }
+    foreach ($dep in $sources) {
+        if ($info.sources.$dep.revision -cnotmatch '^[a-f0-9]{40}$' -or $info.sources.$dep.archive_sha256 -cnotmatch '^[a-f0-9]{64}$') {
+            throw "Missing revision or archive digest for $dep."
+        }
+    }
+    $inputs = 'include/rtc/rtc.h','include/rtc/version.h','lib/datachannel-static.lib','lib/juice.lib','lib/usrsctp.lib','lib/libssl.lib','lib/libcrypto.lib','Frontera-RTC-NOTICES.txt'
+    if (Compare-Object -CaseSensitive $inputs @($info.files.PSObject.Properties.Name)) { throw 'RTC file list mismatch.' }
+    foreach ($relative in $inputs) {
+        $file = Join-Path $Destination $relative
+        Copy-Item -LiteralPath (Join-Path $Source $relative) -Destination $file
+        if ((Get-FileHash -LiteralPath $file).Hash -ine $info.files.$relative) { throw "RTC digest mismatch for $relative." }
+        if ($relative.EndsWith('.lib')) { $file }
+    }
 }

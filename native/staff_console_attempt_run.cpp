@@ -10,7 +10,8 @@ void run_console_attempt(ConsoleAttempt& attempt, PeerSockets& sockets, HANDLE m
     while (!attempt.over()) {
         // The Agent comes before every packet, and the limits after a few. So a flood holds up neither a Stop nor a deadline.
         const bool listening = attempt.listening();
-        for (int turn = 0; turn < 64 && attempt.transport(); ++turn)
+        const int limit = attempt.transport() && attempt.transport()->v3() ? 8 : 64;
+        for (int turn = 0; turn < limit && attempt.transport(); ++turn)
             if ((listening && WaitForSingleObject(message, 0) == WAIT_OBJECT_0) || !sockets.deliver(*attempt.transport())) break;
         attempt.step();
         if (attempt.over()) break;

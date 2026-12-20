@@ -61,6 +61,10 @@ bool verify(const Signature& signature, View message, const Key& key);
 bool host_keys(Secret<32>& receive, Secret<32>& send, const KeyPair& own, const Key& viewer);
 
 // One direction of an ordered encrypted stream.
+bool separate(Secret<32>& receive, Secret<32>& send, Secret<32>& picture, const Digest& digest);
+bool seal_piece(Bytes& sealed, View plain, View aad, View nonce, const Secret<32>& picture);
+bool valid_signer(const Key& key);
+
 class Stream {
 public:
     Stream() = default;

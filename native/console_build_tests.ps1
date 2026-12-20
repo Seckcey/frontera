@@ -12,7 +12,7 @@ function Refuse([string] $Pattern, [string] $Name, [scriptblock] $Operation) {
 }
 
 $console = Join-Path $BuildDirectory 'console'
-Check ((@(Get-ChildItem -LiteralPath $console -File).Name | Sort-Object) -join '|' -ceq 'Frontera.Console.exe|Frontera.Peer.exe|libsodium-LICENSE.txt') 'the folder holds exactly the two programs and the license'
+Check (!(Compare-Object -CaseSensitive @('Frontera-RTC-NOTICES.txt','Frontera.Console.exe','Frontera.Peer.exe','libsodium-LICENSE.txt') @(Get-ChildItem -LiteralPath $console -File | ForEach-Object Name))) 'the folder holds exactly two programs and two notices'
 Check ((Get-Content -Raw -LiteralPath (Join-Path $console 'libsodium-LICENSE.txt')) -match 'ISC License[\s\S]+Frank Denis') 'the license is the one of libsodium'
 
 # Programs, their Windows subsystem, what they answer when started by hand, and the Windows libraries that they may need.
@@ -24,15 +24,19 @@ foreach ($case in @('Frontera.Console.exe', 2, 1), @('Frontera.Peer.exe', 3, 2))
     $header = [BitConverter]::ToInt32($bytes, 0x3c)
     Check ([BitConverter]::ToUInt16($bytes, $header + 4) -eq 0x8664 -and [BitConverter]::ToUInt16($bytes, $header + 24 + 68) -eq $case[1]) "$($case[0]) is x64 with its own subsystem"
     $needed = @(& dumpbin.exe /nologo /dependents $program | ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } })
-    Check ($LASTEXITCODE -eq 0 -and $needed.Count -gt 0 -and !($needed | Where-Object { $system -notcontains $_ })) "$($case[0]) needs only Windows itself: $($needed -join ' ')"
+    $allowed = $system
+    if ($case[0] -ceq 'Frontera.Peer.exe') { $allowed += 'WS2_32.dll','IPHLPAPI.dll','Secur32.dll','ncrypt.dll' }
+    else { Check (!($needed | Where-Object { $_ -match '^(WINHTTP|WININET|WS2_32|IPHLPAPI|DNSAPI)\.' })) 'helper stays offline' }
+    Check ($LASTEXITCODE -eq 0 -and $needed.Count -gt 0 -and !($needed | Where-Object { $allowed -notcontains $_ })) "$($case[0]) needs only Windows itself: $($needed -join ' ')"
     $process = Start-Process -FilePath $program -PassThru -WindowStyle Hidden
     $null = $process.Handle # Keeps the exit code readable.
     if (!$process.WaitForExit(10000)) { $process.Kill(); throw "Console build: $($case[0]) did not end by itself." }
     Check ($process.ExitCode -eq $case[2]) "$($case[0]) refuses to work by itself ($($process.ExitCode))"
 }
 
+Check ((Get-Content -Raw -LiteralPath (Join-Path $console 'Frontera-RTC-NOTICES.txt')) -match 'libdatachannel 0.25.0.*OpenSSL 3.5.10') 'RTC notices'
 Check ((Get-FronteraConsoleMarker (Join-Path $console 'Frontera.Console.exe')) -ceq $fronteraConsoleMarker) 'the helper carries exactly the marker that the Agent looks for'
-Check ((Get-Item -LiteralPath (Join-Path $console 'Frontera.Console.exe')).VersionInfo.ProductVersion -ceq '0.1.24') 'the console helper identifies the new build'
+Check ((Get-Item -LiteralPath (Join-Path $console 'Frontera.Console.exe')).VersionInfo.ProductVersion -ceq '0.1.26') 'the console helper identifies the new build'
 Check ($null -eq (Get-FronteraConsoleMarker (Join-Path $console 'Frontera.Peer.exe'))) 'and the peer does not'
 
 $scratch = Join-Path $BuildDirectory ('console-checks-' + [guid]::NewGuid().ToString('N'))

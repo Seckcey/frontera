@@ -29,6 +29,7 @@ struct JsonValue {
     std::string text;
     double number = 0;
     bool flag = false;
+    bool whole = false;
 };
 
 // The fields of one object, each name once. Nested values are checked and then forgotten.
@@ -37,6 +38,7 @@ public:
     // Refuses malformed UTF-8, repeated names at any level, too much nesting and anything after the object.
     static std::optional<JsonObject> parse(std::string_view raw, std::size_t max_bytes);
 
+    bool whole_numbers() const;
     bool exactly(std::initializer_list<std::string_view> names) const;
     const std::string* text(std::string_view name) const;
     std::optional<std::int64_t> positive(std::string_view name) const; // A whole number from 1 to 2^53 - 1.
@@ -79,7 +81,7 @@ struct Manifest {
     crypto::Key viewer_exchange{}, viewer_signing{};
 };
 // A session that follows the Windows screen names that in one more signed field. One kind is never taken for the other.
-std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now, bool console);
+std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now, bool console, bool v3 = false);
 
 struct Lease { std::int64_t sequence = 0, ttl_ms = 0, expires = 0; std::string nonce; };
 std::optional<Lease> read_lease(const JsonObject& fields, std::string_view digest, std::string_view role, std::int64_t hard_expiry, std::int64_t after, std::int64_t longest = max_lease_ms);
@@ -123,6 +125,7 @@ private:
 class RecordReceiver {
 public:
     bool start(const crypto::StreamHeader& header, const crypto::Secret<32>& key, const crypto::Digest& manifest, StreamDirection direction, std::size_t max_packet);
+    std::int64_t expected() const { return expected_; }
     std::optional<MediaRecord> open(View packet); // Only the next one in order.
 
 private:

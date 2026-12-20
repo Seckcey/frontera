@@ -34,7 +34,7 @@ function Open-PinnedCoreMsi([string]$Path, [string]$Pin) {
     $stream = [Frontera.Packaging.NativeReview]::OpenPublisherEvidenceFile($Path)
     $held.Add($stream)
     [Frontera.Packaging.PackageAudit]::RequireOrdinaryFile($stream, $Path)
-    if ($stream.Length -le 0 -or $stream.Length -ge $(if ($Console) { 60000000 } else { 30000000 })) { throw 'The MSI size must be below 30,000,000 bytes.' }
+    if ($stream.Length -le 0 -or $stream.Length -ge 30000000) { throw 'The MSI size must be below 30,000,000 bytes.' }
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
@@ -94,6 +94,10 @@ function Assert-CoreMsiSeal {
             $modules -isnot [array] -or ($modules.name -join ',') -cne 'execution,computer_use') {
             throw 'Invalid seal values.'
         }
+        if ($Console -and ($versions.agent -cne '1.40.0' -or $versions.companion -cne '0.1.43')) { throw 'Wrong pilot versions.' }
+        if (!$Console -and ($versions.agent -ceq '1.40.0' -or ($versions.agent -ceq '1.40.1' -and $versions.companion -cne '0.1.44'))) {
+            throw 'Wrong recovery versions.'
+        }
         foreach ($module in $modules) {
             if ($module.version -isnot [string] -or !$module.version -or
                 $module.sha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
@@ -124,7 +128,8 @@ function Assert-CoreMsiShape([string]$Path) {
             'FronteraConsoleExe|Frontera.Console.exe|cmpFronteraConsole', 'FronteraPeerExe|Frontera.Peer.exe|cmpFronteraPeer',
             'FronteraConsoleCatalog|frontera-console.cat|cmpFronteraConsoleCatalog',
             'FronteraConsoleManifest|frontera-console.json|cmpFronteraConsoleManifest',
-            'FronteraSodiumLicense|libsodium-LICENSE.txt|cmpFronteraSodiumLicense'
+            'FronteraSodiumLicense|libsodium-LICENSE.txt|cmpFronteraSodiumLicense',
+            'FronteraRtcNotices|Frontera-RTC-NOTICES.txt|cmpFronteraRtcNotices'
         } else { @() }) + @(
             'CodexRuntimeLicense|LICENSE|cmpCodexLicense',
             'CodexRuntimeNotice|NOTICE|cmpCodexNotice',

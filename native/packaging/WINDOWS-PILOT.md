@@ -1,5 +1,26 @@
 # Private Windows pilot preparation
 
+## 1.40.0 private build preparation
+
+The forward set is Agent 1.40.0, Westy 0.1.43 and helper 0.1.26 with the matching peer, verifier, catalog and two notices. Only the signed, approved set can advertise `frontera_console_v3`. Leave 1.33.10 through 1.35.0 on their original v2 route and Stop protocol. The older instructions below describe those builds.
+
+### Offline checks
+
+Use the shared low-priority build queue, an x64 MSVC 14.52.37025 developer shell and new private output directories. Use cached dependencies with network restore disabled. Neither installed services nor a desktop are needed.
+
+1. Run `native/Test-FronteraDirect.ps1 -SodiumDirectory <verified-sodium-root> -OutputDirectory <new-output>`. It checks the kit reader with synthetic files, runs both vector sets, the state and transport tests, and the helper against a simulated desktop. It links two offline images for import inspection. Never install or package those images.
+2. Build the Agent's `FronteraTunnel.Tests` project. Run its executable separately with `--console-contract`, `--console-wire` and `--direct-offline`. Run `agent/installer/tests/Test-FronteraDirectInventory.ps1` for version checks and `native/packaging/Test-FronteraCoreInventory.ps1 -AgentDirectory <agent-folder>` to compare the signed MSI reader with WiX.
+3. In `agent/FronteraTunnel.StopProof.Tests`, build the offline signature verifier with `go build -p 1 -o <private-output>/verifier.exe .`. Use `GOPROXY=off`, `GOTOOLCHAIN=local` and `GOMAXPROCS=2`. Compile the StopProof test project's sources with `agent/FronteraTunnel.DirectTests/DirectVectors.cs` and entry point `DirectVectors`. Give that runner the exact `native/direct_vectors.txt` and verifier paths.
+4. Run `FronteraTunnel.Tests.exe --direct-peer <new-output>/played-proofs.txt <private-output>/verifier.exe`. These five independent decisions use fresh synthetic keys. The temporary file contains public test keys and signed records only. The cases exercise both timely positives, a wrong signer, absent receipts and the exact exclusive cutoff.
+
+### Real peer build, after dependency approval
+
+Supply local checkouts of [libdatachannel 0.25.0](https://github.com/paullouisageneau/libdatachannel/commit/af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc) with its pinned libjuice, usrsctp and plog submodules and [OpenSSL 3.5.10](https://github.com/openssl/openssl/commit/938b2b47eb2a7c2d12fd0f23aa14b560249883ca). The adapter follows the [C API](https://github.com/paullouisageneau/libdatachannel/blob/v0.25.0/DOC.md). Only the peer links these libraries.
+
+Run `native/Build-FronteraRtc.ps1 -DataChannelSource <rtc> -OpenSslSource <ssl> -OutputDirectory <new-output>` with CMake, Perl, NMake, Git and tar available. The script archives the pinned revisions locally, builds the static x64 /MT data-only kit and records the notices, source and file digests. Retain these archives and review the inventory independently. Pass the approved digest and kit to the existing native build using `-RtcInventorySha256 <digest> -RtcDirectory <new-output>/kit -SodiumDirectory <verified-sodium-root>`. Supply the usual product inputs separately.
+
+Before a pilot, verify the real imports, private route, fallback, Stop and joined viewer behavior. Both final packages must be under 30,000,000 bytes each. Confirm the approved recovery components for Agent 1.40.1 and Westy 0.1.44, withdraw new v3 grants and settle active attempts before replacing the set. The recovery rehearsal uses the existing pre-console source and assumes no recovery helper.
+
 ## 1.35.0 candidate
 
 On the shared desktop, drag the words on the Stop tab up or down. The right arrow folds the tab to a narrow button that still says someone is connected. Drag that button to move it, or click once to bring Stop back. For the keyboard, press Ctrl+Alt+F10 (Ctrl+Shift+F10 if the first shortcut is taken) and use Up, Down, Home or End. Enter activates the focused button. Folding and resizing stay local. A steady blue edge appears when Windows can exclude it from capture.

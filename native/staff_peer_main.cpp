@@ -1,6 +1,6 @@
 // The media peer: a service without any rights of its own, in session 0. It gives up what Windows gave it before it answers anybody. The Agent's service starts it for one attempt and tells
 // it over their private pipe what it may show. It encrypts and sends what a helper has put into their shared memory. It sees no
-// screen itself, opens no port, writes no file and starts no other program. Service arguments: <launch ID>.
+// screen itself, has no persistent listener, writes no file and starts no other program. Service arguments: <launch ID>.
 
 #include "staff_console_attempt.hpp"
 #include "staff_peer_control_pipe.hpp"
@@ -61,7 +61,7 @@ bool serve(HANDLE pipe, const LaunchId& launch) {
     if (!stopped) return false;
     PeerSockets sockets;
     {
-        ConsoleAttempt attempt(agent, sockets, open_shared_helper);
+        ConsoleAttempt attempt(agent, sockets, open_shared_helper, windows_encoder(), Payload::console_v3, private_rtc());
         run_console_attempt(attempt, sockets, agent.ready());
     }
     return agent.finished(1'000);

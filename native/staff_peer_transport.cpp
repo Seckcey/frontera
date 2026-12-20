@@ -95,10 +95,11 @@ void ConsoleBudget::painted(double published, double now, std::size_t bytes) {
     bytes_ = std::clamp(next, least, most);
 }
 
-PeerTransport::PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer, Payload payload)
-    : port_(port), observer_(observer), keys_(std::move(keys)), exchange_key_(to_base64url(keys_.exchange.open)), signing_key_(to_base64url(keys_.signing.open)), payload_(payload) {}
+PeerTransport::PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer, Payload payload, RtcOptions rtc)
+    : v_(payload == Payload::console_v3 ? std::make_unique<DirectSession>(std::move(rtc)) : nullptr), port_(port), observer_(observer), keys_(std::move(keys)), exchange_key_(to_base64url(keys_.exchange.open)), signing_key_(to_base64url(keys_.signing.open)), payload_(payload) {}
 
 PeerTransport::~PeerTransport() {
+    if (v_ && v_->port) v_->port->close();
     drop_secrets();
     if (phase_ == TransportPhase::prepared || phase_ == TransportPhase::ended) return;
     port_.close(Lane::media);
@@ -111,7 +112,7 @@ bool PeerTransport::start(const TransportScope& expected, TransportBootstrap boo
     const auto now = port_.now();
     const auto authority = key_from(boot_.scope.authority_key);
     if (boot_.scope != expected || !valid_scope(expected) || !authority || *authority == keys_.exchange.open || *authority == keys_.signing.open ||
-        expected.hard_expiry <= now.wall || expected.hard_expiry - now.wall > pilot_lifetime_ms) {
+        expected.hard_expiry <= now.wall || expected.hard_expiry - now.wall > (v_ ? 86400000 : pilot_lifetime_ms) || (v_ && (!crypto::valid_signer(*authority) || !key_from(boot_.control_ticket) || !key_from(boot_.media_ticket) || boot_.control_ticket == boot_.media_ticket))) {
         phase_ = TransportPhase::ended; // A refused bootstrap uses up the keys too.
         drop_secrets();
         keys_.signing.secret.clear();
@@ -131,7 +132,11 @@ bool PeerTransport::start(const TransportScope& expected, TransportBootstrap boo
 
 std::optional<PeerTransport::Deadline> PeerTransport::progress_deadline() const {
     if (phase_ != TransportPhase::active) return std::nullopt;
-    if (payload_ == Payload::console) { // Each screen counts for itself. Between screens there is nothing to see, and the state machine has its own limit.
+    if (v_) {
+        if (v_->barrier || !v_->epoch) return std::nullopt;
+        return Deadline{v_->window.last_paint() + 12000, "picture_stale"};
+    }
+    if (payload_ == Payload::console) {
         namespace timing = staff_console::timing;
         if (!screen_at_) return std::nullopt;
         const Deadline by = painted_at_ ? Deadline{*painted_at_ + timing::visible_ms, "picture_stale"} : Deadline{*screen_at_ + timing::first_picture_ms, "first_frame_timeout"};
@@ -147,14 +152,22 @@ std::optional<PeerTransport::Deadline> PeerTransport::progress_deadline() const 
 void PeerTransport::check() {
     if (phase_ == TransportPhase::prepared || phase_ == TransportPhase::ended) return;
     const auto now = port_.now();
+    if (v_) {
+        if (now.monotonic < v_->last_tick || now.wall < v_->last_wall) {
+            v_->unclean = true;
+            return fail("clock_error");
+        }
+        v_->last_tick = now.monotonic;
+        v_->last_wall = now.wall;
+    }
     if (!within(hard_, now)) return fail("hard_expiry");
     if (phase_ == TransportPhase::stopping) {
-        if (now.monotonic >= stop_by_ || (stop_challenge_ && !within(stop_challenge_->until, now))) {
+        if (now.monotonic >= stop_by_ || (v_ && now.wall - v_->stop_wall >= 3000) || (stop_challenge_ && !within(stop_challenge_->until, now))) {
             stop_challenge_.reset();
             keys_.signing.secret.clear();
         }
         // The relay decides "unconfirmed" only after three seconds of its own, so its signed word comes later than that.
-        if (now.monotonic >= observe_by_) finish(reason_);
+        if (now.monotonic >= observe_by_ || (v_ && now.wall - v_->stop_wall >= 8000)) finish(reason_);
         return;
     }
     if (const auto* reason = overdue(now)) leave(reason, true);
@@ -181,11 +194,14 @@ std::optional<double> PeerTransport::next_wake() {
     };
     consider_limit(hard_);
     if (phase_ == TransportPhase::stopping) {
+        if (v_ && v_->closing) consider(now.monotonic + 5);
         if (now.monotonic < stop_by_) consider(stop_by_);
         consider(observe_by_);
         if (stop_challenge_) consider_limit(stop_challenge_->until);
         return first;
     }
+    if (v_ && (v_->port || v_->barrier)) consider(now.monotonic + 5);
+    if (v_ && !frozen() && !paused()) consider(std::min(v_->window.last_paint(), peer_renewed_at_) + 1500);
     if (phase_ == TransportPhase::joining) consider(join_by_);
     if (local_) consider_limit(*local_);
     if (peer_) consider_limit(*peer_);
@@ -199,6 +215,8 @@ std::optional<double> PeerTransport::next_wake() {
 void PeerTransport::tick() {
     check();
     serve_challenge();
+    if (v_ && phase_ == TransportPhase::active) direct_tick();
+    if (v_ && phase_ == TransportPhase::stopping) direct_confirm();
 }
 
 bool PeerTransport::forwarding() {
@@ -239,6 +257,7 @@ bool PeerTransport::send_record(RecordKind kind, View plain, double cutoff) {
     }
     // Everything that takes time comes first. The last look at the clock decides, right before the packet leaves.
     if (packet->size() > max_host_media_bytes || port_.buffered(Lane::media) + packet->size() > max_media_buffered || !allowed()) return false;
+    if (v_ && kind == RecordKind::frame && granted_) cutoff = std::min(cutoff, granted_->monotonic);
     if (kind == RecordKind::frame) cutoff = std::min({cutoff, local_->monotonic, hard_.monotonic});
     return port_.send(Lane::media, false, std::move(*packet), cutoff);
 }
@@ -293,7 +312,7 @@ void PeerTransport::serve_challenge() {
 
 void PeerTransport::challenged(const std::string& nonce) {
     if (!manifest_) return fail("invalid_control_message");
-    if (!challenge_nonces_.insert(nonce).second) return fail("duplicate_challenge_nonce");
+    if ((v_ && (peer_nonces_.contains(nonce) || !key_from(nonce))) || !challenge_nonces_.insert(nonce).second) return fail("duplicate_challenge_nonce");
     if (phase_ == TransportPhase::stopping) return;
     if (scheduled_ || inflight_) return leave("invalid_challenge_state", true);
     if (!challenge_sent_) return answer_challenge(nonce);
@@ -328,6 +347,13 @@ void PeerTransport::activate() {
     phase_ = TransportPhase::active;
     first_frame_by_ = std::min(now.monotonic + first_frame_ms, hard_.monotonic);
     grant();
+    if (v_ && forwarding()) {
+        auto hello = make_record(direct::Op::hello);
+        hello.features = v_->rtc ? 15 : 7;
+        hello.chunk = 900;
+        hello.lifetime = 150;
+        direct_send(std::move(hello));
+    }
 }
 
 void PeerTransport::grant() {
@@ -349,7 +375,7 @@ bool PeerTransport::accept_peer_lease(const Bytes& payload, std::int64_t sequenc
     const auto arrived = port_.now();
     if (!running() || payload.empty() || payload.size() > max_wire_bytes || (!first && !peer_live(arrived))) return false;
     const auto envelope = open_envelope(text_of(payload), authority_);
-    if (!envelope) return false;
+    if (!envelope || (v_ && !envelope->fields.whole_numbers())) return false;
     const auto lease = read_lease(envelope->fields, manifest_->digest_text, "viewer", hard_.wall, first ? 0 : peer_sequence_, longest_lease());
     if (!lease || lease->sequence != sequence || peer_nonces_.contains(lease->nonce)) return false;
     const auto now = port_.now();
@@ -359,6 +385,9 @@ bool PeerTransport::accept_peer_lease(const Bytes& payload, std::int64_t sequenc
     const auto left = std::min(lease->ttl_ms, wall - arrived.wall);
     const Limit until{std::min(arrived.monotonic + static_cast<double>(left), hard_.monotonic), wall};
     if (left < 1 || !within(until, arrived) || !within(until, now)) return false;
+    if (v_ && (challenge_nonces_.contains(lease->nonce) || !key_from(lease->nonce))) return false;
+    if (v_ && !first && arrived.monotonic - peer_renewed_at_ >= 1500 && !frozen() && !paused()) pause_direct();
+    if (!running()) return false;
     peer_nonces_.insert(lease->nonce);
     peer_ = until;
     peer_sequence_ = lease->sequence;
@@ -367,9 +396,10 @@ bool PeerTransport::accept_peer_lease(const Bytes& payload, std::int64_t sequenc
     return true;
 }
 
-void PeerTransport::received(View packet) {
+void PeerTransport::received(View packet, bool copy) {
     check();
     if (!running() || !manifest_) return;
+    if (copy && (!v_ || !v_->active || !v_->copy_from || !receiver_ || frozen() || packet.empty() || packet.size() > max_viewer_media_bytes)) return;
     if (packet.empty() || packet.size() > max_viewer_media_bytes) return leave("invalid_media_size", true);
     if (!receiver_) {
         crypto::StreamHeader header{};
@@ -382,8 +412,25 @@ void PeerTransport::received(View packet) {
         receiver_ = std::move(receiver);
         return;
     }
+    // A winning copy leaves only a digest for its mandatory original. WSS
+    // independently proves exact ingress order and bytes, even across retirement.
+    if (v_) {
+        if (copy) {
+            if (v_->copies.size() >= 256 || static_cast<std::uint64_t>(receiver_->expected()) < v_->copy_from) return;
+        } else if (!v_->copies.empty()) {
+            if (crypto::sha256(packet) != v_->copies.front()) return leave("invalid_mandatory_copy", true);
+            v_->copies.pop_front();
+            ++v_->mandatory;
+            return;
+        } else if (v_->mandatory != receiver_->expected()) return leave("media_gap", true);
+    }
     const auto record = receiver_->open(packet);
+    if (!record && copy) return;
     if (!record) return leave("media_decrypt_failed", true);
+    if (v_) {
+        if (copy) v_->copies.push_back(crypto::sha256(packet));
+        else ++v_->mandatory;
+    }
     if (record->index == 0) {
         if (record->kind != RecordKind::ready) return leave("expected_encrypted_ready", true);
         if (!accept_peer_lease(record->payload, record->lease, true)) return leave("invalid_peer_ready_lease", true);
@@ -397,6 +444,7 @@ void PeerTransport::received(View packet) {
         return grant();
     }
     if (!forwarding() || record->lease != peer_sequence_) return leave("unauthenticated_peer_epoch", true);
+    if (v_) return direct_record(*record);
     if (payload_ == Payload::console) return console_record(*record);
     if (record->kind == RecordKind::frame_ack) {
         const auto sequence = picture_sequence(record->payload);
@@ -490,6 +538,16 @@ bool PeerTransport::send_message(const staff_console::Message& message) {
 
 bool PeerTransport::send_switch(std::uint32_t generation) {
     if (generation <= stamp_.generation) return false;
+    if (v_) {
+        if (!forwarding()) return false;
+        if (v_->epoch) {
+            if (v_->barrier) v_->barrier->screen_change = true;
+            else direct_switch(true, false);
+        }
+        if (v_->barrier) return false;
+        stamp_ = {generation, 0};
+        return true;
+    }
     staff_console::Message message;
     message.op = staff_console::Op::screen_switch;
     message.generation = generation;
@@ -508,6 +566,15 @@ bool PeerTransport::send_switch(std::uint32_t generation) {
 }
 
 bool PeerTransport::send_screen(const staff_console::Message& screen) {
+    if (v_) {
+        if (screen.op != staff_console::Op::screen || screen.generation != stamp_.generation || stamp_.mapping ||
+            screen.mapping <= last_mapping_ || v_->barrier || v_->epoch || !forwarding()) return false;
+        screen_ = screen;
+        stamp_.mapping = last_mapping_ = screen.mapping;
+        if (!v_->prepared && v_->allocated == UINT32_MAX) return false;
+        direct_open(v_->prepared ? std::exchange(v_->prepared, 0u) : ++v_->allocated, false);
+        return running();
+    }
     if (screen.op != staff_console::Op::screen || screen.generation != stamp_.generation || stamp_.mapping || screen.mapping <= last_mapping_ || !send_message(screen)) return false;
     stamp_.mapping = last_mapping_ = screen.mapping;
     screen_ = screen;
@@ -526,6 +593,7 @@ bool PeerTransport::send_paused(bool paused) {
 
 std::optional<staff_console::FrameRef> PeerTransport::send_console_picture(staff_console::Stamp stamp, View jpeg, const std::array<std::uint8_t, 16>& nonce, double fresh_until, const Accept& accept) {
     if (stamp != stamp_ || jpeg.empty() || jpeg.size() > staff_console::max_picture_record_bytes) return std::nullopt;
+    if (v_) return direct_picture(jpeg, nonce, fresh_until, accept);
     staff_console::Message message;
     message.op = staff_console::Op::frame;
     message.body.assign(jpeg.begin(), jpeg.end());
@@ -577,6 +645,12 @@ bool PeerTransport::upload_busy() {
 }
 
 std::size_t PeerTransport::record_room() {
+    if (v_) {
+        if (!forwarding() || frozen() || !v_->hello) return 0;
+        const auto now = port_.now();
+        if (!v_->active) return !v_->window.outstanding() && !port_.buffered(Lane::media) ? console_budget_.limit(now.monotonic) - staff_console::wss_frame_overhead : 0;
+        return v_->newest(now.monotonic, now.wall) ? v_->window.budget() : 0;
+    }
     return payload_ == Payload::console && forwarding() && sender_ && !upload_busy() ? console_budget_.limit(port_.now().monotonic) : 0;
 }
 
@@ -641,6 +715,7 @@ void PeerTransport::closed(Lane lane) {
 void PeerTransport::binary(Lane lane, View packet) {
     check();
     if (phase_ == TransportPhase::prepared || phase_ == TransportPhase::ended) return;
+    if (lane == Lane::control && v_) return direct_control(packet);
     if (lane == Lane::control) return fail("invalid_control_message");
     if (!running()) return;
     if (packet.empty() || packet.size() > max_viewer_media_bytes) return leave("invalid_media_size", true);
@@ -673,11 +748,13 @@ void PeerTransport::signed_message(std::string_view raw) {
     const auto arrived = port_.now();
     const auto envelope = open_envelope(raw, authority_);
     if (!envelope) return fail("invalid_authority_signature");
+    if (v_ && !envelope->fields.whole_numbers()) return fail("invalid_control_message");
     const auto* found = envelope->fields.text("type");
     const std::string_view type = found ? std::string_view(*found) : std::string_view{};
     if (type == "frontera-manifest-v2") return on_manifest(*envelope, raw);
     if (!manifest_) return finish("message_before_manifest");
     if (type == "frontera-lease-v2") return on_lease(*envelope, raw, arrived);
+    if (v_) return fail("invalid_control_message");
     if (type == "frontera-stop-v2") return on_stop(*envelope, raw);
     if (type == "frontera-ended-v2") return on_ended(*envelope, raw);
     fail("unknown_control_type");
@@ -685,11 +762,11 @@ void PeerTransport::signed_message(std::string_view raw) {
 
 void PeerTransport::on_manifest(const Envelope& envelope, std::string_view raw) {
     if (manifest_ || phase_ != TransportPhase::joining || !keys_.exchange.secret) return fail("duplicate_manifest");
-    auto manifest = read_manifest(envelope, boot_.scope, exchange_key_, signing_key_, port_.now().wall, payload_ == Payload::console);
+    auto manifest = read_manifest(envelope, boot_.scope, exchange_key_, signing_key_, port_.now().wall, payload_ != Payload::pictures, v3());
     if (!manifest || raw.size() > max_evidence_bytes) return leave("invalid_manifest", true);
     const bool derived = crypto::host_keys(receive_key_, send_key_, keys_.exchange, manifest->viewer_exchange);
     keys_.exchange.secret.clear();
-    if (!derived) return crypto_failed("kx_derivation_failed");
+    if (!derived || (v_ && !crypto::separate(receive_key_, send_key_, v_->picture, manifest->digest))) return crypto_failed("kx_derivation_failed");
     manifest_ = std::move(manifest);
     tell(Evidence::manifest, raw);
 }
@@ -724,6 +801,10 @@ void PeerTransport::on_lease(const Envelope& envelope, std::string_view raw, con
     inflight_.reset();
     local_ = until;
     local_sequence_ = drained_sequence_ = lease->sequence;
+    if (v_) {
+        std::erase_if(v_->leases, [&](const auto& item) { return now.monotonic >= item.second.until || now.wall >= item.second.wall; });
+        v_->leases.emplace(local_sequence_, DirectSession::Lease{until.monotonic, until.wall});
+    }
     lease_wire_ = raw;
     if (!local_ready_) return shake_hands();
     if (!send_record(RecordKind::lease, view_of(raw))) return leave("media_send_failed", true);
@@ -762,6 +843,7 @@ void PeerTransport::on_ended(const Envelope& envelope, std::string_view raw) {
 // ---- ending
 
 void PeerTransport::confirm_stop() {
+    if (v_) return direct_confirm();
     if (phase_ != TransportPhase::stopping || stopped_sent_ || cleanup_broken_ || !cleanup_done_ || !stop_challenge_ || !manifest_ || !keys_.signing.secret || !open_[0]) return;
     const auto allowed = [&] { const auto now = port_.now(); return within(hard_, now) && now.monotonic < stop_by_ && within(stop_challenge_->until, now); };
     std::optional<std::string> envelope;
@@ -792,6 +874,11 @@ void PeerTransport::cleaned_up(bool complete) {
     check();
     if (phase_ != TransportPhase::stopping || cleanup_broken_) return;
     cleanup_done_ = true;
+    if (v_) {
+        const auto settled = port_.now();
+        v_->settled_at = settled.monotonic;
+        if (settled.wall - v_->stop_wall >= 2500) v_->unclean = true;
+    }
     confirm_stop();
 }
 
@@ -820,9 +907,9 @@ void PeerTransport::crypto_failed(const char* reason) {
 }
 
 void PeerTransport::drop_media() {
+    if (!v_ || !std::exchange(v_->media_closed, true)) port_.close(Lane::media);
     open_[1] = false;
     media_admitted_ = false;
-    port_.close(Lane::media);
     sender_.reset();
     receiver_.reset();
     scheduled_.reset();
@@ -832,6 +919,7 @@ void PeerTransport::drop_media() {
 }
 
 void PeerTransport::drop_secrets() {
+    if (v_) v_->picture.clear();
     keys_.exchange.secret.clear();
     receive_key_.clear();
     send_key_.clear();
@@ -849,6 +937,7 @@ void PeerTransport::leave(std::string reason, bool tell_relay) {
     const auto began = port_.now().monotonic;
     stop_by_ = std::min(began + stop_confirm_ms, hard_.monotonic);
     observe_by_ = std::min(began + stop_observe_ms, hard_.monotonic);
+    if (v_) { v_->stop_at = began; v_->stop_wall = port_.now().wall; direct_leave(); }
     drop_media();
     drop_secrets();
     cleanup_asked_ = true;
@@ -868,6 +957,7 @@ void PeerTransport::finish(std::string reason) {
 void PeerTransport::conclude(TransportEnd end, std::string_view raw) {
     if (phase_ == TransportPhase::ended) return;
     phase_ = TransportPhase::ended;
+    if (v_ && !v_->stopped) direct_leave();
     if (reason_.empty()) reason_ = end.reason;
     inflight_.reset();
     draining_.reset();

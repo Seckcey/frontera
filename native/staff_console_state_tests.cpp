@@ -241,6 +241,55 @@ void what_was_not_paid() {
 
 constexpr Time slow = timing::slow_ms, recovery = timing::recovery_ms;
 
+void direct_routes() {
+    Shown it;
+    auto& state = it.state;
+    const auto scope = it.scope;
+    const auto stamp = state.stamp();
+    state.route_open(12);
+    const auto picture = [&](Time at, std::uint64_t n) {
+        const auto capture = state.begin_capture(at, stamp);
+        const auto frame = numbered(stamp, n);
+        check(capture && state.end_capture(at, scope, capture, true) && state.publish_direct(at, scope, capture, frame), "independent capture");
+        return frame;
+    };
+    const auto a = picture(20, 11);
+    const auto lost = picture(120, 12);
+    const auto b = picture(220, 13);
+    check(state.painted_direct(221, a, false) && state.control(), "older receipt can precede the newest one");
+    const auto key = state.begin_input(222, a, 1, 8, Effect::down, 7);
+    check(key && state.complete_input(223, scope, key, Delivery::delivered), "drag begins on 11");
+    check(state.painted_direct(224, b, false) && !state.painted_direct(225, lost, false), "paint 13 retires 12");
+    check(!state.begin_input(226, a, 2, 9, Effect::none, 0), "no retargeting");
+    state.route_freeze(true);
+    check(!state.control() && !state.begin_capture(227, stamp), "barrier freezes capture and typing");
+    check(!state.begin_input(228, b, 3, 10, Effect::up, 7), "a refused release is still counted");
+    state.let_go();
+    state.route_open(230);
+    const auto c = picture(331, 14);
+    check(state.painted_direct(332, c, false), "same screen after route change");
+    check(!state.begin_input(333, c, 3, 10, Effect::none, 0), "no duplicate at Open");
+    check(!state.begin_input(334, c, 4, 9, Effect::none, 0), "event time cannot go backwards");
+    const auto next = state.begin_input(335, c, 5, 11, Effect::none, 0);
+    check(next && state.complete_input(336, scope, next, Delivery::delivered), "same input counter across routes");
+    check(!state.begin_input(337, c, 7, 13, Effect::none, 0) && state.stamp().generation != stamp.generation, "gap retires generation");
+    for (const int age : {499,500}) {
+        Shown t;
+        t.state.route_open(11);
+        const auto capture = t.state.begin_capture(12, t.state.stamp());
+        check(capture && t.state.end_capture(13, t.scope, capture, true), "played capture");
+        check(t.state.publish_direct(12+age, t.scope, capture, numbered(t.state.stamp(),2)) == (age<500), "exclusive publication cutoff");
+    }
+    Shown stalled;
+    stalled.state.route_open(11);
+    stalled.state.tick(12011);
+    check(stalled.state.reason() == End::first_frame, "first direct paint watchdog");
+    Shown uncertain;
+    const auto dispatch = uncertain.state.begin_input(20, uncertain.frame, 1, 1, Effect::down, 8);
+    check(dispatch && !uncertain.state.complete_input(21, uncertain.scope, dispatch, Delivery::unknown) &&
+        uncertain.state.lost() && !uncertain.state.control(), "uncertain drag cannot be replayed");
+}
+
 void silent_lines() {
     { // A resting desktop on a good line.
         LineWatch line;
@@ -502,6 +551,7 @@ int main(int count, char** values) {
         silence_is_no_withdrawal();
         the_same_screen_again();
         what_was_not_paid();
+        direct_routes();
         silent_lines();
     });
 }

@@ -386,21 +386,22 @@ private:
             }
             ++sequence; // It is used up, whatever becomes of it.
             made.action = staff_console::read_action(read.message.body);
-            if (!made.action || silent || !acknowledged || read.message.frame != acknowledged->frame || read.message.elapsed_ms < elapsed) return false;
+            if (read.message.elapsed_ms < elapsed) return false;
             elapsed = read.message.elapsed_ms;
+            if (!made.action || silent || !acknowledged || read.message.frame != acknowledged->frame) return false;
             if (acknowledged->at - acknowledged->picture.began_at >= visible_us) return false; // Its receipt still counted, but nobody types on a picture that took so long.
             // The viewer says how long ago it painted the picture, and this helper knows when it took it. The difference is all the time
             // that the picture and the event have spent on their way together. A viewer alone cannot make an old event look young.
             // It can be a second for somebody far away. What is left of it says nothing about how long the event may wait here.
             if (arrived < acknowledged->picture.began_at) return false;
             const auto since = arrived - acknowledged->picture.began_at, painted = std::uint64_t{read.painted_ms} * 1'000;
-            if (painted > since + clock_step_us || (painted < since && since - painted >= trip_us)) return false;
+            if (since >= visible_us || painted > since + clock_step_us || (painted < since && since - painted >= trip_us)) return false;
             if (waiting() >= max_waiting || !rate.take(*made.action, static_cast<double>(now) / 1'000)) {
                 end_screen();
                 return false;
             }
             made.picture = acknowledged->picture;
-            made.until = std::min({arrived + local_us, acknowledged->at + visible_us, last_picture_at + acquired_us});
+            made.until = std::min({arrived + local_us, acknowledged->at + visible_us, last_picture_at + acquired_us, allowed->until, event.cutoff});
             return now < made.until;
         }
 
@@ -869,7 +870,7 @@ bool InputLane::heard(const peer_link::Message& message, std::uint64_t now) {
         if (!closing_ && !fenced_ && !suspended_ && open_ == message.stamp) input_->move_tab({message.proof});
         return true;
     case Op::dispatch:
-        input_->dispatch({message.dispatch, message.proof, now}); // Until when the peer had leave says nothing here. The Agent tells this helper itself, and sooner.
+        input_->dispatch({message.dispatch, message.proof, now, message.until}); // The peer can only shorten the independent local permit.
         return true;
     case Op::fence:
         if (!open_ && message.stamp.mapping > last_mapping_) begin(message.stamp);

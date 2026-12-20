@@ -49,7 +49,7 @@ struct InputPicture {
 };
 
 struct SignedAck { std::span<const std::uint8_t> proof; };
-struct InputDispatch { std::uint32_t dispatch = 0; std::span<const std::uint8_t> proof; std::uint64_t arrived = 0; }; // On the shared clock, from before anything was done with it.
+struct InputDispatch { std::uint32_t dispatch = 0; std::span<const std::uint8_t> proof; std::uint64_t arrived = 0; std::uint64_t cutoff = UINT64_MAX; }; // On the shared clock, from before anything was done with it.
 struct InputFence { staff_console::Stamp stamp; std::uint32_t last_dispatch = 0; };
 struct InputResult { staff_console::Stamp stamp; std::uint32_t dispatch = 0; InputOutcome outcome = InputOutcome::refused; InputPlacement placement = InputPlacement::same; };
 

@@ -83,6 +83,7 @@ struct EncodeTask {
     std::shared_ptr<const Shown> shown; // What the viewer has acknowledged on this screen. Null: only a whole picture can follow.
     staff_console::Quality quality = staff_console::Quality::automatic;
     bool offer_quality = false;         // Only the first whole picture of an ordinary desktop.
+    bool independent = false;            // FC03, including its mandatory WSS route.
     bool offer_move = false;            // Additionally requires control.
 };
 
