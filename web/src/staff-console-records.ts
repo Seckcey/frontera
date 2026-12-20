@@ -10,6 +10,8 @@ import {
   RECORD_PREFIX_BYTES, type VerifiedManifest, verifyManifestPayload,
 } from './tunnel-records';
 
+// This is a wire value. It must still match the authority-signed manifest exactly.
+export const RENEWABLE_EXPIRY_MS = 253_402_300_799_000;
 export const PAYLOAD_CONSOLE = 'frontera_console_v2'; // The page, the bootstrap and the signed manifest all name a session by it.
 
 export type ConsoleDirection = 'host' | 'viewer';

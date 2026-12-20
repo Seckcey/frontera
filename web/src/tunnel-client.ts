@@ -7,7 +7,7 @@ import { StaffRenewalReplies } from './staff-renewal-replies';
 import { signConsole } from './staff-console-proof';
 import {
   CONSOLE_FIRST_PICTURE_MS, CONSOLE_LEASE_MS, CONSOLE_OUTSTANDING_MS, CONSOLE_VISIBLE_MS, type ConsoleMessage, decodeConsole, encodeConsole,
-  offersQuality, offersTabMove, PAYLOAD_CONSOLE, tilesFit, verifyConsoleManifestPayload,
+  offersQuality, offersTabMove, PAYLOAD_CONSOLE, RENEWABLE_EXPIRY_MS, tilesFit, verifyConsoleManifestPayload,
 } from './staff-console-records';
 import type { VerifiedLease } from './tunnel-records';
 /* staff-viewer:end */
@@ -346,10 +346,12 @@ function validateBootstrapUpFront(
   bootstrap: TunnelBootstrap,
   callbacks: TunnelCallbacks | undefined,
 ): ValidatedBootstrap {
+  let renewable = false;
   /* staff-viewer:begin */
   if (expectedRole === 'viewer' && callbacks?.staffConsole) {
     const { payload, ...plain } = bootstrap;
     if (payload !== PAYLOAD_CONSOLE) throw new Error('Not a session that follows the Windows screen');
+    renewable = bootstrap.hardExpiryMs === RENEWABLE_EXPIRY_MS;
     bootstrap = plain;
   }
   /* staff-viewer:end */
@@ -445,7 +447,7 @@ function validateBootstrapUpFront(
   if (
     !isSafePositiveInt(bootstrap.hardExpiryMs) ||
     bootstrap.hardExpiryMs <= startWallMs ||
-    bootstrap.hardExpiryMs - startWallMs > MAX_HARD_LIFETIME_MS
+    (!renewable && bootstrap.hardExpiryMs - startWallMs > MAX_HARD_LIFETIME_MS)
   ) {
     throw new Error('Invalid session hard expiry');
   }
@@ -474,7 +476,7 @@ function validateBootstrapUpFront(
     hardExpiryMs: bootstrap.hardExpiryMs,
     startWallMs,
     startMonoMs,
-    hardExpiryMonoDeadline: startMonoMs + (bootstrap.hardExpiryMs - startWallMs),
+    hardExpiryMonoDeadline: renewable ? Infinity : startMonoMs + (bootstrap.hardExpiryMs - startWallMs),
     controlUrl,
     mediaUrl,
     controlTicket: bootstrap.tickets.control,
@@ -3093,10 +3095,14 @@ function runTunnelSession(
   }
 
   const initialHardRem = Math.max(1, Math.ceil(hardRemainingMs(cfg.startMonoMs, cfg.startWallMs)));
-  hardExpiryTimer = setTimeout(() => {
-    hardExpiryTimer = null;
-    checkDeadlinesNow();
-  }, initialHardRem);
+  // A multi-century delay wraps in the browser. Join, progress and both signed
+  // lease deadlines still run on every console connection.
+  if (Number.isFinite(cfg.hardExpiryMonoDeadline)) {
+    hardExpiryTimer = setTimeout(() => {
+      hardExpiryTimer = null;
+      checkDeadlinesNow();
+    }, initialHardRem);
+  }
 
   const joinBudget = Math.max(1, Math.ceil(Math.min(INITIAL_JOIN_BUDGET_MS, initialHardRem)));
   joinTimer = setTimeout(() => {

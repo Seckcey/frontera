@@ -189,7 +189,7 @@ try {
     }
     $badCabinet = Copy-Fixture 'bad-cabinet-count' $projection
     [CoreMsiTestStorage]::Edit($badCabinet, 'flip', $cabinet, 28)
-    Refuse '12 Milepost core members' 'An invalid cabinet member count fails the unsigned shape gate.' {
+    Refuse '16 Milepost core members' 'An invalid cabinet member count fails the unsigned shape gate.' {
         Compare-Fixtures $badCabinet $fake
     }
     Refuse 'unsigned MSI contains signature streams' 'A signed package cannot serve as an unsigned baseline.' {
@@ -232,8 +232,8 @@ try {
             SignedMsiPath = $trailer; ExpectedSignedMsiSha256 = Get-Hash $trailer
         }
         Refuse 'Strict offline publisher and timestamp' 'The pilot with the console programs fits in everything but its signature.' { & $audit @console -Console }
-        Refuse 'below 30,000,000 bytes|12 Milepost core members|File table|class or element' 'The console programs are refused in an ordinary package.' { & $audit @console }
-        Refuse 'with the 17 Milepost core members' 'An ordinary package is refused as a pilot with console programs.' { & $audit @inputs -Console }
+        Refuse 'below 30,000,000 bytes|16 Milepost core members|File table|class or element' 'The console programs are refused in an ordinary package.' { & $audit @console }
+        Refuse 'with the 21 Milepost core members' 'An ordinary package is refused as a pilot with console programs.' { & $audit @inputs -Console }
     }
     Check ((Get-Hash $PriorSignedMsi) -ceq $sourceHash) 'The genuine predecessor stayed byte-for-byte unchanged.'
     Write-Output "Frontera core MSI offline audit: $script:checks checks passed ($streamCount unchanged storage streams)."

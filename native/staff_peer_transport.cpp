@@ -111,7 +111,7 @@ bool PeerTransport::start(const TransportScope& expected, TransportBootstrap boo
     const auto now = port_.now();
     const auto authority = key_from(boot_.scope.authority_key);
     if (boot_.scope != expected || !valid_scope(expected) || !authority || *authority == keys_.exchange.open || *authority == keys_.signing.open ||
-        expected.hard_expiry <= now.wall || expected.hard_expiry - now.wall > pilot_lifetime_ms) {
+        !accepts_expiry(payload_, expected.hard_expiry, now.wall)) {
         phase_ = TransportPhase::ended; // A refused bootstrap uses up the keys too.
         drop_secrets();
         keys_.signing.secret.clear();

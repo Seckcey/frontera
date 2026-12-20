@@ -34,13 +34,13 @@ $bodyCommands = @($ast.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'New-CoreCandidate'
 }, $true))
-Check-CoreTest (($bodyCommands.Extent.Text -join '|') -ceq 'New-CoreCandidate $verifiedSet $coreSpec|New-CoreCandidate $verifiedSet $coreSpec $console') 'verified callback, without and with the console programs'
+Check-CoreTest (($bodyCommands.Extent.Text -join '|') -ceq 'New-CoreCandidate $verifiedSet $coreSpec $desktopStreams $null|New-CoreCandidate $verifiedSet $coreSpec $desktopStreams $console') 'verified callback, without and with the console programs'
 Refuse-CoreTest {
     $common = @{ ReviewedSourceId = 'a' * 40; MilepostSourceId = 'a' * 40 }
     foreach ($name in 'ExpectedReviewManifestSha256', 'ExpectedSignedExeSha256', 'ExpectedUnsignedAgentExeSha256', 'ExpectedSignedAgentExeSha256',
         'ExpectedUnsignedCompanionExeSha256', 'ExpectedSignedCompanionExeSha256', 'InventorySha256') { $common[$name] = 'a' * 64 }
     foreach ($name in 'ReviewDirectory', 'SignedDirectory', 'UnsignedAgentExecutable', 'SignedAgentExecutable', 'UnsignedCompanionExecutable',
-        'SignedCompanionExecutable', 'MilepostRoot', 'InputDirectory', 'RustDeskInstaller', 'WixExe', 'UtilExtension', 'OutputParent') { $common[$name] = 'C:\none' }
+        'SignedCompanionExecutable', 'MilepostRoot', 'InputDirectory', 'FronteraWakeTarget', 'WixExe', 'UtilExtension', 'OutputParent') { $common[$name] = 'C:\none' }
     & $builder @common -PayloadSha256 @{} -SignedConsoleDirectory 'C:\none'
 } 'console programs without their approved digests' 'together, or none'
 if (-not ('Frontera.Packaging.NativeReview' -as [type])) {
@@ -183,7 +183,7 @@ try {
     Refuse-CoreTest { Assert-CoreSignedSet $receipt $spec } 'pair instead of full signed set' 'not bound'
 
     $members = [ordered]@{}
-    foreach ($id in @($layout.Keys) + @('RustDeskSetup','CodexRuntimeLicense','CodexRuntimeNotice','CuaRuntimeLicense','CuaRuntimeNotice')) {
+    foreach ($id in @($layout.Keys) + @('FronteraExe','FronteraDll','FronteraIndex','FronteraMain','FronteraStyle','CodexRuntimeLicense','CodexRuntimeNotice','CuaRuntimeLicense','CuaRuntimeNotice')) {
         $members[$id] = [pscustomobject]@{Length = 40}
     }
     $cab = Join-Path $root 'cabinet-header-fixture.cab'

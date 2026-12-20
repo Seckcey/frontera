@@ -32,7 +32,7 @@ foreach ($case in @('Frontera.Console.exe', 2, 1), @('Frontera.Peer.exe', 3, 2))
 }
 
 Check ((Get-FronteraConsoleMarker (Join-Path $console 'Frontera.Console.exe')) -ceq $fronteraConsoleMarker) 'the helper carries exactly the marker that the Agent looks for'
-Check ((Get-Item -LiteralPath (Join-Path $console 'Frontera.Console.exe')).VersionInfo.ProductVersion -ceq '0.1.24') 'the console helper identifies the new build'
+Check ((Get-Item -LiteralPath (Join-Path $console 'Frontera.Console.exe')).VersionInfo.ProductVersion -ceq '0.1.25') 'the console helper identifies the new build'
 Check ($null -eq (Get-FronteraConsoleMarker (Join-Path $console 'Frontera.Peer.exe'))) 'and the peer does not'
 
 $scratch = Join-Path $BuildDirectory ('console-checks-' + [guid]::NewGuid().ToString('N'))
