@@ -1,15 +1,18 @@
-// Tests for the Stop panel on the ordinary desktop. They open the real panel for a few seconds in the corner of this PC, and other
+// Tests for the Stop tab on the ordinary desktop. They open the real tab for a few seconds at the edge of this PC's screen, and other
 // small windows above it. Nothing takes the keyboard or the mouse, and nothing is ever clicked with a real one. Whether the
-// desktop is open is played, so nobody has to lock a PC for it.
-// Usage: panel_tests, or panel_tests --picture <folder> for a picture of it at 100% and at 150%.
+// desktop is open is played, so nobody has to lock a PC for it, and so is waiting: the clock of the tab can be put forward.
+// Usage: panel_tests, or panel_tests --picture <folder> for pictures of it. They hold the tab and a ground of their own, nothing else.
 
 #include "../../../native/secure_console_observation.hpp"
 #include "../../../native/secure_console_panel.hpp"
-#include "../../../native/secure_console_panel_layout.hpp"
+#include "../../../native/secure_console_panel_drawing.hpp"
+
+#include <oleacc.h>
+#include <wincodec.h>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -17,6 +20,7 @@
 
 using namespace frontera::secure_console;
 using frontera::indicator::Rect;
+using frontera::managed_panel::scale;
 
 namespace {
 
@@ -26,11 +30,13 @@ void check(bool passed, const std::string& what) {
     ++checks;
 }
 
+std::atomic<std::uint64_t> ahead{0}; // How far the clock has been put forward.
+void pass(std::uint64_t milliseconds) { ahead += milliseconds * 1'000; }
 std::uint64_t clock_us() {
     LARGE_INTEGER ticks{}, frequency{};
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&ticks);
-    return static_cast<std::uint64_t>(ticks.QuadPart / frequency.QuadPart * 1'000'000 + ticks.QuadPart % frequency.QuadPart * 1'000'000 / frequency.QuadPart);
+    return ahead + static_cast<std::uint64_t>(ticks.QuadPart / frequency.QuadPart * 1'000'000 + ticks.QuadPart % frequency.QuadPart * 1'000'000 / frequency.QuadPart);
 }
 
 void pump() {
@@ -53,10 +59,10 @@ private:
     HWND window_ = nullptr;
 };
 
-// A part of somebody else's on the panel itself, right above Stop. No window covers it, but a click would not reach it.
+// A part of somebody else's on the tab itself, right above one of its own. No window covers it, but nobody can reach what is below.
 class Blocker {
 public:
-    Blocker();
+    explicit Blocker(int over = 104);
     ~Blocker() { remove(); }
     void remove() { if (window_) DestroyWindow(std::exchange(window_, nullptr)); }
     Blocker(const Blocker&) = delete;
@@ -67,12 +73,13 @@ private:
 };
 
 struct World {
-    struct Played { std::atomic<bool> open{true}, hangs{false}; std::atomic<int> news{0}; };
+    struct Played { std::atomic<bool> open{true}, hangs{false}, control{true}; std::atomic<PanelTheme> theme{PanelTheme::light}; std::atomic<int> news{0}; };
     std::shared_ptr<Played> played = std::make_shared<Played>();
     std::unique_ptr<PanelPort> panel;
 
-    explicit World(std::uint64_t patience_us = 8'000'000) {
-        panel = windows_panel({clock_us, [played = played] { while (played->hangs) Sleep(5); return played->open.load(); }, [played = played] { ++played->news; }, patience_us});
+    explicit World(std::uint64_t patience_us = 8'000'000, bool system_corners = true) {
+        panel = windows_panel({clock_us, [played = played] { while (played->hangs) Sleep(5); return played->open.load(); }, [played = played] { ++played->news; }, patience_us,
+                               [played = played] { return played->control.load(); }, [played = played] { return played->theme.load(); }, system_corners});
     }
     ~World() { played->hangs = false; }
     PanelEvidence now() const { return panel->now(); }
@@ -90,6 +97,11 @@ struct World {
         }
         return nullptr;
     }
+    static std::wstring words(int control) { wchar_t text[64]{}; GetWindowTextW(GetDlgItem(window(), control), text, ARRAYSIZE(text)); return text; }
+    static void press(int id) { SendMessageW(window(), WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(window(), id))); }
+    // It has taken back its proof, and says nothing worse.
+    void paused(const std::string& what) const { check(until([&] { return now().state != PanelState::visible; }, 250) && now().state == PanelState::starting, what + ": it counts at once, and it is not the end"); }
+    void stays_paused(const std::string& what) const { check(!until([&] { return now().state != PanelState::starting; }, 350), what + ": it is neither proven nor over"); }
     static RECT place(int control = 0) { RECT at{}; GetWindowRect(control ? GetDlgItem(window(), control) : window(), &at); return at; }
     // What the panel says once it is over. Nothing is proven from the first doubt on.
     void ends(PanelLoss how, const std::string& what, int milliseconds = 1'000) const {
@@ -105,32 +117,134 @@ struct World {
     }
 };
 
-// Every scaling that Windows offers on a display, with the real font. Nothing is cut off, and nothing lies on something else.
+// Every scaling that Windows offers on a display, with the real fonts, for both sizes of the tab.
 void layouts() {
-    const HDC dc = GetDC(nullptr);
-    const Rect work{0, 0, 7680, 4280};
-    for (const unsigned dpi : {96u, 120u, 144u, 168u, 192u, 216u, 240u, 288u, 336u, 384u, 432u, 480u}) {
-        const auto at = " at " + std::to_string(dpi * 100 / 96) + "%";
-        const HFONT font = frontera::managed_panel::create_font(dpi);
-        for (const std::uint64_t seconds : {0, 59, 754, 1'800, 5'999}) check(panel::verified_layout(work, dpi, dc, font, panel::title_text(seconds)).has_value(), "every word fits" + at);
-        const auto made = *panel::verified_layout(work, dpi, dc, font, panel::title_text(0));
-        const auto shared = *frontera::managed_panel::verified_layout(work, dpi, false, frontera::managed_panel::Stage::staff_sharing, dc, font, L"Pause", L"Frontera Staff 00:00");
-        check(made.window == shared.window && made.client == shared.client && made.stop == shared.stop, "the panel and Stop are where and as large as they have always been" + at);
-        check(made.title.left == shared.title.left && made.title.right == shared.toggle.right && made.status.right == made.title.right && made.status.right < made.stop.left, "and the words have the rest" + at);
-        check(!panel::verified_layout(work, dpi, dc, font, panel::title_text(0) + L" and some more words that nobody could read").has_value(), "words that would be cut off are refused" + at);
-        check(!panel::verified_layout({0, 0, made.window.width(), made.window.height()}, dpi, dc, font, panel::title_text(0)).has_value(), "and so is a display without room" + at);
-        DeleteObject(font);
+    panel::Drawing drawing;
+    check(drawing.make(), "Windows can draw");
+    constexpr unsigned scales[]{96, 120, 144, 168, 192, 216, 240, 288, 336, 384, 432, 480};
+    // A task bar at each of the four edges, a small display, and one that lies left of and above the first.
+    constexpr Rect works[]{{0, 0, 1920, 1032}, {0, 48, 1920, 1080}, {62, 0, 1920, 1080}, {0, 0, 1858, 1080}, {0, 0, 1024, 720}, {-2560, -1440, 0, -48}, {0, 0, 7680, 4280}};
+    for (const unsigned dpi : scales) for (const unsigned percent : {100u, 120u, 150u, 225u}) {
+        const auto at = " at " + std::to_string(dpi * 100 / 96) + "% and words at " + std::to_string(percent) + "%";
+        const auto letters = panel::Lettering::make(drawing.words(), dpi, percent);
+        check(letters != nullptr, "the fonts are there" + at);
+        const auto small_needs = letters->needs(dpi, true, 0), large_needs = letters->needs(dpi, false, 0);
+        check(small_needs && large_needs && small_needs->stop == large_needs->stop, "the words have a size" + at);
+        for (const auto& work : works) {
+            const auto folded = panel::dock(work, dpi, true, *small_needs), open = panel::dock(work, dpi, false, *large_needs);
+            const auto wide = work.width() * 96 / dpi * 100 / percent, high = work.height() * 96 / dpi * 100 / percent;
+            if (!folded || !open) { check(wide < 480 || high < 260, "there is room on every usual display" + at); continue; }
+            check(folded->stop == open->stop && folded->toggle == open->toggle, "both buttons stay where they are" + at);
+            for (const auto& it : {*folded, *open}) {
+                check(frontera::managed_panel::contains(work, it.window) && work.right - it.window.right == scale(12, dpi), "it stands inside, at the right edge" + at);
+                check(it.stop.width() >= scale(68, dpi) && it.stop.height() >= scale(38, dpi) && it.toggle.width() == scale(44, dpi) && it.toggle.height() == it.stop.height(), "no button is smaller than designed" + at);
+                check(it.window.right - it.stop.right == scale(6, dpi) && it.stop.left - it.toggle.right == scale(4, dpi), "the space around them is the designed one" + at);
+                check(it.stop.top - it.window.top == it.window.bottom - it.stop.bottom, "Stop is in the middle of its height" + at);
+                const auto third = work.top + work.height() / 3, middle = (it.stop.top + it.stop.bottom) / 2;
+                check(middle - third <= 1 && third - middle <= 1, "one third down" + at);
+                check(panel::clear_of_corners(it, scale(panel::system_corner, dpi)) && panel::clear_of_corners(it, scale(panel::own_corner, dpi)), "no corner takes anything away" + at);
+                const auto& needs = it == *folded ? *small_needs : *large_needs;
+                check(needs.title.width <= it.title.width() && needs.title.height <= it.title.height() && needs.status.width <= it.status.width() && needs.status.height <= it.status.height() &&
+                      needs.stop.width < it.stop.width() && needs.stop.height < it.stop.height(), "every word fits" + at);
+            }
+            const auto near_to = [&](std::int64_t width, int wanted) { const auto off = width - scale(wanted, dpi); return off >= -3 && off <= 3; };
+            if (percent == 100) check(near_to(folded->window.width(), 248) && near_to(open->window.width(), 384), "and it is as wide as designed" + at);
+        }
+        check(letters->needs(dpi, false, 3'600)->title.width > large_needs->title.width, "a whole hour needs more room, and has it" + at);
     }
-    ReleaseDC(nullptr, dc);
-    check(panel::title_text(0) == L"IT support connected 00:00" && panel::title_text(754) == L"IT support connected 12:34", "the title says who and for how long");
+    // The table of the design, to the pixel.
+    const auto letters = panel::Lettering::make(drawing.words(), 96, 100);
+    const auto relative = [](const Rect& part, const Rect& window) { return Rect{part.left - window.left, part.top - window.top, part.width(), part.height()}; };
+    const auto small_needs = *letters->needs(96, true, 0), large_needs = *letters->needs(96, false, 0);
+    const auto folded = *panel::dock(works[0], 96, true, small_needs), open = *panel::dock(works[0], 96, false, large_needs);
+    check(folded.window.width() == 248 && folded.window.height() == 50 && relative(folded.stop, folded.window) == Rect{174, 6, 68, 38} && relative(folded.toggle, folded.window) == Rect{126, 6, 44, 38}, "the small tab is the designed one");
+    check(open.window.width() == 384 && open.window.height() == 72 && relative(open.stop, open.window) == Rect{310, 17, 68, 38} && relative(open.toggle, open.window) == Rect{262, 17, 44, 38}, "and so is the large one");
+    check(folded.title.left - folded.window.left == 12 && folded.title.top - folded.window.top == 5 && folded.title.right - folded.window.left == 122 && folded.status.bottom - folded.window.top == 45, "the words have their place in the small one");
+    check(open.title.left - open.window.left == 29 && open.title.top - open.window.top == 12 && open.title.right - open.window.left == 254 && open.status.bottom - open.window.top == 60, "and in the large one, behind the bar");
+    check(!panel::dock({0, 0, 380, 700}, 96, false, large_needs) && !panel::dock({0, 0, 800, 60}, 96, false, large_needs) && !panel::dock(Rect{}, 96, true, small_needs) && !panel::dock(works[0], 0, true, small_needs), "a display without room is refused");
+    auto cut = folded;
+    cut.stop.right = cut.window.right;
+    cut.stop.top = cut.window.top;
+    check(!panel::clear_of_corners(cut, 8), "a button in a round corner is refused");
+
+    check(panel::title_text(false, 0) == L"IT support connected 00:00" && panel::title_text(false, 754) == L"IT support connected 12:34" && panel::title_text(false, 3'599) == L"IT support connected 59:59" &&
+          panel::title_text(false, 4'210) == L"IT support connected 1:10:10" && panel::title_text(true, 754) == L"IT support", "the title says who and for how long");
+    check(panel::status_text(false, true) == std::wstring_view(L"Can see and control this PC") && panel::status_text(false, false) == std::wstring_view(L"Can see this PC") &&
+          panel::status_text(true, true) == std::wstring_view(L"View + control") && panel::status_text(true, false) == std::wstring_view(L"View only"), "and the second line says what they can do");
 }
 
-Blocker::Blocker() {
+// Words and lines can be told from what they stand on, in every state of every button.
+void colors() {
+    const auto light = [](COLORREF of) {
+        const auto part = [](int value) { const double it = value / 255.0; return it <= 0.03928 ? it / 12.92 : std::pow((it + 0.055) / 1.055, 2.4); };
+        return 0.2126 * part(GetRValue(of)) + 0.7152 * part(GetGValue(of)) + 0.0722 * part(GetBValue(of));
+    };
+    const auto contrast = [&](COLORREF a, COLORREF b) { const auto x = light(a), y = light(b); return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05); };
+    for (const auto& it : {panel::light_colors, panel::dark_colors}) {
+        check(contrast(it.heading, it.surface) >= 7 && contrast(it.secondary, it.surface) >= 4.5 && contrast(it.focus, it.surface) >= 3, "words are easy to read");
+        for (const auto& faces : {it.toggle, it.stop}) for (const auto& face : {faces.normal, faces.hover, faces.pressed}) check(contrast(face.text, face.fill) >= 4.5, "and so is every button");
+        check(contrast(it.stop.normal.fill, it.surface) >= 2.5, "Stop stands out");
+    }
+    const auto own = panel::contrast_colors([](int index) { return static_cast<COLORREF>(index + 1); });
+    check(own.contrast && own.surface == COLOR_WINDOW + 1 && own.heading == COLOR_WINDOWTEXT + 1 && own.border == COLOR_WINDOWTEXT + 1 && own.stop.normal == panel::Face{COLOR_BTNFACE + 1, COLOR_BTNTEXT + 1} &&
+          own.stop.hover == panel::Face{COLOR_HIGHLIGHT + 1, COLOR_HIGHLIGHTTEXT + 1} && own.stop.pressed == panel::Face{COLOR_HIGHLIGHTTEXT + 1, COLOR_HIGHLIGHT + 1} && own.toggle == own.stop, "high contrast has only the person's own colors");
+}
+
+// When it folds, and how long something may be in front of it. Without any window.
+void states() {
+    constexpr std::uint64_t second = 1'000'000, start = 70 * second;
+    {
+        panel::Fold it;
+        it.pass(5 * second - 1);
+        check(!it.folded, "it starts large");
+        it.pass(5 * second);
+        check(it.folded, "and folds after five seconds");
+        it.use();
+        it.pass(3'600 * second);
+        check(!it.folded, "once");
+        panel::Fold early;
+        early.use();
+        early.use();
+        early.pass(5 * second);
+        check(!early.folded, "and never when somebody has used it before");
+    }
+    {
+        panel::Covering it;
+        check(it.nothing(start) && !it.open(), "nothing was ever in front");
+        check(!it.found(start) && it.open(), "something is");
+        check(!it.nothing(start + 100'000) && !it.nothing(start + 199'999) && it.nothing(start + 200'000), "two looks have to agree, a tenth of a second apart");
+        check(it.nothing(start + 300'000) && it.open() && it.nothing(start + 1'199'999) && it.open(), "it is not over yet");
+        check(it.nothing(start + 1'200'000) && !it.open(), "a whole second later it is");
+        check(!it.found(start + 40 * second) && !it.found(start + 70 * second - 1) && it.found(start + 70 * second), "the next one has thirty seconds of its own, and not more");
+    }
+    { // It comes and goes all the time.
+        panel::Covering it;
+        bool over = false;
+        auto at = start;
+        for (; !over && at < start + 60 * second; at += 500'000) {
+            over = it.found(at);
+            if (!over) { check(!it.nothing(at + 100'000) && it.nothing(at + 200'000), "in between it counts"); it.nothing(at + 400'000); }
+        }
+        check(over && at - 500'000 == start + 30 * second, "that does not start the clock again");
+    }
+    { // The tab folds in between.
+        panel::Covering it;
+        it.found(start);
+        it.nothing(start + 100'000);
+        it.interrupted();
+        check(!it.nothing(start + 200'000) && it.nothing(start + 300'000), "then both looks have to come again");
+        it.nothing(start + 900'000);
+        it.interrupted();
+        check(!it.nothing(start + 1'400'000) && it.nothing(start + 1'500'000) && it.open() && it.found(start + 30 * second), "and the clock still runs from the beginning");
+    }
+}
+
+Blocker::Blocker(int over) {
     const HWND panel = World::window();
-    const RECT stop = World::place(104);
-    POINT corner{stop.left, stop.top};
+    const RECT part = World::place(over);
+    POINT corner{part.left, part.top};
     ScreenToClient(panel, &corner);
-    window_ = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"BUTTON", L"", WS_CHILD | WS_VISIBLE, corner.x, corner.y, stop.right - stop.left, stop.bottom - stop.top, panel, nullptr, GetModuleHandleW(nullptr), nullptr);
+    window_ = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"BUTTON", L"", WS_CHILD | WS_VISIBLE, corner.x, corner.y, part.right - part.left, part.bottom - part.top, panel, nullptr, GetModuleHandleW(nullptr), nullptr);
     SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
@@ -161,19 +275,14 @@ void shows() {
     const auto later = it.now();
     check(later.sequence >= first.sequence + 12 && later.breaks == 0 && later.at > first.at, "it is looked at again and again");
     check(oldest < panel_fresh_us, "often enough: the oldest proof was " + std::to_string(oldest / 1'000) + " ms old");
-    wchar_t title[64]{};
-    check(it.until([&] { GetWindowTextW(GetDlgItem(World::window(), 101), title, ARRAYSIZE(title)); return std::wstring_view(title) == L"IT support connected 00:01"; }), "it counts the time");
+    check(it.until([&] { return World::words(101) == L"IT support connected 00:01"; }), "it counts the time");
     check(proven(it.now(), clock_us()), "and is proven all the while");
 
-    int parts = 0, buttons = 0;
-    for (HWND child = nullptr; (child = FindWindowExW(World::window(), child, nullptr, nullptr)) != nullptr; ++parts) {
-        wchar_t kind[16]{}, words[64]{};
-        GetClassNameW(child, kind, ARRAYSIZE(kind));
-        GetWindowTextW(child, words, ARRAYSIZE(words));
-        if (_wcsicmp(kind, L"Button") == 0) { ++buttons; check(std::wstring_view(words) == L"Stop", "the only button says Stop"); }
-        if (GetDlgCtrlID(child) == 102) check(std::wstring_view(words) == L"Can see and control this PC", "and the second line says what that means");
-    }
-    check(parts == 3 && buttons == 1, "two lines and one button, and nothing that nobody can see");
+    int parts = 0;
+    for (HWND child = nullptr; (child = FindWindowExW(World::window(), child, nullptr, nullptr)) != nullptr;) ++parts;
+    check(parts == 4 && World::words(102) == L"Can see and control this PC" && World::words(103) == L"Hide details" && World::words(104) == L"Stop", "two lines and two buttons, and nothing that nobody can see");
+    it.played->control = false;
+    check(it.until([] { return World::words(102) == L"Can see this PC"; }, 400) && it.now().breaks == 0, "who can only look is called that, and that is no interruption");
 
     const auto at = World::place();
     const Cover beside({at.left - 60, at.top - 60, at.left - 4, at.top - 4});
@@ -213,21 +322,251 @@ void comes_and_goes() {
     }
     {
         const Blocker stays;
+        it.paused("a Stop that cannot be reached");
+        pass(30'000);
         it.ends(PanelLoss::covered, "a Stop that cannot be reached");
     }
 }
 
-// What was certain once is never forgiven.
-void brief_covers() {
-    for (int round = 0; round < 3; ++round) {
+// Something in front of it interrupts, and ends it only when that goes on.
+void covered() {
+    for (const int part : {0, 101, 102, 103, 104}) { // All of it, and each part by itself.
+        World it;
+        it.shown();
+        const auto name = "covered at " + std::to_string(part);
+        {
+            const Cover above(World::place(part));
+            it.paused(name);
+            check(it.now().breaks == 1 && it.panel->interruptions() > it.quiet, name + ": everybody hears of it");
+            it.stays_paused(name);
+            pass(28'000);
+            it.stays_paused(name + " for 28 seconds");
+        }
+        const auto gone = clock_us();
+        it.shown();
+        check(it.now().at >= gone + 95'000, name + ": one look is not enough to go on");
+        check(it.now().loss == PanelLoss::none, name + ": it goes on");
+    }
+    for (const int part : {0, 101, 102, 103, 104}) {
+        World it;
+        it.shown();
+        const Cover above(World::place(part));
+        it.paused("covered for good");
+        pass(30'000);
+        it.ends(PanelLoss::covered, "covered for good at " + std::to_string(part));
+    }
+    for (const int part : {101, 102, 103, 104}) { // No window, but something on the tab itself.
         World it;
         it.shown();
         {
-            const Cover brief(World::place(104));
-            check(it.until([&] { return it.now().state != PanelState::visible; }, 250), "covered counts at once");
+            const Blocker above(part);
+            it.paused("a part that nobody can reach");
+            it.stays_paused("a part that nobody can reach");
         }
-        check(it.until([&] { return it.now().state != PanelState::starting; }, 600) && it.now().state == PanelState::lost && it.now().loss == PanelLoss::covered, "a window that was above Stop for a moment ends it, also when it is gone again");
+        it.shown();
     }
+    { // It comes and goes.
+        World it;
+        it.shown();
+        for (int round = 0; round < 3; ++round) {
+            {
+                const Cover above(World::place(104));
+                it.paused("again");
+                pass(8'000);
+                it.stays_paused("again");
+            }
+            it.shown();
+        }
+        const Cover above(World::place(104));
+        it.paused("again");
+        pass(6'000);
+        it.ends(PanelLoss::covered, "one that comes and goes does not start the clock again");
+    }
+    { // It goes for a whole second.
+        World it;
+        it.shown();
+        for (int round = 0; round < 3; ++round) {
+            {
+                const Cover above(World::place(104));
+                it.paused("later");
+                pass(20'000);
+                it.stays_paused("later");
+            }
+            it.shown();
+            check(it.until([&, since = clock_us(), breaks = it.now().breaks]() mutable {
+                if (const auto now = it.now(); now.breaks != breaks) { breaks = now.breaks; since = clock_us(); } // It folds by itself here, once.
+                return clock_us() - since > 1'500'000;
+            }, 5'000), "it is proven for more than a second");
+        }
+        check(it.now().state == PanelState::visible, "each time of being covered has its own thirty seconds");
+    }
+    { // It folds in between.
+        World it;
+        it.shown();
+        const Cover above(World::place());
+        it.paused("folded while it is covered");
+        pass(20'000);
+        World::press(103);
+        it.stays_paused("folded while it is covered");
+        pass(10'000);
+        it.ends(PanelLoss::covered, "folding does not start the clock again");
+    }
+    { // The lock screen comes while something is in front of it.
+        World it;
+        it.shown();
+        {
+            const Cover above(World::place());
+            it.paused("locked while it is covered");
+            pass(28'000);
+            it.stays_paused("locked while it is covered");
+            it.played->open = false;
+            pass(3'600'000);
+            it.stays_paused("a desktop that is gone");
+            it.played->open = true;
+            it.stays_paused("the next one");
+            pass(20'000);
+            it.stays_paused("the next one has its own thirty seconds");
+        }
+        it.shown();
+    }
+    for (const bool stop : {true, false}) { // What else can happen meanwhile.
+        World it;
+        it.shown();
+        const Cover above(World::place());
+        it.paused("more than one thing");
+        if (stop) World::press(104); else EnableWindow(GetDlgItem(World::window(), 104), FALSE);
+        it.ends(stop ? PanelLoss::stop : PanelLoss::structure, "more than one thing");
+    }
+}
+
+// Both sizes, and everything else that changes how it looks.
+void folds() {
+    const auto size = [](int wide, int high) { const auto at = World::place(); return at.right - at.left == scale(wide, GetDpiForWindow(World::window())) && at.bottom - at.top == scale(high, GetDpiForWindow(World::window())); };
+    const auto same = [](const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; };
+    World it;
+    it.shown();
+    const bool usual = panel::windows_text_scale() == 100 && GetDpiForWindow(World::window()) % 96 == 0; // Otherwise the sizes are rounded, or follow the words.
+    const auto stop = World::place(104), toggle = World::place(103);
+    const auto in_place = [&] { return same(World::place(104), stop) && same(World::place(103), toggle); };
+    check(!usual || size(384, 72), "it starts large");
+    pass(5'000);
+    check(it.until([] { return World::words(103) == L"Show details"; }), "it folds by itself");
+    it.shown();
+    check(it.now().breaks == 1 && (!usual || size(248, 50)) && in_place(), "that is an interruption, and neither button has moved");
+    check(World::words(101) == L"IT support" && World::words(102) == L"View + control" && IsWindowVisible(World::window()), "it still says what it is");
+    it.played->control = false;
+    check(it.until([] { return World::words(102) == L"View only"; }, 400) && it.now().breaks == 1, "and what they can do");
+    World::press(103);
+    it.shown();
+    check(it.now().breaks == 2 && World::words(103) == L"Hide details" && World::words(101).starts_with(L"IT support connected ") && in_place(), "the button makes it large again");
+    pass(120'000);
+    auto last = it.now().sequence;
+    check(it.until([&] { return it.now().sequence >= last + 3; }) && it.now().breaks == 2 && World::words(101).starts_with(L"IT support connected 02:"), "and then it stays");
+    pass(3'600'000);
+    check(it.until([] { return World::words(101).starts_with(L"IT support connected 1:02:"); }), "also after an hour");
+    it.shown();
+    check(it.now().breaks == 3 && in_place(), "when the longer time is measured again, and that is an interruption");
+
+    for (const auto theme : {PanelTheme::dark, PanelTheme::contrast, PanelTheme::windows, PanelTheme::light}) { // What Windows is set to can be the same as one of these.
+        const auto before = it.now();
+        it.played->theme = theme;
+        check(it.until([&] { return it.now().sequence >= before.sequence + 3; }) && it.until([&] { return proven(it.now(), clock_us()); }) && in_place(), "other colors");
+        if (theme == PanelTheme::dark || theme == PanelTheme::contrast) check(it.now().breaks == before.breaks + 1 && it.now().quiet > before.quiet, "take the proof back first");
+    }
+
+    // The same with the mouse, as Windows tells the button about it. No real one is used.
+    const HWND button = GetDlgItem(World::window(), 103), end = GetDlgItem(World::window(), 104);
+    const LPARAM middle = MAKELPARAM(20, 15);
+    auto words = World::words(103);
+    SendMessageW(button, WM_LBUTTONDOWN, MK_LBUTTON, middle);
+    SendMessageW(button, WM_LBUTTONUP, 0, middle);
+    check(World::words(103) != words, "one click, one step");
+    words = World::words(103);
+    SendMessageW(button, WM_LBUTTONDBLCLK, MK_LBUTTON, middle);
+    SendMessageW(button, WM_LBUTTONUP, 0, middle);
+    check(World::words(103) != words, "a quick second click counts as well");
+    check(GetForegroundWindow() != World::window(), "and nobody's keyboard is taken");
+    words = World::words(103);
+    SendMessageW(World::window(), WM_COMMAND, IDCANCEL, 0);
+    SendMessageW(World::window(), WM_COMMAND, IDOK, 0);
+    SendMessageW(World::window(), WM_COMMAND, MAKEWPARAM(104, BN_CLICKED), reinterpret_cast<LPARAM>(button));
+    SendMessageW(World::window(), WM_COMMAND, MAKEWPARAM(104, BN_CLICKED), 0);
+    it.shown();
+    check(World::words(103) == words, "Escape, Enter without the keyboard on it, and a message that fits no button are nothing");
+
+    const auto before = it.now();
+    const auto objects = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    for (int round = 1; round <= 1'000; ++round) {
+        World::press(103);
+        const auto now = it.now();
+        if (now.state != PanelState::visible || now.breaks != before.breaks + round || now.quiet != it.panel->interruptions()) check(false, "folded for the " + std::to_string(round) + ". time");
+    }
+    check(in_place() && it.now().loss == PanelLoss::none, "a thousand times, and nothing has moved and nobody has pressed Stop");
+    check(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= objects + 8, "and nothing is left over");
+
+    // The finger is on Stop while the tab folds, and lets go afterwards.
+    SendMessageW(end, WM_LBUTTONDOWN, MK_LBUTTON, middle);
+    World::press(103);
+    check(it.now().state == PanelState::visible, "it is not pressed yet");
+    SendMessageW(end, WM_LBUTTONUP, 0, middle);
+    check(it.now().state == PanelState::lost && it.now().loss == PanelLoss::stop, "Stop is heard, whatever the tab does meanwhile");
+}
+
+// It folds by itself only when nobody is about to press something.
+void finger() {
+    World it;
+    it.shown();
+    const HWND end = GetDlgItem(World::window(), 104);
+    SendMessageW(end, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 15));
+    pass(6'000);
+    const auto last = it.now().sequence;
+    check(it.until([&] { return it.now().sequence >= last + 3; }) && World::words(103) == L"Hide details", "it waits for the finger");
+    SendMessageW(end, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(500, 500)); // Let go somewhere else, so it was not meant.
+    SendMessageW(end, WM_LBUTTONUP, 0, MAKELPARAM(500, 500));
+    check(it.until([] { return World::words(103) == L"Show details"; }) && it.now().loss == PanelLoss::none, "and folds then");
+}
+
+// Where Windows does not round a window, the tab does it.
+void own_corners() {
+    World it(8'000'000, false);
+    it.shown();
+    const HRGN region = CreateRectRgn(0, 0, 0, 0);
+    check(GetWindowRgn(World::window(), region) == COMPLEXREGION && !PtInRegion(region, 0, 0) && PtInRegion(region, 30, 0), "its corners are cut off");
+    DeleteObject(region);
+    World::press(103);
+    it.shown();
+    SetWindowRgn(World::window(), CreateRectRgn(0, 0, 400, 100), TRUE);
+    it.ends(PanelLoss::structure, "corners that are not cut as they should be");
+}
+
+// What a screen reader is told.
+void aloud() {
+    check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "COM");
+    {
+        World it;
+        it.shown();
+        const auto about = [](int id) {
+            struct Told { std::wstring name; long role = 0, state = 0; } told;
+            panel::ComPtr<IAccessible> object;
+            check(SUCCEEDED(AccessibleObjectFromWindow(GetDlgItem(World::window(), id), static_cast<DWORD>(OBJID_CLIENT), IID_PPV_ARGS(&object))), "it can be read");
+            VARIANT self{}, value{};
+            self.vt = VT_I4;
+            BSTR name = nullptr;
+            if (SUCCEEDED(object->get_accName(self, &name)) && name) told.name = name;
+            SysFreeString(name);
+            if (SUCCEEDED(object->get_accRole(self, &value)) && value.vt == VT_I4) told.role = value.lVal;
+            if (SUCCEEDED(object->get_accState(self, &value)) && value.vt == VT_I4) told.state = value.lVal;
+            return told;
+        };
+        const auto stop = about(104), large = about(103);
+        check(stop.name == L"Stop" && stop.role == ROLE_SYSTEM_PUSHBUTTON, "Stop is a button with that name");
+        check(large.name == L"Hide details" && large.role == ROLE_SYSTEM_PUSHBUTTON && (large.state & STATE_SYSTEM_EXPANDED), "the other one says that the tab is open");
+        check(about(102).name == L"Can see and control this PC" && about(101).name.starts_with(L"IT support connected"), "and both lines can be read");
+        World::press(103);
+        const auto folded = about(103);
+        check(folded.name == L"Show details" && (folded.state & STATE_SYSTEM_COLLAPSED) && !(folded.state & STATE_SYSTEM_EXPANDED), "or folded");
+    }
+    CoUninitialize();
 }
 
 // The helper takes the panel down at the very end.
@@ -264,7 +603,7 @@ void closing() {
 }
 
 void ends() {
-    const auto press = [](int id) { SendMessageW(World::window(), WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(World::window(), id))); };
+    const auto press = World::press;
     const auto one = [](PanelLoss how, const std::string& what, auto&& happens) {
         World it;
         it.shown();
@@ -279,7 +618,7 @@ void ends() {
     one(PanelLoss::structure, "hidden", [] { ShowWindow(World::window(), SW_HIDE); });
     one(PanelLoss::structure, "hidden and shown again", [] { ShowWindow(World::window(), SW_HIDE); Sleep(20); ShowWindow(World::window(), SW_SHOWNOACTIVATE); });
     one(PanelLoss::structure, "a disabled panel", [] { EnableWindow(World::window(), FALSE); });
-    for (const int part : {101, 102, 104}) { // Whatever happens to a single one of its parts.
+    for (const int part : {101, 102, 103, 104}) { // Whatever happens to a single one of its parts.
         const auto name = " part " + std::to_string(part);
         const auto it = [part] { return GetDlgItem(World::window(), part); };
         one(PanelLoss::structure, "a disabled" + name, [&] { EnableWindow(it(), FALSE); });
@@ -287,6 +626,8 @@ void ends() {
         one(PanelLoss::structure, "a moved" + name, [&] { SetWindowPos(it(), nullptr, 3, 3, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); });
         one(PanelLoss::structure, "a smaller" + name, [&] { SetWindowPos(it(), nullptr, 0, 0, 9, 9, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); });
         one(PanelLoss::structure, "another font on" + name, [&] { SendMessageW(it(), WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(SYSTEM_FONT)), TRUE); });
+        one(PanelLoss::structure, "cut off," + name, [&] { SetWindowRgn(it(), CreateRectRgn(0, 0, 30, 10), TRUE); });
+        one(PanelLoss::structure, "drawn by itself," + name, [&] { SetWindowLongPtrW(it(), GWL_STYLE, GetWindowLongPtrW(it(), GWL_STYLE) & ~LONG_PTR{0xF}); });
         one(PanelLoss::structure, "other words on" + name, [&] { // The panel itself writes its title once a second, so this one insists.
             for (const auto end = GetTickCount64() + 400; IsWindowVisible(World::window()) && GetTickCount64() < end; Sleep(1)) SetWindowTextW(it(), L"Help");
         });
@@ -294,18 +635,15 @@ void ends() {
     one(PanelLoss::structure, "moved", [] { SetWindowPos(World::window(), nullptr, 40, 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); });
     one(PanelLoss::structure, "smaller", [] { SetWindowPos(World::window(), nullptr, 0, 0, 60, 40, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); });
     one(PanelLoss::structure, "below the others", [] { SetWindowPos(World::window(), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); });
+    one(PanelLoss::structure, "cut off", [] { SetWindowRgn(World::window(), CreateRectRgn(0, 0, 300, 60), TRUE); });
     one(PanelLoss::structure, "see-through", [] { SetWindowLongPtrW(World::window(), GWL_EXSTYLE, GetWindowLongPtrW(World::window(), GWL_EXSTYLE) | WS_EX_LAYERED); });
 
-    for (const int control : {0, 101, 102, 104}) {
-        World it;
-        it.shown();
-        const Cover above(World::place(control));
-        it.ends(PanelLoss::covered, "covered at " + std::to_string(control));
-    }
     { // One that looks exactly the same, above the real one.
         World it;
         it.shown();
         const Cover forged(World::place(), console_panel_class, L"Frontera");
+        it.paused("a forged panel");
+        pass(30'000);
         it.ends(PanelLoss::covered, "a forged panel");
     }
     { // Covered from the beginning.
@@ -367,44 +705,208 @@ void hangs() {
     Sleep(100);
 }
 
-// The same parts, words, font and places as the panel, for a scaling that this display need not have.
-void picture(const std::filesystem::path& folder) {
-    const auto instance = GetModuleHandleW(nullptr);
-    WNDCLASSW type{};
-    type.hInstance = instance;
-    type.lpfnWndProc = DefWindowProcW;
-    type.hbrBackground = GetSysColorBrush(COLOR_INFOBK);
-    type.lpszClassName = L"Frontera.ConsolePanelPicture";
-    check(RegisterClassW(&type) != 0, "a class");
-    RECT area{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
-    for (const unsigned dpi : {96u, 144u}) {
-        const HWND window = frontera::request_window::create_host(instance, type.lpszClassName, L"Frontera", true, nullptr);
-        const auto title = panel::title_text(4);
-        const auto controls = panel::make_controls(window, instance, title);
-        const HFONT font = frontera::managed_panel::create_font(dpi);
-        const HDC screen = GetDC(window), memory = CreateCompatibleDC(screen);
-        const auto layout = panel::verified_layout({area.left, area.top, area.right, area.bottom}, dpi, screen, font, title);
-        check(layout && panel::arrange(window, controls, *layout, font), "the parts are in their places");
-        pump();
-        BITMAPINFO info{};
-        info.bmiHeader = {sizeof(BITMAPINFOHEADER), static_cast<LONG>(layout->window.width()), static_cast<LONG>(layout->window.height()), 1, 32, BI_RGB, 0, 0, 0, 0, 0};
-        void* bits = nullptr;
-        const HBITMAP bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-        const auto before = SelectObject(memory, bitmap);
-        check(PrintWindow(window, memory, 0) != FALSE, "a picture");
-        GdiFlush();
-        const DWORD bytes = static_cast<DWORD>(layout->window.width() * layout->window.height() * 4), head = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-        const BITMAPFILEHEADER file{0x4D42, head + bytes, 0, 0, head};
-        std::ofstream out(folder / ("panel-" + std::to_string(dpi * 100 / 96) + ".bmp"), std::ios::binary);
-        out.write(reinterpret_cast<const char*>(&file), sizeof(file)).write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(BITMAPINFOHEADER)).write(static_cast<const char*>(bits), bytes);
-        SelectObject(memory, before);
-        DeleteObject(bitmap);
-        DeleteDC(memory);
-        ReleaseDC(window, screen);
-        DestroyWindow(window);
-        DeleteObject(font);
+// ---- pictures
+
+// A ground of our own, so that nothing else of this PC is in a picture. It is there before the tab, and so below it.
+class Ground {
+public:
+    explicit Ground(bool light) {
+        WNDCLASSW type{};
+        type.hInstance = GetModuleHandleW(nullptr);
+        type.lpfnWndProc = [](HWND window, UINT message, WPARAM wparam, LPARAM lparam) -> LRESULT {
+            if (message != WM_PAINT) return DefWindowProcW(window, message, wparam, lparam);
+            PAINTSTRUCT paint{};
+            const HDC dc = BeginPaint(window, &paint);
+            RECT all{};
+            GetClientRect(window, &all);
+            const bool bright = GetWindowLongPtrW(window, GWLP_USERDATA) != 0;
+            for (LONG y = 0; y < all.bottom; ++y) { // A soft slope, as a wallpaper has one.
+                const RECT row{0, y, all.right, y + 1};
+                const int at = static_cast<int>(y * 40 / all.bottom);
+                SetDCBrushColor(dc, bright ? RGB(196 - at, 210 - at, 226 - at / 2) : RGB(62 - at, 74 - at, 98 - at));
+                FillRect(dc, &row, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            }
+            EndPaint(window, &paint);
+            return 0;
+        };
+        type.lpszClassName = L"Frontera.PictureGround";
+        RegisterClassW(&type);
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        const auto third = work.top + (work.bottom - work.top) / 3;
+        at_ = {work.right - 660, third - 100, work.right, third + 100};
+        window_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, type.lpszClassName, L"", WS_POPUP, at_.left, at_.top, at_.right - at_.left, at_.bottom - at_.top, nullptr, nullptr, type.hInstance, nullptr);
+        SetWindowLongPtrW(window_, GWLP_USERDATA, light);
+        SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
     }
+    ~Ground() { DestroyWindow(window_); }
+    Ground(const Ground&) = delete;
+    Ground& operator=(const Ground&) = delete;
+
+    // The tab and a little of the ground around it. Refused when anything else is there.
+    void picture(HWND tab, const std::filesystem::path& file) const {
+        RECT part{};
+        GetWindowRect(tab, &part);
+        InflateRect(&part, 12, 24);
+        const auto alone = [&] {
+            for (HWND above = GetWindow(window_, GW_HWNDPREV); above; above = GetWindow(above, GW_HWNDPREV)) {
+                RECT at{}, common{};
+                DWORD cloaked = 0;
+                DwmGetWindowAttribute(above, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+                if (above != tab && IsWindowVisible(above) && !cloaked && GetWindowRect(above, &at) && IntersectRect(&common, &at, &part)) return false;
+            }
+            return IsWindowVisible(window_) && part.left >= at_.left && part.top >= at_.top && part.right <= at_.right && part.bottom <= at_.bottom;
+        };
+        pump();
+        for (int frame = 0; frame < 4; ++frame) DwmFlush(); // Until the screen shows it.
+        check(alone(), "nothing else is in the picture");
+        const HDC screen = GetDC(nullptr), memory = CreateCompatibleDC(screen);
+        const HBITMAP bitmap = CreateCompatibleBitmap(screen, part.right - part.left, part.bottom - part.top);
+        const auto before = SelectObject(memory, bitmap);
+        BitBlt(memory, 0, 0, part.right - part.left, part.bottom - part.top, screen, part.left, part.top, SRCCOPY);
+        SelectObject(memory, before);
+        DeleteDC(memory);
+        ReleaseDC(nullptr, screen);
+        if (!alone()) { DeleteObject(bitmap); check(false, "nothing else is in the picture"); }
+
+        panel::ComPtr<IWICImagingFactory> factory;
+        panel::ComPtr<IWICBitmap> source;
+        panel::ComPtr<IWICStream> stream;
+        panel::ComPtr<IWICBitmapEncoder> encoder;
+        panel::ComPtr<IWICBitmapFrameEncode> frame;
+        const bool written = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapIgnoreAlpha, &source)) && SUCCEEDED(factory->CreateStream(&stream)) &&
+            SUCCEEDED(stream->InitializeFromFilename(file.c_str(), GENERIC_WRITE)) && SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+            SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) && SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
+            SUCCEEDED(frame->WriteSource(source.Get(), nullptr)) && SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+        DeleteObject(bitmap);
+        check(written, "the picture is written");
+    }
+
+private:
+    HWND window_ = nullptr;
+    RECT at_{};
+};
+
+// The same parts and the same drawing as the tab, for a scale, colors and a mouse that this PC does not have right now.
+struct Shape {
+    unsigned dpi = 96;
+    bool folded = false, control = true;
+    panel::Colors colors = panel::light_colors;
+    int hover = 0, pressed = 0, focused = 0;
+    panel::Corners corners = panel::Corners::system;
+};
+class Model {
+public:
+    explicit Model(const Shape& shape) : shape_(shape) {
+        static Model* shown;
+        shown = this;
+        const auto instance = GetModuleHandleW(nullptr);
+        WNDCLASSW type{};
+        type.hInstance = instance;
+        type.lpfnWndProc = [](HWND window, UINT message, WPARAM wparam, LPARAM lparam) -> LRESULT {
+            if (message == WM_NCCALCSIZE || message == WM_NCPAINT) return 0;
+            if (message == WM_PAINT && shown->letters_) { shown->under(window); return 0; }
+            if (message == WM_DRAWITEM) { shown->part(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam)); return TRUE; }
+            return DefWindowProcW(window, message, wparam, lparam);
+        };
+        type.lpszClassName = L"Frontera.ConsolePanelPicture";
+        RegisterClassW(&type);
+        window = frontera::request_window::create_host(instance, type.lpszClassName, L"Frontera", true, nullptr);
+        const auto controls = panel::make_controls(window, instance, panel::title_text(shape.folded, 268));
+        SetWindowTextW(controls.status, panel::status_text(shape.folded, shape.control));
+        check(drawing_.make(), "Windows can draw");
+        letters_ = panel::Lettering::make(drawing_.words(), shape.dpi, 100);
+        const auto needs = letters_->needs(shape.dpi, shape.folded, 268);
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        layout_ = *panel::dock({work.left, work.top, work.right, work.bottom}, shape.dpi, shape.folded, *needs);
+        if (shape_.corners == panel::Corners::system) shape_.corners = panel::round_window(window, true);
+        DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, &shape.colors.border, sizeof(shape.colors.border));
+        check(panel::arrange(window, controls, layout_, letters_->fonts(), shape_.corners, shape.dpi) && good_, "every part is drawn");
+    }
+    ~Model() { DestroyWindow(window); }
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
+    HWND window = nullptr;
+
+private:
+    void under(HWND at) {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(at, &paint);
+        good_ = drawing_.under(dc, shape_.colors, layout_, shape_.dpi, shape_.folded, shape_.corners, shape_.focused == 104 ? &layout_.stop : shape_.focused == 103 ? &layout_.toggle : nullptr) && good_;
+        EndPaint(at, &paint);
+    }
+    void part(DRAWITEMSTRUCT item) {
+        const auto id = static_cast<int>(item.CtlID);
+        if (shape_.pressed == id) item.itemState |= ODS_SELECTED;
+        wchar_t text[64]{};
+        GetWindowTextW(item.hwndItem, text, ARRAYSIZE(text));
+        good_ = drawing_.part(item, shape_.colors, *letters_, shape_.dpi, shape_.folded, shape_.hover == id, shape_.focused == id, text) && good_;
+    }
+    Shape shape_;
+    panel::Drawing drawing_;
+    std::unique_ptr<panel::Lettering> letters_;
+    panel::Layout layout_;
+    bool good_ = true;
+};
+
+void pictures(const std::filesystem::path& folder) {
+    check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "COM");
+    for (const auto theme : {PanelTheme::light, PanelTheme::dark}) { // The real tab, at the scale of this PC.
+        const std::string name = theme == PanelTheme::light ? "light" : "dark";
+        const Ground ground(theme == PanelTheme::light);
+        World it;
+        it.played->theme = theme;
+        it.shown();
+        const auto last = it.now().sequence;
+        check(it.until([&] { return it.now().sequence >= last + 2; }), "it has these colors now");
+        ground.picture(World::window(), folder / ("real-" + name + "-expanded.png"));
+        World::press(103);
+        it.shown();
+        ground.picture(World::window(), folder / ("real-" + name + "-folded.png"));
+        check(proven(it.now(), clock_us()), "and it is proven while the picture is taken");
+    }
+    // The colors of two of the contrast themes that come with Windows 11, so this PC does not have to change to one.
+    const auto night = panel::contrast_colors([](int index) -> COLORREF {
+        switch (index) {
+        case COLOR_WINDOW: case COLOR_BTNFACE: return RGB(0, 0, 0);
+        case COLOR_BTNTEXT: return RGB(0xFF, 0xEE, 0x32);
+        case COLOR_HIGHLIGHT: return RGB(0xD6, 0xB4, 0xFD);
+        case COLOR_HIGHLIGHTTEXT: return RGB(0x2B, 0x2B, 0x2B);
+        default: return panel::white;
+        }
+    });
+    const auto desert = panel::contrast_colors([](int index) -> COLORREF {
+        switch (index) {
+        case COLOR_WINDOW: case COLOR_BTNFACE: return RGB(0xFF, 0xFA, 0xEF);
+        case COLOR_BTNTEXT: return RGB(0x20, 0x20, 0x20);
+        case COLOR_HIGHLIGHT: return RGB(0x90, 0x39, 0x09);
+        case COLOR_HIGHLIGHTTEXT: return RGB(0xFF, 0xF5, 0xE3);
+        default: return RGB(0x3D, 0x3D, 0x3D);
+        }
+    });
+    struct Named { const char* name; panel::Colors colors; bool light; };
+    for (const auto& theme : {Named{"light", panel::light_colors, true}, Named{"dark", panel::dark_colors, false}, Named{"contrast-night", night, false}, Named{"contrast-desert", desert, true}}) {
+        const Ground ground(theme.light);
+        const auto take = [&](const Shape& shape, const std::string& name) {
+            const Model model(shape);
+            ground.picture(model.window, folder / (std::string(theme.name) + "-" + std::to_string(shape.dpi * 100 / 96) + "-" + name + ".png"));
+        };
+        for (const unsigned dpi : {96u, 144u}) {
+            take({.dpi = dpi, .folded = true, .colors = theme.colors}, "folded");
+            take({.dpi = dpi, .folded = false, .colors = theme.colors}, "expanded");
+            take({.dpi = dpi, .folded = true, .colors = theme.colors, .hover = 104}, "folded-hover-stop");
+        }
+        take({.folded = false, .colors = theme.colors, .hover = 103}, "expanded-hover-toggle");
+        take({.folded = false, .colors = theme.colors, .hover = 104, .pressed = 104}, "expanded-pressed-stop");
+        take({.folded = false, .control = false, .colors = theme.colors, .focused = 104}, "expanded-view-only-focus-stop");
+        take({.folded = true, .control = false, .colors = theme.colors, .focused = 103}, "folded-view-only-focus-toggle");
+        take({.folded = false, .colors = theme.colors, .corners = panel::Corners::own}, "expanded-windows-10");
+        take({.folded = true, .colors = theme.colors, .corners = panel::Corners::own}, "folded-windows-10");
+    }
+    CoUninitialize();
 }
 
 } // namespace
@@ -412,9 +914,11 @@ void picture(const std::filesystem::path& folder) {
 int main(int count, char** arguments) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
-        if (count == 3 && std::string_view(arguments[1]) == "--picture") { picture(arguments[2]); return 0; }
+        if (count == 3 && std::string_view(arguments[1]) == "--picture") { pictures(arguments[2]); return 0; }
         rules();
         layouts();
+        colors();
+        states();
         DWORD session = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &session);
         if (!ordinary_desktop(session)) { // Nobody can see a window now, so none of them can be proven.
@@ -423,7 +927,11 @@ int main(int count, char** arguments) {
         }
         shows();
         comes_and_goes();
-        brief_covers();
+        covered();
+        folds();
+        finger();
+        own_corners();
+        aloud();
         closing();
         ends();
         hangs();
