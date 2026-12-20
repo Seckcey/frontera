@@ -526,15 +526,15 @@ void edge() {
     check(moved.top == first.top + 80 && moved.right == first.right && it.now().breaks == 1, "vertical movement, one interruption");
     World::press(105);
     it.shown();
-    const auto small = World::place();
-    check(it.now().breaks == 2 && !IsWindowVisible(stop) && IsWindowVisible(fold) && small.right - small.left < moved.right - moved.left &&
+    const auto handle_place = World::place();
+    check(it.now().breaks == 2 && !IsWindowVisible(stop) && IsWindowVisible(fold) && handle_place.right - handle_place.left < moved.right - moved.left &&
           World::words(105) == handle_text(true) && it.now().control, "only a proven, labeled handle counts");
     SendMessageW(fold, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 12));
     SendMessageW(fold, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(10, 36));
     check(it.now().state == PanelState::starting, "moving the handle withdraws proof too");
     SendMessageW(fold, WM_CANCELMODE, 0, 0);
     it.shown();
-    check(!IsWindowVisible(stop) && World::place().top == small.top + 24 && it.now().breaks == 3,
+    check(!IsWindowVisible(stop) && World::place().top == handle_place.top + 24 && it.now().breaks == 3,
           "a canceled drag leaves the handle where it was dropped and never clicks it");
     it.played->control = false;
     check(it.until([&] { return !it.now().control && World::words(105) == handle_text(false); }), "view only is visible on the handle too");
