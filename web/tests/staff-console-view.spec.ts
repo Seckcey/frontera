@@ -983,7 +983,7 @@ test('input is numbered without gaps, its time never goes back, and it stays bel
 const CHANGED_WHILE_TYPING = 'Windows changed the sign-in screen while you were typing. Some characters may already be in the box. Click the screen, clear the box and type it again.';
 const CHECK_SIGN_IN = 'Check the sign-in screen before continuing. Some keys may not have arrived. Click the screen to control it.';
 const SLOW = 'Connection is slow. Waiting for the picture…';
-const PAUSED = 'Your keyboard and mouse are paused for a moment, until the connection has recovered.';
+const PAUSED = 'Keyboard and mouse are paused until the connection recovers.';
 const IMPOSSIBLE = 'This key cannot be sent. Use another key or type at the computer.';
 const SHORTCUT = 'Ctrl, Alt and Windows-key shortcuts are not sent to the computer.';
 const ESCAPED = 'Keyboard released. Click the screen to control it again. Esc is not sent to the computer.';

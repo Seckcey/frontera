@@ -43,7 +43,7 @@ const PAGE_CHANGED = 'Windows changed the sign-in screen. Click it, then check w
 const CHANGED_WHILE_TYPING = 'Windows changed the sign-in screen while you were typing. Some characters may already be in the box. Click the screen, clear the box and type it again.';
 const CHECK_SIGN_IN = 'Check the sign-in screen before continuing. Some keys may not have arrived. Click the screen to control it.';
 export const SLOW = 'Connection is slow. Waiting for the picture…';
-export const PAUSED = 'Your keyboard and mouse are paused for a moment, until the connection has recovered.';
+export const PAUSED = 'Keyboard and mouse are paused until the connection recovers.';
 
 // A pause that is over by then is not worth a word. The host needs this long at least to say that it listens again.
 const TELL_PAUSE_MS = 400;

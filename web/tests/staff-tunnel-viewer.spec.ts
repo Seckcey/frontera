@@ -2051,7 +2051,7 @@ test('no status sentence moves a button or the picture while a session is live',
     `Windows sign-in. Typing a password needs a physical keyboard. Sign in from a computer.${stop}`,
     'Typing stopped. Some keys may not have arrived. Click the screen, clear the password box and type it again.',
     'Connection is slow. Waiting for the picture…',
-    'Your keyboard and mouse are paused for a moment, until the connection has recovered.',
+    'Keyboard and mouse are paused until the connection recovers.',
     'Windows changed the sign-in screen while you were typing. Some characters may already be in the box. Click the screen, clear the box and type it again.',
     'Check the sign-in screen before continuing. Some keys may not have arrived. Click the screen to control it.',
     "Waiting for the computer's screen. Something may be covering its Stop button. Windows may also be showing an administrator prompt, which only somebody at the computer can answer.",
@@ -2360,8 +2360,8 @@ test('a pause says so above a picture that stays clear, and moves nothing', asyn
   await pause(true);
   const cover = page.locator('#ft-cover');
   await expect(page.locator('#ft-root')).toHaveAttribute('data-line', 'paused');
-  await expect(cover).toHaveText('Your keyboard and mouse are paused for a moment, until the connection has recovered.');
-  await expect(page.locator('#ft-status')).toHaveText('Your keyboard and mouse are paused for a moment, until the connection has recovered.');
+  await expect(cover).toHaveText('Keyboard and mouse are paused until the connection recovers.');
+  await expect(page.locator('#ft-status')).toHaveText('Keyboard and mouse are paused until the connection recovers.');
   const [clear, words, stage] = await page.evaluate(() => [getComputedStyle(document.getElementById('ft-cover')!).backgroundColor, document.querySelector('#ft-cover > p')!.getBoundingClientRect().top, document.getElementById('ft-stage')!.getBoundingClientRect().top] as const);
   expect([clear, words - stage < 40]).toEqual(['rgba(0, 0, 0, 0)', true]);
   expect(await boxes(page)).toEqual(before);
