@@ -112,7 +112,7 @@ private:
         if (!said_aloud_) return;
         VARIANT state{};
         state.vt = VT_I4;
-        state.lVal = STATE_SYSTEM_FOCUSABLE | (fold_.folded ? STATE_SYSTEM_COLLAPSED : STATE_SYSTEM_EXPANDED) | (focused() == controls_.toggle ? STATE_SYSTEM_FOCUSED : 0);
+        state.lVal = STATE_SYSTEM_FOCUSABLE | (folded_ ? STATE_SYSTEM_COLLAPSED : STATE_SYSTEM_EXPANDED) | (focused() == controls_.toggle ? STATE_SYSTEM_FOCUSED : 0);
         if (SUCCEEDED(said_aloud_->SetHwndProp(controls_.toggle, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, PROPID_ACC_STATE, state)))
             NotifyWinEvent(EVENT_OBJECT_STATECHANGE, controls_.toggle, OBJID_CLIENT, CHILDID_SELF);
     }
@@ -129,7 +129,7 @@ private:
         if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
         window_ = request_window::create_host(instance, console_panel_class, L"Frontera", true, this);
         if (!window_) return false;
-        title_ = panel::title_text(false, 0);
+        title_ = panel::title_text(folded_, 0);
         controls_ = panel::make_controls(window_, instance, title_);
         if (!controls_.title || !controls_.status || !controls_.toggle || !controls_.stop || !drawing_.make()) return false;
         for (const auto button : {controls_.toggle, controls_.stop}) {
@@ -150,7 +150,7 @@ private:
         UINT dpi = 0;
         unsigned text_scale = 0;
         panel::Colors colors;
-        bool folded = false, hours = false; // After an hour the time needs more room.
+        bool folded = false;
         bool operator==(const Place&) const = default;
     };
     std::optional<Place> find_place() const {
@@ -158,7 +158,7 @@ private:
         const auto monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
         if (!monitor || !GetMonitorInfoW(monitor, &info) || !(info.dwFlags & MONITORINFOF_PRIMARY)) return std::nullopt;
         const auto rect = [](const RECT& it) { return Rect{it.left, it.top, it.right, it.bottom}; };
-        const Place place{monitor, rect(info.rcMonitor), rect(info.rcWork), GetDpiForWindow(window_), panel::windows_text_scale(), colors(), fold_.folded, !fold_.folded && shown_for(world_.clock()) >= 3'600};
+        const Place place{monitor, rect(info.rcMonitor), rect(info.rcWork), GetDpiForWindow(window_), panel::windows_text_scale(), colors(), folded_};
         return place.dpi && managed_panel::contains(place.bounds, place.work) ? std::optional(place) : std::nullopt;
     }
     panel::Colors colors() const {
@@ -190,7 +190,7 @@ private:
             return false;
         }
         auto letters = panel::Lettering::make(drawing_.words(), place.dpi, place.text_scale);
-        const auto needs = letters ? letters->needs(place.dpi, place.folded, shown_for(world_.clock())) : std::nullopt;
+        const auto needs = letters ? letters->needs(place.dpi, place.folded) : std::nullopt;
         const auto layout = needs ? panel::dock(place.work, place.dpi, place.folded, *needs) : std::nullopt;
         if (!layout) return false;
         drawn_as_ = place;
@@ -292,8 +292,6 @@ private:
             shared_->evidence.beat = at;
         }
         if (!ground()) return leave();
-        // Nobody finds the button gone under the finger. It folds a moment later then.
-        if (shown_at_ && state() == PanelState::visible && !GetCapture()) fold_.pass(at - shown_at_);
         const auto place = find_place();
         if (!place || !place_ || *place != *place_) { // Another size, color, display, scale or task bar. The tab starts over.
             doubt();
@@ -361,7 +359,7 @@ private:
     void press(HWND button) {
         if (button == controls_.stop) lose(PanelLoss::stop);
         if (button != controls_.toggle || state() == PanelState::lost) return;
-        fold_.use();
+        folded_ = !folded_;
         look();
     }
 
@@ -438,7 +436,7 @@ private:
     panel::Drawing drawing_;
     std::unique_ptr<panel::Lettering> letters_;
     panel::Corners corners_ = panel::Corners::own;
-    panel::Fold fold_;
+    bool folded_ = true; // Only somebody who uses the button changes it.
     panel::Covering covering_;
     std::wstring title_, status_;
     std::optional<Place> place_, drawn_as_; // The second one stays while the first one is being changed.

@@ -96,17 +96,17 @@ public:
         return SUCCEEDED(factory_->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()), format, 10'000.0f, 10'000.0f, &made)) ? made : nullptr;
     }
     // Nothing when one of them has no size, which no word of this tab has.
-    std::optional<Needs> needs(unsigned dpi, bool folded, std::uint64_t seconds) const {
+    std::optional<Needs> needs(unsigned dpi, bool folded) const {
         const auto size = [this](std::wstring_view text, IDWriteTextFormat* format) {
             const auto made = line(text, format);
             DWRITE_TEXT_METRICS room{};
             return made && SUCCEEDED(made->GetMetrics(&room)) ? Size{static_cast<std::int64_t>(room.width + 0.999f), static_cast<std::int64_t>(room.height + 0.999f)} : Size{};
         };
-        const auto title = size(folded ? short_title : long_title, strong()), time = folded ? Size{} : size(seconds < 3'600 ? L"00:00" : L"00:00:00", this->time());
+        const auto title = size(folded ? short_title : long_title, strong()), time = folded ? Size{} : size(L"00:00:00", this->time());
         const auto may = size(status_text(folded, true), fine()), only = size(status_text(folded, false), fine()), stop = size(stop_text, strong());
         for (const auto& one : {title, may, only, stop}) if (!one.width || !one.height) return std::nullopt;
         if (!folded && !time.width) return std::nullopt;
-        // Both words about what can be done have room, so the tab does not change when that does.
+        // Whatever can be done has room, and so has a time of some hours. The tab does not change when those do.
         return Needs{{title.width + (folded ? 0 : scale(12, dpi) + time.width), title.height}, {std::max(may.width, only.width), std::max(may.height, only.height)}, stop};
     }
 
