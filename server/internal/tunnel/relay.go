@@ -468,7 +468,7 @@ func (h *audienceHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectSocket(conn)
 		return
 	}
-	lc := newLaneConn(conn, h.role, lane)
+	lc := newLaneConn(conn, h.role, lane, sess.limits)
 	lc.paired = paired
 	if !hub.attach(lc) {
 		sess.Disconnect(h.role, lane, hub.now())
@@ -680,13 +680,14 @@ type laneConn struct {
 	aborted         bool
 	maxInFrameBytes int
 	maxOutQueueByte int64
+	burstFrames     float64
 	queuedBytes     atomic.Int64
 	inFrames        atomic.Uint64
 	inBytes         atomic.Uint64
 	faulted         bool
 }
 
-func newLaneConn(conn laneSocket, role Role, lane Lane) *laneConn {
+func newLaneConn(conn laneSocket, role Role, lane Lane, limits payloadLimits) *laneConn {
 	if lane == LaneControl {
 		return &laneConn{
 			conn: conn, role: role, lane: lane,
@@ -700,7 +701,7 @@ func newLaneConn(conn laneSocket, role Role, lane Lane) *laneConn {
 	if role == RoleHost {
 		maxIn, maxOut = MaxHostMediaBytes, int64(maxHostOutQueue)
 	}
-	lc := &laneConn{conn: conn, role: role, lane: lane, sendCh: make(chan []byte, mediaQueueDepth), maxInFrameBytes: maxIn, maxOutQueueByte: maxOut}
+	lc := &laneConn{conn: conn, role: role, lane: lane, sendCh: make(chan []byte, limits.queuedFrames), maxInFrameBytes: maxIn, maxOutQueueByte: maxOut, burstFrames: limits.burstFrames}
 	if role == RoleViewer {
 		lc.replyWake = make(chan struct{}, 1)
 	}
@@ -1173,7 +1174,7 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 					}
 					return
 				}
-				if err := h.writeWithTimeout(laneCtx, lc.conn, typ, msg, min(writeTimeout, rem)); err != nil {
+				if err := h.writeWithTimeout(laneCtx, lc.conn, typ, msg, rem); err != nil {
 					now := h.now()
 					h.syncState(now)
 					if !h.isStopping() {
@@ -1203,7 +1204,7 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 				h.syncState(h.now())
 				continue
 			}
-			if err := h.writeWithTimeout(laneCtx, lc.conn, msgType, msg, rem); err != nil {
+			if err := h.writeControl(laneCtx, lc.conn, msg, rem); err != nil {
 				h.mu.Lock()
 				lc.abortSendLocked()
 				h.mu.Unlock()
@@ -1281,9 +1282,9 @@ func laneRateLimits(lc *laneConn) (rateBucket, rateBucket, uint64, uint64) {
 		return newRateBucket(ctrlBurstFrames, ctrlFramesPerSec), newRateBucket(ctrlBurstBytes, ctrlBytesPerSec), maxCtrlFrames, maxCtrlBytes
 	}
 	if lc.role == RoleHost {
-		return newRateBucket(mediaBurstFrames, mediaFramesPerSec), newRateBucket(hostBurstBytes, hostBytesPerSec), maxMediaFrames, maxMediaBytes
+		return newRateBucket(lc.burstFrames, mediaFramesPerSec), newRateBucket(hostBurstBytes, hostBytesPerSec), maxMediaFrames, maxMediaBytes
 	}
-	return newRateBucket(mediaBurstFrames, mediaFramesPerSec), newRateBucket(viewerBurstBytes, viewerBytesPerSec), maxMediaFrames, maxMediaBytes
+	return newRateBucket(lc.burstFrames, mediaFramesPerSec), newRateBucket(viewerBurstBytes, viewerBytesPerSec), maxMediaFrames, maxMediaBytes
 }
 
 func (h *sessionHub) recordControlFault(lc *laneConn, now time.Time) bool {
@@ -1422,12 +1423,32 @@ func (h *sessionHub) forwardMedia(srcRole Role, payload []byte) bool {
 	}
 	dst := h.lanes[1-roleIdx(srcRole)][1]
 	sz := int64(len(payload))
-	if dst == nil || dst.sendClosed || len(dst.sendCh) >= mediaQueueDepth || dst.queuedBytes.Load()+sz > dst.maxOutQueueByte {
+	if dst == nil || dst.sendClosed || len(dst.sendCh) >= cap(dst.sendCh) || dst.queuedBytes.Load()+sz > dst.maxOutQueueByte {
 		return false
 	}
 	dst.queuedBytes.Add(sz)
 	dst.sendCh <- payload
 	return true
+}
+
+// writeControl gives an ordinary frame the time that it has left. One that is still on its way when Stop begins gets no more of
+// Stop's time than any ordinary write always had, so that a silent line cannot hold up the end.
+func (h *sessionHub) writeControl(parent context.Context, conn laneSocket, payload []byte, timeout time.Duration) error {
+	if timeout > writeTimeout {
+		ctx, cancel := context.WithCancel(parent)
+		defer cancel()
+		defer context.AfterFunc(h.mediaCtx, func() { // Over as soon as Stop begins, or the session.
+			left := time.NewTimer(writeTimeout)
+			defer left.Stop()
+			select {
+			case <-left.C:
+				cancel()
+			case <-ctx.Done():
+			}
+		})()
+		parent = ctx
+	}
+	return h.writeWithTimeout(parent, conn, websocket.MessageText, payload, timeout)
 }
 
 func (h *sessionHub) writeWithTimeout(parent context.Context, conn laneSocket, typ websocket.MessageType, payload []byte, timeout time.Duration) error {
@@ -1512,7 +1533,7 @@ func (s *Session) mediaWriteBudget() (time.Duration, bool) {
 	if rem <= 0 {
 		return 0, false
 	}
-	return rem, true
+	return min(s.limits.write, rem), true
 }
 
 func (s *Session) ctrlWriteBudget(kind ctrlFrameKind, role Role) (time.Duration, bool) {
@@ -1571,7 +1592,7 @@ func (s *Session) ctrlWriteBudget(kind ctrlFrameKind, role Role) (time.Duration,
 	if rem <= 0 {
 		return 0, false
 	}
-	return min(writeTimeout, rem), true
+	return min(s.limits.write, rem), true
 }
 
 func sessionRoleSignKey(s *Session, role Role) []byte {

@@ -7,10 +7,9 @@ import (
 
 // A PC can offer sessions that follow its Windows screen, also while it is locked and before anybody has signed in. Such a
 // registration says with each poll whether a new session may begin, and under which number. The number goes up with everything
-// that matters at the PC, so a session asked for under an earlier one can never begin. Registrations and requests without the
-// payload below are the older kind, and neither kind ever serves the other.
+// that matters at the PC, so a session asked for under an earlier one can never begin. Registrations and requests without a console
+// payload are the older kind. What the PC's parts speak decides the payload, and no kind ever serves another.
 const (
-	staffTunnelConsolePayload   = "frontera_console_v1"
 	staffTunnelConsoleFreshness = 3 * time.Second
 	staffTunnelConsoleChecking  = "checking"
 	staffTunnelConsolePrelogon  = "prelogon"
@@ -49,13 +48,6 @@ func validStaffTunnelConsoleState(state string) bool {
 	}
 }
 
-func staffTunnelPayload(console bool) string {
-	if console {
-		return staffTunnelConsolePayload
-	}
-	return ""
-}
-
 // acceptConsoleReportLocked takes one report in order. A session that has not begun yet ends with the number it was asked for, or
 // when the PC says that it may not begin, or is busy with another one. It has begun when the PC says so and names it, which is later
 // than its keys. From then on it asks for its own authority elsewhere.
@@ -66,7 +58,7 @@ func (h *StaffTunnelHandler) acceptConsoleReportLocked(now time.Time, req staffT
 	}
 	h.online.report = staffTunnelConsoleReport{state: req.consoleState, revision: req.admissionRevision, sequence: req.reportSeq, at: now}
 	cur := h.attempt
-	if cur == nil || !cur.console || cur.enrollment != h.online.enrollment || cur.begun {
+	if cur == nil || !cur.payload.Console() || cur.enrollment != h.online.enrollment || cur.begun {
 		return staffTunnelRetireWork{}, true
 	}
 	same, named := cur.admissionRevision == req.admissionRevision, cur.id == req.attempt
@@ -84,7 +76,7 @@ func (h *StaffTunnelHandler) acceptConsoleReportLocked(now time.Time, req staffT
 
 // voidConsoleReportLocked is called when a session ends, however far it got. What the PC said before that lets nobody in any more.
 func (h *StaffTunnelHandler) voidConsoleReportLocked(ended *staffTunnelAttempt) {
-	if ended.console && h.online != nil {
+	if ended.payload.Console() && h.online != nil {
 		h.online.report.at = time.Time{}
 	}
 }
@@ -109,7 +101,7 @@ func (h *StaffTunnelHandler) consoleStatusLocked(now time.Time) staffTunnelRespo
 	state, ready := h.consoleStateLocked(now)
 	resp := staffTunnelResponse{
 		State:             "waiting",
-		Payload:           staffTunnelConsolePayload,
+		Payload:           h.online.payload,
 		ConsoleState:      state,
 		AdmissionRevision: h.online.report.revision,
 	}
@@ -120,7 +112,7 @@ func (h *StaffTunnelHandler) consoleStatusLocked(now time.Time) staffTunnelRespo
 	return resp
 }
 
-// takeConsoleFields checks what belongs to this payload alone and takes it out, so that everything else is checked as ever.
+// takeConsoleFields checks what belongs to the console payloads alone and takes it out, so that everything else is checked as ever.
 func takeConsoleFields(req staffTunnelRequest, resp *staffTunnelResponse) (staffTunnelResponse, bool) {
 	taken := staffTunnelResponse{
 		Payload:           resp.Payload,
@@ -133,19 +125,19 @@ func takeConsoleFields(req staffTunnelRequest, resp *staffTunnelResponse) (staff
 		return staffTunnelResponse{}, false
 	}
 	none := taken == (staffTunnelResponse{})
-	if resp.Registration != nil && (resp.Registration.Payload != staffTunnelPayload(req.console) || (resp.Registration.AdmissionRevision != 0) != req.console) {
+	if resp.Registration != nil && (resp.Registration.Payload != req.payload || (resp.Registration.AdmissionRevision != 0) != req.payload.Console()) {
 		return staffTunnelResponse{}, false
 	}
-	if resp.Bootstrap != nil && resp.Bootstrap.Payload != staffTunnelPayload(req.console) {
+	if resp.Bootstrap != nil && resp.Bootstrap.Payload != req.payload {
 		return staffTunnelResponse{}, false
 	}
 	switch {
-	case req.op == "poll" && req.console:
-		return taken, taken.Payload == staffTunnelConsolePayload && taken.ConsoleState == "" &&
+	case req.op == "poll" && req.payload.Console():
+		return taken, taken.Payload == req.payload && taken.ConsoleState == "" &&
 			taken.AdmissionRevision == req.admissionRevision && taken.ReportSeq == req.reportSeq
 	case req.op == "status" && !none:
 		ready := staffTunnelConsoleAdmits(taken.ConsoleState)
-		return taken, taken.Payload == staffTunnelConsolePayload && taken.ReportSeq == 0 && validStaffTunnelConsoleState(taken.ConsoleState) &&
+		return taken, taken.Payload.Console() && taken.ReportSeq == 0 && validStaffTunnelConsoleState(taken.ConsoleState) &&
 			(resp.State == "waiting" || resp.State == "ready") && ready == (resp.State == "ready") && (!ready || taken.AdmissionRevision != 0)
 	default:
 		return taken, none

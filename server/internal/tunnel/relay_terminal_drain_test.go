@@ -86,8 +86,8 @@ func terminalTestConfirmedHub(t *testing.T) (*sessionHub, *laneConn, *terminalTe
 	// Register without a watchdog so the drain must stage Ended.
 	r.hubs[sess.ID()] = hub
 	viewerSocket, hostSocket := newTerminalTestSocket(), newTerminalTestSocket()
-	viewerLane := newLaneConn(viewerSocket, RoleViewer, LaneControl)
-	hostLane := newLaneConn(hostSocket, RoleHost, LaneControl)
+	viewerLane := newLaneConn(viewerSocket, RoleViewer, LaneControl, sess.limits)
+	hostLane := newLaneConn(hostSocket, RoleHost, LaneControl, sess.limits)
 	if !hub.attach(viewerLane) || !hub.attach(hostLane) {
 		t.Fatal("attach terminal test lanes")
 	}

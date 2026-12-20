@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"time"
+
+	"github.com/Seckcey/frontera/server/internal/tunnel"
 )
 
 const staffTunnelPendingLeaseLifetime = 15 * time.Second
@@ -13,7 +15,7 @@ type staffTunnelAdmission struct {
 	lease      [staffTunnelKeyBytes]byte
 	openNonce  [staffTunnelKeyBytes]byte
 	enrollment Enrollment
-	console    bool
+	payload    tunnel.Payload            // What these parts speak. Nothing under this admission ever has another one.
 	candidate  [staffTunnelKeyBytes]byte // The PC's installed parts, as Milepost has approved them.
 }
 
@@ -55,11 +57,11 @@ func (h *StaffTunnelHandler) openRegistrationLocked(req staffTunnelRequest, leas
 	case h.pendingLease != nil:
 		admission = h.pendingLease.staffTunnelAdmission
 	case !h.registrationSettlingLocked() && (h.retiredLease.enrollment != req.enrollment || h.retiredLease.openNonce != req.nonce):
-		admission = staffTunnelAdmission{lease: lease, openNonce: req.nonce, enrollment: req.enrollment, console: req.console, candidate: req.candidate}
+		admission = staffTunnelAdmission{lease: lease, openNonce: req.nonce, enrollment: req.enrollment, payload: req.payload, candidate: req.candidate}
 		h.pendingLease = &staffTunnelPendingLease{staffTunnelAdmission: admission, until: now.Add(staffTunnelPendingLeaseLifetime)}
 	}
 	if admission.enrollment != req.enrollment || admission.openNonce != req.nonce ||
-		admission.console != req.console || admission.candidate != req.candidate {
+		admission.payload != req.payload || admission.candidate != req.candidate {
 		return staffTunnelResponse{State: staffTunnelUnavailableState}
 	}
 	return staffTunnelLeaseResponse(req, "opened", admission.lease)
@@ -123,8 +125,8 @@ func staffTunnelLeaseResponse(req staffTunnelRequest, state string, lease [staff
 		Generation:        req.enrollment.Generation,
 		RetiredGeneration: req.retiredGeneration,
 	}
-	if req.console {
-		resp.Payload = staffTunnelConsolePayload
+	if req.payload.Console() {
+		resp.Payload = req.payload
 		resp.CandidateSHA256 = hex.EncodeToString(req.candidate[:])
 	}
 	return resp

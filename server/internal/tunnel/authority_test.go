@@ -240,7 +240,7 @@ func acquireLeaseHelper(t *testing.T, authPub ed25519.PublicKey, sess *Session, 
 	if lease.Type != TypeLease || lease.Role != role || lease.Seq != seq || lease.Nonce != nonce || lease.Digest != digest {
 		t.Fatalf("unexpected lease fields: %+v", lease)
 	}
-	if lease.TTLMs <= 0 || lease.TTLMs > MaxLeaseTTLMs {
+	if lease.TTLMs <= 0 || lease.TTLMs > sess.limits.lease.Milliseconds() {
 		t.Fatalf("invalid lease ttlMs=%d", lease.TTLMs)
 	}
 	return lease

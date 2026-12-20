@@ -109,7 +109,7 @@ type staffTunnelAttempt struct {
 	sessionID         string
 	grantExpiry       time.Time
 	renewalChallenge  DeviceChallenge
-	console           bool
+	payload           tunnel.Payload
 	candidate         [staffTunnelKeyBytes]byte
 	admissionRevision uint64 // The number that it was asked for under.
 	heard             bool   // Console: the PC has named this one as the one it starts.
@@ -120,7 +120,7 @@ func (a *staffTunnelAttempt) matchesIdentity(req staffTunnelRequest) bool {
 	return a != nil && a.id == req.attempt && a.actor == req.actor && a.role == req.role &&
 		a.enrollment.Destination == req.enrollment.Destination &&
 		a.enrollment.DeviceKeyHash == req.enrollment.DeviceKeyHash &&
-		(a.console == req.console || req.op == "stop")
+		(a.payload == req.payload || req.op == "stop")
 }
 
 func (a *staffTunnelAttempt) hostRegistered() bool {
@@ -639,7 +639,7 @@ func (h *StaffTunnelHandler) applyConsoleLocked(ctx context.Context, req staffTu
 	h.lockedGeneration = req.enrollment.Generation
 	h.lockedUntil = now.Add(consoleLockLifetime)
 	var work staffTunnelRetireWork
-	if h.online != nil && !h.online.console && h.online.enrollment.Generation == req.enrollment.Generation {
+	if h.online != nil && !h.online.payload.Console() && h.online.enrollment.Generation == req.enrollment.Generation {
 		h.online.awaitingPoll = true
 		// A launch requested for the old desktop must not outlive the lock.
 		// Connected sessions retain their ordinary signed cleanup and receipt path.
@@ -654,7 +654,7 @@ func (h *StaffTunnelHandler) applyConsoleLocked(ctx context.Context, req staffTu
 
 func (h *StaffTunnelHandler) consoleLocked(now time.Time, generation uint64) bool {
 	// A console registration says for itself what may begin, and better. An old report never holds it up.
-	return h.lockedGeneration == generation && now.Before(h.lockedUntil) && (h.online == nil || !h.online.console)
+	return h.lockedGeneration == generation && now.Before(h.lockedUntil) && (h.online == nil || !h.online.payload.Console())
 }
 
 func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelRequest) staffTunnelResponse {
@@ -667,7 +667,7 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 	now := h.now()
 	work := h.expireTimestampsLocked(now)
 	if h.online == nil {
-		if h.pendingLease == nil || !h.pendingLease.matches(req.enrollment, req.lease) || h.pendingLease.console != req.console || h.registrationSettlingLocked() {
+		if h.pendingLease == nil || !h.pendingLease.matches(req.enrollment, req.lease) || h.pendingLease.payload != req.payload || h.registrationSettlingLocked() {
 			h.mu.Unlock()
 			h.runRetireWork(work)
 			return unavailable
@@ -675,23 +675,23 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 		h.online = &staffTunnelOnline{
 			staffTunnelAdmission: h.pendingLease.staffTunnelAdmission,
 			expiresAt:            now.Add(milepostOnlineLifetime),
-			awaitingPoll:         !req.console && h.consoleLocked(now, req.enrollment.Generation),
+			awaitingPoll:         !req.payload.Console() && h.consoleLocked(now, req.enrollment.Generation),
 		}
 		h.pendingLease = nil
-		if req.console {
+		if req.payload.Console() {
 			_, _ = h.acceptConsoleReportLocked(now, req)
 		}
 		h.mu.Unlock()
 		h.runRetireWork(work)
 		return registeredStaffTunnelResponse(req)
 	}
-	if h.online.superseded || !h.online.matches(req.enrollment, req.lease) || h.online.console != req.console {
+	if h.online.superseded || !h.online.matches(req.enrollment, req.lease) || h.online.payload != req.payload {
 		h.mu.Unlock()
 		h.runRetireWork(work)
 		return unavailable
 	}
 	var ended staffTunnelRetireWork
-	if req.console {
+	if req.payload.Console() {
 		var inOrder bool
 		if ended, inOrder = h.acceptConsoleReportLocked(now, req); !inOrder {
 			h.mu.Unlock()
@@ -711,8 +711,8 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 			Role:      cur.role,
 			Challenge: hex.EncodeToString(cur.ticket.Challenge.SigningBytes()),
 		}
-		if req.console {
-			resp.Payload, resp.AdmissionRevision, resp.ReportSeq = staffTunnelConsolePayload, req.admissionRevision, req.reportSeq
+		if req.payload.Console() {
+			resp.Payload, resp.AdmissionRevision, resp.ReportSeq = req.payload, req.admissionRevision, req.reportSeq
 		}
 		h.mu.Unlock()
 		h.runRetireWork(work)
@@ -726,8 +726,8 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 
 func registeredStaffTunnelResponse(req staffTunnelRequest) staffTunnelResponse {
 	resp := staffTunnelResponse{State: "registered"}
-	if req.console {
-		resp.Payload, resp.AdmissionRevision, resp.ReportSeq = staffTunnelConsolePayload, req.admissionRevision, req.reportSeq
+	if req.payload.Console() {
+		resp.Payload, resp.AdmissionRevision, resp.ReportSeq = req.payload, req.admissionRevision, req.reportSeq
 	}
 	return resp
 }
@@ -758,7 +758,7 @@ func (h *StaffTunnelHandler) applyStatus(req staffTunnelRequest) staffTunnelResp
 		h.runRetireWork(genWork)
 		return unavailable
 	}
-	if h.online.console {
+	if h.online.payload.Console() {
 		resp := h.consoleStatusLocked(now)
 		h.mu.Unlock()
 		h.runRetireWork(work)
@@ -800,11 +800,11 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			return unavailable
 		}
 		if req.enrollment != h.online.enrollment || h.attempt != nil || h.online.awaitingPoll ||
-			h.consoleLocked(now, req.enrollment.Generation) || h.online.console != req.console {
+			h.consoleLocked(now, req.enrollment.Generation) || h.online.payload != req.payload {
 			h.mu.Unlock()
 			return unavailable
 		}
-		if req.console { // Exactly what Milepost has shown, or nothing. Nobody waits for an earlier session to end.
+		if req.payload.Console() { // Exactly what Milepost has shown, or nothing. Nobody waits for an earlier session to end.
 			if _, ready := h.consoleStateLocked(now); !ready || h.online.report.revision != req.admissionRevision {
 				h.mu.Unlock()
 				return unavailable
@@ -828,7 +828,7 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			role:       req.role,
 			enrollment: req.enrollment,
 			phase:      attemptPhaseConnecting,
-			console:    req.console,
+			payload:    req.payload,
 			candidate:  h.online.candidate,
 
 			admissionRevision: req.admissionRevision,
@@ -847,7 +847,7 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			h.online == nil || h.online.superseded || h.online.enrollment != req.enrollment ||
 			h.online.awaitingPoll || h.consoleLocked(now, req.enrollment.Generation) ||
 			!now.Before(h.online.expiresAt) || audit.Outcome != Allowed || !now.Before(ticket.ExpiresAt) ||
-			h.online.console != pending.console || (pending.console && !h.online.report.fresh(now)) {
+			h.online.payload != pending.payload || (pending.payload.Console() && !h.online.report.fresh(now)) {
 			if h.attempt == pending {
 				h.attempt = nil
 				pending.cancelled = true
@@ -946,8 +946,8 @@ func (h *StaffTunnelHandler) applyProve(ctx context.Context, req staffTunnelRequ
 		h.retireSpecificAttempt(cur)
 		return unavailable
 	}
-	if cur.console {
-		scope = scope.withConsole(cur.candidate, cur.admissionRevision)
+	if cur.payload.Console() {
+		scope = scope.withConsole(cur.payload, cur.candidate, cur.admissionRevision)
 	}
 
 	hardDeadline := time.UnixMilli(scope.hardExpiryMillis()).UTC()
@@ -991,7 +991,7 @@ func (h *StaffTunnelHandler) applyProve(ctx context.Context, req staffTunnelRequ
 		SessionID:    scope.rawSessionID(),
 		Binding:      scope.bindingBytes(),
 		Purpose:      tunnel.PurposeStaff,
-		Payload:      staffTunnelPayload(scope.console),
+		Payload:      scope.payload,
 		ViewerOrigin: h.viewerOrigin,
 		HostOrigin:   h.hostOrigin,
 		HardExpiry:   hardDeadline,
@@ -1054,7 +1054,7 @@ func (h *StaffTunnelHandler) applyProve(ctx context.Context, req staffTunnelRequ
 			ViewerOrigin:       viewerOrigin,
 			HostOrigin:         hostOrigin,
 			HostSocketTarget:   hostSocketTarget,
-			Payload:            staffTunnelPayload(scope.console),
+			Payload:            scope.payload,
 			AdmissionRevision:  scope.admissionRevision,
 		},
 	}
@@ -1169,7 +1169,7 @@ func (h *StaffTunnelHandler) applyRegisterHost(ctx context.Context, req staffTun
 				Control: tickets.Control,
 				Media:   tickets.Media,
 			},
-			Payload: staffTunnelPayload(scope.console),
+			Payload: scope.payload,
 		},
 	}
 }
@@ -1354,7 +1354,7 @@ func (h *StaffTunnelHandler) applyViewer(ctx context.Context, req staffTunnelReq
 				Control: tickets.Control,
 				Media:   tickets.Media,
 			},
-			Payload: staffTunnelPayload(scope.console),
+			Payload: scope.payload,
 		},
 	}
 }

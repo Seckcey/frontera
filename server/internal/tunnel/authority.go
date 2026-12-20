@@ -13,8 +13,6 @@ import (
 
 const (
 	PurposeStaff = "staff"
-	// PayloadConsole marks a session that follows the Windows screen. Its records are FC01.
-	PayloadConsole = "frontera_console_v1"
 
 	InitialJoinBudget    = 12 * time.Second
 	MaxProgressAllowance = 8 * time.Second
@@ -38,6 +36,38 @@ const (
 	ReasonStopConfirmed   = "stop_confirmed"
 	ReasonStopUnconfirmed = "stop_unconfirmed"
 )
+
+// Payload is what a session carries. It is chosen before the session begins, the signed manifest tells it to both ends, and
+// nothing changes it afterwards.
+type Payload string
+
+const (
+	PayloadNone      Payload = ""                    // Plain pictures. Such a session names no payload.
+	PayloadConsoleV1 Payload = "frontera_console_v1" // Follows the Windows screen. Its records are FC01.
+	PayloadConsoleV2 Payload = "frontera_console_v2" // The same with FC02 records, over a line that may fall silent for some seconds.
+)
+
+// Console says whether the session follows the Windows screen.
+func (p Payload) Console() bool { return p == PayloadConsoleV1 || p == PayloadConsoleV2 }
+
+// Valid says whether this relay knows the payload.
+func (p Payload) Valid() bool { return p == PayloadNone || p.Console() }
+
+// payloadLimits are the limits that depend on the payload. Stop and everything after it have the same ones for every session.
+type payloadLimits struct {
+	lease, progress, write time.Duration // The longest signed lease, the time between two words of the browser, and one ordinary write.
+	queuedFrames           int           // Media frames that may wait for one end. The limits on their bytes are the same for all.
+	burstFrames            float64       // Media frames that may arrive from one end at once.
+}
+
+func (p Payload) limits() payloadLimits {
+	if p == PayloadConsoleV2 {
+		// A line can be silent for six seconds, and then everything arrives at once. Until a viewer notices, it may send up to 24
+		// events and 120 more a second, and the leases go on. That is about 250 small frames in ten seconds.
+		return payloadLimits{lease: 10 * time.Second, progress: 15 * time.Second, write: 12 * time.Second, queuedFrames: 512, burstFrames: 512}
+	}
+	return payloadLimits{lease: MaxLeaseTTL, progress: MaxProgressAllowance, write: writeTimeout, queuedFrames: mediaQueueDepth, burstFrames: mediaBurstFrames}
+}
 
 // Role identifies one of the two distinct endpoints in a screen-sharing session.
 type Role string
@@ -96,18 +126,18 @@ type Signed struct {
 // Manifest is the immutable authority-signed session manifest frozen once both
 // viewer and host endpoints have registered.
 type Manifest struct {
-	Type         string `json:"type"`
-	SID          string `json:"sid"`
-	Binding      string `json:"binding"`
-	Purpose      string `json:"purpose"`
-	ViewerOrigin string `json:"viewerOrigin"`
-	HostOrigin   string `json:"hostOrigin"`
-	ViewerKX     string `json:"viewerKx"`
-	HostKX       string `json:"hostKx"`
-	ViewerSign   string `json:"viewerSign"`
-	HostSign     string `json:"hostSign"`
-	HardExpiryMs int64  `json:"hardExpiryMs"`
-	Payload      string `json:"payload,omitempty"` // Only of a session that does not carry plain pictures.
+	Type         string  `json:"type"`
+	SID          string  `json:"sid"`
+	Binding      string  `json:"binding"`
+	Purpose      string  `json:"purpose"`
+	ViewerOrigin string  `json:"viewerOrigin"`
+	HostOrigin   string  `json:"hostOrigin"`
+	ViewerKX     string  `json:"viewerKx"`
+	HostKX       string  `json:"hostKx"`
+	ViewerSign   string  `json:"viewerSign"`
+	HostSign     string  `json:"hostSign"`
+	HardExpiryMs int64   `json:"hardExpiryMs"`
+	Payload      Payload `json:"payload,omitempty"` // Only of a session that does not carry plain pictures.
 }
 
 // LeaseChallenge is the client-signed control-lane lease request body.
@@ -166,7 +196,7 @@ type SessionConfig struct {
 	SessionID    [16]byte
 	Binding      [32]byte
 	Purpose      string
-	Payload      string // Empty, or PayloadConsole. Both ends learn it from the signed manifest.
+	Payload      Payload
 	ViewerOrigin string
 	HostOrigin   string
 	HardExpiry   time.Time
@@ -284,7 +314,8 @@ type Session struct {
 	idB64         string
 	binding       [32]byte
 	bindingB64    string
-	payload       string
+	payload       Payload
+	limits        payloadLimits
 	viewerOrigin  string
 	hostOrigin    string
 	createdAt     time.Time
@@ -361,7 +392,7 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 	if isZero(cfg.Binding[:]) {
 		return nil, ErrInvalidScope
 	}
-	if cfg.Purpose != PurposeStaff || (cfg.Payload != "" && cfg.Payload != PayloadConsole) {
+	if cfg.Purpose != PurposeStaff || !cfg.Payload.Valid() {
 		return nil, ErrInvalidScope
 	}
 	viewerOrigin, err := parseHTTPSOrigin(cfg.ViewerOrigin)
@@ -397,6 +428,7 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 		binding:       cfg.Binding,
 		bindingB64:    encodeB64URL(cfg.Binding[:]),
 		payload:       cfg.Payload,
+		limits:        cfg.Payload.limits(),
 		viewerOrigin:  viewerOrigin,
 		hostOrigin:    hostOrigin,
 		createdAt:     callerWall,
@@ -591,7 +623,7 @@ func (s *Session) issueManifestLocked(now time.Time) error {
 	s.manifestWire = wireBytes
 	s.manifestDigest = digest
 	s.manifestDigestB64 = encodeB64URL(digest[:])
-	s.progressDeadline = minTime(now.Add(MaxProgressAllowance), s.hardExpiry)
+	s.progressDeadline = minTime(now.Add(s.limits.progress), s.hardExpiry)
 	return nil
 }
 
@@ -743,8 +775,8 @@ func (s *Session) Disconnect(role Role, lane Lane, now time.Time) {
 	}
 }
 
-// RefreshProgress is the trusted broker method that refreshes the 8s staff
-// progress allowance once both endpoints are registered. It never revives a
+// RefreshProgress is the trusted broker method that refreshes the staff progress
+// allowance of this payload once both endpoints are registered. It never revives a
 // lapsed session and never extends the initial join or hard-expiry budgets.
 func (s *Session) RefreshProgress(now time.Time) error {
 	callerWall, ok := validateCallerTime(now, s.createdAt)
@@ -765,7 +797,7 @@ func (s *Session) RefreshProgress(now time.Time) error {
 		return ErrSessionEnded
 	}
 	if s.manifestIssued {
-		next := minTime(effNow.Add(MaxProgressAllowance), s.hardExpiry)
+		next := minTime(effNow.Add(s.limits.progress), s.hardExpiry)
 		if next.After(s.progressDeadline) {
 			s.progressDeadline = next
 		}
@@ -874,8 +906,9 @@ func (s *Session) IssueChallenge(role Role, now time.Time) (string, error) {
 
 // IssueLease authenticates a role-signed frontera-challenge-v2 envelope on an
 // active, unexpired session and returns an authority-signed frontera-lease-v2
-// JSON envelope bounded by MaxLeaseTTL, broker progress, optional device grant,
-// and hard expiry.
+// JSON envelope bounded by the longest lease of this payload, broker progress,
+// optional device grant, and hard expiry. It counts from now on, so a reply that
+// arrives late has used up that much of it.
 func (s *Session) IssueLease(role Role, signedChallenge []byte, now time.Time) ([]byte, error) {
 	callerWall, ok := validateCallerTime(now, s.createdAt)
 	if !ok {
@@ -928,7 +961,7 @@ func (s *Session) IssueLease(role Role, signedChallenge []byte, now time.Time) (
 		return nil, ErrInvalidChallenge
 	}
 
-	bound := minTime(effNow.Add(MaxLeaseTTL), minTime(s.progressDeadline, s.hardExpiry))
+	bound := minTime(effNow.Add(s.limits.lease), minTime(s.progressDeadline, s.hardExpiry))
 	if s.hasGrantBound {
 		bound = minTime(bound, s.grantExpiry)
 	}

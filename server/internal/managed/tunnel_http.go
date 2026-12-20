@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Seckcey/frontera/server/internal/tunnel"
 )
 
 const (
@@ -29,7 +31,7 @@ type staffTunnelRequest struct {
 	lease             [staffTunnelKeyBytes]byte
 	nonce             [staffTunnelKeyBytes]byte
 	retiredGeneration uint64
-	console           bool // Asked for with staffTunnelConsolePayload.
+	payload           tunnel.Payload // Of a session that follows the Windows screen. Everything else names none.
 	candidate         [staffTunnelKeyBytes]byte
 	consoleState      string
 	admissionRevision uint64
@@ -51,7 +53,7 @@ type staffTunnelResponse struct {
 	Nonce             string                           `json:"nonce,omitempty"`
 	Generation        uint64                           `json:"generation,omitempty"`
 	RetiredGeneration uint64                           `json:"retired_generation,omitempty"`
-	Payload           string                           `json:"payload,omitempty"`
+	Payload           tunnel.Payload                   `json:"payload,omitempty"`
 	CandidateSHA256   string                           `json:"candidate_sha256,omitempty"`
 	ConsoleState      string                           `json:"console_state,omitempty"`
 	AdmissionRevision uint64                           `json:"admission_revision,omitempty"`
@@ -63,16 +65,16 @@ func staffTunnelLeaseDeviceOp(op string) bool {
 }
 
 type staffTunnelRegistrationResponse struct {
-	Binding            string `json:"binding"`
-	Nonce              string `json:"nonce"`
-	RegisterByMs       int64  `json:"registerByMs"`
-	AuthorityPublicKey string `json:"authorityPublicKey"`
-	HardExpiryMs       int64  `json:"hardExpiryMs"`
-	ViewerOrigin       string `json:"viewerOrigin"`
-	HostOrigin         string `json:"hostOrigin"`
-	HostSocketTarget   string `json:"hostSocketTarget"`
-	Payload            string `json:"payload,omitempty"`
-	AdmissionRevision  uint64 `json:"admission_revision,omitempty"`
+	Binding            string         `json:"binding"`
+	Nonce              string         `json:"nonce"`
+	RegisterByMs       int64          `json:"registerByMs"`
+	AuthorityPublicKey string         `json:"authorityPublicKey"`
+	HardExpiryMs       int64          `json:"hardExpiryMs"`
+	ViewerOrigin       string         `json:"viewerOrigin"`
+	HostOrigin         string         `json:"hostOrigin"`
+	HostSocketTarget   string         `json:"hostSocketTarget"`
+	Payload            tunnel.Payload `json:"payload,omitempty"`
+	AdmissionRevision  uint64         `json:"admission_revision,omitempty"`
 }
 
 type staffTunnelTickets struct {
@@ -92,7 +94,7 @@ type staffTunnelBootstrap struct {
 	AuthorityPublicKey string             `json:"authorityPublicKey"`
 	HardExpiryMs       int64              `json:"hardExpiryMs"`
 	Tickets            staffTunnelTickets `json:"tickets"`
-	Payload            string             `json:"payload,omitempty"`
+	Payload            tunnel.Payload     `json:"payload,omitempty"`
 }
 
 type staffTunnelHandler struct {
@@ -294,10 +296,10 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 
 	if raw, present := fields["payload"]; present {
 		var payload string
-		if !unmarshalStaffTunnelString(raw, &payload) || payload != staffTunnelConsolePayload {
+		if !unmarshalStaffTunnelString(raw, &payload) || !tunnel.Payload(payload).Console() {
 			return staffTunnelRequest{}, false
 		}
-		request.console = true
+		request.payload = tunnel.Payload(payload)
 		fieldCount++
 		switch request.op {
 		case "registration_open":
