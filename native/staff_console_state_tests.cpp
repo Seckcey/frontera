@@ -287,8 +287,8 @@ void silent_lines() {
     struct Case { const char* what; Time begun, published, painted, renewed; bool let_go, good; };
     for (const auto& one : std::vector<Case>{
              {"a picture from before the answer came", 6'999, 7'100, 7'200, 7'000, true, false},
-             {"one that left in the last moment", 7'000, 7'000 + recovery - 1, 8'400, 7'000, true, true},
-             {"one that left too late, so the viewer goes on waiting too", 7'000, 7'000 + recovery, 8'050, 7'000, true, false},
+             {"one whose answer came in the last moment", 7'000, 7'100, 7'000 + recovery - 1, 7'000, true, true},
+             {"one that had left in time, and was too long on its way", 7'000, 7'100, 7'000 + recovery, 7'000, true, false},
              {"something is still held", 7'010, 7'100, 7'200, 7'000, false, false},
              {"no renewal from the viewer", 7'010, 7'100, 7'200, 7'200 - slow, true, false},
              {"the last good moment of a renewal", 7'010, 7'100, 7'200, 7'201 - slow, true, true}}) {
@@ -331,6 +331,50 @@ void silent_lines() {
         line.published(2'700, 2'650);
         line.acknowledged(2'800, true);
         check(!line.hurries(), "a quick one is certain to bring it back");
+    }
+    { // How large the next picture may be depends on whether it only has to bring typing back, and on whether that has failed before.
+        auto line = fallen();
+        check(line.recovering() && !line.failed(), "silent, and nothing was tried yet");
+        line.renewed(7'000);
+        line.acknowledged(7'000, true);
+        check(line.recovering() && !line.failed(), "the late picture was no try");
+        line.published(7'100, 7'000);
+        line.acknowledged(8'050, true);
+        check(line.recovering() && line.failed(), "the next one was, and it was too slow");
+        line.renewed(8'100);
+        line.published(8'150, 8'060);
+        check(line.acknowledged(8'600, true) && !line.suspended() && line.recovering() && line.failed(), "a smaller one brings the host back, and perhaps not the viewer");
+        line.published(8'700, 8'650);
+        line.acknowledged(9'000, true);
+        check(!line.recovering() && !line.failed() && !line.hurries(), "until that is certain");
+    }
+    { // A picture takes more than half a second there and back. Two of those in a row are proof enough, and then they may be large again.
+        auto line = fallen();
+        line.renewed(7'000);
+        line.acknowledged(7'000, true);
+        line.published(7'050, 7'010);
+        check(line.acknowledged(7'700, true) && line.recovering(), "one quick answer");
+        line.renewed(8'000);
+        line.published(7'750, 7'710);
+        line.acknowledged(8'400, true);
+        check(!line.recovering() && !line.hurries(), "and another one");
+    }
+    { // A line that always takes a second for a picture is no silence. Its pictures stay as large as they are.
+        LineWatch line;
+        line.renewed(1'000);
+        line.announced(1'000);
+        for (Time at = 1'000; at < 60'000; at += 1'200) {
+            line.published(at + 50, at + 20);
+            line.renewed(at + 1'190);
+            line.acknowledged(at + 1'200, true);
+            check(!line.suspended() && !line.recovering(), "nobody has to recover from a slow line");
+        }
+        line.renewed(61'500); // One answer comes nearly as late as the viewer would wait.
+        const Time last = line.heard();
+        line.published(last + 50, last + 20);
+        line.renewed(last + 1'400);
+        line.acknowledged(last + 1'400, true);
+        check(!line.suspended() && line.recovering(), "but then he may be waiting");
     }
     { // Another screen.
         auto line = fallen();

@@ -513,6 +513,9 @@ public:
     Time heard() const { return heard_; }
     // The viewer waits for a fresh picture, or may be waiting. A resting desktop does not let it wait for the next one then.
     bool hurries() const { return suspended_ || viewer_waits_; }
+    // The next picture is only there to bring typing back, so it has to be small. After one that was too late it is smaller still.
+    bool recovering() const { return suspended_ || (viewer_waits_ && likely_); }
+    bool failed() const { return recovering() && failed_; }
     Time silent_at() const { return open_ && !suspended_ ? std::min(heard_, renewed_) + timing::slow_ms : std::numeric_limits<Time>::max(); }
 
     // A renewal from the viewer. A gap before it counts, also when nobody has looked at the clock in between.
@@ -526,6 +529,7 @@ public:
         if (!open_ || suspended_ || (!gap_ && now < silent_at())) return false;
         suspended_ = true;
         answered_.reset();
+        quicks_ = 0;
         return true;
     }
     void published(Time now, Time begun) {
@@ -533,26 +537,34 @@ public:
         begun_ = begun;
     }
     // The viewer has painted the picture that was published last. True when he may type again with it: it was begun after the
-    // acknowledgment before it, and everything was let go of. It was painted after it had left here, so when that was too late already,
-    // the viewer goes on waiting as well, and so it goes on with the next one.
+    // acknowledgment before it, its whole way there and back took less than `recovery_ms`, and everything was let go of.
     bool acknowledged(Time now, bool let_go) {
-        const bool good = suspended_ && let_go && answered_ && begun_ >= *answered_ && published_.value_or(now) - *answered_ < timing::recovery_ms && now - renewed_ < timing::slow_ms;
-        // He has painted the picture before this one at the earliest when it left here, and this one at the latest now.
-        if (now - before_ >= timing::slow_ms) viewer_waits_ = true;
-        else if (now - before_ < timing::recovery_ms) viewer_waits_ = false;
+        const bool quick = answered_ && now - *answered_ < timing::recovery_ms, slow = recovering() && answered_ && !quick;
+        const bool good = suspended_ && let_go && quick && begun_ >= *answered_ && now - renewed_ < timing::slow_ms;
+        // He has painted the picture before this one at the earliest when it left here, and this one at the latest now. On a slow line that
+        // alone says little. He is likely to wait when the answers were nearly that far apart as well, or the last one had come so late. He
+        // is back when both were painted soon enough in any case, or when two answers in a row were quick.
+        quicks_ = quick ? quicks_ + 1 : 0;
+        if (now - before_ < timing::recovery_ms || quicks_ >= 2) viewer_waits_ = likely_ = false;
+        else if (now - before_ >= timing::slow_ms) {
+            viewer_waits_ = true;
+            likely_ = likely_ || now - heard_ >= timing::slow_ms - answers_vary_ms || heard_ - before_ >= timing::slow_ms - answers_vary_ms;
+        }
         heard_ = now;
         answered_ = now;
-        if (!good) return false;
-        suspended_ = gap_ = false;
-        return true;
+        if (good) suspended_ = gap_ = false;
+        failed_ = recovering() && (failed_ || slow);
+        return good;
     }
 
     LineWatch() = default;
 
 private:
+    static constexpr Time answers_vary_ms = 200; // The way of one answer against the next.
     explicit LineWatch(Time renewed) : renewed_(renewed) {}
 
-    bool open_ = false, suspended_ = false, viewer_waits_ = false, gap_ = false;
+    bool open_ = false, suspended_ = false, viewer_waits_ = false, likely_ = false, failed_ = false, gap_ = false;
+    int quicks_ = 0; // Answers in a row that came soon after the one before.
     Time heard_ = 0, renewed_ = 0, before_ = 0, begun_ = 0;
     std::optional<Time> published_, answered_; // The second one only counts from the silence on.
 };

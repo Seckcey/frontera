@@ -609,6 +609,40 @@ void covered() {
     check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == agent_link::PanelEnd::covered, "only then the desktop's part is over");
 }
 
+// The helper closes a screen and settles it before anybody here has looked again. Both words still count.
+void closed_and_settled_between_two_looks() {
+    std::deque<std::vector<std::uint8_t>> to_peer, to_helper;
+    std::vector<std::uint8_t> memory(slot_header_bytes);
+    End<SlotMessage> helper;
+    helper.from = &to_helper;
+    helper.to = &to_peer;
+    auto end = std::make_unique<End<SlotMessage>>();
+    end->from = &to_peer;
+    end->to = &to_helper;
+    auto& link = *end;
+    staff_peer::SharedHelper peer(std::move(end), memory);
+    const staff_console::Stamp stamp{4, 2};
+    const auto say = [&](peer_link::Op op) {
+        SlotMessage message;
+        message.op = op;
+        message.stamp = stamp;
+        message.work_settled = message.inputs_released = true;
+        helper.send(message);
+    };
+    say(peer_link::Op::input_closed);
+    check(peer.given_back(), "somebody asks for something else, and that reads the link"); // As every step of an attempt does.
+    const auto fence = helper.next();
+    check(fence && fence->op == peer_link::Op::fence && fence->stamp == stamp, "the helper hears at once that nothing more comes");
+    say(peer_link::Op::released);
+    check(peer.given_back() && peer.input_settled() && !peer.input_lost() && peer.input_released() == true, "everything of that screen came back");
+    check(!peer.spent(), "more could come");
+    const auto closed = peer.closed_screen();
+    check(closed == stamp && !peer.closed_screen(), "and that it was closed is still told, once");
+    say(peer_link::Op::input_closed);
+    link.cut = true;
+    check(peer.spent() && peer.closed_screen() == stamp, "what had arrived before the link broke is still heard");
+}
+
 // The line to the technician is silent. The helper lets go of everything, the screen stays, and typing goes on with the first picture
 // that was begun after that.
 void silent_line() {
@@ -787,6 +821,7 @@ int main() {
         ends();
         covered();
         silent_line();
+        closed_and_settled_between_two_looks();
         words();
         asked();
         stuck();
