@@ -2,6 +2,7 @@
 // staff-console-state.ts. This is the part that touches the page: it decodes, paints, clears and sends input for exactly the
 // picture on the canvas. A picture of a screen that is gone is never painted, and no key ever belongs to one.
 
+import type { DirectSurface } from './staff-direct';
 import type { RemoteInput } from './input';
 import { type ConsoleMessage, MAX_SCREEN_DIMENSION, offersQuality, offersTabMove, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
 import { type FrameRef, type LineLook, ViewerLine, ViewerScreen } from './staff-console-state';
@@ -51,6 +52,8 @@ const TELL_PAUSE_MS = 400;
 const NEEDS_KEYBOARD = 'Windows sign-in. Typing a password needs a physical keyboard. Sign in from a computer.';
 
 export interface ConsoleViewOptions {
+  readonly direct?: boolean;
+  readonly onRoute?: (route: 'Direct' | 'WSS') => void;
   readonly canvas: HTMLCanvasElement;
   readonly live: () => boolean; // The connection may carry pictures and input right now.
   readonly send: (message: ConsoleMessage, at?: number) => boolean; // `at` is when the technician did it, or when the picture was painted.
@@ -75,6 +78,7 @@ export interface PictureSize { readonly width: number; readonly height: number }
 export interface ConsoleCounts { pictures: number; tiles: number; paused: number; slow: number; covered: number; restarts: number; failed: number }
 
 export interface ConsoleView {
+  readonly surface: DirectSurface;
   readonly moveTab: (down: boolean) => void;
   readonly quality: (mode: PictureQuality) => void;
   readonly input: StaffCanvasInputBinding;
@@ -115,6 +119,16 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const { canvas, live, send } = options;
   const screen = new ViewerScreen();
   let closed = false;
+  let swapping = false, generation = 0;
+  let cancelPresentation: (() => void) | undefined;
+  const decoding = new Set<Promise<void>>();
+  const visible = () => !closed && !document.hidden && canvas.isConnected;
+  const opportunity = () => new Promise<boolean>(resolve => {
+    let id = requestAnimationFrame(() => {
+      id = requestAnimationFrame(() => { cancelPresentation = undefined; resolve(true); });
+    });
+    cancelPresentation = () => { cancelAnimationFrame(id); cancelPresentation = undefined; resolve(false); };
+  });
   let work = 0; // Goes up whenever pending decoding has become worthless.
   let shown: FrameRef | null = null; // The picture on the canvas, after its acknowledgment was sent.
   let choice: PictureQuality = 'automatic', sentChoice: PictureQuality = 'automatic';
@@ -237,6 +251,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   // them where they were pressed. The technician has to select the screen again before typing.
   const drop = (): void => {
     work++;
+    cancelPresentation?.();
+    swapping = false;
     shown = null;
     canChoose = false;
     canMove = false;
@@ -264,7 +280,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   // Something done before this screen could be seen was meant for another one, also when the browser hands it over only now. The same
   // goes for what was done while the line was silent.
   const mayControl = (at = performance.now()): boolean =>
-    !closed && !pendingMove && shown !== null && current !== null && takesInput(current.kind, current.control) && at >= controlSince &&
+    !closed && !swapping && (!options.direct || visible()) && !pendingMove && shown !== null && current !== null && takesInput(current.kind, current.control) && at >= controlSince &&
     (lettingGo || line?.look(performance.now()) === 'live') && live();
 
   const say = (text: string | null): void => {
@@ -314,9 +330,14 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       const now = performance.now();
       const done = event.type === 'release' || ('down' in event && !event.down) ? now : Math.min(at, now);
       // When it happened, counted from the start of this screen. It never goes back.
+      if (options.direct && (done < began || Math.floor(done - began) < elapsed || at > now)) {
+        say('Input was not sent. Select the screen and try again.');
+        return false;
+      }
       const elapsedMs = Math.min(0xffff_ffff, Math.max(elapsed, Math.floor(done - began)));
       if (!send({ op: 'input', generation: shown.generation, mapping: shown.mapping, frame: shown.id, sequence: sequence + 1, elapsedMs, input: event }, done)) {
         if (press && secure) stopTyping(event);
+        else if (options.direct) say('Input was not sent. Select the screen and try again.');
         return false;
       }
       sequence++;
@@ -354,7 +375,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
 
   // Decodes one picture and hands it over only if it is still wanted and as large as it said.
   const withBitmap = async (data: Uint8Array, type: string, size: PictureSize, wanted: () => boolean, use: (bitmap: ImageBitmap) => boolean): Promise<boolean> => {
-    const bitmap = await createImageBitmap(new Blob([new Uint8Array(data)], { type }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+    const bitmap = await createImageBitmap(new Blob([new Uint8Array(data)], { type }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none',
+      ...(options.direct ? { imageOrientation: 'none' as const } : {}) });
     try {
       return wanted() && bitmap.width === size.width && bitmap.height === size.height && use(bitmap);
     } finally {
@@ -369,13 +391,15 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     const tiles = current.kind === 'ordinary' ? tileCount(full.width, full.height) : 0;
     const size = readJpegSize(jpeg, MAX_SCREEN_DIMENSION);
     return size !== null && fits(size, full) && withBitmap(jpeg, 'image/jpeg', size, wanted, (bitmap) => {
-      const target = tiles ? behind : canvas;
+      if (options.direct) swapping = true;
+      const offscreen = options.direct || tiles;
+      const target = offscreen ? behind : canvas;
       resize(target, tiles ? full : size);
       const context = brush(target);
       if (!context) return false;
       context.imageSmoothingQuality = 'high';
       context.drawImage(bitmap, 0, 0, target.width, target.height);
-      if (tiles && !present()) return false;
+      if (offscreen && (!wanted() || !present())) return false;
       blurred = size.width === full.width && size.height === full.height ? null : new Set(Array(tiles).keys());
       options.onSize(full, size);
       return true;
@@ -446,22 +470,34 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (send({ op: 'quality', generation: shown.generation, mapping: shown.mapping, frame: shown.id, quality: choice })) sentChoice = choice;
   };
 
-  const show = async (ref: FrameRef, message: Extract<ConsoleMessage, { op: 'frame' | 'tiles' }>): Promise<void> => {
+  const show = async (ref: FrameRef, message: Extract<ConsoleMessage, { op: 'frame' | 'tiles' }>, valid = () => true): Promise<void> => {
     const own = work;
-    const offer = !shown && current?.kind === 'ordinary' && message.op === 'frame' && offersQuality(message.jpeg);
-    const wanted = (): boolean => !closed && own === work && screen.mayPaint(ref) && live();
+    const offer = !shown && current?.kind === 'ordinary' && message.op === 'frame' && (options.direct || offersQuality(message.jpeg));
+    const wanted = (): boolean => !closed && own === work && screen.mayPaint(ref) && valid() && live();
     let done = false;
     let drawn = 0;
     try {
       done = await (message.op === 'frame' ? paintWhole(message.jpeg, wanted) : paintTiles(message.tiles, wanted));
+      if (options.direct && done && wanted()) {
+        canvas.hidden = false;
+        done = await opportunity() && wanted() && !canvas.hidden && !!canvas.getClientRects().length &&
+          getComputedStyle(canvas).visibility === 'visible' && !!brush(canvas);
+      }
       drawn = performance.now();
-      if (done && input.isInputActive()) await new Promise((resolve) => setTimeout(resolve, EVENTS_ARRIVE_MS));
+      if (!options.direct && done && input.isInputActive()) await new Promise((resolve) => setTimeout(resolve, EVENTS_ARRIVE_MS));
     } catch {
       // A picture that cannot be decoded is simply not painted.
     }
     if (closed || own !== work || !screen.mayPaint(ref) || !line) return; // A newer screen has already cleared everything.
+    if (options.direct && (!done || !wanted())) {
+      screen.cancelDecode();
+      if (swapping) drop();
+      counts.failed++;
+      return;
+    }
     const answer = screen.painted(ref, done);
     if (!answer || !send(answer, drawn)) return lose();
+    swapping = false;
     const answered = performance.now();
     line.painted(drawn, answered);
     if (pendingMove && --pendingMove === 0) {
@@ -471,7 +507,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (!shown) {
       controlSince = drawn;
       canChoose = offer;
-      canMove = offer && current?.control === true && message.op === 'frame' && offersTabMove(message.jpeg);
+      canMove = offer && current?.control === true && message.op === 'frame' && !!(options.direct || offersTabMove(message.jpeg));
       options.onQuality?.(canChoose ? choice : null);
     }
     const seen = line.look(answered);
@@ -520,10 +556,12 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       hostPaused = false;
       options.onSize(current, null);
       clearTimeout(explainTimer);
-      sequence = 0;
+      if (!options.direct || generation !== message.generation) {
+        sequence = elapsed = 0;
+        began = performance.now();
+      }
+      generation = message.generation;
       sentChoice = 'automatic';
-      elapsed = 0;
-      began = performance.now();
     }
     if (message.op === 'paused' && screen.shows(message)) {
       hostPaused = message.paused;
@@ -558,7 +596,10 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     options.onMovement?.(false);
     input.dispose(); // While it may still say that held keys are let go.
     closed = true;
+    cancelPresentation?.();
     work++;
+    cancelPresentation?.();
+    swapping = false;
     shown = null;
     current = null;
     line = null;
@@ -569,5 +610,47 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     options.onSize(null, null);
   };
 
-  return Object.freeze({ input, start, receive, renewed, refreshStatus, redraw, quality, moveTab, counts, close });
+  const surface: DirectSurface = {
+    visible,
+    screen(message, route) {
+      options.onRoute?.(route);
+      receive({op:'switch', generation:message.generation, mapping:0});
+      receive(message);
+    },
+    display(picture, wanted) {
+      const ref = screen.receive(picture).decode;
+      if (!ref || closed) return Promise.resolve();
+      const task = show(ref, picture, wanted);
+      decoding.add(task);
+      return task.finally(() => { decoding.delete(task); });
+    },
+    pause(value) {
+      if (closed) return;
+      hostPaused = value;
+      if (value) {
+        work++;
+        cancelPresentation?.();
+        screen.cancelDecode();
+        if (swapping) drop();
+        line?.paused(true);
+      } else line?.resumed();
+      followLine();
+      refreshStatus();
+    },
+    async clear() {
+      screen.retire();
+      if (!closed) {
+        interrupted = !typing && !!current && current.kind !== 'ordinary';
+        before = current?.kind ?? before;
+        current = null;
+        line = null;
+        drop();
+        clearTimeout(lineTimer);
+        options.onSize(null, null);
+        refreshStatus();
+      }
+      await Promise.all([...decoding]);
+    },
+  };
+  return Object.freeze({ input, start, receive, renewed, refreshStatus, redraw, quality, moveTab, counts, close, surface });
 }

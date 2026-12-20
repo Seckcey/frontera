@@ -1,6 +1,7 @@
 package managed
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"maps"
 	"strings"
@@ -10,9 +11,9 @@ import (
 	"github.com/Seckcey/frontera/server/internal/tunnel"
 )
 
-// forEachConsole runs a test for both payloads that follow the Windows screen. Until a session runs they differ only in their name.
+// forEachConsole runs a test for all payloads that follow the Windows screen. Until a session runs they differ only in their name.
 func forEachConsole(t *testing.T, test func(t *testing.T, kind tunnel.Payload)) {
-	for _, kind := range []tunnel.Payload{tunnel.PayloadConsoleV1, tunnel.PayloadConsoleV2} {
+	for _, kind := range []tunnel.Payload{tunnel.PayloadConsoleV1, tunnel.PayloadConsoleV2, tunnel.PayloadConsoleV3} {
 		t.Run(string(kind), func(t *testing.T) { test(t, kind) })
 	}
 }
@@ -21,7 +22,7 @@ func forEachConsole(t *testing.T, test func(t *testing.T, kind tunnel.Payload)) 
 // nothing, whichever of the two the PC has.
 func TestConsolePayloadsNeverMix(t *testing.T) {
 	forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
-		other := map[tunnel.Payload]tunnel.Payload{tunnel.PayloadConsoleV1: tunnel.PayloadConsoleV2, tunnel.PayloadConsoleV2: tunnel.PayloadConsoleV1}[kind]
+		other := map[tunnel.Payload]tunnel.Payload{tunnel.PayloadConsoleV1: tunnel.PayloadConsoleV2, tunnel.PayloadConsoleV2: tunnel.PayloadConsoleV3, tunnel.PayloadConsoleV3: tunnel.PayloadConsoleV2}[kind]
 		w := newConsoleWorldOf(t, kind).open()
 		ask := func(payload map[string]any) staffTunnelResponse { // The same request of the other payload comes first.
 			t.Helper()
@@ -71,7 +72,7 @@ func TestConsoleAnswersAreCheckedForTheirPayload(t *testing.T) {
 		return staffTunnelRequest{milepostRequest: milepostRequest{op: op}, payload: kind, admissionRevision: 5, reportSeq: 6}
 	}
 	forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
-		for _, said := range []tunnel.Payload{tunnel.PayloadNone, tunnel.PayloadConsoleV1, tunnel.PayloadConsoleV2, "frontera_console_v3"} {
+		for _, said := range []tunnel.Payload{tunnel.PayloadNone, tunnel.PayloadConsoleV1, tunnel.PayloadConsoleV2, tunnel.PayloadConsoleV3, "frontera_console_v4"} {
 			for op, resp := range map[string]staffTunnelResponse{
 				"poll":          {State: "registered", Payload: said, AdmissionRevision: 5, ReportSeq: 6},
 				"prove":         {State: "register_required", Registration: &staffTunnelRegistrationResponse{Payload: said, AdmissionRevision: 5}},
@@ -102,29 +103,9 @@ func TestConsoleLeasesHoldBetweenTwoGrants(t *testing.T) {
 }
 
 func consoleLeasesHold(t *testing.T, kind tunnel.Payload, late time.Duration) {
-	full := map[tunnel.Payload]int64{tunnel.PayloadConsoleV1: 3_000, tunnel.PayloadConsoleV2: 10_000}[kind]
-	w := newConsoleWorldOf(t, kind).open()
-	w.report("locked", 5)
-	attempt := w.connect(5).Attempt
-	w.working = attempt
-	launch, _ := w.report("starting", 5)
-	proved, _ := w.post(w.payload("prove", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "signature": w.dev.signHexChallenge(t, launch.Challenge)}))
-	keys := map[tunnel.Role]testEndpointKeys{tunnel.RoleHost: newTestEndpointKeys(t), tunnel.RoleViewer: newTestEndpointKeys(t)}
-	host, viewer := keys[tunnel.RoleHost], keys[tunnel.RoleViewer]
-	registered, _ := w.post(w.payload("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "kx": host.kxB64, "sign": host.signB64,
-		"signature": w.dev.signHostRegistration(t, proved.Registration, host.kx, host.sign)}))
-	connected, _ := w.post(w.payload("viewer", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt, "kx": viewer.kxB64, "sign": viewer.signB64}))
-	if registered.State != "connected" || connected.State != "connected" {
-		t.Fatalf("not connected: %+v %+v", registered, connected)
-	}
-	sess := w.h.attempt.sess
-	for role, boot := range map[tunnel.Role]*staffTunnelBootstrap{tunnel.RoleHost: registered.Bootstrap, tunnel.RoleViewer: connected.Bootstrap} {
-		for lane, ticket := range map[tunnel.Lane]string{tunnel.LaneControl: boot.Tickets.Control, tunnel.LaneMedia: boot.Tickets.Media} {
-			if err := sess.Admit(role, lane, ticket, w.clock.Now()); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	full := map[tunnel.Payload]int64{tunnel.PayloadConsoleV1: 3_000, tunnel.PayloadConsoleV2: 10_000, tunnel.PayloadConsoleV3: 10_000}[kind]
+	w, keys, sess, proved := admittedConsole(t, kind)
+	attempt := w.working
 	digest, err := sess.ManifestDigestString()
 	if err != nil {
 		t.Fatal(err)
@@ -205,5 +186,90 @@ func consoleLeasesHold(t *testing.T, kind tunnel.Payload, late time.Duration) {
 	}
 	if state := speak(); state != staffTunnelUnavailableState || sess.CanForward(w.clock.Now()) {
 		t.Fatalf("after the last grant = %s", state)
+	}
+}
+
+func admittedConsole(t *testing.T, kind tunnel.Payload) (*consoleWorld, map[tunnel.Role]testEndpointKeys, *tunnel.Session, staffTunnelResponse) {
+	t.Helper()
+	w := newConsoleWorldOf(t, kind).open()
+	w.report("locked", 5)
+	attempt := w.connect(5).Attempt
+	w.working = attempt
+	launch, _ := w.report("starting", 5)
+	proved, _ := w.post(w.payload("prove", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "signature": w.dev.signHexChallenge(t, launch.Challenge)}))
+	keys := map[tunnel.Role]testEndpointKeys{tunnel.RoleHost: newTestEndpointKeys(t), tunnel.RoleViewer: newTestEndpointKeys(t)}
+	host, viewer := keys[tunnel.RoleHost], keys[tunnel.RoleViewer]
+	registered, _ := w.post(w.payload("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "kx": host.kxB64, "sign": host.signB64,
+		"signature": w.dev.signHostRegistration(t, proved.Registration, host.kx, host.sign)}))
+	connected, _ := w.post(w.payload("viewer", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt, "kx": viewer.kxB64, "sign": viewer.signB64}))
+	if registered.State != "connected" || connected.State != "connected" {
+		t.Fatalf("not connected: %+v %+v", registered, connected)
+	}
+	sess := w.h.attempt.sess
+	for role, boot := range map[tunnel.Role]*staffTunnelBootstrap{tunnel.RoleHost: registered.Bootstrap, tunnel.RoleViewer: connected.Bootstrap} {
+		for lane, ticket := range map[tunnel.Lane]string{tunnel.LaneControl: boot.Tickets.Control, tunnel.LaneMedia: boot.Tickets.Media} {
+			if err := sess.Admit(role, lane, ticket, w.clock.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return w, keys, sess, proved
+}
+
+func TestDirectManagedResult(t *testing.T) {
+	for _, what := range []string{"host first", "viewer first", "no host", "no viewer", "invalid", "control lost", "no receipt"} {
+		t.Run(what, func(t *testing.T) {
+			w, keys, sess, _ := admittedConsole(t, tunnel.PayloadConsoleV3)
+			now := w.clock.Now()
+			notice, err := sess.Stop(now)
+			n, e := tunnel.DecodeDirect(notice, tunnel.DirectAuthority)
+			if err != nil || e != nil || n.Op != tunnel.DirectStop {
+				t.Fatal("missing challenge")
+			}
+			// Anchor the played return trip to the authority's signed millisecond.
+			now = time.UnixMilli(int64(n.Started) + 1)
+			roles := []tunnel.Role{tunnel.RoleHost, tunnel.RoleViewer}
+			if what == "viewer first" {
+				roles[0], roles[1] = roles[1], roles[0]
+			}
+			for _, role := range roles {
+				if what == "no receipt" || what == "no viewer" && role == tunnel.RoleViewer || what == "no host" && role == tunnel.RoleHost {
+					continue
+				}
+				r := tunnel.DirectRecord{Digest: n.Digest, Challenge: n.Challenge, Flags: 7, Settled: 1, Role: tunnel.DirectHost, Op: tunnel.DirectHostStopped}
+				if role == tunnel.RoleViewer {
+					r.Role, r.Op = tunnel.DirectViewer, tunnel.DirectViewerStopped
+				}
+				text, err := r.SigningBytes()
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Signature = ed25519.Sign(keys[role].signPriv, text)
+				wire, err := r.Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if what == "invalid" && role == tunnel.RoleViewer {
+					wire[len(wire)-1] ^= 1
+				}
+				if what == "control lost" && role == tunnel.RoleViewer {
+					sess.Disconnect(role, tunnel.LaneControl, now)
+				}
+				if err := sess.ConfirmDirectStop(role, wire, now); err != nil && (what == "viewer first" || what == "host first") {
+					t.Fatal(err)
+				}
+			}
+			sess.Status(now.Add(3 * time.Second))
+			want := "stop_unconfirmed"
+			if what == "viewer first" || what == "host first" {
+				want = "stop_confirmed"
+			}
+			for i := 0; i < 2; i++ {
+				reply, _ := w.post(w.payload("stop", map[string]any{"binding": w.dev.bindingHex, "attempt": w.working}))
+				if reply.State != want || sess.VerifiedStopResult() != (want == "stop_confirmed") {
+					t.Fatalf("decision %d: %s, want %s", i, reply.State, want)
+				}
+			}
+		})
 	}
 }

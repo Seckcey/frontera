@@ -71,6 +71,39 @@ class Measurements(unittest.TestCase):
         self.plan.update(cycle=3000, windows=[])
         self.assertEqual(self.reduce()["rate_omitted"],"partial cycle")
 
+    def test_actual_route_and_early_exit(self):
+        self.assertEqual(self.reduce()["route"]["selected"], ["unknown"])
+        v = self.record["Viewer"]
+        v.update(routes=[[9900, "WSS"]])
+        self.assertEqual(self.reduce()["route"]["outcome"], "WSS only")
+        v.update(routes=[[9900, "WSS"], [10200, "Direct"]])
+        with self.assertRaises(ValueError):
+            self.reduce()
+        self.plan["payload"] = "frontera_console_v3"
+        self.assertEqual(self.reduce()["route"]["outcome"], "direct")
+        v.update(routes=[[9900, "WSS"], [10200, "Direct"], [10300, "Direct"], [10450, "WSS"]],
+                 stopping=False, until=13000)
+        row = self.reduce()
+        self.assertEqual(row["route"], dict(selected=["WSS", "Direct", "WSS"], direct=True, fallback_count=1, outcome="fallback"))
+        self.assertEqual(row["raw"]["session_ends"], 1)
+        for bad in ([[0, "Direct"]], [[2, "WSS"], [1, "Direct"]], [[0, "other"]], [[13001, "WSS"]]):
+            v["routes"] = bad
+            with self.assertRaises(ValueError):
+                self.reduce()
+
+    def test_viewer_leg_filters(self):
+        with patch("line_netem.run") as run:
+            for bad in (False, 49151, 65536, "port"):
+                with self.assertRaises(ValueError):
+                    line_netem.viewer_filters(bad)
+            run.assert_not_called()
+            line_netem.viewer_filters(54001)
+            rules = [call.args for call in run.call_args_list if call.args[1] == "filter"]
+            self.assertEqual(len(rules), 4)
+            self.assertEqual([(r[-9], r[-5], r[-4], r[-1]) for r in rules],
+                             [("6","sport","28877","1:2"), ("17","dport","54001","1:2"),
+                              ("6","dport","28877","1:3"), ("17","sport","54001","1:3")])
+
     def test_only_private_namespace(self):
         # No real kernel call. A denied unshare or unchanged namespace never
         # reaches ip, ethtool or tc, even when the caller is privileged.

@@ -503,6 +503,13 @@ export class ViewerLine {
 
   paused(paused: boolean): void { this.#refused = paused; }
 
+  // FC03 Resume has already proved the causal pair under the active pause.
+  resumed(): void {
+    this.#refused = this.#late = false;
+    this.#fresh = this.#last;
+    this.#heldAt = null;
+  }
+
   look(now: number): LineLook {
     this.#check(now);
     if (this.#late) return now - this.#fresh < CONSOLE_COVERED_MS ? 'slow' : 'covered';
@@ -554,6 +561,15 @@ export class ViewerScreen {
   #received: FrameRef | null = null; // The last picture of this screen, painted or not.
   #asked = false; // For a new beginning of this screen.
   #closed = false;
+
+  // FC03 retires a route even if the next screen has the same stamp.
+  retire(): void {
+    this.#generation = this.#mapping = 0;
+    this.#pending = this.#received = null;
+    this.#asked = false;
+  }
+
+  cancelDecode(): void { this.#pending = null; }
 
   // Returns what the page must do: clear the canvas, or decode this picture. After a switch, send `cleared` once the old picture
   // is really gone. The host knows whether it was still owed. An acknowledgment may have crossed the switch on the way.

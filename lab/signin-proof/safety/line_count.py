@@ -59,10 +59,38 @@ def motion_times(paints, covers, start, end, cycle):
     return length(moving), length(gaps)
 
 
+def routes(view):
+    # Open is the viewer's actual selection. Never infer it from the profile,
+    # an offer, probes, or whether the line happened to carry UDP.
+    previous, selected, fallbacks = -1, [], 0
+    for ts, route in view.get("routes", []):
+        if type(ts) is not int or not 0 <= ts <= view["until"] or ts < previous or route not in ("WSS", "Direct"):
+            raise ValueError("invalid viewer route")
+        if not selected and route != "WSS":
+            raise ValueError("missing initial WSS")
+        previous = ts
+        if not selected or selected[-1] != route:
+            fallbacks += int(bool(selected) and route == "WSS")
+            selected.append(route)
+    return dict(selected=selected or ["unknown"], direct="Direct" in selected, fallback_count=fallbacks)
+
+
 def count(plan, record, version, revision, browser):
+    payload = plan.get("payload", "frontera_console_v2")
+    if payload not in ("frontera_console_v2", "frontera_console_v3"):
+        raise ValueError("unknown line payload")
     start = record["Start"]
     view = record["Viewer"]
     host = record["Host"]
+    route = routes(view)
+    if route["direct"] and payload != "frontera_console_v3":
+        raise ValueError("direct on a legacy session")
+    if route["selected"] == ["unknown"]:
+        route["outcome"] = "unknown"
+    elif route["fallback_count"]:
+        route["outcome"] = "fallback"
+    else:
+        route["outcome"] = "direct" if route["direct"] else "WSS only"
     if not start or view["fault"] or not view["paints"]:
         raise ValueError("no usable desktop window")
     if not host or host[-1] != "finished" or not any(w.startswith("ended ") for w in host):
@@ -134,7 +162,7 @@ def count(plan, record, version, revision, browser):
     comparable = completed and not exceptional_cut and balanced
     omitted = "ended early" if not completed else "exceptional slice" if exceptional_cut else "partial cycle"
     rates = {k:round(v*600000/end, 2) for k,v in raw.items()} if comparable else None
-    return dict(schema="frontera-line-v1", version=version, revision=revision, browser=browser,
+    return dict(schema="frontera-line-v1", route=route, payload=payload, version=version, revision=revision, browser=browser,
                 profile=plan["profile"], mode=plan["mode"], seed=plan["seed"],
                 direction=plan["direction"], kbps=plan["kbps"], offset_ms=plan["offset"],
                 trace_sha256=plan["source"], schedule_sha256=fingerprint, start_ms=start,

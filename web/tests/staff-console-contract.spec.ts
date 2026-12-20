@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import sodium from 'libsodium-wrappers-sumo';
 import { ConnectionHealth } from '../src/staff-console-health';
-import { signConsole } from '../src/staff-console-proof';
+import { signConsole, DirectStop, signDirect } from '../src/staff-console-proof';
+import { Op, Sender, decodeDirect } from '../src/staff-direct-contract';
 import { ConsoleState, ViewerLine, ViewerScreen, type ConsoleObservation, type ConsoleScope, type Delivery, type FrameRef, type InputEffect, type Owed } from '../src/staff-console-state';
 import * as records from '../src/staff-console-records';
 import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, tileCount, tileRect, type ConsoleDirection, type ConsoleMessage, type StopCoverage, type Tile, type TileRect } from '../src/staff-console-records';
@@ -612,4 +613,44 @@ test('identifiers are copied even when they arrive in a shared Buffer', () => {
   expect(state.endCapture(0, scope, capture, true) && state.frame(0, scope, capture, { ...first, id: sent })).toBe(true);
   sent[8] = 2;
   expect([state.ack(1, { ...first, id: sent }), state.ack(1, first)]).toEqual([false, true]);
+});
+
+test('FC03 ViewerStopped and Ended use the original clocks, exact nested proof and clean settlement',async()=>{
+  await sodium.ready;
+  for(const scenario of ['normal','late notice','2500','3000','old debt','rewind','conflict','substitute','negative','forged host','hard expiry']){
+    const authority=sodium.crypto_sign_keypair(), host=sodium.crypto_sign_keypair(), viewer=sodium.crypto_sign_keypair();
+    const session={digest:new Uint8Array(32).fill(9),epoch:0,generation:0,mapping:0};
+    const challenge=new Uint8Array(32).fill(8);
+    const hard=scenario==='hard expiry'?12500:20000;
+    const notice=(token=challenge)=>signDirect({...session,role:Sender.Authority,op:Op.Stop,started:10000,
+      deadline:Math.min(hard,13000),challenge:token},authority.privateKey);
+    let clock=0;
+    const receipts:Uint8Array[]=[];
+    const stop=new DirectStop(session.digest,hard,{mono:()=>clock,wall:()=>10000+clock},viewer.privateKey.slice(),
+      (role,b,s)=>sodium.crypto_sign_verify_detached(s,b,role===Sender.Authority?authority.publicKey:role===Sender.Host?host.publicKey:viewer.publicKey),
+      wire=>{receipts.push(wire);return true;});
+    stop.begin(true);
+    if(scenario!=='late notice')stop.receive(notice());
+    clock=scenario==='2500'?2500:2499;
+    stop.settled(scenario!=='old debt');
+    if(scenario==='rewind')clock--;
+    if(scenario==='conflict'){
+      expect(()=>stop.receive(notice(new Uint8Array(32).fill(7)))).toThrow();continue;
+    }
+    stop.receive(notice());
+    stop.receive(notice());
+    if(['2500','old debt'].includes(scenario)){expect(receipts).toHaveLength(0);continue;}
+    expect(receipts).toHaveLength(1);
+    expect(decodeDirect(receipts[0]!,Sender.Viewer)).toMatchObject({op:Op.ViewerStopped,settled:2499,flags:7});
+    const h=signDirect({...session,challenge,role:Sender.Host,op:Op.HostStopped,flags:7,settled:1},
+      scenario==='forged host'?viewer.privateKey:host.privateKey);
+    const v=scenario==='substitute'?signDirect({...session,challenge,role:Sender.Viewer,op:Op.ViewerStopped,flags:7,settled:2},viewer.privateKey):receipts[0]!;
+    const negative=scenario==='negative';
+    clock=scenario==='3000'?3000:scenario==='hard expiry'?2500:2999;
+    const end=signDirect({...session,challenge,role:Sender.Authority,op:Op.Ended,reason:negative?2:1,
+      evidence:negative?new Uint8Array():new Uint8Array([...h,...v]),ended:12499},authority.privateKey);
+    if(['normal','late notice','negative'].includes(scenario))expect(stop.receive(end)?.confirmed).toBe(!negative);
+    else expect(()=>stop.receive(end)).toThrow();
+    expect(()=>stop.receive(end)).toThrow();
+  }
 });

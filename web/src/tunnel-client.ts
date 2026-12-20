@@ -4,7 +4,9 @@ import { type Role } from './protocol';
 /* staff-viewer:begin */
 import { StaffLeaseClock } from './staff-lease-clock';
 import { StaffRenewalReplies } from './staff-renewal-replies';
-import { signConsole } from './staff-console-proof';
+import { signConsole, directKeys, DirectStop } from './staff-console-proof';
+import { DirectViewer, type DirectProfile, type DirectSurface } from './staff-direct';
+import { DIRECT_PAYLOAD, Sender } from './staff-direct-contract';
 import {
   CONSOLE_FIRST_PICTURE_MS, CONSOLE_LEASE_MS, CONSOLE_OUTSTANDING_MS, CONSOLE_VISIBLE_MS, type ConsoleMessage, decodeConsole, encodeConsole,
   offersQuality, offersTabMove, PAYLOAD_CONSOLE, tilesFit, verifyConsoleManifestPayload,
@@ -163,7 +165,7 @@ export interface TunnelCallbacks {
   // every picture, answer and input record carries it: screens that change, one picture at a time. Without it this client works as
   // it always has, and refuses a bootstrap or manifest that names a payload.
   // `onRenewed` tells when this viewer got its own lease renewed, on the clock of performance.now(). The host gets it right after that.
-  readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void; readonly onRenewed?: (at: number, delay: number) => void };
+  readonly staffConsole?: { readonly direct?: DirectSurface; readonly profile?: DirectProfile; readonly onMessage: (message: ConsoleMessage) => void; readonly onRenewed?: (at: number, delay: number) => void };
   /* staff-viewer:end */
   readonly onActive?: () => void;
   readonly onGrant?: (sequence: number, ttlRemainingMs: number) => void;
@@ -349,7 +351,7 @@ function validateBootstrapUpFront(
   /* staff-viewer:begin */
   if (expectedRole === 'viewer' && callbacks?.staffConsole) {
     const { payload, ...plain } = bootstrap;
-    if (payload !== PAYLOAD_CONSOLE) throw new Error('Not a session that follows the Windows screen');
+    if (payload !== (callbacks.staffConsole.direct ? DIRECT_PAYLOAD : PAYLOAD_CONSOLE)) throw new Error('Not a session that follows the Windows screen');
     bootstrap = plain;
   }
   /* staff-viewer:end */
@@ -661,6 +663,20 @@ function runTunnelSession(
   let lastPeerCommit = 0;
   let renewalObservation: RenewalObservation | undefined;
   const staffConsole = role === 'viewer' ? callbacks.staffConsole : undefined;
+  const direct = staffConsole?.direct;
+  let viewer: DirectViewer | undefined, evidence: DirectStop | undefined;
+  let directTick: ReturnType<typeof setInterval> | undefined;
+  let clearDirect: Promise<boolean> | undefined;
+  let directCleanup = Promise.resolve(true);
+  let directStopAt = 0;
+  const knownHost = new Map<number, {mono:number; wall:number}>();
+  let localGrant = 0, peerGrant = 0, untilMono = Infinity, untilWall = Infinity;
+  let lastDirectWall = cfg.startWallMs, lastDirectMono = cfg.startMonoMs;
+  const endDirect = () => {
+    clearInterval(directTick);
+    knownHost.clear();
+    return clearDirect ??= viewer?.close() ?? Promise.resolve(false);
+  };
   let consoleGeneration = 0;
   let consoleMapping = 0; // Zero between screens.
   let consoleScreen: Extract<ConsoleMessage, { op: 'screen' }> | null = null;
@@ -1039,6 +1055,9 @@ function runTunnelSession(
         renewalObservation, consoleNumbers
         /* staff-viewer:end */
       );
+      /* staff-viewer:begin */
+      if (direct) directCleanup = Promise.resolve(res).then(ok => ok !== false, () => false);
+      /* staff-viewer:end */
       if (isPromiseLike(res)) {
         if (!allowHostConfirm) {
           zeroSignSecret();
@@ -1112,6 +1131,7 @@ function runTunnelSession(
     if (terminal) return;
     /* staff-viewer:begin */
     noteConsoleEnd();
+    if (direct) void endDirect();
     /* staff-viewer:end */
     terminal = true;
     revokeGeneration++;
@@ -1248,6 +1268,9 @@ function runTunnelSession(
     }
     try {
       mediaWs.send(copyToArrayBuffer(packet));
+      /* staff-viewer:begin */
+      viewer?.copy(packet);
+      /* staff-viewer:end */
       return true;
     } catch {
       return false;
@@ -1330,6 +1353,20 @@ function runTunnelSession(
     noteConsoleEnd();
     /* staff-viewer:end */
     state = 'stopping';
+    /* staff-viewer:begin */
+    if (direct) {
+      directStopAt = performance.now();
+      evidence?.begin(reason === 'local_stop' || reason === 'remote_stop');
+      if (requestControlStop && isSocketOpen(controlWs)) {
+        if (!sendControlText('{"type":"stop"}')) evidence?.begin(false);
+        requestControlStop = false;
+      }
+      void endDirect().then(async clean => {
+        const released = await directCleanup;
+        if (!terminal) evidence?.settled(clean && released && !cleanupFailed);
+      }).catch(() => finalizeUnconfirmedNow('cleanup_failed'));
+    }
+    /* staff-viewer:end */
     initialStopReason = reason;
     revokeGeneration++;
 
@@ -1349,7 +1386,7 @@ function runTunnelSession(
 
     zeroSentFrames();
     zeroKxAndSessionSecrets();
-    if (role === 'viewer') {
+    if (role === 'viewer' /* staff-viewer:begin */ && !direct /* staff-viewer:end */) {
       zeroSignSecret();
     }
 
@@ -1386,7 +1423,7 @@ function runTunnelSession(
       finalizeUnconfirmedNow('hard_expiry');
       return;
     }
-    const cappedStopMs = Math.min(STOP_CONFIRM_BUDGET_MS, remHard);
+    const cappedStopMs = Math.min(/* staff-viewer:begin */direct ? Math.max(0, 8000 - (nowMono - directStopAt)) : /* staff-viewer:end */STOP_CONFIRM_BUDGET_MS, remHard);
     stopWindowMonoDeadline = Math.min(nowMono + cappedStopMs, cfg.hardExpiryMonoDeadline);
     const budgetMs = Math.max(1, Math.ceil(cappedStopMs));
     stopWindowTimer = clearTimer(stopWindowTimer);
@@ -1403,6 +1440,21 @@ function runTunnelSession(
     const nowMono = performance.now();
     const nowWall = Date.now();
     const curState = getState();
+    /* staff-viewer:begin */
+    if (direct) {
+      if (nowMono < lastDirectMono || nowWall < lastDirectWall) {
+        if (curState === 'stopping') finalizeUnconfirmedNow('clock');
+        else enterStopping('clock', true);
+        return;
+      }
+      lastDirectMono = nowMono;
+      lastDirectWall = nowWall;
+      if (curState === 'active' && (nowMono >= untilMono || nowWall >= untilWall)) {
+        enterStopping('lease_expired', true);
+        return;
+      }
+    }
+    /* staff-viewer:end */
     if (isHardExpired(nowMono, nowWall)) {
       if (curState === 'stopping') {
         finalizeUnconfirmedNow('hard_expiry');
@@ -1485,6 +1537,15 @@ function runTunnelSession(
       checkDeadlinesNow();
       return;
     }
+    /* staff-viewer:begin */
+    if (direct) {
+      if (localLeaseSeq <= localGrant || peerLeaseSeq <= peerGrant) return;
+      localGrant = localLeaseSeq;
+      peerGrant = peerLeaseSeq;
+      untilMono = Math.min(localLeaseMonoDeadline, peerLeaseMonoDeadline);
+      untilWall = Math.min(localLeaseWallDeadline, peerLeaseWallDeadline);
+    }
+    /* staff-viewer:end */
     const rem = effectiveGrantRemainingMs(nowMono, nowWall);
     if (rem < 1) {
       checkDeadlinesNow();
@@ -1755,6 +1816,15 @@ function runTunnelSession(
     }, firstFrameBudget);
 
     try {
+      /* staff-viewer:begin */
+      if (viewer) {
+        viewer.start(peerLeaseSeq);
+        if (isStoppingOrTerminal()) return;
+        directTick = setInterval(() => {
+          try { viewer?.tick(); } catch { enterStopping('callback_error', true); }
+        }, 50);
+      }
+      /* staff-viewer:end */
       callbacks.onActive?.();
     } catch {
       enterStopping('callback_error', true);
@@ -1854,6 +1924,11 @@ function runTunnelSession(
     /* production-host:end */
     /* staff-viewer:begin */
     lastPeerCommit = commitMono;
+    if (direct) {
+      for (const [seq, end] of knownHost) if (commitMono >= end.mono || commitWall >= end.wall) knownHost.delete(seq);
+      if (knownHost.size >= 512) return false;
+      knownHost.set(lease.seq, {mono:monoDeadline, wall:wallDeadline});
+    }
     /* staff-viewer:end */
 
     const timerDelay = Math.max(1, Math.ceil(Math.min(monoDeadline - commitMono, wallDeadline - commitWall)));
@@ -2131,6 +2206,18 @@ function runTunnelSession(
   };
 
   const sendConsole = (message: ConsoleMessage, at = performance.now()): boolean => {
+    if (direct) {
+      if (!viewer || !isForwardingLive()) return false;
+      try {
+        const sent = viewer.send(message, at);
+        if (sent && message.op === 'ack') {
+          viewerFirstFramePainted = true;
+          consolePaintedAt = at;
+          consoleShown = message;
+        }
+        return sent;
+      } catch { enterStopping('media_send_failed', true); return false; }
+    }
     // Whatever the page believes: only the picture that waits can be acknowledged, only the one that was acknowledged takes
     // input, and only the last one of the screen before is cleared, once. Something done before a picture was painted was meant for
     // the one before it, and nobody takes it for that one any more. A new beginning is asked for once, with the last picture that
@@ -2245,6 +2332,7 @@ function runTunnelSession(
       }
       /* staff-viewer:begin */
       serviceViewerChallenge();
+      if (viewer && getState() === 'active') viewer.renew(peerLeaseSeq);
       /* staff-viewer:end */
       /* production-host:begin */
       serviceHostChallenge();
@@ -2267,7 +2355,9 @@ function runTunnelSession(
       }
       /* staff-viewer:begin */
       if (staffConsole) {
-        receiveConsole(decrypted.payload);
+        if (viewer) {
+          try { viewer.receive(decrypted.payload); } catch { enterStopping('invalid_console_message', true); }
+        } else receiveConsole(decrypted.payload);
         return;
       }
       /* staff-viewer:end */
@@ -2499,6 +2589,11 @@ function runTunnelSession(
 
     const msgType = verified.parsed.type;
     /* staff-viewer:begin */
+    if (direct && (msgType === TYPE_STOP || msgType === TYPE_ENDED)) {
+      if (!isStoppingOrTerminal()) enterStopping('invalid_control_message', true);
+      finalizeUnconfirmedNow('invalid_control_message');
+      return;
+    }
     if (leaseOnly && msgType !== TYPE_LEASE) {
       if (getState() === 'stopping') finalizeUnconfirmedNow('invalid_lease');
       else enterStopping('invalid_lease', true);
@@ -2529,6 +2624,9 @@ function runTunnelSession(
           authorityPublicKeyB64: cfg.authorityPublicKeyB64,
         },
         Date.now(),
+        /* staff-viewer:begin */
+        direct ? DIRECT_PAYLOAD : PAYLOAD_CONSOLE,
+        /* staff-viewer:end */
       );
       if (!verifiedManifest) {
         enterStopping('invalid_manifest', true);
@@ -2563,6 +2661,41 @@ function runTunnelSession(
       }
 
       manifest = verifiedManifest;
+      /* staff-viewer:begin */
+      if (direct && signSecret) {
+        try {
+          const m = verifiedManifest, publicKey = sodium.crypto_sign_ed25519_sk_to_pk(signSecret);
+          if (!sodium.crypto_core_ed25519_is_valid_point(m.peerSignBytes) ||
+              !sodium.crypto_core_ed25519_is_valid_point(cfg.authorityPublicKeyBytes)) throw new Error('Invalid signer');
+          const keys = directKeys(derived.sharedRx, derived.sharedTx, m.digestBytes);
+          derived = keys;
+          evidence = new DirectStop(m.digestBytes, cfg.hardExpiryMs, {mono: () => performance.now(), wall: () => Date.now()}, signSecret,
+            (who, text, sig) => sodium.crypto_sign_verify_detached(sig, text, who === Sender.Authority ? cfg.authorityPublicKeyBytes :
+              who === Sender.Host ? m.peerSignBytes : publicKey),
+            wire => {
+              if (!isSocketOpen(controlWs) || getState() !== 'stopping' || terminal || isHardExpired() || cleanupFailed) return false;
+              controlWs.send(copyToArrayBuffer(wire));
+              return true;
+            });
+          viewer = new DirectViewer(m.digestBytes, m.peerSignBytes, signSecret, keys.picture, {
+            surface: direct, profile: staffConsole?.profile,
+            now: () => performance.now(), live: isForwardingLive,
+            known: seq => {
+              const end = knownHost.get(seq);
+              return !!end && performance.now() < end.mono && Date.now() < end.wall;
+            },
+            nextIndex: () => txStream!.pendingIndex,
+            send: (wire, input) => sendEncryptedRecord(input ? RecordKind.Input : RecordKind.FrameAck, wire),
+            stop: why => enterStopping(why, true),
+          });
+        } catch {
+          sodium.memzero(derived.sharedRx);
+          sodium.memzero(derived.sharedTx);
+          failCryptoTerminally('kx_derivation_failed');
+          return;
+        }
+      }
+      /* staff-viewer:end */
       sharedRx = new Uint8Array(derived.sharedRx);
       sharedTx = new Uint8Array(derived.sharedTx);
       sodium.memzero(derived.sharedRx);
@@ -3106,6 +3239,9 @@ function runTunnelSession(
 
   try {
     controlWs = new WebSocket(cfg.controlUrl);
+    /* staff-viewer:begin */
+    if (direct) controlWs.binaryType = 'arraybuffer';
+    /* staff-viewer:end */
     mediaWs = new WebSocket(cfg.mediaUrl);
     mediaWs.binaryType = 'arraybuffer';
   } catch {
@@ -3140,6 +3276,22 @@ function runTunnelSession(
   };
   controlWs.onmessage = (event: MessageEvent): void => {
     /* staff-viewer:begin */
+    if (direct && event.data instanceof ArrayBuffer) {
+      if (terminal) return;
+      checkDeadlinesNow();
+      if (terminal) return;
+      try {
+        if (!evidence || !manifest || event.data.byteLength > 2048) throw new Error('Unexpected binary control');
+        const end = evidence.receive(new Uint8Array(event.data));
+        if (!isStoppingOrTerminal()) enterStopping('remote_stop', false);
+        if (end) finalizeTerminal({...end, state: end.reason.startsWith('stop_') ? 'stopped' : 'expired',
+          signedEnded: true, digest: manifest.digestB64});
+      } catch {
+        if (!isStoppingOrTerminal()) enterStopping('invalid_control_message', true);
+        finalizeUnconfirmedNow('invalid_control_message');
+      }
+      return;
+    }
     if (paired && typeof event.data === 'string' && event.data.startsWith('FR1\n')) {
       handlePair(event.data, 'control');
       return;

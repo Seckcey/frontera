@@ -148,9 +148,10 @@ export function verifyConsoleManifestPayload(
   parsed: Record<string, unknown>,
   expected: ExpectedManifestScope,
   nowWallMs: number,
+  expectedPayload: typeof PAYLOAD_CONSOLE | 'frontera_console_v3' = PAYLOAD_CONSOLE,
 ): VerifiedManifest | null {
   const { payload, ...plain } = parsed;
-  return payload === PAYLOAD_CONSOLE ? verifyManifestPayload(bodyBytes, plain, expected, nowWallMs) : null;
+  return payload === expectedPayload ? verifyManifestPayload(bodyBytes, plain, expected, nowWallMs) : null;
 }
 
 const uint32 = (value: number, min = 0): boolean => Number.isInteger(value) && value >= min && value <= 0xffff_ffff;

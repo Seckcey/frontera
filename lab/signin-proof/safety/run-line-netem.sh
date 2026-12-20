@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run as the lab user in the isolated source copy. One invocation = one JSON row.
-# Usage: bash run-line-netem.sh TRACE_DIR VERSION PROFILE [seconds] [normal|4/1] [split|down|up] [seed]
+# Usage: bash run-line-netem.sh TRACE_DIR VERSION PROFILE [seconds] [normal|4/1] [split|down|up] [seed] [payload]
 set -euo pipefail
 [[ $(uname -s) == Linux && $EUID != 0 ]] || { echo "Use an ordinary Linux account" >&2; exit 1; }
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
@@ -14,7 +14,7 @@ work=$(mktemp -d "$root/line-netem.XXXXXXXX")
 trap '[[ $work == "$root"/line-netem.???????? ]] && rm -rf -- "$work"' EXIT
 umask 077
 python3 "$here/line_plan.py" "$traces" "$profile" "${4:-600}" "$work/plan.json" \
-    --mode netem --rate "${5:-normal}" --direction "${6:-split}" --seed "${7:-61}"
+    --mode netem --rate "${5:-normal}" --direction "${6:-split}" --seed "${7:-61}" --payload "${8:-frontera_console_v2}"
 # Only SecureZeroMemory in the two protocol headers needs an OS adapter.
 mkdir "$work/include"
 printf '%s\n' '#pragma once' '#include <sodium.h>' '#define SecureZeroMemory sodium_memzero' >"$work/include/windows.h"
@@ -22,7 +22,8 @@ printf '%s\n' '#pragma once' '#include <sodium.h>' '#define SecureZeroMemory sod
     cd "$root"
     "${CXX:-g++}" -std=c++20 -O2 -pthread -I"$work/include" -include cstring -include limits \
         "$here/line_peer.cpp" native/staff_peer_{transport,records,crypto}.cpp -lsodium -o "$work/line_peer"
-    web/node_modules/.bin/esbuild web/tests/console-line-page.ts --bundle --platform=browser --target=es2022 --outfile="$work/page.js"
+    # The loopback-only stand-in has no qualified private interface.
+    web/node_modules/.bin/esbuild web/tests/console-line-page.ts --define:qualifiedFronteraProfile=undefined --bundle --platform=browser --target=es2022 --outfile="$work/page.js"
     cd server
     go test -c -o "$work/line.test" ./internal/tunnel
 ) >&2

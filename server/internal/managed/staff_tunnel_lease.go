@@ -48,6 +48,9 @@ func (h *StaffTunnelHandler) applyRegistrationOpen(ctx context.Context, req staf
 }
 
 func (h *StaffTunnelHandler) openRegistrationLocked(req staffTunnelRequest, lease [staffTunnelKeyBytes]byte, now time.Time) staffTunnelResponse {
+	if req.payload.Console() && req.candidate == ([staffTunnelKeyBytes]byte{}) {
+		return staffTunnelResponse{State: staffTunnelUnavailableState}
+	}
 	var admission staffTunnelAdmission
 	switch {
 	case h.online != nil:

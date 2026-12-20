@@ -49,12 +49,13 @@ var payloadTimes = []struct {
 	{PayloadNone, 3 * time.Second, 8 * time.Second, 3 * time.Second},
 	{PayloadConsoleV1, 3 * time.Second, 8 * time.Second, 3 * time.Second},
 	{PayloadConsoleV2, 10 * time.Second, 15 * time.Second, 12 * time.Second},
+	{PayloadConsoleV3, 10 * time.Second, 15 * time.Second, 12 * time.Second},
 }
 
-func TestPayloadIsOneOfThreeAndSignedExactly(t *testing.T) {
+func TestPayloadIsKnownAndSignedExactly(t *testing.T) {
 	now := testBaseTime()
 	auth, _ := newTestAuthority(t, now)
-	for _, wrong := range []Payload{"frontera_console_v3", "frontera_console", "FRONTERA_CONSOLE_V2", " frontera_console_v2", "frontera_console_v1,frontera_console_v2", "none"} {
+	for _, wrong := range []Payload{"frontera_console_v4", "frontera_console_v3,frontera_console_v2", "frontera_console", "FRONTERA_CONSOLE_V2", " frontera_console_v2", "frontera_console_v1,frontera_console_v2", "none"} {
 		cfg := validConfig(now)
 		cfg.Payload = wrong
 		if _, err := auth.NewSession(cfg, now); !errors.Is(err, ErrInvalidScope) || wrong.Valid() || wrong.Console() {
@@ -106,7 +107,15 @@ func TestLeaseLengthBelongsToThePayload(t *testing.T) {
 			if status := sess.Status(at); status.ForwardingAllowed || status.State != StateExpired || status.Reason != ReasonLeaseExpired {
 				t.Fatalf("after the lease: %+v", status)
 			}
-			assertSignedEndedNotice(t, auth.PublicKey(), sess, at, ReasonLeaseExpired, false, now.Add(test.lease).UnixMilli())
+			if test.payload == PayloadConsoleV3 {
+				end, _ := sess.EndedNotification(at)
+				r, e := DecodeDirect(end, DirectAuthority)
+				if e != nil || r.Reason != 5 || !directVerified(end, DirectAuthority, sess.verifyDirect) {
+					t.Fatal("missing v3 expiry")
+				}
+			} else {
+				assertSignedEndedNotice(t, auth.PublicKey(), sess, at, ReasonLeaseExpired, false, now.Add(test.lease).UnixMilli())
+			}
 			if _, err := sess.IssueChallenge(RoleHost, at); !errors.Is(err, ErrSessionEnded) {
 				t.Fatalf("a challenge after the end: %v", err)
 			}
@@ -196,9 +205,18 @@ func TestWriteBudgetsBelongToThePayload(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			notice := relayTestVerifySigned[StopNotice](t, auth.PublicKey(), wire)
-			if notice.DeadlineMs != at.Add(3*time.Second).UnixMilli() {
-				t.Fatalf("Stop has %v", time.UnixMilli(notice.DeadlineMs).Sub(at))
+			var deadline int64
+			if test.payload == PayloadConsoleV3 {
+				r, err := DecodeDirect(wire, DirectAuthority)
+				if err != nil {
+					t.Fatal(err)
+				}
+				deadline = int64(r.Deadline)
+			} else {
+				deadline = relayTestVerifySigned[StopNotice](t, auth.PublicKey(), wire).DeadlineMs
+			}
+			if deadline != at.Add(3*time.Second).UnixMilli() {
+				t.Fatal("wrong deadline")
 			}
 			for _, kind := range []ctrlFrameKind{ctrlFrameStop, ctrlFrameManifest} {
 				if rem, ok := sess.ctrlWriteBudget(kind, RoleHost); !ok || rem != 3*time.Second {

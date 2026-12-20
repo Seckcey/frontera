@@ -48,7 +48,9 @@ const (
 )
 
 // Console says whether the session follows the Windows screen.
-func (p Payload) Console() bool { return p == PayloadConsoleV1 || p == PayloadConsoleV2 }
+func (p Payload) Console() bool {
+	return p == PayloadConsoleV1 || p == PayloadConsoleV2 || p == PayloadConsoleV3
+}
 
 // Valid says whether this relay knows the payload.
 func (p Payload) Valid() bool { return p == PayloadNone || p.Console() }
@@ -61,7 +63,7 @@ type payloadLimits struct {
 }
 
 func (p Payload) limits() payloadLimits {
-	if p == PayloadConsoleV2 {
+	if p == PayloadConsoleV2 || p == PayloadConsoleV3 {
 		// A line can be silent for six seconds, and then everything arrives at once. Until a viewer notices, it may send up to 24
 		// events and 120 more a second, and the leases go on. That is about 250 small frames in ten seconds.
 		return payloadLimits{lease: 10 * time.Second, progress: 15 * time.Second, write: 12 * time.Second, queuedFrames: 512, burstFrames: 512}
@@ -345,6 +347,7 @@ type Session struct {
 	stopConfirmed     bool
 	stopNoticeWire    []byte
 	endedNoticeWire   []byte
+	direct            directSession
 	resolved          bool
 }
 
@@ -418,7 +421,17 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 
 	joinDeadline := minTime(effCreate.Add(InitialJoinBudget), hardExpiry)
 
+	var direct directSession
+	if cfg.Payload == PayloadConsoleV3 {
+		// An expiry can occur without a Stop request. Give even that negative
+		// verdict a fresh scope without doing random I/O under the session lock.
+		if _, err := rand.Read(direct.failure[:]); err != nil || !directNonzero(direct.failure[:]) {
+			return nil, ErrInvalidScope
+		}
+		direct.wall = stripMonoUTC(clockWallRaw)
+	}
 	return &Session{
+		direct:        direct,
 		auth:          a,
 		clock:         a.clock,
 		baseMono:      baseMono,
@@ -765,11 +778,14 @@ func (s *Session) Disconnect(role Role, lane Lane, now time.Time) {
 	case StateJoining:
 		s.expireLocked(ReasonLaneDropped, effNow)
 	case StateActive:
+		if s.payload == PayloadConsoleV3 {
+			s.direct.unclean = true // a mandatory lane failed before revocation
+		}
 		if err := s.stopLocked(challengePtr, effNow); err != nil {
 			s.finishUnconfirmedStopLocked(effNow)
 		}
 	case StateStopping:
-		if role == RoleHost && lane == LaneControl {
+		if (role == RoleHost || s.payload == PayloadConsoleV3) && lane == LaneControl {
 			s.finishUnconfirmedStopLocked(effNow)
 		}
 	}
@@ -979,6 +995,10 @@ func (s *Session) IssueLease(role Role, signedChallenge []byte, now time.Time) (
 	rs.lastSeq = ch.Seq
 	rs.hasLease = true
 	rs.leaseExpiry = leaseExpiry
+	if s.payload == PayloadConsoleV3 && s.viewer.lastSeq > s.direct.viewerSeq && s.host.lastSeq > s.direct.hostSeq {
+		s.direct.viewerSeq, s.direct.hostSeq = s.viewer.lastSeq, s.host.lastSeq
+		s.direct.grant = minTime(s.viewer.leaseExpiry, s.host.leaseExpiry)
+	}
 
 	lease := Lease{
 		Type:      TypeLease,
@@ -1099,7 +1119,7 @@ func (s *Session) stopLocked(challenge *[32]byte, effNow time.Time) error {
 
 	s.revokeUnusedLocked()
 
-	if !s.manifestIssued || !s.host.control.admitted || challenge == nil {
+	if !s.manifestIssued || !s.host.control.admitted || challenge == nil || (s.payload == PayloadConsoleV3 && !s.viewer.control.admitted) {
 		s.finishUnconfirmedStopLocked(effNow)
 		return nil
 	}
@@ -1118,7 +1138,15 @@ func (s *Session) stopLocked(challenge *[32]byte, effNow time.Time) error {
 		Challenge:  encodeB64URL(challenge[:]),
 		DeadlineMs: deadlineMs,
 	}
-	_, _, wireBytes, err := s.auth.signJSON(notice)
+	var wireBytes []byte
+	var err error
+	if s.payload == PayloadConsoleV3 {
+		s.direct.start = effNow
+		wireBytes, err = s.auth.signDirect(DirectRecord{Op: DirectStop, Role: DirectAuthority,
+			Digest: s.manifestDigest[:], Challenge: challenge[:], Started: uint64(effNow.UnixMilli()), Deadline: uint64(deadlineMs)})
+	} else {
+		_, _, wireBytes, err = s.auth.signJSON(notice)
+	}
 	if err != nil {
 		return err
 	}
@@ -1154,7 +1182,7 @@ func (s *Session) ConfirmStop(signedConfirmation []byte, now time.Time) ([]byte,
 	effNow := s.observeTimeLocked(callerWall)
 	s.advanceLocked(effNow)
 
-	if s.state != StateStopping || !s.hasStopChallenge || !s.manifestIssued || !s.host.registered {
+	if s.payload == PayloadConsoleV3 || s.state != StateStopping || !s.hasStopChallenge || !s.manifestIssued || !s.host.registered {
 		return nil, ErrSessionNotStopping
 	}
 
@@ -1234,6 +1262,12 @@ func (s *Session) sampleTrustedLocked() (wallNow time.Time, monoElapsed time.Dur
 func (s *Session) observeTrustedLocked() time.Time {
 	wallNow, monoElapsed := s.sampleTrustedLocked()
 	deltaMono := monoElapsed - s.anchorMono
+	if s.payload == PayloadConsoleV3 {
+		if deltaMono < 0 || wallNow.Before(s.direct.wall) {
+			s.direct.unclean = true
+		}
+		s.direct.wall = wallNow
+	}
 	if deltaMono < 0 {
 		deltaMono = 0
 	}
@@ -1297,6 +1331,9 @@ func (s *Session) advanceLocked(now time.Time) {
 	}
 
 	consider(s.hardExpiry, ReasonHardExpiry)
+	if !s.direct.grant.IsZero() {
+		consider(s.direct.grant, ReasonLeaseExpired)
+	}
 	if s.hasGrantBound {
 		consider(s.grantExpiry, ReasonLeaseExpired)
 	}
@@ -1360,6 +1397,17 @@ func (s *Session) issueEndedNoticeLocked(reason string, confirmed bool, endedAt 
 	} else if endedMs > maxJSSafeInt {
 		endedMs = maxJSSafeInt
 	}
+	if s.payload == PayloadConsoleV3 {
+		challenge := s.direct.failure[:]
+		if notice, err := DecodeDirect(s.stopNoticeWire, DirectAuthority); err == nil {
+			challenge = notice.Challenge
+		}
+		code := map[string]byte{ReasonStopUnconfirmed: 2, ReasonJoinTimeout: 3, ReasonProgressTimeout: 4,
+			ReasonLeaseExpired: 5, ReasonHardExpiry: 6, ReasonLaneDropped: 7}[reason]
+		s.endedNoticeWire, _ = s.auth.signDirect(DirectRecord{Op: DirectEnded, Role: DirectAuthority,
+			Digest: s.manifestDigest[:], Challenge: challenge, Ended: uint64(endedMs), Reason: code})
+		return
+	}
 	ended := EndedNotice{
 		Type:      TypeEnded,
 		Digest:    s.manifestDigestB64,
@@ -1415,4 +1463,109 @@ func (r *roleState) clearTransient() {
 	clear(r.media.digest[:])
 	r.hasPendingNonce = false
 	clear(r.pendingNonce[:])
+}
+
+// Only the endpoints see barrier debt. Each attests to its own clean settlement.
+// The authority independently accounts for the lanes, clocks and both signatures.
+type directSession struct {
+	wall, grant, start time.Time
+	viewerSeq, hostSeq uint64
+	unclean            bool
+	failure            [32]byte
+	host, viewer       []byte
+	decision           DirectStopCheck
+}
+
+func (s *Session) verifyDirect(role DirectRole, text, signature []byte) bool {
+	var key ed25519.PublicKey
+	switch role {
+	case DirectHost:
+		key = s.host.sign[:]
+	case DirectViewer:
+		key = s.viewer.sign[:]
+	case DirectAuthority:
+		key = s.auth.pub
+	default:
+		return false
+	}
+	return ed25519.Verify(key, text, signature)
+}
+
+func (s *Session) directClockLocked(now time.Time) DirectStopCheck {
+	return DirectStopCheck{NowMS: uint64(now.UnixMilli()), ElapsedMS: uint64(now.Sub(s.direct.start).Milliseconds()),
+		Clean: !s.direct.unclean && s.host.control.admitted && s.viewer.control.admitted && now.Before(s.stopDeadline)}
+}
+
+// ConfirmDirectStop consumes one binary control message on its authenticated lane.
+// An identical repeat is harmless. Nothing can repair a contradictory collection.
+func (s *Session) ConfirmDirectStop(role Role, wire []byte, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.payload != PayloadConsoleV3 || s.state != StateStopping {
+		return ErrSessionNotStopping
+	}
+	caller, valid := validateCallerTime(now, s.createdAt)
+	at := s.observeTimeLocked(caller)
+	reject := func() error {
+		s.finishUnconfirmedStopLocked(minTime(at, s.stopDeadline))
+		return ErrMalformedPayload
+	}
+	if !valid || caller.Before(s.direct.start) || !at.Before(s.stopDeadline) || len(wire) != DirectReceiptBytes {
+		return reject()
+	}
+	from, op, dst := DirectHost, DirectHostStopped, &s.direct.host
+	if role == RoleViewer {
+		from, op, dst = DirectViewer, DirectViewerStopped, &s.direct.viewer
+	} else if role != RoleHost {
+		return reject()
+	}
+	if *dst != nil {
+		if bytes.Equal(wire, *dst) {
+			return nil
+		}
+		return reject()
+	}
+	r, err := DecodeDirectScoped(wire, from, DirectControlLane, s.manifestDigest[:], 0, 0, 0)
+	if err != nil || r.Op != op || !bytes.Equal(r.Challenge, s.stopChallenge[:]) || !directVerified(wire, from, s.verifyDirect) {
+		return reject()
+	}
+	at = s.observeTrustedLocked()
+	if !at.Before(s.stopDeadline) {
+		return reject()
+	}
+	*dst = bytes.Clone(wire)
+	if s.direct.host == nil || s.direct.viewer == nil {
+		return nil
+	}
+	pair, ok := DirectStopEvidence(s.manifestDigest[:], s.stopNoticeWire, s.direct.host, s.direct.viewer, s.directClockLocked(at), s.verifyDirect)
+	at = s.observeTrustedLocked()
+	if !ok || !s.directClockLocked(at).Clean {
+		return reject()
+	}
+	end, err := s.auth.signDirect(DirectRecord{Op: DirectEnded, Role: DirectAuthority, Digest: s.manifestDigest[:],
+		Challenge: s.stopChallenge[:], Ended: uint64(at.UnixMilli()), Reason: 1, Evidence: pair})
+	at = s.observeTrustedLocked()
+	if err != nil || !DirectConfirmed(s.manifestDigest[:], s.stopNoticeWire, end, s.directClockLocked(at), s.verifyDirect) {
+		return reject()
+	}
+	at = s.observeTrustedLocked()
+	s.direct.decision = s.directClockLocked(at)
+	if !s.direct.decision.Clean {
+		return reject()
+	}
+	s.hasStopChallenge = false
+	clear(s.stopChallenge[:])
+	s.endedNoticeWire = end
+	s.state, s.reason, s.stopConfirmed = StateStopped, ReasonStopConfirmed, true
+	s.resolveLocked(true)
+	return nil
+}
+
+// VerifiedStopResult rechecks the immutable decision for this exact session. A
+// later broker poll neither refreshes nor shortens the original proof window.
+func (s *Session) VerifiedStopResult() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state == StateStopped && s.stopConfirmed && (s.payload != PayloadConsoleV3 ||
+		DirectConfirmed(s.manifestDigest[:], s.stopNoticeWire, s.endedNoticeWire, s.direct.decision, s.verifyDirect))
 }

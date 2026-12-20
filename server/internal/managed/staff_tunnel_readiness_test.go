@@ -255,7 +255,7 @@ func TestConsoleRequestFieldsAreExact(t *testing.T) {
 					t.Errorf("%s without %s is accepted", op, name)
 				}
 			}
-			for name, value := range map[string]any{"extra": 1, "payload": "frontera_console_v3", "candidate_sha256": strings.Repeat("0", 64), "console_state": "open", "admission_revision": 0, "report_seq": -1} {
+			for name, value := range map[string]any{"extra": 1, "payload": "frontera_console_v4", "candidate_sha256": strings.Repeat("0", 64), "console_state": "open", "admission_revision": 0, "report_seq": -1} {
 				more := maps.Clone(payload)
 				more[name] = value
 				if parses(more) {
@@ -366,6 +366,11 @@ func TestConsoleSessionCarriesItsPayloadToTheEnd(t *testing.T) {
 			t.Fatalf("poll = %+v", launch)
 		}
 		w.status("waiting", "starting")
+		// Bind v3 at first activation. Later desktop revisions do not renegotiate a running grant.
+		if kind == tunnel.PayloadConsoleV3 {
+			w.report("active", 9)
+			w.status("waiting", "active")
+		}
 		// From here on the PC itself decides what may be seen. Another number, a pause or an open desktop ends nothing.
 		for _, state := range []string{"active", "ordinary", "paused", "active"} {
 			w.report(state, 12)
@@ -427,7 +432,7 @@ func TestConsoleScopeHasItsOwnDigest(t *testing.T) {
 	}
 	for name, made := range map[string]staffTunnelScope{
 		"no parts": scope.withConsole(tunnel.PayloadConsoleV2, [32]byte{}, 1), "no number": scope.withConsole(tunnel.PayloadConsoleV2, [32]byte{1}, 0),
-		"no payload": scope.withConsole(tunnel.PayloadNone, [32]byte{1}, 1), "an unknown payload": scope.withConsole("frontera_console_v3", [32]byte{1}, 1),
+		"no payload": scope.withConsole(tunnel.PayloadNone, [32]byte{1}, 1), "an unknown payload": scope.withConsole("frontera_console_v4", [32]byte{1}, 1),
 	} {
 		if made.valid() || made.bindingBytes() != ([32]byte{}) {
 			t.Fatalf("%s has a digest", name)
@@ -439,7 +444,7 @@ func TestConsoleScopeHasItsOwnDigest(t *testing.T) {
 		t.Fatal("an older scope has a number")
 	}
 	unknown := scope
-	unknown.payload = "frontera_console_v3"
+	unknown.payload = "frontera_console_v4"
 	if unknown.valid() || unknown.bindingBytes() != ([32]byte{}) {
 		t.Fatal("a scope with an unknown payload")
 	}
@@ -477,7 +482,7 @@ func TestConsoleSessionCanBeTakenBackUntilItRuns(t *testing.T) {
 		}{
 			"still starting": {"starting", 5, "", true},
 			"it runs":        {"active", 5, "", true},
-			"it runs, and Windows was unlocked since": {"active", 6, "", true},
+			"it runs, and Windows was unlocked since": {"active", 6, "", kind != tunnel.PayloadConsoleV3},
 			"unlocked, and it may be shown":           {"desktop", 6, "", false},
 			"unlocked":                                {"ordinary", 6, "", false},
 			"paused":                                  {"paused", 6, "", false},
