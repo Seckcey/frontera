@@ -1,4 +1,5 @@
 import {
+  type ConsoleNumbers,
   prepareTunnel,
   type PreparedTunnel,
   type RenewalObservation,
@@ -8,14 +9,19 @@ import {
   type TunnelSession,
 } from './tunnel-client';
 import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-records';
-import { PAYLOAD_CONSOLE } from './staff-console-records';
-import { type ConsoleView, controlStatus, createConsoleView } from './staff-console-view';
+import { createStage, type ViewMode } from './staff-console-layout';
+import { CONSOLE_LEASE_MS, PAYLOAD_CONSOLE } from './staff-console-records';
+import { type ConsoleCounts, type ConsoleView, controlStatus, createConsoleView, type PictureSize, SLOW } from './staff-console-view';
 import { MAX_FRAME_PIXELS, readJpegSize } from './staff-jpeg';
 import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunnel-input';
 
 const ENDPOINT_PATH = '/frontera-v2.php';
 const POLL_INTERVAL_MS = 2_000;
 const WORK_REQUEST_TIMEOUT_MS = 4_000;
+// While a session that follows the Windows screen is open, its line may be silent for some seconds.
+const CONSOLE_PROGRESS_TIMEOUT_MS = 12_000;
+// A picture that is smaller than the screen for a moment is nothing to mention.
+const SMALLER_PICTURE_MS = 2_000;
 const PRE_CLAIM_TIMEOUT_MS = 60_000;
 // Leave time for the portal's five-second broker call and the browser round trip.
 const STOP_REQUEST_TIMEOUT_MS = 7_000;
@@ -28,15 +34,15 @@ type TerminalReason = 'user_stop' | 'remote_stop' | 'expired' | 'unavailable' | 
 
 // Use fixed viewer observations only. Never display wire data or interpret a
 // confirmed shutdown as evidence that a person requested it.
-function viewerTiming(sample: RenewalObservation['viewer']): string {
+function viewerTiming(sample: RenewalObservation['viewer'], longest: number): string {
   if (!sample || typeof sample.hidden !== 'boolean' ||
       ![sample.sentMs, sample.peerMs, sample.displayGapMs, sample.queuedKiB].every(
         (value) => Number.isSafeInteger(value) && value >= 0 && value <= 9999)) return '';
   const stage = sample.waiting === 'challenge' ? 'waiting for challenge' :
     sample.waiting === 'timer' ? 'timer pending' : sample.waiting === 'reply' ? 'waiting for reply' : '';
   if (!stage) return '';
-  const details = typeof sample.signedMs === 'number' && sample.signedMs <= 3000 &&
-    [sample.signedMs, sample.replyMs, sample.copiesUsed].every(
+  const details = typeof sample.signedMs === 'number' && sample.signedMs >= 0 && sample.signedMs <= longest &&
+    [Math.min(sample.signedMs, 9999), sample.replyMs, sample.copiesUsed].every(
       (n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= 9999)
     ? `, signed ${sample.signedMs} ms, last reply ${sample.replyMs} ms, copies used ${sample.copiesUsed}` : '';
   return ` [${stage}, sent ${sample.sentMs} ms ago, peer ${sample.peerMs} ms ago, display gap ${sample.displayGapMs} ms, ` +
@@ -44,19 +50,44 @@ function viewerTiming(sample: RenewalObservation['viewer']): string {
 }
 
 // For whoever looks into a lost connection. Only bounded numbers and fixed words, and only in the browser's console.
-function renewalNumbers(trigger?: string, renewal?: RenewalObservation): string {
+function renewalNumbers(longest: number, trigger?: string, renewal?: RenewalObservation): string {
   if (trigger === 'lease_expired' && renewal &&
       Number.isSafeInteger(renewal.elapsedMs) && renewal.elapsedMs >= 0 && renewal.elapsedMs <= 60_000 &&
-      Number.isSafeInteger(renewal.windowMs) && renewal.windowMs >= 0 && renewal.windowMs <= 3_000) {
-    const timing = `(${renewal.elapsedMs} ms elapsed, ${renewal.windowMs} ms available)` + viewerTiming(renewal.viewer);
+      Number.isSafeInteger(renewal.windowMs) && renewal.windowMs >= 0 && renewal.windowMs <= longest) {
+    const timing = `(${renewal.elapsedMs} ms elapsed, ${renewal.windowMs} ms available)` + viewerTiming(renewal.viewer, longest);
     switch (renewal.source) {
       case 'computer': return `Computer renewal timed out ${timing}`;
       case 'viewer': return `Viewer renewal timed out ${timing}`;
-      case 'both': return `Both renewals timed out (viewer waited ${renewal.elapsedMs} ms)` + viewerTiming(renewal.viewer);
+      case 'both': return `Both renewals timed out (viewer waited ${renewal.elapsedMs} ms)` + viewerTiming(renewal.viewer, longest);
       case 'late_reply': return `Viewer renewal arrived late ${timing}`;
     }
   }
   return '';
+}
+
+// The fixed words that every part of Frontera uses for the first reason of an end. Whatever is not here is a fault of the messages.
+const TRIGGERS = new Set(['viewer_stop', 'remote_stop', 'revoked', 'lease_expired', 'progress_timeout', 'progress_request_timeout', 'hard_expiry',
+  'join_timeout', 'lane_dropped', 'control_send_failed', 'media_send_failed', 'first_frame_timeout', 'frame_timeout', 'picture_stale', 'resync_timeout',
+  'invalid_lease', 'invalid_manifest', 'invalid_console_message', 'unknown']);
+const TRIGGER_OF: Readonly<Record<string, string>> = {
+  local_stop: 'viewer_stop', pagehide: 'viewer_stop', freeze: 'viewer_stop', callback_error: 'internal_error', cleanup_failed: 'internal_error',
+  invalid_authority_signature: 'invalid_signature', sequence_overflow: 'sequence_exhausted',
+};
+const TERMINALS = new Set(['join_timeout', 'progress_timeout', 'lease_expired', 'hard_expiry', 'lane_dropped', 'stop_confirmed', 'stop_unconfirmed']);
+
+const triggerWord = (reason: string): string => TRIGGER_OF[reason] ?? (TRIGGERS.has(reason) ? reason : 'protocol_error');
+
+// How it stood at the end of a session that follows the Windows screen, for every reason and also only in the browser's console.
+function endNumbers(reason: string, numbers: ConsoleNumbers, counts: ConsoleCounts): string {
+  const trigger = triggerWord(reason);
+  const said = (value: unknown): string => typeof value === 'boolean' ? String(value) : Number.isSafeInteger(value) && Number(value) >= 0 ? String(Math.min(Number(value), 99_999)) : 'none';
+  const list: Record<string, unknown> = {
+    local_lease_left_ms: numbers.localLeaseMs, peer_lease_left_ms: numbers.peerLeaseMs, last_question_ms: numbers.askedMs, last_reply_took_ms: numbers.replyMs,
+    last_peer_renewal_ms: numbers.peerMs, screen_ms: numbers.screenMs, last_picture_ms: numbers.receivedMs, last_paint_ms: numbers.paintedMs,
+    display_gap_ms: numbers.displayGapMs, queued_kib: numbers.queuedKiB, copies_used: numbers.copiesUsed, hidden: numbers.hidden,
+    picture_count: counts.pictures, tile_count: counts.tiles, slow_count: counts.slow, covered_count: counts.covered, resync_count: counts.restarts, failed_picture_count: counts.failed,
+  };
+  return `ended, trigger=${trigger} origin=${trigger === 'remote_stop' ? 'relay' : 'viewer'} ${Object.entries(list).map(([name, value]) => `${name}=${said(value)}`).join(' ')}`;
 }
 
 function stopDescription(trigger?: string): string {
@@ -86,11 +117,29 @@ function consoleStopDescription(trigger?: string): string {
   switch (trigger) {
     case 'invalid_manifest': return MISMATCH;
     case 'invalid_console_message': return 'The computer sent something this viewer cannot show';
-    case 'remote_stop': return 'Stop received from the computer or Milepost';
+    case 'remote_stop': return COMPUTER_SIDE;
+    case 'frame_timeout':
+    case 'picture_stale':
+    case 'resync_timeout': return 'Screen updates timed out';
     default: return stopDescription(trigger);
   }
 }
+
+// What the signed end says about its reason, for a viewer that was only told to stop. The relay means by a progress that this page
+// was not heard of any more through Milepost.
+function signedEndDescription(reason: string): string {
+  switch (reason) {
+    case 'progress_timeout': return NOT_RENEWED;
+    case 'lease_expired':
+    case 'hard_expiry': return stopDescription(reason);
+    case 'lane_dropped': return 'The connection to the computer was lost';
+    default: return '';
+  }
+}
+const COMPUTER_SIDE = "Support ended on the computer's side";
+const NOT_RENEWED = 'Milepost could not renew this session';
 const MISMATCH = 'This viewer does not fit this Frontera session';
+const UPDATED_VIEWER = 'This computer needs an updated Frontera viewer. Refresh the page and try again';
 const COULD_NOT_CONNECT = 'Could not connect to this computer';
 const REFRESH = 'Go back to the computer and choose Refresh status.';
 
@@ -198,6 +247,7 @@ async function sendActionRequest(
   action: ViewerAction,
   workSignal?: AbortSignal,
   viewerKeys?: { readonly kx: string; readonly sign: string },
+  allowedMs = action === 'stop' ? STOP_REQUEST_TIMEOUT_MS : WORK_REQUEST_TIMEOUT_MS,
 ): Promise<ActionReply | null> {
   if (workSignal?.aborted) {
     return null;
@@ -220,10 +270,7 @@ async function sendActionRequest(
   const keepalive = action === 'stop';
   const requestAbort = new AbortController();
   const abortRequest = (): void => requestAbort.abort();
-  const timeout = setTimeout(
-    abortRequest,
-    keepalive ? STOP_REQUEST_TIMEOUT_MS : WORK_REQUEST_TIMEOUT_MS,
-  );
+  const timeout = setTimeout(abortRequest, allowedMs);
   workSignal?.addEventListener('abort', abortRequest, { once: true });
   try {
     const response = await fetch(credentials.endpointUrl, {
@@ -353,6 +400,37 @@ function createScaleToggleButton(fullscreenBtn: HTMLButtonElement): HTMLButtonEl
   return btn;
 }
 
+interface SizeButtons { readonly element: HTMLElement; readonly mark: (mode: ViewMode) => void; readonly enable: (enabled: boolean) => void }
+
+// One of the three sizes is always pressed. The first two are only for sessions that follow the Windows screen.
+function createSizeButtons(fill: HTMLButtonElement, choose: (mode: ViewMode) => void): SizeButtons {
+  const element = document.createElement('div');
+  element.id = 'ft-sizes';
+  element.setAttribute('role', 'group');
+  element.setAttribute('aria-label', 'Size of the picture');
+  const make = (mode: ViewMode, label: string, title: string, button = document.createElement('button')): [ViewMode, HTMLButtonElement] => {
+    button.type = 'button';
+    button.id ||= `ft-${mode}`;
+    button.disabled = true;
+    button.textContent = label;
+    button.title = title;
+    button.addEventListener('click', () => choose(mode));
+    return [mode, button];
+  };
+  fill.before(element);
+  const buttons = new Map([
+    make('fit', 'Fit', 'The whole screen, as large as the window allows'),
+    make('actual', 'Actual size', 'One pixel of the computer is one pixel here. This is the sharpest.'),
+    make('fill', 'Fill view', 'Stretched to the whole window', fill),
+  ]);
+  element.append(...buttons.values());
+  return {
+    element,
+    mark: (mode) => { for (const [each, button] of buttons) button.setAttribute('aria-pressed', String(each === mode)); },
+    enable: (enabled) => { for (const button of buttons.values()) button.disabled = !enabled; },
+  };
+}
+
 function bootStaffTunnelViewer(): void {
   const root = document.getElementById('ft-root');
   if (!(root instanceof HTMLElement)) {
@@ -408,6 +486,10 @@ function bootStaffTunnelViewer(): void {
   const backLabel = backLink.textContent;
   const pageTitle = document.title;
 
+  // Milepost sets this on the page only for a computer whose Agent agreed to it. Without it this is the older kind of session.
+  const payloadMark = root.getAttribute('data-payload');
+  const consoleSession = payloadMark === 'console';
+
   // The end, large in the empty stage. The status line says the same to a screen reader, so this one is silent.
   const endNote = document.createElement('p');
   endNote.id = 'ft-end';
@@ -443,9 +525,6 @@ function bootStaffTunnelViewer(): void {
   root.removeAttribute('data-live');
   root.removeAttribute('data-ended');
 
-  // Milepost sets this on the page only for a computer whose Agent agreed to it. Without it this is the older kind of session.
-  const payloadMark = root.getAttribute('data-payload');
-  const consoleSession = payloadMark === 'console';
   const credentials = extractFormCredentials(form, stopBtn, consoleSession);
 
   let cleanedUp = false;
@@ -464,6 +543,8 @@ function bootStaffTunnelViewer(): void {
   let retryingStop = false;
   let stopHadFocus = false;
   let transportStopConfirmed = false;
+  let progressRefused = false; // Milepost answered, and did not allow it to go on.
+  let firstTrigger: string | null = null; // Of the connection. Nothing that happens while it ends changes it.
   let serverStopOutcome: ServerStopOutcome = credentials ? 'pending' : 'none';
 
   const workAbort = new AbortController();
@@ -495,9 +576,9 @@ function bootStaffTunnelViewer(): void {
     const neverOpened = serverStopOutcome === 'stopped' && !tunnelWasStarted;
     const neverConnected = reason === 'unavailable' && !tunnelWasStarted;
 
-    const why = neverConnected ? unavailable : reason === 'unavailable' ? 'Milepost could not renew this session' :
+    const why = neverConnected ? unavailable : reason === 'unavailable' ? NOT_RENEWED :
       reason === 'lifecycle' ? 'Viewer page suspended' : stopDetail || (reason === 'expired' ? 'Session expired' : '');
-    const next = why === MISMATCH ? ' Go back to the computer and connect again.' : neverConnected ? ` ${REFRESH}` : '';
+    const next = why === MISMATCH ? ' Go back to the computer and connect again.' : neverConnected && why !== UPDATED_VIEWER ? ` ${REFRESH}` : '';
     const lead = why && `${why}. `;
 
     let look: 'pending' | 'confirmed' | 'unconfirmed' | 'closed' = 'closed';
@@ -551,11 +632,64 @@ function bootStaffTunnelViewer(): void {
     setStatusText(controlStatus('ordinary', inputBinding?.isInputActive() === true));
   };
 
+  // Only for a session that follows the Windows screen: a frame for the picture, its three sizes, what the computer's screen has, and a
+  // cover for the time in which the line is silent.
+  const stage = consoleSession ? createStage({
+    canvas,
+    onPlace: (mode) => {
+      root.setAttribute('data-scale', mode);
+      sizes?.mark(mode);
+      consoleView?.redraw();
+    },
+    signal: workAbort.signal,
+  }) : null;
+  const sizes: SizeButtons | null = stage ? createSizeButtons(scaleBtn, stage.choose) : null;
+  const sizeNote = document.createElement('p');
+  sizeNote.id = 'ft-size';
+  if (stage) {
+    const name = document.createElement('div');
+    name.id = 'ft-name';
+    deviceEl.replaceWith(name);
+    name.append(deviceEl, sizeNote);
+    const cover = document.createElement('div');
+    cover.id = 'ft-cover';
+    cover.setAttribute('aria-hidden', 'true'); // The status line says the same to a screen reader.
+    const said = document.createElement('p');
+    said.textContent = SLOW;
+    cover.append(said);
+    stage.element.append(endNote, cover);
+  }
+
+  let smallerTimer: ReturnType<typeof setTimeout> | undefined;
+  let pixels = { screen: '', less: '', why: '' };
+  const saySize = (): void => {
+    sizeNote.textContent = pixels.screen + pixels.less;
+    sizeNote.title = pixels.why;
+  };
+  const showSize = (screen: PictureSize | null, picture: PictureSize | null): void => {
+    stage?.show(screen);
+    if (!screen) return;
+    const smaller = picture !== null && picture.width < screen.width;
+    pixels = {
+      screen: `${screen.width} × ${screen.height}`,
+      less: smaller ? `, now ${Math.max(1, Math.round(100 * picture.width / screen.width))} %` : '',
+      why: smaller ? `The picture comes with ${picture.width} × ${picture.height} pixels at the moment, to keep up with the connection` : "The computer's screen",
+    };
+    if (smaller) smallerTimer ??= setTimeout(saySize, SMALLER_PICTURE_MS);
+    else {
+      clearTimeout(smallerTimer);
+      smallerTimer = undefined;
+    }
+    if (!smaller) saySize();
+    else if (!sizeNote.textContent) sizeNote.textContent = pixels.screen;
+  };
+
   const markLive = (): void => {
     hasPaintedLiveFrame = true;
     root.setAttribute('data-live', '');
     backLink.textContent = 'Stop and go back'; // Leaving the page ends the session.
-    scaleBtn.disabled = false;
+    if (sizes) sizes.enable(true);
+    else scaleBtn.disabled = false;
     syncFullscreenButton();
   };
 
@@ -564,12 +698,18 @@ function bootStaffTunnelViewer(): void {
       canvas,
       live: () => !cleanedUp && tunnelSession?.getSnapshot().state === 'active',
       send: (message, at) => !cleanedUp && tunnelSession?.sendConsole?.(message, at) === true,
-      fillsStage: () => fillMode,
+      fillsStage: () => true, // The canvas is always exactly as large as the picture on it.
       clearCanvas: clearCanvasPixels,
       onStatus: (text) => {
         if (!cleanedUp) setStatusText(text);
       },
       onFirstPaint: markLive,
+      onLook: (look) => {
+        if (look === 'live') root.removeAttribute('data-line');
+        else root.setAttribute('data-line', look);
+      },
+      onSize: showSize,
+      shownAt: () => stage?.placed() ?? null,
       signal: inputAbort.signal,
     });
   }
@@ -663,7 +803,9 @@ function bootStaffTunnelViewer(): void {
     root.removeAttribute('data-live');
     backLink.textContent = backLabel;
     stopHadFocus = document.activeElement === stopBtn;
-    scaleBtn.disabled = true;
+    if (sizes) sizes.enable(false);
+    else scaleBtn.disabled = true;
+    clearTimeout(smallerTimer);
     syncFullscreenButton();
 
     if (preparedTunnel !== null) {
@@ -703,7 +845,7 @@ function bootStaffTunnelViewer(): void {
   scaleBtn.addEventListener(
     'click',
     (): void => {
-      if (cleanedUp || !hasPaintedLiveFrame) {
+      if (cleanedUp || !hasPaintedLiveFrame || consoleSession) {
         return;
       }
       fillMode = !fillMode;
@@ -774,11 +916,24 @@ function bootStaffTunnelViewer(): void {
     });
   };
 
+  // One answer within the time, never two requests at once. When the silent line has broken a request of an open session, the same
+  // question is asked again in what is left of that time. Whatever Milepost answers counts at once.
+  const askProgress = async (): Promise<ActionReply | null> => {
+    const ask = (allowedMs?: number): Promise<ActionReply | null> => sendActionRequest(credentials, 'progress', workAbort.signal, undefined, allowedMs);
+    if (!consoleSession || !viewerClaimSent) return ask();
+    const until = performance.now() + CONSOLE_PROGRESS_TIMEOUT_MS;
+    for (;;) {
+      const left = until - performance.now();
+      const reply = left > 0 ? await ask(left) : null;
+      if (reply || performance.now() + POLL_INTERVAL_MS >= until || !(await waitPollInterval())) return reply;
+    }
+  };
+
   const pollProgress = async (): Promise<'pending' | 'authorized' | null> => {
     if (!(await waitPollInterval()) || workAbort.signal.aborted) {
       return null;
     }
-    const reply = await sendActionRequest(credentials, 'progress', workAbort.signal);
+    const reply = await askProgress();
     if (!reply || !hasExactKeys(reply.body, ['state'])) {
       return null;
     }
@@ -788,6 +943,7 @@ function bootStaffTunnelViewer(): void {
     if (!viewerClaimSent && reply.status === 202 && reply.body.state === 'pending') {
       return 'pending';
     }
+    progressRefused = true;
     return null;
   };
 
@@ -879,11 +1035,16 @@ function bootStaffTunnelViewer(): void {
     }
   };
 
-  const handleTunnelCleanup = (trigger?: string, renewal?: RenewalObservation): void => {
+  const handleTunnelCleanup = (trigger?: string, renewal?: RenewalObservation, numbers?: ConsoleNumbers): void => {
+    if (consoleView && numbers && firstTrigger === null) {
+      // When this page has stopped the connection, it knows better why.
+      firstTrigger = terminalReason === 'unavailable' ? progressRefused ? 'revoked' : 'progress_request_timeout' : trigger ?? 'unknown';
+      console.info(`Frontera: ${endNumbers(firstTrigger, numbers, consoleView.counts)}`);
+    }
     if (!cleanedUp) {
       stopDetail = (consoleView ? consoleStopDescription : stopDescription)(trigger);
-      const numbers = renewalNumbers(trigger, renewal);
-      if (numbers) console.info(`Frontera: ${numbers}`);
+      const timing = renewalNumbers(consoleView ? CONSOLE_LEASE_MS : 3_000, trigger, renewal);
+      if (timing) console.info(`Frontera: ${timing}`);
       cleanup('remote_stop');
     }
   };
@@ -891,6 +1052,11 @@ function bootStaffTunnelViewer(): void {
   const handleTunnelEnd = (status: TunnelEndStatus): void => {
     transportStopConfirmed ||=
       status.confirmed === true && status.signedEnded === true && status.reason === 'stop_confirmed';
+    if (consoleView && tunnelWasStarted) {
+      const terminal = status.signedEnded && TERMINALS.has(status.reason) ? status.reason : 'unavailable';
+      console.info(`Frontera: terminal=${terminal} confirmed=${status.signedEnded && status.confirmed}`);
+      if (firstTrigger === 'remote_stop' && status.signedEnded) stopDetail = signedEndDescription(status.reason) || stopDetail;
+    }
     if (!cleanedUp) {
       stopDetail = (consoleView ? consoleStopDescription : stopDescription)(status.reason);
       cleanup(status.state === 'expired' ? 'expired' : 'remote_stop');
@@ -952,6 +1118,8 @@ function bootStaffTunnelViewer(): void {
       !hasExactKeys(connectReply.body, ['state']) ||
       connectReply.body.state !== 'pending'
     ) {
+      // The computer wants another kind of session than this viewer speaks.
+      if (consoleSession && connectReply?.status === 409) unavailable = UPDATED_VIEWER;
       cleanup('unavailable');
       return;
     }
@@ -998,7 +1166,7 @@ function bootStaffTunnelViewer(): void {
 
     // The page, the bootstrap and later the signed manifest must all name the same kind of session.
     if (viewerReply.body.bootstrap.payload !== (consoleSession ? PAYLOAD_CONSOLE : undefined)) {
-      unavailable = MISMATCH;
+      unavailable = consoleSession ? UPDATED_VIEWER : MISMATCH;
       cleanup('unavailable');
       return;
     }

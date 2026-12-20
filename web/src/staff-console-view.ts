@@ -3,13 +3,17 @@
 // picture on the canvas. A picture of a screen that is gone is never painted, and no key ever belongs to one.
 
 import type { RemoteInput } from './input';
-import { type ConsoleMessage, MAX_SCREEN_DIMENSION, type ScreenKind, type StopCoverage } from './staff-console-records';
-import { type FrameRef, ViewerScreen } from './staff-console-state';
+import { type ConsoleMessage, MAX_SCREEN_DIMENSION, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
+import { type FrameRef, type LineLook, ViewerLine, ViewerScreen } from './staff-console-state';
+import { tilePictureFits } from './staff-console-tiles';
 import { readJpegSize } from './staff-jpeg';
 import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunnel-input';
 
-// The host's own sizes, from native/staff_console_encoder.hpp.
-const SCALES = [1, 0.8, 0.75, 0.6, 0.5, 0.4, 0.375, 0.25] as const;
+// The host's own sizes for a picture of the whole screen, from native/staff_console_encoder.hpp. When nothing else fits, it sends one
+// that is as large as 64 x 48 pixels allow, or 48 x 64 for an upright screen.
+const SCALES = [1, 0.75, 0.6, 0.5, 0.4, 0.375, 0.25, 0.1875, 0.125, 0.0625] as const;
+const LEAST = { long: 64, short: 48 } as const;
+const scaled = (side: number, scale: number): number => Math.max(1, Math.floor(side * scale + 1e-9));
 
 // Between screens the host says nothing about the reason. After this long the technician reads what it can be.
 const EXPLAIN_MS = 3_000;
@@ -36,6 +40,9 @@ const SHORTCUT = 'Ctrl, Alt and Windows-key shortcuts are not sent to the comput
 const TYPING_STOPPED = 'Typing stopped. Some keys may not have arrived. Click the screen, clear the password box and type it again.';
 const CONTROL_STOPPED = 'Control stopped. Your last key or click may not have arrived. Check the screen, then click it to continue.';
 const PAGE_CHANGED = 'Windows changed the sign-in screen. Click it, then check which account is selected before you type a password.';
+const CHANGED_WHILE_TYPING = 'Windows changed the sign-in screen while you were typing. Some characters may already be in the box. Click the screen, clear the box and type it again.';
+const CHECK_SIGN_IN = 'Check the sign-in screen before continuing. Some keys may not have arrived. Click the screen to control it.';
+export const SLOW = 'Connection is slow. Waiting for the picture…';
 const NEEDS_KEYBOARD = 'Windows sign-in. Typing a password needs a physical keyboard. Sign in from a computer.';
 
 export interface ConsoleViewOptions {
@@ -46,14 +53,26 @@ export interface ConsoleViewOptions {
   readonly clearCanvas: (canvas: HTMLCanvasElement) => void;
   readonly onStatus: (text: string) => void;
   readonly onFirstPaint: () => void;
+  readonly onLook: (look: LineLook) => void; // `slow`: the picture is old. `covered`: it must not be seen any more.
+  // The computer's screen, and how large the picture of it is that came. Nothing between screens.
+  readonly onSize: (screen: PictureSize | null, picture: PictureSize | null) => void;
+  // How many pixels of the display the picture takes. Without it, as many as the picture has.
+  readonly shownAt?: () => PictureSize | null;
   readonly signal: AbortSignal;
 }
+
+export interface PictureSize { readonly width: number; readonly height: number }
+
+// How often something happened, for whoever looks into it afterwards.
+export interface ConsoleCounts { pictures: number; tiles: number; slow: number; covered: number; restarts: number; failed: number }
 
 export interface ConsoleView {
   readonly input: StaffCanvasInputBinding;
   readonly start: () => void; // The connection is up, and the first screen is still to come.
   readonly receive: (message: ConsoleMessage) => void;
   readonly refreshStatus: () => void;
+  readonly redraw: () => void; // The picture takes another number of pixels of the display now.
+  readonly counts: Readonly<ConsoleCounts>;
   readonly close: () => void;
 }
 
@@ -61,6 +80,7 @@ const NAMES: Readonly<Record<ScreenKind, string>> = {
   locked: 'Lock screen', sign_in: 'Windows sign-in', ordinary: 'Desktop', uac: '', unknown: '',
 };
 const APPROVAL = 'Windows is showing an administrator prompt. It cannot be answered from here. Somebody at the computer must answer it.';
+const VIEWING_ONLY = 'Viewing only. Release the keyboard and mouse buttons to restore control.';
 
 export function controlStatus(kind: ScreenKind, active: boolean): string {
   if (document.hidden) return 'Control is paused while this tab is hidden.';
@@ -72,11 +92,12 @@ export function controlStatus(kind: ScreenKind, active: boolean): string {
 // A canvas never opens the keyboard on the screen of a phone or tablet.
 const touchOnly = (): boolean => navigator.maxTouchPoints > 0 && !matchMedia('(any-pointer: fine)').matches;
 
-// What can keep the next screen away, by the screen before it.
+// What can keep the next screen away. Nobody tells this page which it is, and the last part depends on the screen before.
 function explain(before: ScreenKind | null): string {
-  if (before === null) return 'Windows display may be asleep. Waiting for the display to wake.';
-  if (before === 'locked' || before === 'sign_in') return 'Windows is still getting the next screen ready, or the display is asleep. Waiting for it.';
-  return 'Windows may be showing an administrator prompt, which only somebody at the computer can answer. Waiting for the screen to come back.';
+  const also = before === null ? 'Its display may also be asleep.' :
+    before === 'locked' || before === 'sign_in' ? 'Windows may also still be getting the next screen ready.' :
+      'Windows may also be showing an administrator prompt, which only somebody at the computer can answer.';
+  return `Waiting for the computer's screen. Something may be covering its Stop button. ${also}`;
 }
 
 export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
@@ -85,18 +106,30 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let closed = false;
   let work = 0; // Goes up whenever pending decoding has become worthless.
   let shown: FrameRef | null = null; // The picture on the canvas, after its acknowledgment was sent.
-  let current: { readonly kind: ScreenKind; readonly coverage: StopCoverage; readonly width: number; readonly height: number } | null = null;
+  let current: { readonly kind: ScreenKind; readonly coverage: StopCoverage; readonly width: number; readonly height: number; readonly control: boolean } | null = null;
+  // A desktop can come in parts. They are put together here, where nobody sees a picture that is only half there.
+  const behind = document.createElement('canvas');
+  let halfway = false; // Some new parts are there already, and others are not.
+  let blurred: Set<number> | null = null; // The tiles that the technician still sees enlarged from a smaller picture.
+  let line: ViewerLine | null = null; // For the current screen.
+  let look: LineLook = 'live'; // What the page was told last.
+  let lineTimer: ReturnType<typeof setTimeout> | undefined;
+  let stalled = false; // The screen before ended while the line was silent. Its cover stays until there is something new to see.
+  let lettingGo = false;
+  let broken = false; // A picture could not be shown, and this has asked for a new beginning since.
+  const counts: ConsoleCounts = { pictures: 0, tiles: 0, slow: 0, covered: 0, restarts: 0, failed: 0 };
   let before: ScreenKind | null = null;
   let switched = false;
   let pageChanged = false;
   let pressed = false; // A key or a button went to this screen.
   let typed = false;   // A key did.
   let keyboard = false; // A key arrived from somewhere, so this device has a keyboard.
+  let interrupted = false; // The line was silent when a screen ended on which a key may be missing.
   let paused: string | null = null; // Something was done, and then the host closed the screen. Not all of it may have arrived.
   let note: string | null = null; // For the technician, until the next key or click arrives.
   let sequence = 0;
   let began = 0;
-  let shownSince = 0; // When this screen's first picture appeared.
+  let controlSince = 0; // When this screen's first picture appeared, or when the line came back.
   let elapsed = 0;
   const allowance = { all: INPUT_BURST, key: INPUT_BURST, button: INPUT_BURST, wheel: INPUT_BURST };
   let allowedAt = 0;
@@ -109,12 +142,48 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     clearTimeout(explainTimer);
     explainTimer = setTimeout(() => {
       waitedLong = true;
+      stalled = false;
+      followLine();
       refreshStatus();
     }, EXPLAIN_MS);
   };
 
+  // Tells the page when the line falls silent and when it is back. This runs by itself, and before every key and click as well,
+  // because the browser can be late with its timers.
+  const followLine = (): void => {
+    clearTimeout(lineTimer);
+    if (closed) return;
+    const now = performance.now();
+    const seen = line?.look(now) ?? 'live';
+    if (seen !== 'live' && look === 'live') {
+      counts.slow++;
+      lettingGo = true; // What is held is let go now, and nothing of it comes back later. The keyboard stays where it is.
+      input.release();
+      lettingGo = false;
+    }
+    const next = stalled && !shown ? 'covered' : seen;
+    if (next !== look) {
+      if (next === 'covered') counts.covered++;
+      look = next;
+      options.onLook(look);
+      refreshStatus();
+    }
+    // A desktop goes on by itself. On the other screens a key may be missing in a password, so they begin again.
+    if (current && current.kind !== 'ordinary' && line?.silent(now)) startAgain();
+    const at = line?.next(now) ?? null;
+    if (at !== null) lineTimer = setTimeout(followLine, Math.max(1, Math.ceil(at - now)));
+  };
+
+  const startAgain = (): void => {
+    const ask = screen.again();
+    if (!ask) return;
+    work++; // What is being decoded now is of no use any more.
+    if (send(ask)) counts.restarts++;
+  };
+
   const refreshStatus = (): void => {
     if (closed) return;
+    if (look !== 'live') return options.onStatus(SLOW);
     if (!current) return options.onStatus(waitedLong ? explain(before) : before === null && !switched ? 'Waiting for remote screen…' : 'Switching screens…');
     if (current.kind === 'uac') return options.onStatus(APPROVAL);
     if (!shown) return options.onStatus('Waiting for remote screen…');
@@ -127,6 +196,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (note) return options.onStatus(note);
     if (paused) return options.onStatus(paused);
     if (pageChanged) return options.onStatus(PAGE_CHANGED);
+    if (!takesInput(current.kind, current.control)) return options.onStatus(VIEWING_ONLY);
     const state = current.kind === 'sign_in' && !keyboard && touchOnly() ? NEEDS_KEYBOARD : controlStatus(current.kind, active);
     const stop = current.coverage === 'milepost' && !document.hidden ? ' The person at the computer has no Stop button on this screen. Only you can stop.' : '';
     options.onStatus(`${state}${stop}`);
@@ -139,11 +209,27 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     shown = null;
     input.releaseFocus();
     options.clearCanvas(canvas);
+    behind.width = behind.height = 0;
+    halfway = false;
+    blurred = null;
   };
 
-  // Something done before this screen could be seen was meant for another one, also when the browser hands it over only now.
+  // Nothing that failed, or that the host does not know about, may look like a live picture. The screen is still the same one, so
+  // what was held there is let go first. Then it begins again, but not for a second picture in a row that cannot be shown.
+  const lose = (): void => {
+    counts.failed++;
+    input.releaseFocus();
+    drop();
+    if (!broken) startAgain();
+    broken = true;
+    refreshStatus();
+  };
+
+  // Something done before this screen could be seen was meant for another one, also when the browser hands it over only now. The same
+  // goes for what was done while the line was silent.
   const mayControl = (at = performance.now()): boolean =>
-    !closed && shown !== null && current !== null && current.kind !== 'uac' && at >= shownSince && live();
+    !closed && shown !== null && current !== null && takesInput(current.kind, current.control) && at >= controlSince &&
+    (lettingGo || line?.look(performance.now()) === 'live') && live();
 
   const say = (text: string | null): void => {
     note = text;
@@ -207,6 +293,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       return true;
     },
     fillsStage: options.fillsStage,
+    onlyNewKeys: true,
+    waits: () => look !== 'live' && shown !== null,
     // Pointing at something changes how a sign-in page looks, and then it counts as another page. A click brings its own place.
     followsPointer: () => current?.kind === 'ordinary',
     onImpossibleKey: (why) => say(why === 'escape' ? ESCAPED : why === 'shortcut' ? SHORTCUT : IMPOSSIBLE_KEY),
@@ -214,59 +302,142 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     signal: options.signal,
   });
 
-  const fits = (width: number, height: number): boolean => current !== null && SCALES.some((scale) =>
-    width === Math.max(1, Math.floor(current!.width * scale)) && height === Math.max(1, Math.floor(current!.height * scale)));
+  const fits = ({ width, height }: PictureSize, of: PictureSize): boolean => {
+    const [wide, high] = of.height > of.width ? [LEAST.short, LEAST.long] : [LEAST.long, LEAST.short];
+    return [...SCALES, Math.min(1, wide / of.width, high / of.height)].some((scale) => width === scaled(of.width, scale) && height === scaled(of.height, scale));
+  };
 
-  const show = async (ref: FrameRef, jpeg: Uint8Array): Promise<void> => {
+  const resize = (target: HTMLCanvasElement, { width, height }: PictureSize): void => {
+    if (target.width !== width) target.width = width;
+    if (target.height !== height) target.height = height;
+  };
+  const brush = (target: HTMLCanvasElement): CanvasRenderingContext2D | null => {
+    const context = target.getContext('2d');
+    return context && !context.isContextLost() ? context : null;
+  };
+
+  // Decodes one picture and hands it over only if it is still wanted and as large as it said.
+  const withBitmap = async (data: Uint8Array, type: string, size: PictureSize, wanted: () => boolean, use: (bitmap: ImageBitmap) => boolean): Promise<boolean> => {
+    const bitmap = await createImageBitmap(new Blob([new Uint8Array(data)], { type }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+    try {
+      return wanted() && bitmap.width === size.width && bitmap.height === size.height && use(bitmap);
+    } finally {
+      bitmap.close();
+    }
+  };
+
+  // A picture of the whole screen. A desktop that can come in parts is always kept at its own size, also under a smaller picture.
+  const paintWhole = async (jpeg: Uint8Array, wanted: () => boolean): Promise<boolean> => {
+    if (!current) return false;
+    const full = { width: current.width, height: current.height };
+    const tiles = current.kind === 'ordinary' ? tileCount(full.width, full.height) : 0;
+    const size = readJpegSize(jpeg, MAX_SCREEN_DIMENSION);
+    return size !== null && fits(size, full) && withBitmap(jpeg, 'image/jpeg', size, wanted, (bitmap) => {
+      const target = tiles ? behind : canvas;
+      resize(target, tiles ? full : size);
+      const context = brush(target);
+      if (!context) return false;
+      context.imageSmoothingQuality = 'high';
+      context.drawImage(bitmap, 0, 0, target.width, target.height);
+      if (tiles && !present()) return false;
+      blurred = size.width === full.width && size.height === full.height ? null : new Set(Array(tiles).keys());
+      options.onSize(full, size);
+      return true;
+    });
+  };
+
+  // Parts of a desktop, each exactly where it belongs and pixel for pixel. All of them are looked at before the first one is decoded.
+  const paintTiles = async (tiles: readonly Tile[], wanted: () => boolean): Promise<boolean> => {
+    const full = current;
+    if (!full || behind.width !== full.width || behind.height !== full.height) return false;
+    const places = tiles.map((tile) => tileRect(full.width, full.height, tile.index));
+    if (!tiles.every((tile, at) => places[at] && tilePictureFits(tile, places[at]))) return false;
+    for (const [at, tile] of tiles.entries()) {
+      const place = places[at]!;
+      if (!await withBitmap(tile.data, `image/${tile.format}`, place, wanted, (bitmap) => {
+        const context = brush(behind);
+        if (!context) return false;
+        halfway = true;
+        context.imageSmoothingEnabled = false;
+        context.drawImage(bitmap, place.left, place.top);
+        return true;
+      })) return false;
+    }
+    if (!wanted() || !present()) return false;
+    for (const { index } of tiles) blurred?.delete(index);
+    counts.tiles += tiles.length;
+    if (blurred?.size === 0) {
+      blurred = null;
+      options.onSize(full, full);
+    }
+    return true;
+  };
+
+  // Everything at once, from the canvas behind to the one that the technician sees. That one never has more pixels than it takes on
+  // the display. This makes a large screen smaller with more care than the browser does it by itself, and text stays even.
+  const present = (): boolean => {
+    const at = options.shownAt?.();
+    const smaller = at && at.width <= behind.width && at.height <= behind.height && (at.width < behind.width || at.height < behind.height);
+    resize(canvas, smaller ? at : behind);
+    const context = brush(canvas);
+    if (!context) return false;
+    context.imageSmoothingEnabled = !!smaller;
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(behind, 0, 0, canvas.width, canvas.height);
+    halfway = false;
+    return true;
+  };
+  const redraw = (): void => {
+    if (shown && behind.width && !halfway) present(); // The parts that are still missing bring it with them.
+  };
+
+  const show = async (ref: FrameRef, message: Extract<ConsoleMessage, { op: 'frame' | 'tiles' }>): Promise<void> => {
     const own = work;
     const wanted = (): boolean => !closed && own === work && screen.mayPaint(ref) && live();
-    let bitmap: ImageBitmap | null = null;
     let done = false;
     let drawn = 0;
     try {
-      const header = readJpegSize(jpeg, MAX_SCREEN_DIMENSION);
-      if (header && fits(header.width, header.height)) {
-        bitmap = await createImageBitmap(new Blob([new Uint8Array(jpeg)], { type: 'image/jpeg' }));
-        const context = wanted() && bitmap.width === header.width && bitmap.height === header.height ? canvas.getContext('2d') : null;
-        if (context) {
-          if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
-          if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
-          context.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height);
-          drawn = performance.now();
-          if (input.isInputActive()) await new Promise((resolve) => setTimeout(resolve, EVENTS_ARRIVE_MS));
-          done = true;
-        }
-      }
+      done = await (message.op === 'frame' ? paintWhole(message.jpeg, wanted) : paintTiles(message.tiles, wanted));
+      drawn = performance.now();
+      if (done && input.isInputActive()) await new Promise((resolve) => setTimeout(resolve, EVENTS_ARRIVE_MS));
     } catch {
       // A picture that cannot be decoded is simply not painted.
-    } finally {
-      bitmap?.close();
     }
-    if (closed || own !== work || !screen.mayPaint(ref)) return; // A newer screen has already cleared everything.
+    if (closed || own !== work || !screen.mayPaint(ref) || !line) return; // A newer screen has already cleared everything.
     const answer = screen.painted(ref, done);
-    if (!answer || !send(answer, drawn)) {
-      // Nothing that failed, or that the host does not know about, may look like a live picture. The screen is still the same one,
-      // so what was held there is let go first.
-      input.releaseFocus();
-      drop();
-      refreshStatus();
-      return;
+    if (!answer || !send(answer, drawn)) return lose();
+    const answered = performance.now();
+    const late = line.look(drawn) !== 'live';
+    line.painted(drawn, answered);
+    if (line.look(answered) === 'live') {
+      if (!shown || late) controlSince = late ? answered : drawn;
+      stalled = false;
     }
-    if (!shown) shownSince = drawn;
+    broken = false;
+    counts.pictures++;
     shown = ref;
     canvas.hidden = false;
     if (!painted) {
       painted = true;
       options.onFirstPaint();
     }
+    followLine();
     refreshStatus();
   };
+
+  // The browser can lose what is on a canvas, for example when the graphics driver starts again.
+  for (const part of [canvas, behind]) part.addEventListener('contextlost', () => { if (!closed && (shown || part === behind) && part.width) lose(); }, { signal: options.signal });
 
   const receive = (message: ConsoleMessage): void => {
     if (closed) return;
     const { clear, decode, cleared } = screen.receive(message);
+    const silent = look !== 'live';
     if (clear) drop();
     if (message.op === 'switch' && clear) {
+      interrupted = silent && current !== null && current.kind !== 'ordinary';
+      stalled = silent;
+      line = null;
+      options.onSize(null, null);
       before = current?.kind ?? before;
       current = null;
       switched = true;
@@ -276,17 +447,23 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (message.op === 'screen' && clear) {
       pageChanged = message.kind === 'sign_in' && before === 'sign_in';
       // After a click alone a new sign-in page is no surprise, and there the account matters more.
-      paused = message.kind !== before ? null : message.kind === 'sign_in' && typed ? TYPING_STOPPED : message.kind === 'locked' && pressed ? CONTROL_STOPPED : null;
-      pressed = typed = false;
+      paused = interrupted && (message.kind === 'sign_in' || message.kind === 'locked') ? CHECK_SIGN_IN : message.kind !== before ? null :
+        message.kind === 'sign_in' && typed ? CHANGED_WHILE_TYPING : message.kind === 'locked' && pressed ? CONTROL_STOPPED : null;
+      pressed = typed = interrupted = false;
       note = null;
-      current = { kind: message.kind, coverage: message.coverage, width: message.width, height: message.height };
+      current = { kind: message.kind, coverage: message.coverage, width: message.width, height: message.height, control: message.control };
+      line = new ViewerLine(performance.now());
+      options.onSize(current, null);
       clearTimeout(explainTimer);
       sequence = 0;
       elapsed = 0;
       began = performance.now();
     }
-    if (clear) refreshStatus();
-    if (decode && message.op === 'frame') void show(decode, message.jpeg);
+    if (clear) {
+      followLine();
+      refreshStatus();
+    }
+    if (decode && (message.op === 'frame' || message.op === 'tiles')) void show(decode, message);
   };
 
   const start = (): void => {
@@ -298,14 +475,19 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const close = (): void => {
     if (closed) return;
     clearTimeout(explainTimer);
+    clearTimeout(lineTimer);
     input.dispose(); // While it may still say that held keys are let go.
     closed = true;
     work++;
     shown = null;
     current = null;
+    line = null;
     screen.close();
     options.clearCanvas(canvas);
+    behind.width = behind.height = 0;
+    options.onLook('live');
+    options.onSize(null, null);
   };
 
-  return Object.freeze({ input, start, receive, refreshStatus, close });
+  return Object.freeze({ input, start, receive, refreshStatus, redraw, counts, close });
 }

@@ -1,12 +1,13 @@
 import { expect, test, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import { build } from 'esbuild';
 import sodium from 'libsodium-wrappers-sumo';
 import { openConsoleProof, signConsole } from '../src/staff-console-proof';
-import { type ConsoleMessage, decodeConsole, encodeConsole, MAX_SCREEN_DIMENSION, PAYLOAD_CONSOLE } from '../src/staff-console-records';
+import { CONSOLE_LEASE_MS, type ConsoleMessage, decodeConsole, encodeConsole, MAX_SCREEN_DIMENSION, PAYLOAD_CONSOLE, type TileFormat, tileRect } from '../src/staff-console-records';
 import { readJpegSize } from '../src/staff-jpeg';
-import { prepareTunnel, type TunnelEndStatus } from '../src/tunnel-client';
+import { type ConsoleNumbers, prepareTunnel, type TunnelEndStatus } from '../src/tunnel-client';
 import {
   encodeUtf8, MAX_HOST_MEDIA_BYTES, MAX_VIEWER_MEDIA_BYTES, PURPOSE_STAFF, RecordKind, RecordStreamRx, RecordStreamTx, signJsonEnvelope,
   StreamDirection, toBase64Url, TYPE_LEASE, TYPE_MANIFEST, verifySignedEnvelope,
@@ -26,7 +27,9 @@ interface Harness {
   sendFails: boolean;
   holdDecode: boolean;
   bitmaps: { made: number; closed: number };
-  view: { start: () => void; receive: (message: ConsoleMessage) => void; close: () => void };
+  looks: string[];
+  size: (number[] | null)[];
+  view: { start: () => void; receive: (message: ConsoleMessage) => void; counts: Record<string, number>; close: () => void };
   jpeg: (width: number, height: number, color: string) => Promise<Uint8Array>;
   releaseDecode: () => void;
   color: () => number[] | null;
@@ -39,11 +42,11 @@ async function open(page: Page): Promise<void> {
       contents: `
         import { createConsoleView } from ${JSON.stringify(SOURCE)};
         const canvas = document.querySelector('canvas');
-        const h = { sent: [], status: '', clears: 0, firstPaints: 0, live: true, paintedAt: 0, sendFails: false, holdDecode: false, bitmaps: { made: 0, closed: 0 } };
+        const h = { sent: [], status: '', clears: 0, firstPaints: 0, live: true, paintedAt: 0, sendFails: false, holdDecode: false, bitmaps: { made: 0, closed: 0 }, looks: [], size: [] };
         const decode = window.createImageBitmap.bind(window);
         let held = [];
-        window.createImageBitmap = async (blob) => {
-          const bitmap = await decode(blob);
+        window.createImageBitmap = async (blob, options) => {
+          const bitmap = await decode(blob, options);
           h.bitmaps.made++;
           const close = bitmap.close.bind(bitmap);
           bitmap.close = () => { h.bitmaps.closed++; close(); };
@@ -61,6 +64,7 @@ async function open(page: Page): Promise<void> {
           },
           clearCanvas: (target) => { h.clears++; target.width = 0; target.height = 0; target.hidden = true; },
           onStatus: (text) => { h.status = text; }, onFirstPaint: () => { h.firstPaints++; },
+          onLook: (look) => { h.looks.push(look); }, onSize: (screen, picture) => { h.size = [screen, picture].map((it) => it && [it.width, it.height]); },
         });
         h.jpeg = async (width, height, color) => {
           const drawing = new OffscreenCanvas(width, height); const context = drawing.getContext('2d'); context.fillStyle = color; context.fillRect(0, 0, width, height);
@@ -87,11 +91,55 @@ async function say(page: Page, message: 'switch' | 'screen', generation: number,
   await page.evaluate(({ message, generation, mapping, kind, coverage, width, height }) => window.h.view.receive((message === 'switch' ? { op: 'switch', generation, mapping: 0 }
     : { op: 'screen', generation, mapping, kind, coverage, width, height, control: true }) as ConsoleMessage), { message, generation, mapping, kind, coverage, width, height });
 }
-async function picture(page: Page, generation: number, mapping: number, sequence: number, color: string, width = 400, height = 250): Promise<void> {
+async function picture(page: Page, generation: number, mapping: number, sequence: number, color: string, width = 400, height = 250, answered = false): Promise<void> {
   await page.evaluate(async ({ generation, mapping, frame, color, width, height }) => {
     window.h.view.receive({ op: 'frame', generation, mapping, frame: new Uint8Array(frame), jpeg: await window.h.jpeg(width, height, color) });
   }, { generation, mapping, frame: id(sequence), color, width, height });
+  if (answered) await expect.poll(async () => (await look(page)).sent.at(-1)).toBe(`ack ${generation}.${mapping} #${sequence}`);
 }
+// A PNG as Windows writes it: 8 bits for each of red, green and blue, not interlaced, nothing else in it.
+function png(width: number, height: number, color: (x: number, y: number) => readonly [number, number, number]): Buffer {
+  const rows = Buffer.alloc(height * (1 + 3 * width));
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) rows.set(color(x, y), y * (1 + 3 * width) + 1 + 3 * x);
+  const crc = (data: Buffer): number => {
+    let sum = 0xffff_ffff;
+    for (const byte of data) { sum ^= byte; for (let bit = 0; bit < 8; bit++) sum = sum & 1 ? (sum >>> 1) ^ 0xedb8_8320 : sum >>> 1; }
+    return (sum ^ 0xffff_ffff) >>> 0;
+  };
+  const part = (name: string, data: Buffer): Buffer => {
+    const all = Buffer.concat([Buffer.alloc(4), Buffer.from(name, 'latin1'), data, Buffer.alloc(4)]);
+    all.writeUInt32BE(data.length);
+    all.writeUInt32BE(crc(all.subarray(4, 8 + data.length)), 8 + data.length);
+    return all;
+  };
+  const header = Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 8, 2, 0, 0, 0]);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), part('IHDR', header), part('IDAT', deflateSync(rows)), part('IEND', Buffer.alloc(0))]);
+}
+
+// Every pixel differs from the ones around it, so that nothing can be smoothed, moved or recolored without being noticed.
+const noise = (seed: number) => (x: number, y: number): [number, number, number] => {
+  let mixed = Math.imul(x + 1, 73_856_093) ^ Math.imul(y + 1, 19_349_663) ^ Math.imul(seed, 83_492_791);
+  mixed = Math.imul(mixed ^ (mixed >>> 13), 0x5bd1_e995);
+  return [mixed >>> 24, (mixed >>> 16) & 255, (mixed >>> 8) & 255];
+};
+interface TestTile { readonly index: number; readonly data: Buffer; readonly format?: TileFormat }
+async function parts(page: Page, generation: number, mapping: number, sequence: number, base: number, tiles: readonly TestTile[]): Promise<void> {
+  await page.evaluate(({ generation, mapping, frame, base, tiles }) => window.h.view.receive({ op: 'tiles', generation, mapping, frame: new Uint8Array(frame), base: new Uint8Array(base),
+    tiles: tiles.map((tile) => ({ index: tile.index, format: tile.format, data: Uint8Array.from(atob(tile.data), (letter) => letter.charCodeAt(0)) })) }),
+  { generation, mapping, frame: id(sequence), base: id(base), tiles: tiles.map(({ index, data, format }) => ({ index, format: format ?? 'png' as const, data: data.toString('base64') })) });
+}
+// What is on the canvas in one place of it, as red, green and blue.
+const pixels = async (page: Page, left: number, top: number, width: number, height: number): Promise<Buffer> => Buffer.from(await page.evaluate(({ left, top, width, height }) => {
+  const data = document.querySelector('canvas')!.getContext('2d')!.getImageData(left, top, width, height).data;
+  let text = '';
+  for (let at = 0; at < data.length; at += 4) text += String.fromCharCode(data[at]!, data[at + 1]!, data[at + 2]!);
+  return btoa(text);
+}, { left, top, width, height }), 'base64');
+const expected = (width: number, height: number, color: (x: number, y: number) => readonly number[]): Buffer =>
+  Buffer.from(Array.from({ length: height }, (_, y) => Array.from({ length: width }, (_, x) => [...color(x, y)])).flat(2));
+
 const look = (page: Page) => page.evaluate(() => ({
   color: window.h.color(), status: window.h.status, sent: window.h.sent.map((it) => `${it.op} ${it.generation}.${it.mapping}${'frame' in it ? ` #${it.frame[7]}` : ''}${'sequence' in it ? ` ${it.sequence} ${it.input.type}` : ''}`),
   open: window.h.bitmaps.made - window.h.bitmaps.closed, firstPaints: window.h.firstPaints,
@@ -137,7 +185,7 @@ test('a screen is shown, controlled and replaced, and nothing of the old one sur
   await page.keyboard.press('e');
   now = await look(page);
   expect(now.sent.slice(-2)).toEqual(['cleared 1.1 #2', 'ack 2.2 #3']);
-  expect(now.status, 'nobody goes on with half a password').toBe(TYPING_STOPPED);
+  expect(now.status, 'nobody goes on with half a password').toBe(CHANGED_WHILE_TYPING);
   await page.locator('canvas').click();
   expect((await look(page)).sent.slice(-4)).toEqual(['input 2.2 #3 1 move', 'input 2.2 #3 2 button', 'input 2.2 #3 3 move', 'input 2.2 #3 4 button']);
   expect((await look(page)).status).toContain('Windows sign-in. Your keyboard and mouse now go to this computer.');
@@ -226,7 +274,8 @@ test('a picture that fails leaves nothing that looks live', async ({ page }) => 
     await expect.poll(async () => (await look(page)).color, what).toBeNull();
     await page.keyboard.press('a');
     const now = await look(page);
-    expect(now.sent, what).toHaveLength(before);
+    const answered = what !== 'an answer that cannot be sent';
+    expect(now.sent.slice(before), `${what}: the screen begins again, and the last picture that came says which one`).toEqual(answered ? ['resync 1.1 #2'] : []);
     expect(now.open, what).toBe(0);
   }
 });
@@ -240,6 +289,350 @@ async function control(page: Page, kind = 'ordinary', coverage = kind === 'ordin
   await page.locator('canvas').click();
   await page.evaluate(() => { window.h.sent.length = 0; });
 }
+
+// 1000 x 100 has four tiles, and the ones at the right and at the bottom are smaller: 512 and 488 wide, 64 and 36 high.
+const place = (index: number) => tileRect(1_000, 100, index)!;
+const tile = (index: number, seed = index + 1): TestTile => ({ index, data: png(place(index).width, place(index).height, noise(seed)) });
+const isNoise = async (page: Page, index: number, seed = index + 1): Promise<boolean> =>
+  (await pixels(page, place(index).left, place(index).top, place(index).width, place(index).height)).equals(expected(place(index).width, place(index).height, noise(seed)));
+const shade = async (page: Page, left: number, top: number): Promise<number[]> => [...await pixels(page, left, top, 1, 1)].map((part) => Math.round(part / 64));
+async function desktop(page: Page, width = 500, height = 50): Promise<void> {
+  await open(page);
+  await say(page, 'switch', 1);
+  await say(page, 'screen', 1, 1, 'ordinary', 'local', 1_000, 100);
+  await picture(page, 1, 1, 1, '#f00', width, height);
+  await expect.poll(async () => (await look(page)).color).toEqual(red);
+}
+
+test('tiles land pixel for pixel where they belong, and all of them have one receipt', async ({ page }) => {
+  await desktop(page);
+  const size = () => page.evaluate(() => window.h.size);
+  expect(await size(), 'the desktop is kept at its own size, also under a smaller picture').toEqual([[1_000, 100], [500, 50]]);
+  expect(await page.evaluate(() => { const { width, height } = document.querySelector('canvas')!; return [width, height]; })).toEqual([1_000, 100]);
+
+  await parts(page, 1, 1, 2, 1, [tile(0), tile(3)]);
+  await expect.poll(async () => (await look(page)).sent).toEqual(['ack 1.1 #1', 'ack 1.1 #2']);
+  expect([await isNoise(page, 0), await isNoise(page, 3)]).toEqual([true, true]);
+  expect([await shade(page, 520, 10), await shade(page, 10, 80)], 'the ones beside them are as they were').toEqual([red, red]);
+  expect(await size(), 'two are still missing').toEqual([[1_000, 100], [500, 50]]);
+
+  await parts(page, 1, 1, 3, 2, [tile(1), tile(2)]);
+  await expect.poll(async () => (await look(page)).sent.at(-1)).toBe('ack 1.1 #3');
+  for (const index of [0, 1, 2, 3]) expect(await isNoise(page, index), `tile ${index}`).toBe(true);
+  expect(await size(), 'now it is as sharp as on the computer').toEqual([[1_000, 100], [1_000, 100]]);
+
+  await parts(page, 1, 1, 4, 3, [tile(2, 77)]);
+  await expect.poll(async () => (await look(page)).sent.at(-1)).toBe('ack 1.1 #4');
+  expect([await isNoise(page, 2, 77), await isNoise(page, 1), await isNoise(page, 3)], 'one that changes leaves the others').toEqual([true, true, true]);
+  const now = await look(page);
+  expect([now.open, now.firstPaints]).toEqual([0, 1]);
+
+  await picture(page, 1, 1, 5, '#00f', 1_000, 100); // A whole one again, for example after scrolling.
+  await expect.poll(async () => (await look(page)).color).toEqual(blue);
+});
+
+test('what Windows has written as a PNG and as a JPEG tile is shown', async ({ page }) => {
+  const vectors = readFileSync(fileURLToPath(new URL('../../native/staff_console_vectors.txt', import.meta.url)), 'utf8').split(/\r?\n/);
+  const real = decodeConsole(new Uint8Array(Buffer.from(vectors.find((line) => line.startsWith('message tiles-from-windows '))!.split(' ')[4]!, 'hex')), 'host');
+  if (real?.op !== 'tiles') throw new Error('The tiles from Windows are missing');
+  expect(real.tiles.map((one) => one.format)).toEqual(['png', 'jpeg']);
+  await open(page);
+  await say(page, 'switch', 1);
+  await say(page, 'screen', 1, 1, 'ordinary', 'local', 1_920, 1_080);
+  await picture(page, 1, 1, 1, '#f00', 120, 67);
+  await expect.poll(async () => (await look(page)).color).toEqual(red);
+  await parts(page, 1, 1, 2, 1, real.tiles.map((one) => ({ ...one, data: Buffer.from(one.data) })));
+  await expect.poll(async () => (await look(page)).sent).toEqual(['ack 1.1 #1', 'ack 1.1 #2']);
+});
+
+test('nobody ever sees a picture that is only half there', async ({ page }) => {
+  for (const moment of ['finished', 'switch', 'close', 'offline'] as const) {
+    await desktop(page);
+    await page.evaluate(() => { window.h.holdDecode = true; });
+    await parts(page, 1, 1, 2, 1, [tile(0), tile(1)]);
+    await expect.poll(() => page.evaluate(() => window.h.bitmaps.made)).toBe(2);
+    await page.evaluate(() => window.h.releaseDecode()); // The first one is in its place now, and the second one is not.
+    await expect.poll(() => page.evaluate(() => window.h.bitmaps.made)).toBe(3);
+    expect(await shade(page, 10, 10), moment).toEqual(red);
+    expect((await look(page)).sent, moment).toEqual(['ack 1.1 #1']);
+    if (moment === 'switch') await say(page, 'switch', 2);
+    if (moment === 'close') await page.evaluate(() => window.h.view.close());
+    if (moment === 'offline') await page.evaluate(() => { window.h.live = false; });
+    await page.evaluate(() => { window.h.holdDecode = false; window.h.releaseDecode(); });
+    await expect.poll(async () => (await look(page)).open, moment).toBe(0);
+    if (moment === 'finished') {
+      await expect.poll(async () => (await look(page)).sent).toEqual(['ack 1.1 #1', 'ack 1.1 #2']);
+      expect([await isNoise(page, 0), await isNoise(page, 1)]).toEqual([true, true]);
+      continue;
+    }
+    await expect.poll(async () => (await look(page)).color, moment).toBeNull();
+    expect((await look(page)).sent.filter((it) => it.startsWith('ack')), moment).toEqual(['ack 1.1 #1']);
+    if (moment === 'switch') expect((await look(page)).sent.at(-1)).toBe('cleared 1.1 #2');
+  }
+});
+
+test('every tile is looked at before one of them is decoded, and a lost picture is asked for once', async ({ page }) => {
+  const good = tile(0);
+  const cut = tile(1).data;
+  const wrong: [string, TestTile, number][] = [ // The last number: how many of them the browser decodes.
+    ['the size of another tile', { index: 1, data: good.data }, 0], ['a JPEG that says PNG', { index: 1, data: Buffer.from([255, 216, 255, 192]) }, 0],
+    ['a PNG that says JPEG', { ...tile(1), format: 'jpeg' }, 0], ['beyond the screen', { index: 4, data: good.data }, 0],
+    ['pixels that are broken', { index: 1, data: Buffer.concat([cut.subarray(0, 60), Buffer.alloc(cut.length - 72, 1), cut.subarray(-12)]) }, 1],
+  ];
+  for (const [what, bad, decoded] of wrong) {
+    await desktop(page);
+    await page.locator('canvas').click();
+    await page.keyboard.down('a');
+    const before = (await look(page)).sent.length;
+    await parts(page, 1, 1, 2, 1, [good, bad]);
+    await expect.poll(async () => (await look(page)).color, what).toBeNull();
+    let now = await look(page);
+    expect(now.sent.slice(before).map((it) => it.replace(/ \d+ /, ' ')), what).toEqual(['input 1.1 #1 release', 'resync 1.1 #2']);
+    expect([await page.evaluate(() => window.h.bitmaps.made), now.open], what).toEqual([1 + decoded, 0]);
+    expect(now.status).toBe('Waiting for remote screen…');
+    await page.keyboard.up('a');
+
+    // The new beginning is a whole picture. If that one cannot be shown either, nobody goes on asking.
+    await say(page, 'switch', 2);
+    await say(page, 'screen', 2, 2, 'ordinary', 'local', 1_000, 100);
+    await picture(page, 2, 2, 3, '#f00', 333, 33);
+    await expect.poll(() => page.evaluate(() => window.h.view.counts.failed)).toBe(2);
+    now = await look(page);
+    expect(now.sent.slice(before).filter((it) => !it.startsWith('input')), what).toEqual(['resync 1.1 #2', 'cleared 1.1 #2']);
+    await say(page, 'switch', 3);
+    await say(page, 'screen', 3, 3, 'ordinary', 'local', 1_000, 100);
+    await picture(page, 3, 3, 4, '#f00', 1_000, 100);
+    await expect.poll(async () => (await look(page)).sent.at(-1), 'a good one is simply shown').toBe('ack 3.3 #4');
+  }
+});
+
+test('tiles have nothing to go on without a whole picture of the same screen', async ({ page }) => {
+  await open(page);
+  await say(page, 'switch', 1);
+  await say(page, 'screen', 1, 1, 'ordinary', 'local', 1_000, 100);
+  await parts(page, 1, 1, 2, 1, [tile(0)]);
+  await expect.poll(async () => (await look(page)).sent).toEqual(['resync 1.1 #2']);
+  expect([(await look(page)).color, await page.evaluate(() => window.h.bitmaps.made)]).toEqual([null, 0]);
+});
+
+test('a canvas that the browser loses is asked for again', async ({ page }) => {
+  await desktop(page);
+  await page.evaluate(() => { document.querySelector('canvas')!.dispatchEvent(new Event('contextlost')); });
+  const now = await look(page);
+  expect([now.color, now.sent]).toEqual([null, ['ack 1.1 #1', 'resync 1.1 #1']]);
+});
+
+test('the smallest pictures that the host can send are shown', async ({ page }) => {
+  let turn = 0;
+  await open(page);
+  for (const [width, height, small, low] of [[1_920, 1_080, 360, 202], [1_920, 1_080, 240, 135], [1_920, 1_080, 120, 67], [1_920, 1_080, 64, 36], [1_080, 1_920, 36, 64], [2_560, 1_080, 64, 27],
+    [1_024, 768, 64, 48], [16_384, 100, 64, 1], [40, 30, 40, 30], [1_000, 1_000, 48, 48], [1_366, 768, 256, 144]] as const) {
+    turn++;
+    await say(page, 'switch', turn);
+    await say(page, 'screen', turn, turn, 'locked', 'milepost', width, height);
+    await picture(page, turn, turn, turn, '#f00', small, low);
+    await expect.poll(async () => (await look(page)).sent.at(-1), `${width} x ${height} as ${small} x ${low}`).toBe(`ack ${turn}.${turn} #${turn}`);
+  }
+  for (const [small, low] of [[64, 48], [65, 36], [63, 36], [1_536, 864], [64, 35]] as const) {
+    turn++;
+    await say(page, 'switch', turn);
+    await say(page, 'screen', turn, turn, 'locked', 'milepost', 1_920, 1_080);
+    await picture(page, turn, turn, turn, '#f00', small, low);
+    await expect.poll(() => page.evaluate(() => window.h.view.counts.failed), `${small} x ${low}`).toBe(turn - 11);
+  }
+});
+
+// The clock only moves when the test says so.
+async function still(page: Page): Promise<void> {
+  await page.clock.install({ time: 1_000 });
+  await page.clock.pauseAt(2_000);
+}
+const looks = (page: Page) => page.evaluate(() => window.h.looks);
+// A picture while the clock stands still. The page waits a moment before it answers when somebody is typing.
+async function next(page: Page, sequence: number, color = '#00f', screen = 1): Promise<void> {
+  await picture(page, screen, screen, sequence, color);
+  await expect.poll(async () => {
+    await page.clock.runFor(8);
+    return (await look(page)).sent.at(-1);
+  }).toBe(`ack ${screen}.${screen} #${sequence}`);
+}
+async function controlStill(page: Page, kind = 'ordinary'): Promise<void> {
+  await open(page);
+  await still(page);
+  await say(page, 'switch', 1);
+  await say(page, 'screen', 1, 1, kind, kind === 'ordinary' ? 'local' : 'milepost');
+  await next(page, 1, '#f00');
+  await page.locator('canvas').click();
+  await next(page, 2, '#f00'); // From this one on the time counts.
+  await page.evaluate(() => { window.h.sent.length = 0; window.h.looks.length = 0; });
+}
+
+test('a silent line on the desktop: the picture fades, is covered and comes back, all by itself', async ({ page }) => {
+  await controlStill(page);
+  const active = (await look(page)).status;
+  expect(active).toBe('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
+  await page.keyboard.down('a');
+  await page.mouse.down();
+  await page.evaluate(() => { window.h.sent.length = 0; });
+  const focused = () => page.evaluate(() => document.activeElement === document.querySelector('canvas'));
+
+  await page.clock.runFor(1_480);
+  expect([(await look(page)).status, await looks(page), (await look(page)).sent]).toEqual([active, [], []]);
+  await page.clock.runFor(20);
+  let now = await look(page);
+  expect([now.status, now.color, now.sent.map((it) => it.split(' ').at(-1)), await looks(page)], 'what is held is let go, once').toEqual([SLOW, red, ['release'], ['slow']]);
+  await page.keyboard.up('a');
+  await page.keyboard.press('b');
+  await page.mouse.up();
+  await page.mouse.move(120, 80);
+  await page.mouse.wheel(0, 120);
+  await page.keyboard.down('c');
+  expect((await look(page)).sent).toHaveLength(1);
+  await page.clock.runFor(1_480);
+  expect(await looks(page)).toEqual(['slow']);
+  await page.clock.runFor(20);
+  expect([await looks(page), (await look(page)).status, await focused()]).toEqual([['slow', 'covered'], SLOW, true]);
+
+  // The picture that was on its way is painted under the cover and answered. It shows how the computer was before.
+  await page.clock.runFor(700);
+  await next(page, 3);
+  expect([await looks(page), (await look(page)).status, (await look(page)).color]).toEqual([['slow', 'covered'], SLOW, blue]);
+  await page.keyboard.press('d');
+  await page.clock.runFor(200);
+  await next(page, 4, '#f00');
+  expect(await looks(page)).toEqual(['slow', 'covered', 'live']);
+  now = await look(page);
+  expect([now.status, await focused(), now.sent.map((it) => it.split(' ')[0])], 'without a click, and nothing is typed later').toEqual([active, true, ['input', 'ack', 'ack']]);
+
+  // What was held down all the time does nothing any more. What is done now goes on counting where it was.
+  await page.clock.runFor(5);
+  await page.keyboard.down('c'); // The browser repeats it.
+  await page.keyboard.up('c');
+  expect((await look(page)).sent).toHaveLength(3);
+  await page.keyboard.press('e');
+  const keys = (await look(page)).sent.slice(3);
+  expect(keys.map((it) => it.split(' ').at(-1))).toEqual(['key', 'key']);
+  const released = Number(now.sent[0]!.split(' ')[3]);
+  expect(keys.map((it) => Number(it.split(' ')[3])), 'no number is missing').toEqual([released + 1, released + 2]);
+  expect(await page.evaluate(() => window.h.view.counts)).toMatchObject({ slow: 1, covered: 1, restarts: 0, failed: 0 });
+});
+
+test('after a silence only a picture that follows its receipt at once shows the desktop as it is', async ({ page }) => {
+  await controlStill(page);
+  await page.clock.runFor(4_000);
+  for (const [sequence, wait] of [[3, 0], [4, 1_000], [5, 1_300]] as const) { // The line is still bad.
+    await page.clock.runFor(wait);
+    await next(page, sequence);
+    expect(await looks(page)).toEqual(['slow', 'covered']);
+  }
+  await page.clock.runFor(900);
+  await next(page, 6);
+  expect(await looks(page)).toEqual(['slow', 'covered', 'live']);
+  await page.clock.runFor(1_500);
+  expect((await looks(page)).at(-1), 'and the next silence is like the first').toBe('slow');
+});
+
+test('what was done during the silence is not typed when the browser hands it over later', async ({ page }) => {
+  await controlStill(page);
+  await page.clock.runFor(2_000);
+  const during = await page.evaluate(() => performance.now());
+  await next(page, 3);
+  await page.clock.runFor(100);
+  await next(page, 4);
+  const before = await page.evaluate(() => performance.now());
+  await page.clock.runFor(10);
+  expect((await looks(page)).at(-1)).toBe('live');
+  const press = (at: number | null) => page.evaluate((at) => {
+    const event = new KeyboardEvent('keydown', { key: 'x', keyCode: 88, bubbles: true, cancelable: true } as KeyboardEventInit);
+    if (at !== null) Object.defineProperty(event, 'timeStamp', { value: at });
+    document.querySelector('canvas')!.dispatchEvent(event);
+    return window.h.sent.filter((it) => it.op === 'input').length;
+  }, at);
+  expect([await press(during), await press(before - 20), await press(null)]).toEqual([0, 0, 1]);
+});
+
+test('late timers of the browser give nobody more time', async ({ page }) => {
+  await control(page);
+  await page.evaluate(() => {
+    const real = performance.now.bind(performance);
+    performance.now = () => real() + 1_500; // No timer has run yet.
+  });
+  await page.keyboard.press('a');
+  expect((await look(page)).sent.filter((it) => it.endsWith('key'))).toEqual([]);
+});
+
+for (const kind of ['sign_in', 'locked'] as const) {
+  test(`on a protected screen a silence needs a new beginning, a look and a click (${kind})`, async ({ page }) => {
+    await controlStill(page, kind);
+    await page.keyboard.press('Enter');
+    await page.evaluate(() => { window.h.sent.length = 0; });
+    await page.clock.runFor(1_480);
+    expect((await look(page)).sent).toEqual([]);
+    await page.clock.runFor(20);
+    expect([(await look(page)).sent, await looks(page), (await look(page)).status]).toEqual([['resync 1.1 #2'], ['slow'], SLOW]);
+    await page.clock.runFor(1_500);
+    await picture(page, 1, 1, 3, '#00f'); // It was on its way already.
+    await page.clock.runFor(50);
+    expect([(await look(page)).sent, (await look(page)).color, await looks(page)], 'not painted, not answered').toEqual([['resync 1.1 #2'], red, ['slow', 'covered']]);
+
+    await say(page, 'switch', 2);
+    expect([(await look(page)).sent.at(-1), (await look(page)).status, (await look(page)).color]).toEqual(['cleared 1.1 #3', SLOW, null]);
+    await say(page, 'screen', 2, 2, kind);
+    expect([await looks(page), (await look(page)).status], 'the cover stays until there is something to see').toEqual([['slow', 'covered'], SLOW]);
+    await next(page, 4, '#f00', 2);
+    expect(await looks(page)).toEqual(['slow', 'covered', 'live']);
+    expect((await look(page)).status).toBe(CHECK_SIGN_IN);
+    await page.keyboard.press('Enter');
+    expect((await look(page)).sent.at(-1), 'nothing without a click').toBe('ack 2.2 #4');
+    await page.clock.runFor(5);
+    await page.locator('canvas').click();
+    await page.keyboard.press('Enter');
+    expect((await look(page)).sent.at(-1)).toBe('input 2.2 #4 6 key');
+    expect((await look(page)).status).toMatch(/Esc releases/);
+  });
+}
+
+test('a first sign-in picture that is late is not a reason to begin again, but a second silence is', async ({ page }) => {
+  await open(page);
+  await still(page);
+  await say(page, 'switch', 1);
+  await say(page, 'screen', 1, 1, 'sign_in');
+  await page.clock.runFor(1_600);
+  expect([(await look(page)).sent, (await look(page)).status]).toEqual([[], SLOW]);
+  await next(page, 1, '#f00');
+  expect((await looks(page)).at(-1)).toBe('slow');
+  await page.clock.runFor(1_400);
+  expect((await look(page)).sent).toEqual(['ack 1.1 #1']);
+  await page.clock.runFor(100);
+  expect([(await look(page)).sent, (await looks(page)).at(-1)]).toEqual([['ack 1.1 #1', 'resync 1.1 #1'], 'covered']);
+});
+
+test('a screen that the line kept away says after three seconds what else it can be', async ({ page }) => {
+  await controlStill(page);
+  await page.clock.runFor(1_600);
+  await say(page, 'switch', 2);
+  expect([(await looks(page)).at(-1), (await look(page)).status]).toEqual(['covered', SLOW]);
+  await page.clock.runFor(3_000);
+  expect([(await looks(page)).at(-1), (await look(page)).status]).toEqual(['live', "Waiting for the computer's screen. Something may be covering its Stop button. Windows may also be showing an administrator prompt, which only somebody at the computer can answer."]);
+  await page.evaluate(() => window.h.view.close());
+  expect((await looks(page)).at(-1)).toBe('live');
+});
+
+test('a screen that may only be looked at says so and takes nothing', async ({ page }) => {
+  await open(page);
+  await say(page, 'switch', 1);
+  await page.evaluate(() => window.h.view.receive({ op: 'screen', generation: 1, mapping: 1, kind: 'ordinary', coverage: 'local', width: 400, height: 250, control: false }));
+  await picture(page, 1, 1, 1, '#f00');
+  await expect.poll(async () => (await look(page)).color).toEqual(red);
+  await page.locator('canvas').click();
+  await page.keyboard.press('a');
+  await page.mouse.wheel(0, 120);
+  expect([(await look(page)).sent, (await look(page)).status]).toEqual([['ack 1.1 #1'], 'Viewing only. Release the keyboard and mouse buttons to restore control.']);
+  await say(page, 'switch', 2); // A moment later it may be controlled, and that is another screen.
+  await say(page, 'screen', 2, 2, 'ordinary', 'local');
+  await picture(page, 2, 2, 2, '#f00');
+  await expect.poll(async () => (await look(page)).status).toBe('Desktop. Click the screen to control it.');
+});
 
 test('a prompt that only somebody at the computer can answer takes no input', async ({ page }) => {
   await control(page, 'uac', 'local');
@@ -260,13 +653,14 @@ test('a long wait says what can keep the next screen away', async ({ page }) => 
   await page.clock.runFor(2_900);
   expect(await status()).toBe('Waiting for remote screen…');
   await page.clock.runFor(200);
-  const asleep = 'Windows display may be asleep. Waiting for the display to wake.';
+  const covered = "Waiting for the computer's screen. Something may be covering its Stop button.";
+  const asleep = `${covered} Its display may also be asleep.`;
   expect(await status()).toBe(asleep);
   let turn = 0;
   for (const [kind, coverage, text] of [
     ['locked', 'milepost', asleep],
-    ['ordinary', 'local', 'Windows is still getting the next screen ready, or the display is asleep. Waiting for it.'],
-    ['sign_in', 'milepost', 'Windows may be showing an administrator prompt, which only somebody at the computer can answer. Waiting for the screen to come back.'],
+    ['ordinary', 'local', `${covered} Windows may also still be getting the next screen ready.`],
+    ['sign_in', 'milepost', `${covered} Windows may also be showing an administrator prompt, which only somebody at the computer can answer.`],
   ] as const) {
     turn++;
     await say(page, 'switch', turn);
@@ -276,7 +670,10 @@ test('a long wait says what can keep the next screen away', async ({ page }) => 
     await say(page, 'screen', turn, turn, kind, coverage);
     expect(await status()).toBe('Waiting for remote screen…');
     await page.clock.runFor(3_100);
-    expect(await status(), 'a screen that came ends the wait').toBe('Waiting for remote screen…');
+    expect(await status(), 'a screen that came ends the wait, and now it is the picture that is missing').toBe(SLOW);
+    await page.evaluate(() => { window.h.looks.length = 0; });
+    for (const sequence of [turn * 2 - 1, turn * 2]) await picture(page, turn, turn, sequence, '#f00', 400, 250, true); // The first one was on its way for too long.
+    await expect.poll(status).not.toBe(SLOW);
   }
   await say(page, 'switch', 9);
   await page.evaluate(() => { window.h.view.close(); window.h.status = 'ended'; });
@@ -317,7 +714,7 @@ test('a picture that fails while a key is down lets go of it on the same screen'
   await page.keyboard.down('a');
   await picture(page, 1, 1, 2, '#00f', 300, 250);
   await expect.poll(async () => (await look(page)).color).toBeNull();
-  expect((await look(page)).sent).toEqual(['input 1.1 #1 5 key', 'input 1.1 #1 6 release']);
+  expect((await look(page)).sent).toEqual(['input 1.1 #1 5 key', 'input 1.1 #1 6 release', 'resync 1.1 #2']);
 });
 
 test('what was done before a new picture belongs to the one before, or to none, and nothing stays down', async ({ page }) => {
@@ -414,6 +811,9 @@ test('input is numbered without gaps, its time never goes back, and it stays bel
   expect(seen.inputs.at(-1)!.type, 'letting go is never held back').toBe('key');
 });
 
+const CHANGED_WHILE_TYPING = 'Windows changed the sign-in screen while you were typing. Some characters may already be in the box. Click the screen, clear the box and type it again.';
+const CHECK_SIGN_IN = 'Check the sign-in screen before continuing. Some keys may not have arrived. Click the screen to control it.';
+const SLOW = 'Connection is slow. Waiting for the picture…';
 const IMPOSSIBLE = 'This key cannot be sent. Use another key or type at the computer.';
 const SHORTCUT = 'Ctrl, Alt and Windows-key shortcuts are not sent to the computer.';
 const ESCAPED = 'Keyboard released. Click the screen to control it again. Esc is not sent to the computer.';
@@ -509,7 +909,7 @@ test('a password with a hole in it is never typed on', async ({ page }) => {
   await say(page, 'switch', 2);
   await say(page, 'screen', 2, 2, 'sign_in');
   await picture(page, 2, 2, 2, '#00f');
-  await expect.poll(async () => (await look(page)).status).toBe(TYPING_STOPPED);
+  await expect.poll(async () => (await look(page)).status).toBe(CHANGED_WHILE_TYPING);
   await page.keyboard.press('e');
   expect((await look(page)).sent.at(-1)).toBe('ack 2.2 #2');
   await page.locator('canvas').click();
@@ -652,8 +1052,10 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   const sign = (payload: Record<string, unknown>) => signJsonEnvelope(payload, authority.privateKey);
   const messages: ConsoleMessage[] = [];
   let end: TunnelEndStatus | undefined;
+  let cleanup: { trigger?: string; numbers?: ConsoleNumbers } | undefined;
   const session = viewer.start({ role: 'viewer', ...scope, sourceOrigin: scope.viewerOrigin, socketTarget: 'wss://viewer.example.com', authorityPublicKey: toBase64Url(authority.publicKey), tickets: { control: token(3), media: token(4) }, ...marks.bootstrap },
-    { ...(console ? { staffConsole: { onMessage: (message: ConsoleMessage) => { messages.push(message); } } } : {}), onEnd: (status) => { end = status; } });
+    { ...(console ? { staffViewer: true as const, staffConsole: { onMessage: (message: ConsoleMessage) => { messages.push(message); } } } : {}),
+      onCleanup: (trigger, _, numbers) => { cleanup ??= { trigger, numbers }; }, onEnd: (status) => { end = status; } });
   const [control, media] = sockets as [MemorySocket, MemorySocket];
   control.open();
   media.open();
@@ -662,7 +1064,8 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   if (session.state !== 'joining') throw new Error('manifest refused');
   const digestBytes = sodium.crypto_hash_sha256(verifySignedEnvelope(manifest, authority.publicKey)!.bodyBytes);
   const digest = toBase64Url(digestBytes);
-  const lease = (role: string, seq: number, nonce: string) => sign({ type: TYPE_LEASE, digest, role, seq, nonce, ttlMs: 3_000, expiresMs: Math.min(Date.now() + 3_000, scope.hardExpiryMs) });
+  const lease = (role: string, seq: number, nonce: string, ttlMs = console ? CONSOLE_LEASE_MS : 3_000) =>
+    sign({ type: TYPE_LEASE, digest, role, seq, nonce, ttlMs, expiresMs: Math.min(Date.now() + Math.ceil(ttlMs), scope.hardExpiryMs) });
   control.receive(JSON.stringify({ type: 'challenge', nonce: token(5) }));
   control.receive(lease('viewer', 1, token(5)));
   control.receive(JSON.stringify({ type: 'ready' }));
@@ -675,10 +1078,24 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   const rx = RecordStreamRx.open(new Uint8Array(records[0]!), new Uint8Array(keys.sharedRx), digestBytes, StreamDirection.ViewerToHost, MAX_VIEWER_MEDIA_BYTES)!;
   expect(rx.decrypt(new Uint8Array(records[1]!))?.kind).toBe(RecordKind.Ready);
   let read = 2;
-  const raw = (kind: RecordKind, payload: Uint8Array) => media.receive(buffer(tx.encrypt(kind, 1, payload)!));
+  let theirs = 1, mine = 1, asked = '';
+  const raw = (kind: RecordKind, payload: Uint8Array) => media.receive(buffer(tx.encrypt(kind, theirs, payload)!));
+  const renewPeer = (ttlMs?: number) => { theirs++; raw(RecordKind.Lease, encodeUtf8(lease('host', theirs, token(60 + theirs), ttlMs))); };
+  const ask = () => JSON.stringify({ type: 'challenge', nonce: asked = token(100 + mine) });
+  const copy = { // A renewal as the relay sends it over both lanes: the lease, and the next question.
+    begin: () => control.receive(ask()),
+    next: () => {
+      mine++;
+      const wire = `FR1\n${lease('viewer', mine, asked)}\n${ask()}`;
+      media.receive(wire);
+      return wire;
+    },
+    late: (wire: string) => control.receive(wire),
+  };
   const screen = (generation: number, mapping: number): ConsoleMessage => ({ op: 'screen', generation, mapping, kind: 'sign_in', coverage: 'milepost', width: 1280, height: 800, control: true });
   return {
-    session, messages, raw, screen,
+    session, messages, raw, screen, renewPeer, copy, cleanup: () => cleanup,
+    renew: () => { control.receive(ask()); mine++; control.receive(lease('viewer', mine, asked)); renewPeer(); },
     host: (message: ConsoleMessage) => raw(RecordKind.Frame, encodeConsole(message, 'host')!),
     frame: (generation: number, mapping: number, sequence: number): ConsoleMessage => ({ op: 'frame', generation, mapping, frame: new Uint8Array(id(sequence)), jpeg: new Uint8Array([1, 2, 3]) }),
     answers: () => {
@@ -847,28 +1264,162 @@ test('a console message out of order ends the connection', async () => {
   await connect(({ session, raw }) => { raw(RecordKind.Frame, new Uint8Array([...id(1), 1, 2, 3])); expect(session.state).toBe('active'); }, false);
 });
 
-test('each screen has its own limits, and between screens there is none', async () => {
-  const now = performance.now.bind(performance);
-  let ahead = 0;
-  performance.now = () => now() + ahead;
+test('a lease of this kind of session may last ten seconds and not a millisecond more, and no other kind gets that', async () => {
+  const state = async (ttlMs: number, console: boolean): Promise<string> => {
+    let seen = '';
+    await connect(({ session, renewPeer }) => { renewPeer(ttlMs); seen = session.state; }, console);
+    return seen;
+  };
+  expect([await state(10_000, true), await state(3_001, true), await state(3_000, false)]).toEqual(['active', 'active', 'active']);
+  for (const [ttlMs, console] of [[10_001, true], [0, true], [1.5, true], [3_001, false], [10_000, false]] as const) expect(await state(ttlMs, console), `${ttlMs} ${console}`).not.toBe('active');
+});
+
+// A clock that the test moves. Timers do not run, so every question is asked by the code itself.
+async function ahead(run: (wait: (ms: number) => void) => Promise<void>): Promise<void> {
+  const [mono, wall] = [performance.now.bind(performance), Date.now.bind(Date)];
+  let more = 0;
+  performance.now = () => mono() + more;
+  Date.now = () => wall() + more;
   try {
-    await connect(({ session, host, frame, screen }) => {
-      const first = frame(1, 1, 1) as Extract<ConsoleMessage, { op: 'frame' }>;
-      host({ op: 'switch', generation: 1, mapping: 0 });
-      host(screen(1, 1));
-      host(first);
-      expect(session.sendConsole!({ op: 'ack', generation: 1, mapping: 1, frame: first.frame })).toBe(true);
-      ahead += 2_500;
-      expect(session.state, 'a painted picture lasts four seconds').toBe('active');
-    });
-    await connect(({ session, host, frame, screen }) => {
-      host({ op: 'switch', generation: 1, mapping: 0 });
-      host(screen(1, 1));
-      host(frame(1, 1, 1));
-      ahead += 3_600;
-      expect(session.state, 'a picture without an answer does not').not.toBe('active');
-    });
+    await run((ms) => { more += ms; });
   } finally {
-    performance.now = now;
+    performance.now = mono;
+    Date.now = wall;
   }
+}
+
+test('a delayed lease uses up its own time, and the last one that came counts', async () => {
+  await ahead(async (wait) => {
+    await connect(({ session, renewPeer }) => {
+      wait(8_000); // The line was silent.
+      expect(session.state).toBe('active');
+      renewPeer();
+      expect(session.getSnapshot().peerLeaseRemainingMs).toBeGreaterThan(9_900);
+      expect(session.getSnapshot().localLeaseRemainingMs, 'the own one was not renewed').toBeLessThan(2_000);
+      wait(2_100);
+      expect(session.state).not.toBe('active');
+    });
+  });
+});
+
+const tiles = (sequence: number, base: number, indexes: readonly number[] = [0], generation = 1, mapping = 1): ConsoleMessage =>
+  ({ op: 'tiles', generation, mapping, frame: new Uint8Array(id(sequence)), base: new Uint8Array(id(base)), tiles: indexes.map((index) => ({ index, format: 'png', data: new Uint8Array([1]) })) });
+
+test('tiles only follow the picture that was answered last, on a desktop that has them', async () => {
+  const desktop = (width = 1_920, height = 1_080, kind = 'ordinary'): ConsoleMessage => ({ op: 'screen', generation: 1, mapping: 1, kind, coverage: 'local', width, height, control: true } as ConsoleMessage);
+  type World = Awaited<ReturnType<typeof start>>;
+  const begin = ({ session, host, frame }: World, screen = desktop()): boolean => {
+    host({ op: 'switch', generation: 1, mapping: 0 });
+    host(screen);
+    host(frame(1, 1, 1));
+    return session.sendConsole!({ op: 'ack', generation: 1, mapping: 1, frame: new Uint8Array(id(1)) });
+  };
+  await connect((world) => {
+    expect(begin(world)).toBe(true);
+    world.host(tiles(2, 1, [0, 67]));
+    expect([world.session.state, world.messages.at(-1)?.op]).toEqual(['active', 'tiles']);
+    const about = { generation: 1, mapping: 1, frame: new Uint8Array(id(2)) };
+    expect([world.session.sendConsole!({ op: 'ack', ...about }), world.session.sendConsole!({ op: 'ack', ...about })], 'one receipt for all of them').toEqual([true, false]);
+    world.host(tiles(3, 2));
+    expect(world.session.state, 'and the next ones go on top of these').toBe('active');
+  });
+  const faults: [string, (world: World) => void][] = [
+    ['another base', (world) => { begin(world); world.host(tiles(3, 2)); }], ['before the first receipt', (world) => { world.host({ op: 'switch', generation: 1, mapping: 0 }); world.host(desktop()); world.host(tiles(1, 0)); }],
+    ['while one waits', (world) => { begin(world); world.host(tiles(2, 1)); world.host(tiles(3, 1)); }], ['a tile beyond the screen', (world) => { begin(world); world.host(tiles(2, 1, [68])); }],
+    ['a lock screen', (world) => { begin(world, desktop(1_920, 1_080, 'locked')); world.host(tiles(2, 1)); }], ['a desktop that is too wide', (world) => { begin(world, desktop(3_841, 100)); world.host(tiles(2, 1)); }],
+    ['a skipped number', (world) => { begin(world); world.host(tiles(3, 1)); }], ['between screens', (world) => { begin(world); world.host({ op: 'switch', generation: 2, mapping: 0 }); world.host(tiles(2, 1)); }],
+  ];
+  for (const [what, act] of faults) await connect((world) => { try { act(world); } catch { /* The host itself refuses to write some of them. */ } expect(world.messages.filter((it) => it.op === 'tiles').length, what).toBe(what === 'while one waits' ? 1 : 0); });
+});
+
+test('a new beginning is asked for once, and after that nothing else is said about that screen', async () => {
+  await connect(({ session, host, frame, screen, answers }) => {
+    const about = (sequence: number, generation = 1) => ({ generation, mapping: generation, frame: new Uint8Array(id(sequence)) });
+    const say = (op: 'ack' | 'cleared' | 'resync', sequence: number, generation = 1) => session.sendConsole!({ op, ...about(sequence, generation) });
+    const press = (sequence: number) => session.sendConsole!({ op: 'input', ...about(sequence), sequence: 1, elapsedMs: 1, input: { type: 'release' } });
+    host({ op: 'switch', generation: 1, mapping: 0 });
+    host(screen(1, 1));
+    expect(say('resync', 1), 'nothing came that could be named').toBe(false);
+    host(frame(1, 1, 1));
+    expect(say('ack', 1)).toBe(true);
+    expect([say('resync', 2), say('resync', 1), say('resync', 1), press(1), session.getSnapshot().canSendInput]).toEqual([false, true, false, false, false]);
+    host(frame(1, 1, 2)); // It was on its way already.
+    expect([session.state, say('ack', 2), say('resync', 2)]).toEqual(['active', false, false]);
+    host({ op: 'switch', generation: 2, mapping: 0 });
+    expect([say('cleared', 1), say('cleared', 2)]).toEqual([false, true]);
+    host(screen(2, 2));
+    host(frame(2, 2, 3));
+    expect([say('resync', 3, 2), session.state], 'the next screen starts over').toEqual([true, 'active']);
+    expect(answers().map((it) => [it.kind, it.message?.op, it.paintedMs])).toEqual([[RecordKind.FrameAck, 'ack', 0], [RecordKind.FrameAck, 'resync', 0], [RecordKind.FrameAck, 'cleared', 0], [RecordKind.FrameAck, 'resync', 0]]);
+  });
+});
+
+test('each screen has its own limits of twelve seconds, and the end says which one has passed', async () => {
+  type World = Awaited<ReturnType<typeof start>>;
+  const about = { generation: 1, mapping: 1, frame: new Uint8Array(id(1)) };
+  const cases: [string, (world: World) => void][] = [
+    ['first_frame_timeout', () => undefined],
+    ['frame_timeout', ({ host, frame }) => host(frame(1, 1, 1))],
+    ['picture_stale', ({ session, host, frame }) => { host(frame(1, 1, 1)); session.sendConsole!({ op: 'ack', ...about }); }],
+    ['resync_timeout', ({ session, host, frame }) => { host(frame(1, 1, 1)); for (const op of ['ack', 'resync'] as const) session.sendConsole!({ op, ...about }); }],
+  ];
+  for (const [word, act] of cases) {
+    await ahead(async (wait) => {
+      await connect((world) => {
+        world.host({ op: 'switch', generation: 1, mapping: 0 });
+        wait(20_000 / 4); // Between screens nothing is owed, as long as both leases are renewed.
+        for (let turn = 0; turn < 3; turn++) { world.renew(); wait(5_000); expect(world.session.state, word).toBe('active'); }
+        world.renew();
+        world.host(world.screen(1, 1));
+        act(world);
+        wait(6_000);
+        world.renew();
+        wait(5_900);
+        expect(world.session.state, `${word}, too early`).toBe('active');
+        wait(100);
+        expect(world.session.state, word).not.toBe('active');
+        const { trigger, numbers } = world.cleanup()!;
+        expect(trigger).toBe(word);
+        expect(numbers!.screenMs).toBeGreaterThanOrEqual(12_000);
+        expect([numbers!.receivedMs >= 12_000, numbers!.paintedMs >= 12_000], word).toEqual([word !== 'first_frame_timeout', word === 'picture_stale' || word === 'resync_timeout']);
+        expect(numbers!.localLeaseMs).toBeGreaterThan(3_000);
+      });
+    });
+  }
+});
+
+test('what comes twice after a silence of one lane alone is known, as long as a lease can last', async () => {
+  await ahead(async (wait) => {
+    await connect(({ session, copy, renewPeer }) => {
+      const wires: string[] = [];
+      wait(261); // The viewer asks four times a second at most.
+      copy.begin();
+      for (let turn = 0; turn < 36; turn++) { // The control lane is silent for 9.4 seconds, and the copies over the other one keep the session.
+        wait(261);
+        wires.push(copy.next());
+        if (turn % 10 === 0) renewPeer();
+        expect(session.state, `renewal ${turn}`).toBe('active');
+      }
+      const before = session.getSnapshot().localLeaseSeq;
+      for (const wire of wires) copy.late(wire);
+      expect([session.state, session.getSnapshot().localLeaseSeq]).toEqual(['active', before]);
+      copy.late(wires[0]!);
+      expect(session.state, 'a third time is a fault').not.toBe('active');
+    });
+  });
+});
+
+test('every end has its numbers, and they are only numbers', async () => {
+  await connect(({ session, cleanup }) => {
+    session.stop();
+    const { trigger, numbers } = cleanup()!;
+    expect(trigger).toBe('local_stop');
+    expect([numbers!.screenMs, numbers!.receivedMs, numbers!.paintedMs], 'none of these has ever been').toEqual([-1, -1, -1]);
+    expect(numbers!.localLeaseMs).toBeGreaterThan(9_000);
+    expect(Object.values(numbers!).every((value) => typeof value === 'boolean' || Number.isSafeInteger(value))).toBe(true);
+  });
+  await connect(({ session, cleanup }) => {
+    session.stop();
+    expect(cleanup(), 'and no other kind of session').toEqual({ trigger: undefined, numbers: undefined });
+  }, false);
 });

@@ -43,7 +43,7 @@ void (async () => {
       return true;
     },
     clearCanvas: (target) => { target.width = 0; target.height = 0; },
-    onStatus: () => undefined, onFirstPaint: () => undefined,
+    onStatus: () => undefined, onFirstPaint: () => undefined, onLook: () => undefined, onSize: () => undefined,
   });
   const bootstrap = await (await post('/register', JSON.stringify({ kx: prepared.kx, sign: prepared.sign }))).json() as TunnelBootstrap;
   session = prepared.start(bootstrap, {

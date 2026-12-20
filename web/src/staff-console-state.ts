@@ -3,7 +3,11 @@
 // Each screen gets its own generation. Leaving a screen ends its pictures and input for good.
 // Kept in step with native/staff_console_state.hpp by the shared cases.
 
-import { coverageAllows, validScreen, type ConsoleMessage, type ScreenKind, type ScreenStamp, type StopCoverage } from './staff-console-records';
+import {
+  CONSOLE_COVERED_MS, CONSOLE_FIRST_PICTURE_MS, CONSOLE_LOCAL_SETTLE_MS, CONSOLE_OUTSTANDING_MS, CONSOLE_RECOVERY_MS, CONSOLE_REFRESH_MS,
+  CONSOLE_SLOW_MS, CONSOLE_VIEWER_SETTLE_MS, CONSOLE_VISIBLE_MS, coverageAllows, validScreen, type ConsoleMessage, type ScreenKind, type ScreenStamp,
+  type StopCoverage,
+} from './staff-console-records';
 import { decodeFrameAckPayload } from './tunnel-records';
 
 export type ConsolePhase = 'switching' | 'await_frame' | 'await_ack' | 'controlling' | 'stopping' | 'ended';
@@ -43,11 +47,7 @@ export interface ConsoleObservation {
 
 const ACQUIRE_MS = 1_000;
 const FRESH_MS = 2_000;
-const SETTLE_MS = 2_500;
 const CONFIRM_MS = 3_000;
-const OUTSTANDING_MS = 3_500;
-const VISIBLE_MS = 4_000;
-const FIRST_FRAME_MS = 8_000;
 const OBSERVE_MS = 8_000;
 const MAX_DISPATCHES = 64;
 const LAST_ID = 0xffff_ffff;
@@ -110,7 +110,7 @@ export class ConsoleState {
   #owedGeneration = 0;
   #owedHelper = 0;
   #owedFrame: FrameRef | null = null;
-  #owedBy = 0;
+  #owedSince = 0;
 
   readonly #scope: ConsoleScope;
   #now: number;
@@ -141,7 +141,7 @@ export class ConsoleState {
   }
   get needsFrame(): boolean {
     return this.#phase === 'await_frame'
-      || (this.#phase === 'controlling' && !this.#outstanding && this.#now - this.#sentAt >= FRESH_MS);
+      || (this.#phase === 'controlling' && !this.#outstanding && this.#now - this.#sentAt >= CONSOLE_REFRESH_MS);
   }
 
   observe(now: number, scope: ConsoleScope, seen: ConsoleObservation): boolean {
@@ -409,9 +409,9 @@ export class ConsoleState {
       const limits: readonly (readonly [boolean, number, ConsoleEnd])[] = [
         [this.#owed.size > 0, this.#owedBy, 'unsettled'],
         [true, Math.min(this.#grant, this.#scope.hardExpiry), 'expired'],
-        [this.#outstanding !== null, this.#sentAt + OUTSTANDING_MS, 'frame_timeout'],
-        [this.#phase === 'controlling', this.#acknowledgedAt + VISIBLE_MS, 'picture_stale'],
-        [this.#phase === 'await_frame', this.#announcedAt + FIRST_FRAME_MS, 'first_frame'],
+        [this.#outstanding !== null, this.#sentAt + CONSOLE_OUTSTANDING_MS, 'frame_timeout'],
+        [this.#phase === 'controlling', this.#acknowledgedAt + CONSOLE_VISIBLE_MS, 'picture_stale'],
+        [this.#phase === 'await_frame', this.#announcedAt + CONSOLE_FIRST_PICTURE_MS, 'first_frame'],
       ];
       let first = now + 1;
       let reason: ConsoleEnd = 'none';
@@ -422,6 +422,12 @@ export class ConsoleState {
     if (this.#owed.size && now >= this.#owedBy) this.#lost = true;
     if (now - this.#stoppedAt >= OBSERVE_MS) this.#phase = 'ended';
     return false;
+  }
+
+  // What this computer does by itself has a short time. What the viewer has to send may be on a line that is silent for seconds.
+  get #owedBy(): number {
+    const local = this.#owed.size > (this.#owed.has('viewer') ? 1 : 0);
+    return this.#owedSince + (local ? CONSOLE_LOCAL_SETTLE_MS : CONSOLE_VIEWER_SETTLE_MS);
   }
 
   // An older debt keeps its own deadline. No screen opens until it is paid, so there is never a second one.
@@ -435,7 +441,7 @@ export class ConsoleState {
         this.#owedGeneration = this.#generation;
         this.#owedHelper = this.#seen?.helper ?? 0;
         this.#owedFrame = this.#outstanding;
-        this.#owedBy = at + SETTLE_MS;
+        this.#owedSince = at;
       }
     }
     this.#capture = null;
@@ -469,6 +475,44 @@ export class ConsoleState {
   }
 }
 
+export type LineLook = 'live' | 'slow' | 'covered';
+
+// What the viewer makes of a line that falls silent, for one screen from its announcement on. Input is only for a `live` one. The
+// caller clears what is held when it is not live any more, and sends nothing of it later.
+export class ViewerLine {
+  #fresh: number; // The last picture that showed the screen as it was then, or the announcement.
+  #last: number; // The last picture at all. One that waited somewhere on its way shows how the screen was before.
+  #suspended = false;
+  #answered: number | null = null; // When the receipt for such a late picture was sent.
+
+  constructor(now: number) { this.#fresh = this.#last = now; }
+
+  look(now: number): LineLook {
+    if (now - this.#fresh >= CONSOLE_SLOW_MS) this.#suspended = true;
+    return !this.#suspended ? 'live' : now - this.#fresh < CONSOLE_COVERED_MS ? 'slow' : 'covered';
+  }
+
+  // A picture was painted at `at`, and its receipt was sent at `answered`. After a silence the first one is late. The host begins the
+  // next one only when it has that receipt, so if this one is here soon enough, it is new.
+  painted(at: number, answered: number): void {
+    if (this.look(at) === 'live' || (this.#answered !== null && at - this.#answered < CONSOLE_RECOVERY_MS)) {
+      this.#fresh = at;
+      this.#suspended = false;
+      this.#answered = null;
+    } else this.#answered = answered;
+    this.#last = at;
+  }
+
+  // Nothing at all came for this long. A screen that cannot go on by itself then needs a new beginning.
+  silent(now: number): boolean { return this.look(now) !== 'live' && now - this.#last >= CONSOLE_SLOW_MS; }
+
+  // When one of the answers above changes by itself. Nothing when none of them will.
+  next(now: number): number | null {
+    const times = [this.#fresh + CONSOLE_SLOW_MS, this.#fresh + CONSOLE_COVERED_MS, this.#last + CONSOLE_SLOW_MS].filter((time) => time > now);
+    return times.length ? Math.min(...times) : null;
+  }
+}
+
 // The viewer's side of one screen. It acknowledges a picture only after painting that exact picture while
 // its screen is still current, so a slow decode can never vouch for a screen that has gone.
 export class ViewerScreen {
@@ -477,6 +521,7 @@ export class ViewerScreen {
   #lastFrame = 0;
   #pending: FrameRef | null = null;
   #received: FrameRef | null = null; // The last picture of this screen, painted or not.
+  #asked = false; // For a new beginning of this screen.
   #closed = false;
 
   // Returns what the page must do: clear the canvas, or decode this picture. After a switch, send `cleared` once the old picture
@@ -489,6 +534,7 @@ export class ViewerScreen {
       this.#generation = message.generation;
       this.#mapping = 0;
       this.#pending = null;
+      this.#asked = false;
       const last = this.#received;
       this.#received = null;
       return { clear: true, decode: null, ...(last ? { cleared: { op: 'cleared', generation: last.generation, mapping: last.mapping, frame: last.id } as const } : {}) };
@@ -498,14 +544,15 @@ export class ViewerScreen {
       this.#mapping = message.mapping;
       return { clear: true, decode: null };
     }
-    if (message.op !== 'frame' || this.#pending || !this.#mapping || !sameStamp(message, { generation: this.#generation, mapping: this.#mapping }))
+    if ((message.op !== 'frame' && message.op !== 'tiles') || this.#pending || !this.#mapping || !sameStamp(message, { generation: this.#generation, mapping: this.#mapping }))
       return nothing;
     // Picture numbers only go up for the whole connection, so one that was already shown never returns.
     const sequence = decodeFrameAckPayload(message.frame)?.frameSeq ?? 0;
     if (sequence <= this.#lastFrame) return nothing;
     this.#lastFrame = sequence;
-    this.#pending = copyFrame(message.generation, message.mapping, message.frame);
     this.#received = copyFrame(message.generation, message.mapping, message.frame);
+    if (this.#asked) return nothing; // It was on its way already. Only `cleared` will name it.
+    this.#pending = copyFrame(message.generation, message.mapping, message.frame);
     return { clear: false, decode: copyFrame(message.generation, message.mapping, message.frame) };
   }
 
@@ -517,6 +564,16 @@ export class ViewerScreen {
     if (!shown || !this.mayPaint(frame)) return null;
     this.#pending = null;
     return succeeded ? { op: 'ack', generation: shown.generation, mapping: shown.mapping, frame: shown.id } : null;
+  }
+
+  // Asks the host to begin this screen again with a whole picture, once, and names the last picture that came. Nothing that comes on
+  // this screen afterwards is painted. Before the first picture there is nothing to name.
+  again(): ConsoleMessage | null {
+    if (this.#closed || this.#asked || !this.#received) return null;
+    this.#asked = true;
+    this.#pending = null;
+    const { generation, mapping, id } = this.#received;
+    return { op: 'resync', generation, mapping, frame: new Uint8Array(id) };
   }
 
   // Stop, revocation, expiry or a lost connection. Clear the canvas too.

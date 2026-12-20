@@ -49,7 +49,7 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	viewerOrigin := "https://" + viewerHost
 	const hostOrigin = "https://frontera-host.invalid"
 	now := time.Now().UTC()
-	sess, err := auth.NewSession(SessionConfig{Binding: binding, Purpose: PurposeStaff, Payload: PayloadConsoleV1, ViewerOrigin: viewerOrigin, HostOrigin: hostOrigin, HardExpiry: now.Add(3 * time.Minute)}, now)
+	sess, err := auth.NewSession(SessionConfig{Binding: binding, Purpose: PurposeStaff, Payload: PayloadConsoleV2, ViewerOrigin: viewerOrigin, HostOrigin: hostOrigin, HardExpiry: now.Add(3 * time.Minute)}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 			return
 		}
 		writeJSON(w, map[string]any{
-			"role": RoleViewer, "sid": sess.IDString(), "binding": encodeB64URL(binding[:]), "purpose": PurposeStaff, "payload": PayloadConsoleV1, "viewerOrigin": viewerOrigin, "hostOrigin": hostOrigin,
+			"role": RoleViewer, "sid": sess.IDString(), "binding": encodeB64URL(binding[:]), "purpose": PurposeStaff, "payload": PayloadConsoleV2, "viewerOrigin": viewerOrigin, "hostOrigin": hostOrigin,
 			"sourceOrigin": viewerOrigin, "socketTarget": "wss://" + viewerHost, "authorityPublicKey": encodeB64URL(auth.PublicKey()), "hardExpiryMs": sess.HardExpiry().UnixMilli(),
 			"tickets": bootstrapTickets{Control: tickets.Control, Media: tickets.Media},
 		})

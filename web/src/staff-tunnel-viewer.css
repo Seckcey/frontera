@@ -396,3 +396,181 @@ body:has(#ft-root) {
     min-height: 2.75rem;
   }
 }
+
+/* A session that follows the Windows screen has a frame of its own for the picture. How large the picture is on it is counted in
+   pixels of the display, in staff-console-layout.ts. */
+#ft-root[data-payload="console"] > :has(#ft-screen) {
+  padding: 0;
+}
+
+/* Its header has three buttons more. The status line has the room for its longest sentence from the start, and on a smaller window a
+   row of its own, so that nothing moves when the first picture comes or when the sentence changes. */
+#ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
+  display: grid;
+  flex: none;
+  gap: 0;
+  min-width: 9.25rem;
+  max-width: 100%;
+}
+
+@media (max-width: 88rem) {
+  #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
+    min-height: 4.2em;
+    align-content: center;
+  }
+}
+
+@media (max-width: 79rem) {
+  #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) > div:has(#ft-status) {
+    display: contents;
+  }
+
+  #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
+    flex: 1 1 auto;
+  }
+
+  #ft-root[data-payload="console"] #ft-status {
+    order: 1;
+    flex: 1 0 100%;
+  }
+
+  #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
+    min-height: 2.8em;
+  }
+}
+
+@media (max-width: 44rem) {
+  #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
+    min-height: 4.2em;
+  }
+}
+
+@media (max-width: 30rem) {
+  #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
+    min-height: 5.6em;
+  }
+}
+
+#ft-root #ft-stage {
+  position: relative;
+  display: grid;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--ft-well);
+}
+
+#ft-root #ft-stage #ft-scroll:has(> #ft-screen) {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: auto;
+  height: auto;
+  overflow: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ft-btn-border) var(--ft-well);
+}
+
+#ft-root #ft-stage[data-mode="actual"] #ft-scroll:has(> #ft-screen) {
+  overflow: auto;
+}
+
+#ft-root #ft-scroll > #ft-screen {
+  position: absolute;
+  max-width: none;
+  max-height: none;
+  border-radius: 0;
+  object-fit: fill;
+}
+
+/* While the line is silent: first a veil over the old picture, then nothing of it. The words stay where they are, nothing moves, and
+   a click goes to the canvas as always, which sends nothing then. */
+#ft-root #ft-cover {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgb(9 20 25 / 0.3);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 240ms ease, visibility 0s linear 240ms;
+}
+
+#ft-root[data-line] #ft-cover {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 240ms ease;
+}
+
+#ft-root[data-line="covered"] #ft-cover {
+  background: var(--ft-well);
+  transition: none;
+}
+
+#ft-root #ft-cover > p {
+  max-width: 30rem;
+  padding: 0.75rem 1.125rem;
+  border: 1px solid var(--ft-line);
+  border-radius: 0.5rem;
+  color: var(--ft-ink);
+  background: var(--ft-panel);
+  font-size: 1rem;
+  font-weight: 600;
+  text-align: center;
+  text-wrap: balance;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #ft-root #ft-cover,
+  #ft-root[data-line] #ft-cover {
+    transition: none;
+  }
+}
+
+/* The three sizes are one choice, so they look like one control. */
+#ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-sizes {
+  display: inline-flex;
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 0;
+}
+
+#ft-root #ft-sizes > button {
+  border-radius: 0;
+}
+
+#ft-root #ft-sizes > button + button {
+  margin-left: -1px;
+}
+
+#ft-root #ft-sizes > button:first-child {
+  border-radius: 0.375rem 0 0 0.375rem;
+}
+
+#ft-root #ft-sizes > button:last-child {
+  border-radius: 0 0.375rem 0.375rem 0;
+}
+
+#ft-root #ft-sizes > button[aria-pressed="true"] {
+  position: relative;
+  border-color: var(--ft-active-border);
+  color: var(--ft-active-ink);
+  background: var(--ft-active-bg);
+}
+
+#ft-root #ft-size {
+  min-height: 1.25em;
+  color: var(--ft-muted);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+#ft-root[data-ended] #ft-size {
+  display: none;
+}
