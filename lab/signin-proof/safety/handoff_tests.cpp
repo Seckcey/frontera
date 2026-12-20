@@ -234,7 +234,8 @@ struct World {
         made.body.assign(text.begin(), text.end());
         const auto inner = staff_console::encode(made, staff_console::Direction::viewer_to_host);
         check(inner.has_value(), "a record that a viewer could write");
-        std::vector<std::uint8_t> all{'F', 'V', 'I', '1', 0, 0, 0, 0};
+        std::vector<std::uint8_t> all(staff_console::proof_magic.begin(), staff_console::proof_magic.end());
+        all.resize(staff_console::proof_head_bytes);
         all.insert(all.end(), inner->begin(), inner->end());
         all.resize(all.size() + staff_console::signature_bytes, 1);
         return all;

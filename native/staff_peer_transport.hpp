@@ -29,10 +29,12 @@ enum class Payload { pictures, console };
 
 struct Clock { double monotonic = 0; std::int64_t wall = 0; }; // Milliseconds. The first never goes back.
 
+// Of plain pictures. A session that follows the Windows screen has to outlast a silent line, so it has its own in staff_console::timing.
 inline constexpr double join_ms = 12'000, first_frame_ms = 8'000, outstanding_frame_ms = 3'500, visible_frame_ms = 4'000, stop_confirm_ms = 3'000, stop_observe_ms = 8'000, challenge_pace_ms = 260;
-// A console picture needs this much of its time when it is offered. Once it counts it has to leave in time, or the attempt ends, and
-// between those two a busy PC can let this process wait for a moment.
-inline constexpr double hand_over_ms = 30;
+// A console picture needs this much of its time when it is offered. Between that and the last look at the clock, right before it is
+// encrypted, a busy PC can let this process wait for a moment. From then on it is part of the stream: it has its place in the queue,
+// nobody can take it out any more, and the line has `picture_leaves_ms` to take it.
+inline constexpr double hand_over_ms = 30, picture_leaves_ms = staff_console::timing::outstanding_ms;
 inline constexpr std::int64_t pilot_lifetime_ms = 30 * 60 * 1'000;
 inline constexpr std::size_t max_control_buffered = 65'536, max_media_buffered = 1'048'576;
 inline constexpr std::size_t early_packets = 4, early_packet_bytes = 2'048, early_total_bytes = 4'096;
@@ -111,6 +113,21 @@ private:
     std::optional<double> last_;
 };
 
+// The same for pictures of the Windows screen, whole ones and tiles alike. It counts whole encrypted records, and the time from when one
+// was published until the viewer had painted it. Waiting for the line is part of that.
+class ConsoleBudget {
+public:
+    static constexpr std::size_t least = 32 * 1'024, first = 40 * 1'024, most = staff_console::max_picture_record_bytes;
+    static constexpr double idle_ms = 3'000; // Without an answer for so long, nobody knows what the line is like now.
+
+    std::size_t limit(double now) const { return !last_ || now - *last_ >= idle_ms ? std::min(bytes_, first) : bytes_; }
+    void painted(double published, double now, std::size_t bytes);
+
+private:
+    std::size_t bytes_ = first;
+    std::optional<double> last_;
+};
+
 class PeerTransport {
 public:
     PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer, Payload payload = Payload::pictures);
@@ -135,17 +152,27 @@ public:
     void cleaned_up(bool complete);
 
     std::size_t picture_room(); // The largest picture that may be sent now, or zero.
+    std::size_t record_room();  // Console: the same for the whole encrypted record.
     std::optional<std::int64_t> send_picture(View picture);
 
     // Console: a switch ends the screen before and its pictures. A screen announces the next one. Then one picture at a time.
     bool send_switch(std::uint32_t generation);
     bool send_screen(const staff_console::Message& screen);
     // The picture gets its identifier here, with the random part that the helper has made for it. Then `accept` decides whether it counts: the exact capture, its age and what is
-    // allowed now. Only then is it sent, in the same step. Refused or too old, nothing is sent and the attempt goes on. If it
-    // cannot be sent after it was accepted, the attempt ends, so that nobody waits for a picture that never left.
-    std::optional<staff_console::FrameRef> send_console_picture(staff_console::Stamp stamp, View jpeg, const std::array<std::uint8_t, 16>& nonce, double fresh_until, const std::function<bool(const staff_console::FrameRef&)>& accept);
+    // allowed now. Only then is it sent, in the same step, and only when nothing else waits for the line. Refused or too old, nothing is
+    // sent and the attempt goes on. If it cannot be sent after it was accepted, the attempt ends, so that nobody waits for a picture that
+    // never left. How large it may be was decided when it was made, see record_room. It is never turned away for that afterwards.
+    using Accept = std::function<bool(const staff_console::FrameRef&)>;
+    std::optional<staff_console::FrameRef> send_console_picture(staff_console::Stamp stamp, View jpeg, const std::array<std::uint8_t, 16>& nonce, double fresh_until, const Accept& accept);
+    // Parts of the ordinary desktop, over the picture `base`. That has to be the one that the viewer has acknowledged last.
+    std::optional<staff_console::FrameRef> send_console_tiles(staff_console::Stamp stamp, std::vector<staff_console::Tile> tiles, const staff_console::FrameId& base, const std::array<std::uint8_t, 16>& nonce, double fresh_until, const Accept& accept);
 
     TransportPhase phase() const { return phase_; }
+    const std::string& reason() const { return reason_; } // Why it ends, as soon as it does. The first reason stays.
+    bool ended_by_relay() const { return by_relay_; }     // The relay has said so, before anything here wanted it.
+    double peer_renewed_at() const { return peer_renewed_at_; } // When the viewer's last lease arrived here. Zero before the first one.
+    double leased_until() const { return local_ && peer_ ? std::min(local_->monotonic, peer_->monotonic) : 0; }
+    std::size_t budget() { return console_budget_.limit(port_.now().monotonic); }
     const std::optional<TransportEnd>& end() const { return end_; }
 
 private:
@@ -159,7 +186,9 @@ private:
     static bool within(const Limit& limit, const Clock& now) { return now.monotonic < limit.monotonic && now.wall < limit.wall; }
     bool local_live(const Clock& now) const { return local_ && within(hard_, now) && within(*local_, now); }
     bool peer_live(const Clock& now) const { return peer_ && within(hard_, now) && within(*peer_, now); }
-    std::optional<double> progress_deadline() const;
+    struct Deadline { double at = 0; const char* reason = ""; };
+    std::optional<Deadline> progress_deadline() const;
+    std::int64_t longest_lease() const { return payload_ == Payload::console ? staff_console::timing::lease_ms : max_lease_ms; }
     const char* overdue(const Clock& now) const; // The limit that has passed, or null.
 
     void check();
@@ -193,6 +222,8 @@ private:
     void drop_secrets();
     bool upload_busy();
     bool send_message(const staff_console::Message& message);
+    std::optional<staff_console::FrameRef> offer(staff_console::Message& message, const std::array<std::uint8_t, 16>& nonce, double fresh_until, const Accept& accept);
+    std::optional<double> commit_picture(View plain, double fresh_until);
     void answered(const PictureId& id, staff_console::Stamp stamp, const staff_console::Message* message, View proof);
     void console_record(const MediaRecord& record);
 
@@ -207,7 +238,7 @@ private:
     std::string reason_;
     Limit hard_;
     double join_by_ = 0, first_frame_by_ = 0, stop_by_ = 0, observe_by_ = 0; // Confirm until the first, and keep listening for the signed end until the second.
-    bool open_[2] = {}, media_admitted_ = false, server_ready_ = false, stop_seen_ = false;
+    bool open_[2] = {}, media_admitted_ = false, server_ready_ = false, stop_seen_ = false, by_relay_ = false;
 
     std::optional<Manifest> manifest_;
     crypto::Secret<32> receive_key_, send_key_;
@@ -218,6 +249,7 @@ private:
     double last_challenge_ = 0;
     std::int64_t challenge_sequence_ = 0, local_sequence_ = 0, drained_sequence_ = 0, peer_sequence_ = 0;
     std::optional<Limit> local_, peer_, granted_; // The last grant ends by itself, even while newer leases are live.
+    double peer_renewed_at_ = 0;
     std::string lease_wire_, peer_wire_;
     std::int64_t grant_sequence_ = 0, granted_local_ = 0, granted_peer_ = 0;
 
@@ -231,12 +263,15 @@ private:
     std::int64_t last_sent_ = 0, last_painted_ = 0;
     std::optional<double> first_painted_, painted_at_;
     FrameBudget budget_;
+    ConsoleBudget console_budget_;
 
     Payload payload_;
     staff_console::Stamp stamp_; // The screen that was announced last. No mapping while switching.
+    staff_console::Message screen_;          // What was announced.
+    staff_console::FrameId acknowledged_{};  // The last picture that the viewer has painted on it. Zeros before the first one.
     std::uint32_t last_mapping_ = 0;
     std::optional<double> screen_at_;
-    std::optional<staff_console::FrameRef> last_picture_; // Of this screen, answered or not.
+    std::optional<staff_console::FrameRef> last_picture_, picture_before_; // Of this screen, answered or not.
     std::deque<staff_console::FrameRef> retired_;         // The last picture of each screen before, until the viewer cleared it.
 
     bool cleanup_asked_ = false, cleanup_done_ = false, cleanup_broken_ = false, stopped_sent_ = false;

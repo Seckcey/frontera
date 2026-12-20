@@ -10,7 +10,7 @@ import { decodeConsole, encodeConsole, MAX_CONSOLE_MESSAGE_BYTES, tileCount, til
 import { tilePictureFits } from '../src/staff-console-tiles';
 
 // The Agent keeps a copy of this file and checks the same hash, so the three versions cannot drift apart.
-const SHARED_SHA256 = '48e781a592f884a0a2b6e08da7e6bfdda4a6f69b284e18daf85767c0f3976a98';
+const SHARED_SHA256 = '4200e166e9e30162ea6d17a1b60f5767a7ad414ea2beb8b2fbebc9a078cd653f';
 const text = readFileSync(fileURLToPath(new URL('../../native/staff_console_vectors.txt', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 const lines = text.split('\n').filter(line => line && !line.startsWith('#'));
 // The state machine has the traces and everything that happens in them. All other cases are about the messages.

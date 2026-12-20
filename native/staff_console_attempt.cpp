@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 namespace frontera::staff_peer {
 namespace {
@@ -26,49 +25,42 @@ control::Open32 key_of(const std::string& text) {
     return key;
 }
 
-// Only to see that nothing changed since the last picture. Two pictures that match by accident cost two seconds, not more.
-std::uint64_t fingerprint(const Picture& picture) {
-    const auto pixels = picture.pixels();
-    std::uint64_t a = 0x9E3779B97F4A7C15, b = 0xC2B2AE3D27D4EB4F ^ std::uint64_t{picture.width()} << 32 ^ picture.height();
-    for (std::size_t at = 0; at + 16 <= pixels.size(); at += 16) {
-        std::uint64_t x = 0, y = 0;
-        std::memcpy(&x, pixels.data() + at, 8);
-        std::memcpy(&y, pixels.data() + at + 8, 8);
-        a = (a ^ x) * 0xFF51AFD7ED558CCD;
-        a ^= a >> 32;
-        b = (b ^ y) * 0xC4CEB9FE1A85EC53;
-        b ^= b >> 29;
-    }
-    for (std::size_t at = pixels.size() / 16 * 16; at < pixels.size(); ++at) a = (a ^ pixels[at]) * 0xFF51AFD7ED558CCD;
-    return (a ^ b * 0x9FB21C651E98DF25) | 1; // Never zero, which means no picture.
-}
-
-const char* name_of(End end) {
+// Which of the fixed words says why the state machine has ended the attempt. `unpaid` is what did not come back.
+std::string_view name_of(End end, unsigned unpaid) {
     switch (end) {
-    case End::none: return "none";
-    case End::stop: return "stop";
+    case End::stop: return "local_stop";
     case End::revoked: return "revoked";
-    case End::expired: return "expired";
-    case End::clock: return "clock";
-    case End::exhausted: return "exhausted";
-    case End::unsettled: return "unsettled";
+    case End::expired: return "hard_expiry";
+    case End::clock: return "clock_error";
+    case End::exhausted: return "sequence_exhausted";
+    case End::unsettled: return unpaid & bit(Owed::input) ? "input_unsettled" : unpaid & bit(Owed::helper) ? "helper_unsettled" : unpaid & bit(Owed::peer) ? "peer_unsettled" : "viewer_unsettled";
     case End::frame_timeout: return "frame_timeout";
     case End::picture_stale: return "picture_stale";
-    case End::first_frame: return "first_frame";
+    case End::first_frame: return "first_frame_timeout";
     case End::panel_lost: return "panel_lost";
     case End::helper_lost: return "helper_lost";
     case End::remote_session: return "remote_session";
     case End::session_replaced: return "session_replaced";
     case End::identity_changed: return "identity_changed";
     case End::signed_out: return "signed_out";
+    case End::none: break;
     }
     return "unknown";
 }
 
+// Who is signed in, and nothing about what can be seen.
+staff_console::Observation only_who(staff_console::Observation seen) {
+    seen.context = seen.layout = seen.width = seen.height = 0;
+    seen.desktop = staff_console::Desktop::other;
+    seen.uac = false;
+    seen.coverage = staff_console::Coverage::none;
+    return seen;
+}
+
 } // namespace
 
-ConsoleAttempt::ConsoleAttempt(control::Port& agent, TransportPort& sockets, OpenHelper open_helper)
-    : agent_(agent), sockets_(sockets), open_helper_(std::move(open_helper)), encoder_([this](const CaptureRef& ref) { return ref.stamp.generation == generation_; }) {}
+ConsoleAttempt::ConsoleAttempt(control::Port& agent, TransportPort& sockets, OpenHelper open_helper, Encode encode)
+    : agent_(agent), sockets_(sockets), open_helper_(std::move(open_helper)), encoder_([this](const CaptureRef& ref) { return ref.stamp.generation == generation_; }, std::move(encode)) {}
 
 ConsoleAttempt::~ConsoleAttempt() { generation_ = 0; }
 
@@ -87,18 +79,18 @@ void ConsoleAttempt::take(const control::Message& message) {
     case Op::permit: {
         apply(); // If the one before has run out meanwhile, its screen ends here. A new permit never bridges that.
         if (stopping_) return;
-        if (message.permit.version <= (permit_ ? permit_->version : 0) || message.permit.version <= revoked_) return stop(End::revoked, "permit_order");
+        if (message.permit.version <= (permit_ ? permit_->version : 0) || message.permit.version <= revoked_) return stop(End::revoked, "permit_order", "agent");
         permit_ = message.permit;
         seen_at_ = static_cast<double>(permit_->seen_at) / 1'000; // When Windows was looked at, on our own clock. The way here has cost time.
         until_ = static_cast<double>(permit_->until) / 1'000;
-        if (seen_at_ > sockets_.now().monotonic + 1) return stop(End::revoked, "permit_clock"); // Nobody can have looked later than now.
+        if (seen_at_ > sockets_.now().monotonic + 1) return stop(End::revoked, "permit_clock", "agent"); // Nobody can have looked later than now.
         return apply();
     }
     case Op::revoke:
         revoked_ = std::max(revoked_, message.version);
         return apply();
     case Op::helper:
-        if (helper_) return stop(End::helper_lost, "second_helper");
+        if (helper_) return stop(End::helper_lost, "second_helper", "agent");
         helper_ = open_helper_ ? open_helper_(message) : nullptr;
         helper_id_ = message.helper;
         if (!helper_) stop(End::helper_lost, "helper_refused");
@@ -118,23 +110,20 @@ void ConsoleAttempt::take(const control::Message& message) {
         // The desktop's own helper is missed, and that ends the attempt. Not when the Agent has said that another one follows: then the
         // screen is left first, as with any other change. What this one still owed is still owed, and its end still shows that.
         if (state_ && message.planned && seen_ && seen_->helper == message.helper) {
-            auto left = *seen_;
-            left.helper = left.context = left.layout = left.width = left.height = 0;
-            left.desktop = staff_console::Desktop::other;
-            left.uac = false;
-            left.coverage = staff_console::Coverage::none;
+            auto left = only_who(*seen_);
+            left.helper = 0;
             seen_ = left;
             state_->observe(now(), scope_, left);
         }
         if (state_) state_->helper_exited(now(), scope_, message.helper);
         return;
-    case Op::stop: return stop(message.reason == 1 ? End::stop : End::revoked, message.reason == 1 ? "stop" : "revoked");
+    case Op::stop: return stop(message.reason == 1 ? End::stop : End::revoked, message.reason == 1 ? "local_stop" : "revoked", "agent");
     case Op::release:
-        if (message.generation != told_) return stop(End::revoked, "release_order");
+        if (message.generation != told_) return stop(End::revoked, "release_order", "agent");
         return answer(message.complete);
     case Op::finish:
         finishing_ = true;
-        return stop(End::stop, "finish");
+        return stop(End::stop, "shutdown", "agent");
     default: return;
     }
 }
@@ -165,7 +154,7 @@ void ConsoleAttempt::begin(const control::Message& message) {
     scope_.binding = message.binding;
     scope_.hard_expiry = static_cast<Time>(clock.monotonic) + (scope.hard_expiry - clock.wall);
     state_.emplace(scope_, static_cast<Time>(clock.monotonic), scope_.hard_expiry);
-    if (!transport_->start(scope, {scope, message.control_ticket, message.media_ticket})) return stop(End::revoked, "bootstrap");
+    if (!transport_->start(scope, {scope, message.control_ticket, message.media_ticket})) return stop(End::revoked, "bootstrap", "agent");
     apply();
 }
 
@@ -176,20 +165,22 @@ bool ConsoleAttempt::allowed(double at) const { return permit_ && permit_->view 
 void ConsoleAttempt::apply() {
     if (!state_ || stopping_) return;
     const auto clock = sockets_.now();
-    if (permit_ && clock.monotonic >= until_) return stop(End::expired, "authority_expired");
+    if (permit_ && clock.monotonic >= until_) return stop(End::expired, "authority_expired", "agent");
     if (!allowed(clock.monotonic)) {
         if (std::exchange(applied_, 0)) state_->authority(now(), scope_, false, false);
         // Nobody may see anything, but who is signed in can be known all the same. The first person to sign in is followed from then on.
+        // Nothing else counts, also not that the panel with Stop is covered for a moment. When it is lost, the Agent ends the attempt.
         const auto& seen = permit_ ? permit_->seen : staff_console::Observation{};
         if (permit_ && !permit_->view && permit_->version > revoked_ && clock.monotonic < seen_at_ + fresh_ms && seen.console && seen.session && seen.verified()) {
-            seen_ = seen;
-            state_->observe(now(), scope_, seen);
+            seen_ = only_who(seen);
+            state_->observe(now(), scope_, *seen_);
         }
         return;
     }
     if (applied_ == permit_->version) return;
     seen_ = permit_->seen;
     state_->observe(now(), scope_, permit_->seen);
+    if (state_->showing() && permit_->control != announced_control_) state_->restart(now()); // The viewer was told something else with this screen.
     state_->authority(now(), scope_, permit_->view, permit_->control);
     applied_ = permit_->version;
 }
@@ -199,14 +190,15 @@ void ConsoleAttempt::apply() {
 void ConsoleAttempt::step() {
     if (over_) return;
     while (const auto message = agent_.next()) take(*message);
-    if (agent_.failed()) stop(End::revoked, "agent_lost");
+    if (agent_.failed()) stop(End::revoked, "agent_lost", "agent");
     if (transport_) transport_->tick();
     if (helper_ && !capturing_) static_cast<void>(helper_->given_back()); // It may want to close, also while nobody asks it for anything.
     apply();
     if (state_) {
         state_->tick(now());
         hear_input();
-        if (!stopping_ && state_->phase() >= Phase::stopping) stop(state_->reason(), name_of(state_->reason()));
+        mind_line();
+        if (!stopping_ && state_->phase() >= Phase::stopping) stop(state_->reason(), name_of(state_->reason(), state_->unpaid()));
         if (const auto generation = stopping_ ? 0 : state_->stamp().generation; generation != generation_) {
             generation_ = generation;
             leave_screen();
@@ -229,7 +221,6 @@ void ConsoleAttempt::follow() {
     if (told_ != generation) {
         if (!transport_->send_switch(generation)) return;
         told_ = generation;
-        last_picture_ = sent_picture_ = 0;
         tell(news);
     }
     if (stopping_ || state_->phase() != Phase::switching || !allowed(sockets_.now().monotonic) || !permit_->view || !helper_ || helper_id_ != permit_->seen.helper || capturing_ || encoding_ ||
@@ -243,7 +234,10 @@ void ConsoleAttempt::follow() {
     screen.coverage = seen.coverage;
     screen.width = seen.width;
     screen.height = seen.height;
+    screen.control = staff_console::takes_input(screen.kind, permit_->control);
+    announced_control_ = permit_->control;
     if (!transport_->send_screen(screen)) return stop(End::revoked, "screen_not_sent");
+    line_.announced(now());
     news.version = permit_->version;
     news.mapping = screen.mapping;
     tell(news); // Only now does the Agent let the helper look at it.
@@ -273,19 +267,12 @@ void ConsoleAttempt::produce() {
             capturing_.reset();
             picture_until_ = std::min(picture_until_, answer->until); // The helper may have begun it before it was asked.
             picture_nonce_ = answer->nonce;
-            if (!right) return stop(End::helper_lost, "wrong_picture");
-            const auto room = stopping_ ? 0 : transport_->picture_room();
+            if (!right) return stop(End::helper_lost, "wrong_picture", "helper");
             const auto judged = sockets_.now().monotonic; // After everything that can take time. One look at the clock decides both.
             if (judged >= picture_until_) answer->picture.clear(); // It ended on its way here, so there is none.
             if (state_->end_capture(static_cast<Time>(std::floor(judged)), scope_, capture_, static_cast<bool>(answer->picture)) && answer->picture) {
-                const auto print = fingerprint(answer->picture);
-                // A picture that shows the same is not sent again before it is due. It still proves that the screen is live.
-                const bool worth = room && (print != sent_picture_ || state_->needs_frame());
-                last_picture_ = print;
-                const CaptureRef ref{scope_, 0, helper_id_, answer->ask.desktop, answer->ask.stamp, answer->ask.context, {}, capture_, GetTickCount64()};
-                const auto left = std::min(picture_until_, cutoff()) - sockets_.now().monotonic;
-                if (worth && left > 0 && encoder_.begin({ref, std::move(answer->picture), room + whole_overhead_bytes, GetTickCount64() + static_cast<std::uint64_t>(left)})) encoding_ = true;
-                else state_->return_capture(now(), scope_, capture_);
+                captured_at_ = begun_;
+                encode(*answer, judged);
             }
         }
     if (encoding_)
@@ -293,10 +280,8 @@ void ConsoleAttempt::produce() {
             encoding_ = false;
             publish(*made);
         }
-    if (capturing_ || encoding_ || !allowed(sockets_.now().monotonic) || !helper_ || helper_id_ != permit_->seen.helper) return;
-    const auto phase = state_->phase();
-    const bool due = phase == Phase::await_frame || phase == Phase::await_ack || phase == Phase::controlling;
-    if (!due || sockets_.now().monotonic - begun_ < pace_ms || (!transport_->picture_room() && !state_->needs_capture())) return;
+    if (stopping_ || capturing_ || encoding_ || !allowed(sockets_.now().monotonic) || !helper_ || helper_id_ != permit_->seen.helper) return;
+    if (!state_->showing() || sockets_.now().monotonic - begun_ < pace_ms || ((pending_ || !transport_->record_room()) && !state_->needs_capture())) return;
     const auto number = state_->begin_capture(now(), state_->stamp());
     if (!number) return;
     const auto& seen = permit_->seen;
@@ -308,15 +293,105 @@ void ConsoleAttempt::produce() {
     else state_->end_capture(now(), scope_, number, false);
 }
 
+// A genuine capture. The encoder compares it with what the viewer shows and makes whatever is missing. When nothing may be sent now, the
+// capture has still proven that the screen is live.
+void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
+    // The next picture is never one from before the last acknowledgment came. The viewer relies on that after a silence.
+    const bool later = static_cast<Time>(std::floor(begun_)) >= line_.heard();
+    const auto room = stopping_ || pending_ || !later ? 0 : transport_->record_room();
+    // The next capture would be as slow as this one. When that would be too late for a resting screen, this one goes out.
+    const bool due = state_->needs_frame() || line_.hurries() || judged + std::max(pace_ms, judged - begun_) >= published_at_ + staff_console::timing::refresh_ms;
+    const auto left = picture_until_ - sockets_.now().monotonic; // Leave can end sooner. Then its screen ends as well, and the encoder hears that.
+    EncodeTask task;
+    task.ref = {scope_, 0, helper_id_, answer.ask.desktop, answer.ask.stamp, answer.ask.context, {}, capture_, GetTickCount64()};
+    task.picture = std::move(answer.picture);
+    task.room = room;
+    task.until_ms = GetTickCount64() + static_cast<std::uint64_t>(std::max(left, 0.0));
+    task.tiles = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
+    task.due = due;
+    task.shown = shown_.shown;
+    if (room && left > 0 && encoder_.begin(std::move(task))) {
+        encoding_ = true;
+        encoding_over_ = shown_.id;
+    } else state_->return_capture(now(), scope_, capture_);
+}
+
+// Every outcome has its place here. What could not be made this time is simply tried again with the next capture. Only an encoder that
+// fails again and again is broken.
 void ConsoleAttempt::publish(EncodedPicture& made) {
+    const bool whole = made.outcome == Encoding::whole, tiles = made.outcome == Encoding::tiles;
+    switch (made.outcome) {
+    case Encoding::whole: counts_.fallback += made.emergency; break;
+    case Encoding::tiles: break;
+    case Encoding::unchanged: ++counts_.unchanged; break;
+    case Encoding::oversize: ++counts_.oversize; break;
+    case Encoding::cancelled: ++counts_.cancelled; break;
+    case Encoding::expired: ++counts_.expired; break;
+    case Encoding::codec_error: ++counts_.codec_error; break;
+    case Encoding::none:
+    case Encoding::invalid_capture: ++counts_.invalid; break;
+    }
+    if (made.outcome == Encoding::codec_error) ++codec_errors_;
+    else if (whole || tiles || made.outcome == Encoding::unchanged) codec_errors_ = 0;
+    if (codec_errors_ >= codec_tries && !stopping_) return stop(End::revoked, "codec_error");
+
     const bool current = !stopping_ && made.ref.number == capture_ && made.ref.stamp == state_->stamp() && allowed(sockets_.now().monotonic);
-    if (current && made.jpeg &&
-        transport_->send_console_picture(made.ref.stamp, made.jpeg.view(), picture_nonce_, std::min(picture_until_, cutoff()),
-                                         [&](const staff_console::FrameRef& frame) { return allowed(sockets_.now().monotonic) && sockets_.now().monotonic < picture_until_ && state_->frame(now(), scope_, capture_, frame); })) {
-        sent_picture_ = last_picture_;
-        return;
+    if (current && (whole || tiles)) {
+        const auto count = static_cast<std::uint32_t>(made.tiles.size());
+        std::size_t bytes = whole ? whole_overhead_bytes + made.jpeg.size() : staff_console::tiles_overhead_bytes;
+        for (const auto& tile : made.tiles) bytes += staff_console::tile_overhead_bytes + tile.data.size();
+        const auto accept = [&](const staff_console::FrameRef& frame) { return allowed(sockets_.now().monotonic) && sockets_.now().monotonic < picture_until_ && state_->frame(now(), scope_, capture_, frame); };
+        const auto until = std::min(picture_until_, cutoff());
+        const auto frame = whole ? transport_->send_console_picture(made.ref.stamp, made.jpeg.view(), picture_nonce_, until, accept)
+                                 : transport_->send_console_tiles(made.ref.stamp, std::exchange(made.tiles, {}), encoding_over_, picture_nonce_, until, accept);
+        if (frame) {
+            pending_ = Pending{*frame, made.after};
+            published_at_ = sockets_.now().monotonic;
+            line_.published(now(), static_cast<Time>(std::floor(begun_)));
+            counts_.whole += whole;
+            counts_.tiles += count;
+            counts_.last_bytes = bytes;
+            return;
+        }
+        ++counts_.unsent;
     }
     if (!stopping_) state_->return_capture(now(), scope_, made.ref.number);
+}
+
+// The viewer has painted this picture. So from now on it is the one that tiles go over, also when the line was silent in between.
+void ConsoleAttempt::painted(const Typed& word) {
+    if (!state_->ack(now(), word.frame)) return;
+    if (pending_ && pending_->frame == word.frame) shown_ = {pending_->frame.id, pending_->after};
+    pending_.reset();
+    painted_at_ = word.at;
+    const bool silent = line_.suspended();
+    const bool goes_on = line_.acknowledged(static_cast<Time>(std::floor(word.at)), let_go_);
+    if (silent && !goes_on) return; // The helper hears only of the picture with which typing goes on.
+    if (silent) state_->resume();
+    if (helper_ && permit_ && permit_->control) helper_->painted(word.frame.stamp, word.proof);
+}
+
+// The line can fall silent, and that takes no permission away. The helper lets go of everything, what comes late is never typed, and the
+// screen, the numbers of its events and the picture under its tiles all stay. LineWatch says when typing goes on.
+void ConsoleAttempt::mind_line() {
+    if (stopping_ || !transport_ || !state_->showing()) return;
+    line_.renewed(static_cast<Time>(std::floor(transport_->peer_renewed_at())));
+    if (line_.suspend(now())) {
+        ++counts_.silence;
+        state_->suspend();
+        held_.clear();
+        let_go_ = !(helper_ && helper_->suspend());
+        let_go_by_ = sockets_.now().monotonic + staff_console::timing::local_settle_ms;
+    }
+    if (let_go_) return;
+    if (helper_ && helper_->let_go()) {
+        let_go_ = true;
+        held_.clear(); // Also what had gone down just before.
+        state_->let_go();
+    } else if (sockets_.now().monotonic >= let_go_by_) {
+        input_lost_ = true;
+        stop(End::revoked, "input_unsettled");
+    }
 }
 
 // ---- what the connection says
@@ -342,11 +417,13 @@ bool ConsoleAttempt::granted(const TransportGrant& grant) {
 
 bool ConsoleAttempt::console(const staff_console::Message& message, View proof) {
     const staff_console::FrameRef frame{{message.generation, message.mapping}, message.frame};
+    if (message.op == staff_console::Op::ack || message.op == staff_console::Op::input) mind_line(); // A silence that ends with this very message was one.
     // The helper checks for itself that the viewer has painted a picture of this screen. Only then does it take events for it.
     // Whatever the viewer has typed on the picture before comes first.
     if (message.op == staff_console::Op::ack) {
         if (stopping_) return true;
         Typed answer;
+        answer.at = sockets_.now().monotonic;
         answer.frame = frame;
         answer.painted = true;
         answer.proof.assign(proof.begin(), proof.end());
@@ -370,7 +447,8 @@ bool ConsoleAttempt::console(const staff_console::Message& message, View proof) 
         // meant to let go of something.
         if (const auto action = staff_console::read_action(message.body)) event.action = *action; else event.action.kind = Kind::release;
         event.slot = event.action.slot();
-        const bool holds = event.action.kind == Kind::key || event.action.kind == Kind::button;
+        const bool ordinary = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary;
+        const bool holds = (event.action.kind == Kind::key || event.action.kind == Kind::button) && !event.action.tap(ordinary);
         event.effect = event.action.kind == Kind::release ? Effect::release : holds && event.slot ? event.action.down ? Effect::down : Effect::up : Effect::none;
         event.proof.assign(proof.begin(), proof.end());
         typed_.push_back(std::move(event));
@@ -385,6 +463,11 @@ bool ConsoleAttempt::console(const staff_console::Message& message, View proof) 
         news.complete = true;
         return agent_.send(news);
     }
+    // A lock or sign-in screen after a silence, or the viewer has lost the picture under its tiles.
+    if (message.op == staff_console::Op::resync && !stopping_ && frame.stamp == state_->stamp()) {
+        ++counts_.resync;
+        begin_anew();
+    }
     return true;
 }
 
@@ -397,13 +480,17 @@ void ConsoleAttempt::type() {
         const auto clock = sockets_.now().monotonic;
         if (event.frame.stamp != state_->stamp()) { typed_.pop_front(); continue; }
         if (event.painted) {
-            if (state_->ack(now(), event.frame) && helper_ && permit_ && permit_->control) helper_->painted(event.frame.stamp, event.proof);
+            painted(event);
             typed_.pop_front();
             continue;
         }
-        if (under_way_.size() >= max_under_way || state_->input_waits(event.effect, event.slot) || !rate_.take(event.action, clock)) return;
+        // While the line is silent nothing is typed, so nothing waits for its turn either. The helper refuses it all.
+        const bool silent = line_.suspended();
+        if (under_way_.size() >= max_under_way || (!silent && (state_->input_waits(event.effect, event.slot) || !rate_.take(event.action, clock)))) return;
         const Sent word{0, event.action.kind != staff_console::InputAction::Kind::move, event.effect, event.slot};
-        const auto number = state_->begin_input(now(), event.frame, event.sequence, event.elapsed, event.effect, event.slot);
+        auto number = state_->begin_input(now(), event.frame, event.sequence, event.elapsed, event.effect, event.slot);
+        // What is refused here still goes to the helper, because it counts them as well, and ends the screen when one is missing.
+        if (!number && event.frame.stamp == state_->stamp()) number = state_->pass_input(event.effect, event.slot);
         bool sent = false;
         if (number) {
             sent = allowed(sockets_.now().monotonic) && permit_->control && helper_ && helper_->dispatch(event.frame.stamp, number, static_cast<std::uint64_t>(cutoff() * 1'000), event.proof); // How old it may be is for the helper to say, which knows when the picture was taken.
@@ -430,10 +517,11 @@ void ConsoleAttempt::hear_input() {
         }
         if (answer->delivery == staff_console::Delivery::unknown) input_lost_ = true;
         if (answer->stamp != state_->stamp()) continue;
-        state_->complete_input(now(), scope_, answer->dispatch, answer->delivery);
+        const bool stays = answer->placement == secure_console::InputPlacement::same;
+        state_->complete_input(now(), scope_, answer->dispatch, answer->delivery, stays);
         if (answer->delivery == staff_console::Delivery::delivered) {
             using staff_console::Effect;
-            if (word.effect == Effect::down) held_.insert(word.slot);
+            if (word.effect == Effect::down && stays) held_.insert(word.slot);
             if (word.effect == Effect::up) held_.erase(word.slot);
             if (word.effect == Effect::release) held_.clear();
         }
@@ -441,41 +529,88 @@ void ConsoleAttempt::hear_input() {
     }
     if (helper_->input_lost()) input_lost_ = true;
     if (input_lost_ && !stopping_) return stop(End::revoked, "input_unsettled"); // Nobody can say what became of a key, so nobody goes on.
-    if (helper_->input_closed() && !stopping_ && state_->phase() != Phase::switching) leave_screen(), state_->authority(now(), scope_, true, false);
+    if (helper_->input_closed() && !stopping_) begin_anew();
 }
 
 // The screen has changed, or it is over. What has not left yet never does.
 void ConsoleAttempt::leave_screen() {
     typed_.clear();
     held_.clear(); // The helper lets go of everything when it hears this.
+    shown_ = {};
+    pending_.reset();
+    line_.left();
+    let_go_ = true; // From here on the helper's word about the whole screen counts.
     if (helper_) helper_->leave_input();
+}
+
+// The same screen once more, over the same connection. It begins with a whole picture that the technician has to see first, and only
+// when everything of this one was given back.
+void ConsoleAttempt::begin_anew() {
+    if (!state_->showing()) return;
+    leave_screen();
+    state_->restart(now());
 }
 
 // A key was lost. On a lock or sign-in screen nobody may go on with half a password, so this screen ends, and the next one begins
 // with a picture that the technician has to look at first. On a desktop the other keys go on, unless one would stay down: then
 // leaving the screen lets go of it.
 void ConsoleAttempt::pause_input(bool leaves_down) {
-    if (stopping_ || !permit_ || state_->phase() == Phase::switching) return;
+    if (stopping_ || !permit_ || !permit_->control || !state_->showing()) return; // Without control there was nothing to lose.
     if (staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary && typed_.size() < max_typed && !leaves_down) return;
-    leave_screen();
-    state_->authority(now(), scope_, true, false); // The next permit brings control back.
+    begin_anew();
 }
 
 // ---- the end
 
-void ConsoleAttempt::stop(End why, const char* reason) {
-    if (std::exchange(stopping_, true)) return;
+void ConsoleAttempt::stop(End why, std::string_view reason, std::string_view origin) {
+    if (std::exchange(stopping_, true)) return; // The first reason stays, whatever goes wrong afterwards.
     generation_ = 0;
     reason_ = reason;
     if (begun_told_) { // At once, so that the Agent shuts out its helpers before anything else is asked.
         control::Message news;
         news.op = Op::closing;
         news.until = static_cast<std::uint64_t>(std::floor(sockets_.now().monotonic * 1'000)); // The Agent's limits begin here, if it did not stop first.
+        news.trigger = end_trigger(reason);
+        news.summary = numbers(origin);
         agent_.send(news);
     }
     if (state_) state_->stop(now(), scope_, why == End::stop ? End::stop : End::revoked);
-    if (transport_ && transport_->phase() != TransportPhase::ended) transport_->stop(reason);
+    if (transport_ && transport_->phase() != TransportPhase::ended) transport_->stop(reason_);
     cleaning_ = true;
+}
+
+// What the Agent writes down about this end. Only numbers, so nothing in it can say what was seen or typed. `code` is the exact reason,
+// see staff_console_end.hpp.
+std::string ConsoleAttempt::numbers(std::string_view origin) {
+    const auto at = sockets_.now().monotonic;
+    std::string line = "origin=" + std::string(origin);
+    const auto add = [&](const char* name, std::uint64_t value) { line += std::string(" ") + name + "=" + std::to_string(value); };
+    const auto age = [&](const char* name, double since) {
+        if (since > 0) add(name, static_cast<std::uint64_t>(std::max(at - since, 0.0)));
+        else line += std::string(" ") + name + "=unavailable";
+    };
+    add("code", end_code(reason_));
+    age("last_capture_age_ms", captured_at_);
+    age("last_paint_age_ms", painted_at_);
+    age("last_peer_lease_age_ms", transport_ ? transport_->peer_renewed_at() : 0);
+    add("lease_remaining_ms", static_cast<std::uint64_t>(std::max(transport_ ? transport_->leased_until() - at : 0.0, 0.0)));
+    add("budget_bytes", transport_ ? transport_->budget() : 0);
+    add("last_picture_bytes", counts_.last_bytes);
+    add("whole_count", counts_.whole);
+    add("tile_count", counts_.tiles);
+    add("unchanged_count", counts_.unchanged);
+    add("oversize_count", counts_.oversize);
+    add("fallback_count", counts_.fallback);
+    add("expired_count", counts_.expired);
+    add("cancelled_count", counts_.cancelled);
+    add("codec_error_count", counts_.codec_error);
+    add("invalid_capture_count", counts_.invalid);
+    add("unsent_count", counts_.unsent);
+    add("resync_count", counts_.resync);
+    add("silence_count", counts_.silence);
+    add("silent", line_.suspended());
+    add("screen_count", told_);
+    return line;
 }
 
 // The relay may hear "clean" only when this process and the helpers have both let go. The Agent asks the helpers itself.
@@ -486,7 +621,7 @@ void ConsoleAttempt::answer(bool helpers_clean) {
 
 void ConsoleAttempt::clean_up() {
     cleaning_ = true;
-    if (!stopping_) stop(End::revoked, "connection_ended");
+    if (!stopping_) stop(End::revoked, transport_->reason(), transport_->ended_by_relay() ? "relay" : "peer");
 }
 
 void ConsoleAttempt::clean() {
@@ -549,8 +684,9 @@ double ConsoleAttempt::next_wake() {
     const auto at = sockets_.now().monotonic;
     double wake = at + 1'000;
     if (transport_) wake = std::min(wake, transport_->next_wake().value_or(wake));
-    if (capturing_ || encoding_ || cleaning_ || !typed_.empty() || !under_way_.empty() || (helper_ && !helper_->input_settled()) || (state_ && state_->owed())) wake = std::min(wake, at + poll_ms);
+    if (capturing_ || encoding_ || cleaning_ || !let_go_ || !typed_.empty() || !under_way_.empty() || (helper_ && !helper_->input_settled()) || (state_ && state_->owed())) wake = std::min(wake, at + poll_ms);
     if (helper_) wake = std::min(wake, at + pace_ms);
+    if (state_ && !stopping_) wake = std::min(wake, static_cast<double>(line_.silent_at()));
     if (permit_ && !stopping_) {
         wake = std::min(wake, until_);
         if (applied_) wake = std::min({wake, seen_at_ + fresh_ms, begun_ + pace_ms > at ? begun_ + pace_ms : at + pace_ms});

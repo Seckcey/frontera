@@ -8,6 +8,7 @@
 #include "secure_console_link.hpp"
 #include "staff_console_action.hpp"
 #include "staff_console_encoder.hpp"
+#include "staff_console_end.hpp"
 #include "staff_peer_control.hpp"
 #include "staff_peer_transport.hpp"
 
@@ -18,6 +19,8 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 
 namespace frontera::staff_peer {
 
@@ -34,6 +37,7 @@ struct InputAnswer { // What became of one event.
     staff_console::Stamp stamp;
     std::uint32_t dispatch = 0;
     staff_console::Delivery delivery = staff_console::Delivery::unknown;
+    secure_console::InputPlacement placement{}; // Where it ended up. Anything but the first one means that nothing is down because of it.
 };
 
 // One verified helper. Calls return at once.
@@ -50,6 +54,10 @@ public:
     virtual bool painted(staff_console::Stamp /*stamp*/, View /*proof*/) { return false; }
     virtual bool dispatch(staff_console::Stamp /*stamp*/, std::uint32_t /*number*/, std::uint64_t /*until_us*/, View /*proof*/) { return false; } // False when it certainly never left.
     virtual std::optional<InputAnswer> answered() { return std::nullopt; } // Once for each event, in their order.
+    // The line to the technician is silent: let go of everything, and count no picture from before for an event any more. The screen
+    // stays. False when there was nothing to ask for. One at a time, and `let_go` says once that it is done.
+    virtual bool suspend() { return false; }
+    virtual bool let_go() { return false; }
     virtual void leave_input() {}                  // The screen is gone here. No more events follow for it.
     virtual bool input_closed() { return false; }  // The helper has closed the screen that has input now, whoever wanted that.
     virtual bool input_settled() { return true; }  // Nothing of any screen is open.
@@ -62,11 +70,14 @@ public:
     static constexpr double picture_ms = 500; // How old a picture may get. It also needs leave all the while: a gap ends its screen.
     static constexpr double pace_ms = 100;   // Between two pictures.
     static constexpr double poll_ms = 5;     // While a helper or the encoder is busy.
-    static constexpr std::size_t max_typed = 32, max_under_way = 16; // Events that wait here, and those that the helper has.
+    // Events that wait here, and those that the helper has. After a short silence all come at once that were made in it, and the viewer
+    // goes on sending for `slow_ms`. They then leave at the rate that the helper takes.
+    static constexpr std::size_t max_typed = 256, max_under_way = 16;
+    static constexpr int codec_tries = 3; // So many in a row, and the encoder is broken. One alone can happen when memory is short.
 
     using OpenHelper = std::function<std::unique_ptr<HelperPort>(const control::Message&)>;
 
-    ConsoleAttempt(control::Port& agent, TransportPort& sockets, OpenHelper open_helper);
+    ConsoleAttempt(control::Port& agent, TransportPort& sockets, OpenHelper open_helper, Encode encode = windows_encoder());
     ~ConsoleAttempt() override;
 
     void step();        // Does whatever can be done now.
@@ -76,6 +87,7 @@ public:
     bool accounted() const { return accounted_; } // After a Stop: the Agent was told what came back here.
     bool over() const { return over_; } // The last word is said, or nobody is left to say it to. Nothing is held any more.
     PeerTransport* transport() { return transport_.get(); } // For the sockets. Null before Open.
+    bool suspended() const { return line_.suspended(); } // Nothing is typed, because the line is silent.
 
 private:
     using Time = staff_console::Time;
@@ -89,14 +101,18 @@ private:
     void follow();
     void settle();
     void produce();
+    void encode(CaptureAnswer& answer, double judged);
     void publish(EncodedPicture& made);
+    void mind_line();
     void clean();
     void type();
     void hear_input();
     void leave_screen();
+    void begin_anew();
     void pause_input(bool leaves_down = false);
     void answer(bool helpers_clean);
-    void stop(staff_console::End why, const char* reason);
+    void stop(staff_console::End why, std::string_view reason, std::string_view origin = "peer");
+    std::string numbers(std::string_view origin);
     void tell(const control::Message& message);
 
     bool evidence(Evidence kind, std::string_view envelope) override;
@@ -130,8 +146,21 @@ private:
     bool encoding_ = false;
     std::uint32_t capture_ = 0; // The state's number for what is being taken or encoded.
     double begun_ = -1e9;
+    double captured_at_ = 0, painted_at_ = 0, published_at_ = -1e9; // The last genuine capture, from when it was asked for. The last acknowledgment. The last picture that left.
     double picture_until_ = 0; // Of the picture that is being made. Nothing extends it, and leave can end sooner.
     secure_console::LinkId picture_nonce_{};
+
+    // What the viewer shows. Only its own signed word that it has painted a picture makes that picture the one that tiles go over.
+    struct Reference { staff_console::FrameId id{}; std::shared_ptr<const Shown> shown; };
+    struct Pending { staff_console::FrameRef frame; std::shared_ptr<const Shown> after; };
+    Reference shown_;                // Nothing on a new screen, so it begins with a whole picture.
+    std::optional<Pending> pending_; // On its way. Nothing else is made or sent meanwhile.
+    staff_console::FrameId encoding_over_{}; // The picture that the encoder compares with.
+
+    staff_console::LineWatch line_;
+    bool let_go_ = true; // After the line has fallen silent: the helper has nothing more to let go of.
+    double let_go_by_ = 0;
+    bool announced_control_ = false; // What the viewer was told with this screen.
 
     struct Typed { // One event that still waits for its turn, or the word that a picture was painted. It is wiped when it goes.
         staff_console::FrameRef frame;
@@ -140,7 +169,9 @@ private:
         staff_console::Effect effect{};
         staff_console::InputAction action;
         records::Buffer proof;
+        double at = 0; // When it came.
     };
+    void painted(const Typed& word);
     std::deque<Typed> typed_;
     struct Sent { // One that the helper has.
         std::uint32_t number = 0;
@@ -153,7 +184,11 @@ private:
     std::set<std::uint32_t> held_; // Keys and buttons that are down on this screen.
     staff_console::InputRate rate_{24};
     bool input_lost_ = false;
-    std::uint64_t last_picture_ = 0, sent_picture_ = 0; // Fingerprints. They never leave this process.
+    struct Counts { // For the Agent's log. Numbers only.
+        std::uint32_t whole = 0, tiles = 0, unchanged = 0, oversize = 0, fallback = 0, expired = 0, cancelled = 0, codec_error = 0, invalid = 0, unsent = 0, resync = 0, silence = 0;
+        std::size_t last_bytes = 0;
+    } counts_;
+    int codec_errors_ = 0; // In a row.
     std::string reason_;
     bool begun_told_ = false, ended_told_ = false;
     bool stopping_ = false, cleaning_ = false, accounted_ = false, clean_ = false, answered_ = false, finishing_ = false, over_ = false;

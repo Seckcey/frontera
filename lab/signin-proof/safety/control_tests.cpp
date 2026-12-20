@@ -58,7 +58,7 @@ std::string describe(const control::Message& m) {
     case Op::keys: put("exchange", hex(m.exchange_key)); put("signing", hex(m.signing_key)); break;
     case Op::begun: put("begin", hex(m.begin)); break;
     case Op::evidence: put("kind", static_cast<int>(m.kind)); put("envelope", m.envelope); break;
-    case Op::closing: put("until", m.until); break;
+    case Op::closing: put("until", m.until); put("trigger", m.trigger); put("summary", hex({reinterpret_cast<const std::uint8_t*>(m.summary.data()), m.summary.size()})); break;
     case Op::granted: put("sequence", m.sequence); put("until", m.until); put("wall", m.wall); put("envelope", m.envelope); put("other", m.other); break;
     case Op::screen: put("version", m.version); put("generation", m.generation); put("mapping", m.mapping); break;
     case Op::account:
@@ -105,7 +105,7 @@ void shared(const char* path) {
         check(again && *again == bytes, name + " is written the same way");
         ++good;
     }
-    check(good >= 25 && bad >= 70 && orders >= 30, "the shared cases were read");
+    check(good >= 27 && bad >= 78 && orders >= 30, "the shared cases were read");
 }
 
 // The Agent's end, played by the test.
@@ -150,6 +150,8 @@ control::Message message(Op op) {
     made.sequence = made.wall = made.generation = made.kinds = 1;
     made.until = made.permit.seen_at = made.permit.until = 1;
     made.why = "stopped";
+    made.trigger = "local_stop";
+    made.summary = "origin=peer code=1";
     return made;
 }
 

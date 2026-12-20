@@ -80,7 +80,10 @@ struct Relay {
 
     bool console;
 
-    explicit Relay(Port& to, bool screens = true) : port(to), console(screens) {
+    std::int64_t ttl; // Of every lease.
+    std::function<void(std::function<void()>)> by_media; // How the viewer's records reach the host. At once, unless a test has a line of its own.
+
+    explicit Relay(Port& to, bool screens = true) : port(to), console(screens), ttl(screens ? staff_console::timing::lease_ms : max_lease_ms) {
         crypto::make(authority); crypto::make(viewer); crypto::make(viewer_signing);
         scope = {token(1, 16), token(2), "https://viewer.example.com", fixed_host_origin, "wss://relay.example.net", to_base64url(authority.open), port.time.wall + 600'000};
     }
@@ -110,14 +113,18 @@ struct Relay {
         need(host->phase() == TransportPhase::active, "both sides are ready");
     }
     std::string lease(const char* role, std::int64_t sequence, const std::string& nonce) {
-        return *sign_envelope("{\"type\":\"frontera-lease-v2\",\"digest\":\"" + digest + "\",\"role\":\"" + role + "\",\"seq\":" + std::to_string(sequence) + ",\"nonce\":\"" + nonce + "\",\"ttlMs\":3000,\"expiresMs\":" +
-            std::to_string(port.time.wall + 3'000) + "}", authority.secret);
+        return *sign_envelope("{\"type\":\"frontera-lease-v2\",\"digest\":\"" + digest + "\",\"role\":\"" + role + "\",\"seq\":" + std::to_string(sequence) + ",\"nonce\":\"" + nonce + "\",\"ttlMs\":" + std::to_string(ttl) + ",\"expiresMs\":" +
+            std::to_string(port.time.wall + ttl) + "}", authority.secret);
     }
     std::string nonce() { Bytes bytes(32, 9); ++nonces; for (int at = 0; at < 8; ++at) bytes[at] = static_cast<std::uint8_t>(nonces >> (8 * at) & 0xFF); return to_base64url(bytes); }
     double renewed = 0;
     void renew_host() { renewed = port.time.monotonic; const auto own = nonce(); host->text(Lane::control, "{\"type\":\"challenge\",\"nonce\":\"" + own + "\"}"); if (joining_or_active()) host->text(Lane::control, lease("host", ++host_lease, own)); } // Only a question that was answered gets a lease.
     bool joining_or_active() const { return host->phase() == TransportPhase::joining || host->phase() == TransportPhase::active; }
-    void record(RecordKind kind, View plain) { host->binary(Lane::media, *to_host.seal(kind, viewer_lease, plain)); }
+    void record(RecordKind kind, View plain) {
+        auto packet = *to_host.seal(kind, viewer_lease, plain);
+        if (by_media) by_media([this, packet = std::move(packet)] { host->binary(Lane::media, packet); });
+        else host->binary(Lane::media, packet);
+    }
     void renew_viewer(RecordKind kind = RecordKind::lease) { ++viewer_lease; record(kind, view_of(lease("viewer", viewer_lease, nonce()))); }
     void pass(double ms) { for (double left = ms; left > 0; left -= 1'000) { port.pass(std::min(left, 1'000.0)); host->tick(); if (host->phase() == TransportPhase::active) { renew_host(); renew_viewer(); } } }
     std::optional<staff_console::FrameRef> show(staff_console::Stamp stamp, View jpeg) { return host->send_console_picture(stamp, jpeg, nonce_of_picture(), port.time.monotonic + 2'000, [](const staff_console::FrameRef&) { return true; }); }
@@ -134,9 +141,9 @@ struct Relay {
         return proof;
     }
     void answer(const staff_console::Message& message) { record(message.op == staff_console::Op::input ? RecordKind::input : RecordKind::frame_ack, sign(message)); }
-    std::vector<staff_console::Message> messages() {
+    std::vector<staff_console::Message> messages(std::size_t arrived = static_cast<std::size_t>(-1)) { // So many packets have arrived.
         std::vector<staff_console::Message> list;
-        for (; read < port.media.size(); ++read) {
+        for (; read < std::min(arrived, port.media.size()); ++read) {
             const auto record = from_host.open(port.media[read]);
             need(record.has_value(), "the viewer reads every record");
             if (record->kind != RecordKind::frame) continue;

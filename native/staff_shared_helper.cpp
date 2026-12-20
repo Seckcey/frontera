@@ -24,7 +24,7 @@ bool SharedHelper::begin(const CaptureAsk& ask) {
 
 void SharedHelper::poll() {
     while (const auto message = link_->next()) {
-        if (message->op == SlotOp::result || message->op == SlotOp::input_closed || message->op == SlotOp::released) {
+        if (message->op == SlotOp::result || message->op == SlotOp::input_closed || message->op == SlotOp::released || message->op == SlotOp::suspended) {
             hear_input(*message);
             continue;
         }
@@ -75,7 +75,7 @@ bool SharedHelper::painted(staff_console::Stamp stamp, View proof) {
     message.stamp = stamp;
     message.proof.assign(proof.begin(), proof.end());
     if (!link_->send(message)) return false;
-    if (!screen_) left_ = shut_ = false;
+    if (!screen_) left_ = shut_ = suspending_ = let_go_ = false;
     screen_ = stamp;
     return true;
 }
@@ -101,7 +101,14 @@ void SharedHelper::hear_input(const PeerMessage& message) {
         using staff_console::Delivery;
         using secure_console::InputOutcome;
         heard_ = message.dispatch;
-        answers_.push_back({message.stamp, message.dispatch, message.outcome == InputOutcome::delivered ? Delivery::delivered : message.outcome == InputOutcome::refused ? Delivery::refused : Delivery::unknown});
+        answers_.push_back({message.stamp, message.dispatch, message.outcome == InputOutcome::delivered ? Delivery::delivered : message.outcome == InputOutcome::refused ? Delivery::refused : Delivery::unknown,
+                            message.placement});
+        return;
+    }
+    if (message.op == SlotOp::suspended) {
+        if (!message.inputs_released || message.delivery_doubted) lost_ = true;
+        suspending_ = false;
+        let_go_ = true;
         return;
     }
     if (message.op == SlotOp::input_closed) {
@@ -114,7 +121,26 @@ void SharedHelper::hear_input(const PeerMessage& message) {
     }
     if (!(message.work_settled && message.inputs_released) || message.delivery_doubted) lost_ = true; // Nothing later makes that good.
     screen_.reset();
-    left_ = shut_ = false;
+    left_ = shut_ = suspending_ = let_go_ = false;
+}
+
+// A screen that the helper has not heard of yet has nothing that it could let go of.
+bool SharedHelper::suspend() {
+    poll();
+    if (stopped_ || closed_ || link_->failed() || !screen_ || left_ || shut_ || suspending_) return false;
+    PeerMessage message;
+    message.op = SlotOp::suspend;
+    message.stamp = *screen_;
+    message.dispatch = sent_;
+    if (!link_->send(message)) return false;
+    let_go_ = false;
+    return suspending_ = true;
+}
+
+// The results of the events before it come first, because they say what there was to let go of.
+bool SharedHelper::let_go() {
+    poll();
+    return answers_.empty() && std::exchange(let_go_, false);
 }
 
 void SharedHelper::leave_input() {

@@ -20,7 +20,7 @@ inline constexpr std::size_t max_host_media_bytes = 262'144, max_viewer_media_by
 inline constexpr std::size_t max_wire_bytes = 8'192, max_body_bytes = 4'096, max_evidence_bytes = 2'048;
 inline constexpr std::size_t max_json_depth = 32, frame_id_bytes = 24, record_prefix_bytes = 19;
 inline constexpr std::int64_t max_safe_integer = 9'007'199'254'740'991;
-inline constexpr std::int64_t max_lease_ms = 3'000;
+inline constexpr std::int64_t max_lease_ms = 3'000; // Of every session but one that follows the Windows screen, see staff_console::timing.
 
 // ---- text
 
@@ -82,7 +82,7 @@ struct Manifest {
 std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportScope& expected, std::string_view own_exchange, std::string_view own_signing, std::int64_t now, bool console);
 
 struct Lease { std::int64_t sequence = 0, ttl_ms = 0, expires = 0; std::string nonce; };
-std::optional<Lease> read_lease(const JsonObject& fields, std::string_view digest, std::string_view role, std::int64_t hard_expiry, std::int64_t after);
+std::optional<Lease> read_lease(const JsonObject& fields, std::string_view digest, std::string_view role, std::int64_t hard_expiry, std::int64_t after, std::int64_t longest = max_lease_ms);
 
 struct StopNotice { std::string challenge; std::int64_t deadline = 0; };
 std::optional<StopNotice> read_stop(const JsonObject& fields, std::string_view digest, std::int64_t hard_expiry);

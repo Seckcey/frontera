@@ -34,6 +34,11 @@ struct InputAction {
 
     // One number for each key or button that can be held.
     std::uint32_t slot() const { return kind == Kind::button ? 0x1'0000u + button : kind == Kind::key ? key : 0; }
+
+    // The helper presses such a key and lets go of it in one step, so nothing is ever held because of it, whatever the page does then.
+    // The viewer says later that it was let go, and that is done already. Every key on a lock or sign-in screen is one of these, and on
+    // a desktop every key that makes a character.
+    bool tap(bool ordinary) const { return kind == Kind::key && (!ordinary || character != 0); }
 };
 
 namespace detail {

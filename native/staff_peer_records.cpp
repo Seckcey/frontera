@@ -322,10 +322,10 @@ std::optional<Manifest> read_manifest(const Envelope& envelope, const TransportS
     return Manifest{digest, to_base64url(digest), *exchange, *signing};
 }
 
-std::optional<Lease> read_lease(const JsonObject& fields, std::string_view digest, std::string_view role, std::int64_t hard_expiry, std::int64_t after) {
+std::optional<Lease> read_lease(const JsonObject& fields, std::string_view digest, std::string_view role, std::int64_t hard_expiry, std::int64_t after, std::int64_t longest) {
     const auto sequence = fields.positive("seq"), ttl = fields.positive("ttlMs"), expires = fields.positive("expiresMs");
     if (!fields.exactly({"type", "digest", "role", "seq", "nonce", "ttlMs", "expiresMs"}) || !is(fields, "type", "frontera-lease-v2") || !is(fields, "digest", digest) ||
-        !is(fields, "role", role) || !sequence || *sequence <= after || !ttl || *ttl > max_lease_ms || !expires || *expires > hard_expiry || !fields.text("nonce") ||
+        !is(fields, "role", role) || !sequence || *sequence <= after || !ttl || *ttl > longest || !expires || *expires > hard_expiry || !fields.text("nonce") ||
         !from_base64url(*fields.text("nonce"), 32)) return std::nullopt;
     return Lease{*sequence, *ttl, *expires, *fields.text("nonce")};
 }

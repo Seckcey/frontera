@@ -86,8 +86,9 @@ constexpr ScreenKind classify(const Observation& seen) {
 
 class ConsoleState {
 public:
-    static constexpr Time acquire_ms = 1'000, fresh_ms = 2'000, settle_ms = 2'500, confirm_ms = 3'000, outstanding_ms = 3'500,
-                          visible_ms = 4'000, first_frame_ms = 8'000, observe_ms = 8'000;
+    static constexpr Time acquire_ms = 1'000, fresh_ms = 2'000, confirm_ms = 3'000, observe_ms = 8'000, refresh_ms = timing::refresh_ms,
+                          settle_ms = timing::local_settle_ms, viewer_settle_ms = timing::viewer_settle_ms, outstanding_ms = timing::outstanding_ms,
+                          visible_ms = timing::visible_ms, first_frame_ms = timing::first_picture_ms;
     static constexpr std::uint32_t last_id = std::numeric_limits<std::uint32_t>::max();
     static constexpr std::size_t max_dispatches = 64;
 
@@ -96,12 +97,14 @@ public:
 
     Phase phase() const { return phase_; }
     End reason() const { return reason_; }
-    bool control() const { return phase_ == Phase::controlling && control_ && now_ - acquired_at_ < fresh_ms; }
+    bool control() const { return phase_ == Phase::controlling && control_ && !suspended_ && now_ - acquired_at_ < fresh_ms; }
+    bool showing() const { return phase_ == Phase::await_frame || phase_ == Phase::await_ack || phase_ == Phase::controlling; }
     bool confirmed() const { return confirmed_; }
     Stamp stamp() const { return stamp_; }
     unsigned owed() const { return owed_; } // Bits of Owed, all from one earlier screen.
     std::uint32_t owed_generation() const { return owed_ ? owed_generation_ : 0; }
     bool lost() const { return lost_; }     // Something will never come back.
+    unsigned unpaid() const { return unpaid_; } // Bits of Owed: what ended the attempt because it did not come back.
 
     // A quiet screen still needs genuine new captures, also while a picture waits for its acknowledgment.
     // Give back an unpublished capture before starting the next one.
@@ -111,7 +114,7 @@ public:
         return (phase_ == Phase::await_ack || phase_ == Phase::controlling) && now_ - acquired_at_ >= acquire_ms;
     }
     bool needs_frame() const {
-        return phase_ == Phase::await_frame || (phase_ == Phase::controlling && !outstanding_ && now_ - sent_at_ >= fresh_ms);
+        return phase_ == Phase::await_frame || (phase_ == Phase::controlling && !outstanding_ && now_ - sent_at_ >= refresh_ms);
     }
 
     bool observe(Time now, const Scope& scope, const Observation& seen) {
@@ -135,6 +138,15 @@ public:
         control_ = control;
         return true;
     }
+
+    // The same screen begins anew with a whole picture. What is allowed stays.
+    bool restart(Time now) { return advance(now) && showing() && retire(); }
+
+    // The technician's line is silent, see LineWatch. Nothing is typed, and the screen, its numbers and its pictures go on.
+    void suspend() { suspended_ = showing(); }
+    void resume() { suspended_ = false; }
+    // The helper has let go of everything that was held, and the screen stays.
+    void let_go() { held_.clear(); }
 
     bool grant(Time now, const Scope& scope, Time until) {
         if (!advance(now) || scope != scope_ || until < grant_ || until > scope_.hard_expiry) return false;
@@ -218,6 +230,10 @@ public:
             retire();
             return 0;
         }
+        if (suspended_) { // Nothing comes of it, so it waits for nobody.
+            input_sequence_ = sequence;
+            return 0;
+        }
         if (input_waits(effect, slot)) return 0;
         input_sequence_ = sequence;
         if (!control() || !acknowledged_ || frame != *acknowledged_ || elapsed < input_elapsed_ || dispatches_.size() >= max_dispatches ||
@@ -227,19 +243,29 @@ public:
         return next_dispatch_;
     }
 
-    // Windows took the event, refused it, or nobody can tell. A key is released only when its release was delivered.
-    bool complete_input(Time now, const Scope& scope, std::uint32_t dispatch, Delivery delivery) {
+    // The same for an event that was just refused here. The helper counts every one of them, so it has to hear of this one as well. It
+    // refuses it for itself, and whatever it says about it finds its place.
+    std::uint32_t pass_input(Effect effect, std::uint32_t slot) {
+        if (!showing() || dispatches_.size() >= max_dispatches || next_dispatch_ == last_id) return 0;
+        dispatches_.emplace(++next_dispatch_, Dispatch{effect, slot});
+        return next_dispatch_;
+    }
+
+    // Windows took the event, refused it, or nobody can tell. A key is released only when its release was delivered. `stays` is false
+    // for a key that has gone down and is up again already.
+    bool complete_input(Time now, const Scope& scope, std::uint32_t dispatch, Delivery delivery, bool stays = true) {
         if (!advance(now) || scope != scope_) return false;
         const auto found = dispatches_.find(dispatch);
         if (found == dispatches_.end()) return false;
         const Dispatch done = found->second;
         if (delivery == Delivery::unknown) {
             lost_ = true;
+            unpaid_ |= bit(Owed::input);
             return finish(End::unsettled, now_);
         }
         dispatches_.erase(found);
         if (delivery == Delivery::delivered) {
-            if (done.effect == Effect::down) held_.insert(done.slot);
+            if (done.effect == Effect::down && stays) held_.insert(done.slot);
             if (done.effect == Effect::up) held_.erase(done.slot);
             if (done.effect == Effect::release) held_.clear();
         }
@@ -256,6 +282,7 @@ public:
         if (complete && kind == Owed::viewer && generation != stamp_.generation) return false;
         if (!complete) {
             lost_ = true;
+            unpaid_ |= bit(kind);
             if (live) finish(End::unsettled, now_);
             return false;
         }
@@ -283,13 +310,14 @@ public:
             owed_ &= ~bit(Owed::helper);
             if (owed_ & bit(Owed::input)) {
                 lost_ = true;
+                unpaid_ |= bit(Owed::input);
                 if (live) return finish(End::unsettled, now_);
             }
             conclude();
         }
         if (!live || !seen_ || helper != seen_->helper) return true;
         const bool input = !held_.empty() || !dispatches_.empty();
-        if (input) lost_ = true;
+        if (input) { lost_ = true; unpaid_ |= bit(Owed::input); }
         if (input || desktop) finish(input ? End::unsettled : End::helper_lost, now_);
         else if (retire()) seen_.reset();
         if (owed_helper_ == helper) owed_ &= ~bit(Owed::helper);
@@ -330,7 +358,8 @@ private:
         return seen_ && logon_ && seen_->session == session_ && seen_->logon == logon_ && eligible(seen_->helper) &&
                classify(*seen_) == ScreenKind::ordinary;
     }
-    bool showing() const { return phase_ == Phase::await_frame || phase_ == Phase::await_ack || phase_ == Phase::controlling; }
+    // What is late by now. The viewer answers over the line and has longer than everybody on this computer.
+    unsigned overdue() const { return (now_ >= owed_by_ ? owed_ & ~bit(Owed::viewer) : 0) | (now_ >= viewer_by_ ? owed_ & bit(Owed::viewer) : 0); }
 
     End identity(const Observation& seen) {
         if (!seen.console) return End::remote_session;
@@ -380,20 +409,22 @@ private:
             const auto due = [&](bool applies, Time at, End why) {
                 if (applies && at < first) { first = at; reason = why; }
             };
-            due(owed_ != 0, owed_by_, End::unsettled);
+            due((owed_ & ~bit(Owed::viewer)) != 0, owed_by_, End::unsettled);
+            due((owed_ & bit(Owed::viewer)) != 0, viewer_by_, End::unsettled);
             due(true, std::min(grant_, scope_.hard_expiry), End::expired);
             due(outstanding_.has_value(), sent_at_ + outstanding_ms, End::frame_timeout);
             due(phase_ == Phase::controlling, acknowledged_at_ + visible_ms, End::picture_stale);
             due(phase_ == Phase::await_frame, announced_at_ + first_frame_ms, End::first_frame);
             if (reason == End::none) return true;
+            if (reason == End::unsettled) unpaid_ |= overdue();
             finish(reason, first);
         }
-        if (owed_ && now_ >= owed_by_) lost_ = true;
+        if (overdue()) lost_ = true;
         if (now_ - stopped_at_ >= observe_ms) phase_ = Phase::ended;
         return false;
     }
 
-    // An older debt keeps its own deadline. No screen opens until it is paid, so there is never a second one.
+    // An older debt keeps its own deadlines. No screen opens until it is paid, so there is never a second one.
     void leave(Time at) {
         unsigned owed = 0;
         if (!held_.empty() || !dispatches_.empty()) owed |= bit(Owed::input);
@@ -406,6 +437,7 @@ private:
             owed_helper_ = seen_ ? seen_->helper : 0;
             owed_frame_ = outstanding_;
             owed_by_ = at + settle_ms;
+            viewer_by_ = at + viewer_settle_ms;
         }
         capture_.reset();
         outstanding_.reset();
@@ -413,6 +445,7 @@ private:
         held_.clear();
         dispatches_.clear();
         input_sequence_ = input_elapsed_ = 0;
+        suspended_ = false;
     }
 
     bool retire() {
@@ -442,7 +475,7 @@ private:
     Stamp stamp_;
     Phase phase_ = Phase::switching;
     End reason_ = End::none;
-    bool view_ = false, control_ = false, confirmed_ = false, receipt_ = false, lost_ = false;
+    bool view_ = false, control_ = false, confirmed_ = false, receipt_ = false, lost_ = false, suspended_ = false;
     std::optional<Observation> seen_;
     bool anchored_ = false;
     std::uint32_t session_ = 0, logon_ = 0, first_session_ = 0, first_logon_ = 0;
@@ -455,10 +488,70 @@ private:
     std::uint32_t input_sequence_ = 0, input_elapsed_ = 0, next_dispatch_ = 0;
     std::map<std::uint32_t, Dispatch> dispatches_;
     std::set<std::uint32_t> held_;
-    unsigned owed_ = 0;
+    unsigned owed_ = 0, unpaid_ = 0;
     std::uint32_t owed_generation_ = 0, owed_helper_ = 0;
     std::optional<FrameRef> owed_frame_;
-    Time owed_by_ = 0;
+    Time owed_by_ = 0, viewer_by_ = 0;
+};
+
+// Whether the line to the technician is silent, and when he may type again. Every end finds that out for itself, see `timing`. This is
+// what the host knows: when it has heard from the viewer, never when the viewer has sent something.
+class LineWatch {
+public:
+    void announced(Time now) { // Another screen begins with nothing from the one before.
+        *this = LineWatch(renewed_);
+        open_ = true;
+        heard_ = before_ = now;
+    }
+    void left() { *this = LineWatch(renewed_); }
+
+    bool suspended() const { return suspended_; }
+    // The last acknowledgment, or the announcement before there is one. The next picture is never one that was begun before it.
+    Time heard() const { return heard_; }
+    // The viewer waits for a fresh picture, or may be waiting. A resting desktop does not let it wait for the next one then.
+    bool hurries() const { return suspended_ || viewer_waits_; }
+    Time silent_at() const { return open_ && !suspended_ ? std::min(heard_, renewed_) + timing::slow_ms : std::numeric_limits<Time>::max(); }
+
+    // A renewal from the viewer. A gap before it counts, also when nobody has looked at the clock in between.
+    void renewed(Time now) {
+        if (now <= renewed_) return;
+        gap_ = gap_ || (open_ && now - renewed_ >= timing::slow_ms);
+        renewed_ = now;
+    }
+    // True once, when the line has just fallen silent.
+    bool suspend(Time now) {
+        if (!open_ || suspended_ || (!gap_ && now < silent_at())) return false;
+        suspended_ = true;
+        answered_.reset();
+        return true;
+    }
+    void published(Time now, Time begun) {
+        before_ = std::exchange(published_, now).value_or(before_);
+        begun_ = begun;
+    }
+    // The viewer has painted the picture that was published last. True when he may type again with it: it was begun after the
+    // acknowledgment before it, and everything was let go of. It was painted after it had left here, so when that was too late already,
+    // the viewer goes on waiting as well, and so it goes on with the next one.
+    bool acknowledged(Time now, bool let_go) {
+        const bool good = suspended_ && let_go && answered_ && begun_ >= *answered_ && published_.value_or(now) - *answered_ < timing::recovery_ms && now - renewed_ < timing::slow_ms;
+        // He has painted the picture before this one at the earliest when it left here, and this one at the latest now.
+        if (now - before_ >= timing::slow_ms) viewer_waits_ = true;
+        else if (now - before_ < timing::recovery_ms) viewer_waits_ = false;
+        heard_ = now;
+        answered_ = now;
+        if (!good) return false;
+        suspended_ = gap_ = false;
+        return true;
+    }
+
+    LineWatch() = default;
+
+private:
+    explicit LineWatch(Time renewed) : renewed_(renewed) {}
+
+    bool open_ = false, suspended_ = false, viewer_waits_ = false, gap_ = false;
+    Time heard_ = 0, renewed_ = 0, before_ = 0, begun_ = 0;
+    std::optional<Time> published_, answered_; // The second one only counts from the silence on.
 };
 
 } // namespace frontera::staff_console
