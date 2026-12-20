@@ -179,6 +179,9 @@ class StaffV2RendererTests(unittest.TestCase):
         self.assertIn("/frontera/v2/wake", host)
         self.assertNotIn("/frontera/v2/wake", render("milepost", config=config))
         self.assertIn("maxconn 2176", host)
+        self.assertIn("req.hdr_ip(CF-Connecting-IP) if wake_request", host)
+        self.assertLess(host.index("del-header ^.*$"), host.index("set-header X-Frontera-Wake-Source"))
+        self.assertNotIn("X-Frontera-Wake-Source", head)
 
     def test_exact_route_acls_headers_and_tls_directives(self):
         gw = render("gateway")

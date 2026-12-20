@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -11,9 +12,12 @@ import (
 // One protected MSP tenant per gateway. The existing static profile is still
 // the default. Only private, authenticated registration can create state.
 const (
-	fleetDevices    = 2048
-	fleetSessions   = 10
-	fleetHandshakes = 64
+	fleetDevices             = 2048
+	fleetSessions            = 10
+	fleetHandshakes          = 64
+	fleetHandshakesPerSource = 8
+	fleetIdleInterval        = 60 * time.Second
+	fleetOnlineLifetime      = 150 * time.Second
 )
 
 type DynamicFleet struct {
@@ -25,7 +29,8 @@ type DynamicFleet struct {
 	mono       func() time.Duration
 	stopping   chan struct{}
 	done       chan struct{}
-	handshakes chan struct{}
+	handshakes map[netip.Addr]int
+	pending    int
 }
 
 type fleetDevice struct {
@@ -48,7 +53,7 @@ func newDynamicFleet(cfg StaffTunnelConfig, clock func() time.Time, mono func() 
 		return nil, err
 	}
 	f := &DynamicFleet{devices: make(map[int64]*fleetDevice), cfg: cfg, now: clock, mono: mono,
-		stopping: make(chan struct{}), done: make(chan struct{}), handshakes: make(chan struct{}, fleetHandshakes)}
+		stopping: make(chan struct{}), done: make(chan struct{}), handshakes: make(map[netip.Addr]int)}
 	f.Handler, err = staffTunnelHTTP(cfg.Secret, f.route)
 	if err != nil {
 		return nil, err
@@ -182,7 +187,8 @@ func (f *DynamicFleet) Ready() bool {
 	case <-f.stopping:
 		return false
 	default:
-		return len(f.devices) < fleetDevices && len(f.cfg.slots) < cap(f.cfg.slots)
+		// Capacity limits admission, not readiness of an in-use gateway.
+		return true
 	}
 }
 

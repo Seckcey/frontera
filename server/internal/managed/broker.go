@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"sync"
 	"time"
+
+	"github.com/Seckcey/frontera/server/internal/tunnel"
 )
 
 const (
@@ -185,6 +187,10 @@ func (b *Broker) Connect(ctx context.Context, actor StaffID, dest Destination) (
 // Redeem authenticates the ticket's device against the broker's launch
 // challenge. A matching proof consumes the ticket even when authority denies it.
 func (b *Broker) Redeem(ctx context.Context, actor StaffID, token string, proof DeviceProof) (Grant, Audit) {
+	return b.redeem(ctx, actor, token, false, proof)
+}
+
+func (b *Broker) redeem(ctx context.Context, actor StaffID, token string, fleet bool, proof DeviceProof) (Grant, Audit) {
 	audit := Audit{StaffID: actor}
 	if actor <= 0 {
 		audit.Outcome = InvalidActor
@@ -264,6 +270,11 @@ func (b *Broker) Redeem(ctx context.Context, actor StaffID, token string, proof 
 		StaffID:      actor,
 		Enrollment:   pending.enrollment,
 		HardDeadline: now.Add(sessionLifetime),
+	}
+	if fleet {
+		// The wire binding is immutable. Only the short, revalidated grant
+		// can keep this session alive, including after the original login.
+		binding.HardDeadline = time.UnixMilli(tunnel.RenewableExpiryMs).UTC()
 	}
 	grant := Grant{
 		Binding:   binding,

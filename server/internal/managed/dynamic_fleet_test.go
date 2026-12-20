@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -41,7 +42,7 @@ func TestDynamicFleet(t *testing.T) {
 		}
 		return got
 	}
-	open := w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate})
+	open := w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate, "fleet": true})
 	wrong := maps.Clone(open)
 	wrong["tenant_id"] = dest.TenantID + 1
 	post(wrong, "unavailable")
@@ -66,7 +67,7 @@ func TestDynamicFleet(t *testing.T) {
 	if again, _ := f.subscribe(dest.AgentID, key[:]); again != nil {
 		t.Fatal("duplicate waiter")
 	}
-	w.clock.Advance(10 * time.Second)
+	w.clock.Advance(65 * time.Second)
 	raw, _ := json.Marshal(w.payload("status", nil))
 	req, ok := parseStaffTunnelRequest(raw)
 	if !ok {
@@ -85,8 +86,29 @@ func TestDynamicFleet(t *testing.T) {
 	}
 	connect := w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5})
 	attempt := post(connect, "pending").Attempt
+	other := maps.Clone(connect)
+	other["user_id"] = w.cfg.Scope.StaffID + 1
+	post(other, "unavailable")
 	post(connect, "unavailable")
-	launch := post(w.pollPayload("desktop", 5, 3), "launch")
+	first := post(w.pollPayload("desktop", 5, 3), "launch")
+	if first.StaffID != w.cfg.Scope.StaffID || first.Attempt != attempt {
+		t.Fatal("first technician lost the admitted launch")
+	}
+	stop := w.payload("stop", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt})
+	foreignStop := maps.Clone(stop)
+	foreignStop["user_id"] = other["user_id"]
+	post(foreignStop, "unavailable")
+	post(stop, "stopped")
+	// After cancellation a second technician must be able to use that same
+	// registration, with fresh proof and no authority for the first attempt.
+	w.cfg.Scope.StaffID++
+	post(w.pollPayload("desktop", 5, 4), "registered")
+	attempt = post(other, "pending").Attempt
+	post(connect, "unavailable")
+	launch := post(w.pollPayload("desktop", 5, 5), "launch")
+	if launch.Attempt == first.Attempt || launch.Challenge == first.Challenge {
+		t.Fatal("second technician inherited an earlier launch")
+	}
 	if launch.StaffID != w.cfg.Scope.StaffID || launch.Role != RoleTech {
 		t.Fatal("wrong actor")
 	}
@@ -95,11 +117,14 @@ func TestDynamicFleet(t *testing.T) {
 	wrong["user_id"] = w.cfg.Scope.StaffID + 1
 	post(wrong, "unavailable")
 	proved := post(prove, "register_required")
+	if proved.Registration.HardExpiryMs != tunnel.RenewableExpiryMs {
+		t.Fatal("fleet session capped")
+	}
 	host := newTestEndpointKeys(t)
 	post(w.payload("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session,
 		"kx": host.kxB64, "sign": host.signB64, "signature": w.dev.signHostRegistration(t, proved.Registration, host.kx, host.sign)}), "connected")
 	w.working = attempt
-	post(w.pollPayload("active", 5, 4), "registered")
+	post(w.pollPayload("active", 5, 6), "registered")
 	viewer := newTestEndpointKeys(t)
 	post(w.payload("viewer", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt, "kx": viewer.kxB64, "sign": viewer.signB64}), "connected")
 	renewal := w.payload("challenge_media", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session})
@@ -111,7 +136,7 @@ func TestDynamicFleet(t *testing.T) {
 	}
 	revoke["client_id"], revoke["agent_id"] = dest.ClientID, dest.AgentID
 	post(revoke, "revoked")
-	post(w.pollPayload("desktop", 5, 5), "unavailable")
+	post(w.pollPayload("desktop", 5, 7), "unavailable")
 	post(renewal, "unavailable")
 	if len(f.cfg.slots) != 0 {
 		t.Fatal("session slot leaked")
@@ -120,8 +145,13 @@ func TestDynamicFleet(t *testing.T) {
 	delete(revoke, "client_id")
 	post(revoke, "revoked")
 	w.clock.Advance(time.Minute)
-	f.sweepOnce(true)
-	f.sweepOnce(true)
+	// Stop delivers its outcome asynchronously. Eviction is forbidden until
+	// the outcome reader settles, even when the test clock has advanced.
+	deadline := time.Now().Add(3 * time.Second)
+	for fleetDeviceCount(f) != 0 && time.Now().Before(deadline) {
+		f.sweepOnce(true)
+		time.Sleep(time.Millisecond)
+	}
 	if fleetDeviceCount(f) != 0 {
 		t.Fatal("idle handler retained")
 	}
@@ -131,8 +161,8 @@ func TestDynamicFleet(t *testing.T) {
 	for range fleetSessions {
 		f.cfg.slots <- struct{}{}
 	}
-	if f.Ready() {
-		t.Fatal("ready at saturation")
+	if !f.Ready() {
+		t.Fatal("capacity is not a readiness failure")
 	}
 	if err := f.Shutdown(context.Background()); err != nil || f.Ready() {
 		t.Fatal("shutdown")
@@ -155,7 +185,7 @@ func TestFleetWakeSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Shutdown(context.Background())
-	opened, _ := postStaffTunnel(t, f, w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate}))
+	opened, _ := postStaffTunnel(t, f, w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate, "fleet": true}))
 	w.lease = opened.Lease
 	postStaffTunnel(t, f, w.pollPayload("desktop", 5, 1))
 	srv := httptest.NewUnstartedServer(nil)
@@ -231,7 +261,7 @@ func TestFleetCapacityAndRecovery(t *testing.T) {
 		open["nonce"], open["public_key"] = dev.bindingHex, dev.pubHex
 		got, _ := postStaffTunnel(t, f, open)
 		if i == fleetDevices {
-			if got.State != "unavailable" || f.Ready() {
+			if got.State != "unavailable" || !f.Ready() {
 				t.Fatal("admitted over capacity")
 			}
 			break
@@ -261,5 +291,194 @@ func TestFleetCapacityAndRecovery(t *testing.T) {
 	f.sweepOnce(true)
 	if !f.Ready() || fleetDeviceCount(f) != 0 || len(f.cfg.slots) != 0 {
 		t.Fatal("expired fleet never reclaimed")
+	}
+}
+
+func TestWakePressureBySource(t *testing.T) {
+	f := &DynamicFleet{handshakes: make(map[netip.Addr]int)}
+	src := netip.MustParseAddr("192.0.2.1")
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Frontera-Wake-Source", "::ffff:192.0.2.1")
+	if ip, ok := wakeSource(req); !ok || ip != src {
+		t.Fatal("mapped source")
+	}
+	req.Header.Add("X-Frontera-Wake-Source", "192.0.2.2")
+	if _, ok := wakeSource(req); ok {
+		t.Fatal("ambiguous source")
+	}
+	var all []netip.Addr
+	for i := 0; i < fleetHandshakes; i++ {
+		ip := netip.AddrFrom4([4]byte{192, 0, 2, byte(i/fleetHandshakesPerSource + 1)})
+		if !f.reserveWake(ip) {
+			t.Fatal("rejected healthy source", i)
+		}
+		all = append(all, ip)
+		if i+1 == fleetHandshakesPerSource && f.reserveWake(src) {
+			t.Fatal("one source exceeded its limit")
+		}
+	}
+	if f.reserveWake(netip.MustParseAddr("2001:db8::1")) {
+		t.Fatal("over global limit")
+	}
+	for _, ip := range all {
+		f.releaseWake(ip)
+	}
+	if len(f.handshakes) != 0 || f.pending != 0 || !f.reserveWake(src) {
+		t.Fatal("leaked source capacity")
+	}
+	f.releaseWake(src)
+}
+
+func TestFleetWithdrawalDuringConnect(t *testing.T) {
+	w := newConsoleWorld(t)
+	f, err := newDynamicFleet(w.cfg, w.clock.Now, w.clock.Mono)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Shutdown(context.Background())
+	post := func(p map[string]any) staffTunnelResponse {
+		t.Helper()
+		result, _ := postStaffTunnel(t, f, p)
+		return result
+	}
+	dest := w.cfg.Scope.Destination
+	open := w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("23", 32), "candidate_sha256": w.candidate, "fleet": true})
+	w.lease = post(open).Lease
+	if post(w.pollPayload("desktop", 5, 1)).State != "registered" {
+		t.Fatal("registration")
+	}
+	f.mu.Lock()
+	h := f.devices[dest.AgentID].StaffTunnelHandler
+	f.mu.Unlock()
+	issued, resume := make(chan struct{}), make(chan struct{})
+	h.connectBroker = func(ctx context.Context, actor StaffID, dest Destination) (LaunchTicket, Audit) {
+		ticket, audit := h.broker.Connect(ctx, actor, dest)
+		close(issued)
+		<-resume
+		return ticket, audit
+	}
+	connect := w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5})
+	raw, _ := json.Marshal(connect)
+	req, ok := parseStaffTunnelRequest(raw)
+	if !ok {
+		t.Fatal("connect")
+	}
+	reply := make(chan staffTunnelResponse, 1)
+	go func() { reply <- f.route(context.Background(), req) }()
+	select {
+	case <-issued:
+	case <-time.After(3 * time.Second):
+		close(resume)
+		t.Fatal("broker not reached")
+	}
+	revoke := map[string]any{"protocol": staffTunnelProtocol, "op": "revoke", "tenant_id": dest.TenantID}
+	withdrawal := post(revoke)
+	close(resume)
+	if withdrawal.State != "revoked" || (<-reply).State != "unavailable" || len(f.cfg.slots) != 0 {
+		t.Fatal("withdrawn connect survived or leaked a slot")
+	}
+	if post(w.pollPayload("desktop", 5, 2)).State != "unavailable" {
+		t.Fatal("old lease survived")
+	}
+
+	// A transfer must not inherit the previous client's route, even while a
+	// registration races withdrawal. A new enrollment can register once retired.
+	moved := maps.Clone(open)
+	moved["client_id"] = dest.ClientID + 1
+	moved["generation"] = w.gen + 1
+	moved["nonce"] = strings.Repeat("32", 32)
+	if post(moved).State != "unavailable" {
+		t.Fatal("route inherited by new client")
+	}
+	w.clock.Advance(3 * time.Minute)
+	f.sweepOnce(true)
+	f.sweepOnce(true)
+	if post(moved).State != "opened" || post(open).State != "unavailable" {
+		t.Fatal("transfer fence")
+	}
+	raw, _ = json.Marshal(moved)
+	registration, ok := parseStaffTunnelRequest(raw)
+	if !ok {
+		t.Fatal("registration")
+	}
+	start := make(chan struct{})
+	go func() { <-start; reply <- f.route(context.Background(), registration) }()
+	close(start)
+	if post(revoke).State != "revoked" {
+		t.Fatal("revoke")
+	}
+	<-reply
+	if post(moved).State != "unavailable" {
+		t.Fatal("revoked registration nonce reopened")
+	}
+}
+
+func TestFleetSlotsOnStopExpiryAndShutdown(t *testing.T) {
+	for _, end := range []string{"stop", "expiry", "shutdown"} {
+		t.Run(end, func(t *testing.T) {
+			w := newConsoleWorld(t)
+			f, err := newDynamicFleet(w.cfg, w.clock.Now, w.clock.Mono)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Shutdown(context.Background())
+			post := func(p map[string]any, state string) staffTunnelResponse {
+				t.Helper()
+				got, _ := postStaffTunnel(t, f, p)
+				if got.State != state {
+					t.Fatalf("%v = %s, want %s", p["op"], got.State, state)
+				}
+				return got
+			}
+			open := w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("34", 32), "candidate_sha256": w.candidate, "fleet": true})
+			w.lease = post(open, "opened").Lease
+			post(w.pollPayload("desktop", 5, 1), "registered")
+			active := post(w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5}), "pending")
+			if len(f.cfg.slots) != 1 {
+				t.Fatal("slot not claimed")
+			}
+			switch end {
+			case "stop":
+				post(w.payload("stop", map[string]any{"binding": w.dev.bindingHex, "attempt": active.Attempt}), "stopped")
+			case "expiry":
+				w.clock.Advance(ticketLifetime + time.Second)
+				f.sweepOnce(false)
+			case "shutdown":
+				if err = f.Shutdown(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(f.cfg.slots) != 0 {
+				t.Fatal("slot leaked")
+			}
+		})
+	}
+}
+
+func TestFleetContinuesOnlyWithFreshGrants(t *testing.T) {
+	clock := &testClock{}
+	removed := false
+	b := brokerWithSnapshot(clock, func(s *Snapshot) {
+		if removed {
+			s.Staff.Membership = StateInactive
+		}
+	})
+	ticket := connect(t, b, operator, destination())
+	grant, audit := b.redeem(t.Context(), operator, ticket.Token, true, signDeviceProof(t, ticket.Challenge, 1))
+	for i := 0; i < 70; i++ {
+		if audit.Outcome != Allowed || grant.Binding.HardDeadline.UnixMilli() != tunnel.RenewableExpiryMs ||
+			!grant.ExpiresAt.Equal(clock.now().Add(time.Minute)) {
+			t.Fatalf("grant %d: outcome %v, expires %s", i, audit.Outcome, grant.ExpiresAt)
+		}
+		clock.advance(30 * time.Second)
+		grant, audit = renew(t, b, operator, grant)
+	}
+	if audit.Outcome != Allowed {
+		t.Fatal("active staff could not renew beyond 30 minutes")
+	}
+	removed = true
+	if _, audit := renew(t, b, operator, grant); audit.Outcome == Allowed {
+		t.Fatal("removed staff renewed a fleet grant")
 	}
 }

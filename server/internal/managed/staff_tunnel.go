@@ -95,6 +95,7 @@ func (o *staffTunnelOutcome) isConfirmed() bool {
 }
 
 type staffTunnelAttempt struct {
+	fleet             bool
 	id                [milepostAttemptBytes]byte
 	actor             StaffID
 	role              Role
@@ -586,7 +587,7 @@ func (h *StaffTunnelHandler) dispatch(ctx context.Context, req staffTunnelReques
 	if req.op != "stop" && ctx.Err() != nil {
 		return unavailable
 	}
-	if req.enrollment.Destination != h.scope.Destination ||
+	if (req.fleet && h.slots == nil) || req.enrollment.Destination != h.scope.Destination ||
 		(!staffTunnelLeaseDeviceOp(req.op) && (req.actor <= 0 || (h.slots == nil && req.actor != h.scope.StaffID))) {
 		return unavailable
 	}
@@ -686,7 +687,7 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 		}
 		h.online = &staffTunnelOnline{
 			staffTunnelAdmission: h.pendingLease.staffTunnelAdmission,
-			expiresAt:            now.Add(milepostOnlineLifetime),
+			expiresAt:            now.Add(h.pendingLease.onlineLifetime()),
 			awaitingPoll:         !req.payload.Console() && h.consoleLocked(now, req.enrollment.Generation),
 		}
 		h.pendingLease = nil
@@ -711,7 +712,7 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 			return unavailable
 		}
 	}
-	h.online.expiresAt = now.Add(milepostOnlineLifetime)
+	h.online.expiresAt = now.Add(h.online.onlineLifetime())
 	h.signalReportLocked()
 	h.online.awaitingPoll = h.consoleLocked(now, req.enrollment.Generation)
 	cur := h.attempt
@@ -836,6 +837,7 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			}
 		}
 		pending := &staffTunnelAttempt{
+			fleet:      h.online.fleet,
 			id:         attemptID,
 			actor:      req.actor,
 			role:       req.role,
@@ -924,7 +926,7 @@ func (h *StaffTunnelHandler) applyProve(ctx context.Context, req staffTunnelRequ
 	h.runRetireWork(work)
 
 	accessCtx := context.WithValue(ctx, milepostAccessKey{}, req.milepostAccess)
-	grant, audit := h.broker.Redeem(accessCtx, req.actor, ticket.Token, DeviceProof{
+	grant, audit := h.broker.redeem(accessCtx, req.actor, ticket.Token, cur.fleet, DeviceProof{
 		PublicKey: req.publicKey[:],
 		Signature: req.signature[:],
 	})
@@ -1019,6 +1021,7 @@ func (h *StaffTunnelHandler) applyProve(ctx context.Context, req staffTunnelRequ
 		ViewerOrigin: h.viewerOrigin,
 		HostOrigin:   h.hostOrigin,
 		HardExpiry:   hardDeadline,
+		Renewable:    cur.fleet,
 		GrantExpiry:  grantDeadline,
 	}, createNow)
 	if err != nil || sess == nil || sess.IDString() != grant.Binding.ID {

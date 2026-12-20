@@ -12,11 +12,19 @@ import (
 const staffTunnelPendingLeaseLifetime = 15 * time.Second
 
 type staffTunnelAdmission struct {
+	fleet      bool
 	lease      [staffTunnelKeyBytes]byte
 	openNonce  [staffTunnelKeyBytes]byte
 	enrollment Enrollment
 	payload    tunnel.Payload            // What these parts speak. Nothing under this admission ever has another one.
 	candidate  [staffTunnelKeyBytes]byte // The PC's installed parts, as Milepost has approved them.
+}
+
+func (a staffTunnelAdmission) onlineLifetime() time.Duration {
+	if a.fleet {
+		return fleetOnlineLifetime
+	}
+	return milepostOnlineLifetime
 }
 
 func (a staffTunnelAdmission) matches(enrollment Enrollment, lease [staffTunnelKeyBytes]byte) bool {
@@ -57,11 +65,11 @@ func (h *StaffTunnelHandler) openRegistrationLocked(req staffTunnelRequest, leas
 	case h.pendingLease != nil:
 		admission = h.pendingLease.staffTunnelAdmission
 	case !h.registrationSettlingLocked() && (h.retiredLease.enrollment != req.enrollment || h.retiredLease.openNonce != req.nonce):
-		admission = staffTunnelAdmission{lease: lease, openNonce: req.nonce, enrollment: req.enrollment, payload: req.payload, candidate: req.candidate}
+		admission = staffTunnelAdmission{fleet: req.fleet, lease: lease, openNonce: req.nonce, enrollment: req.enrollment, payload: req.payload, candidate: req.candidate}
 		h.pendingLease = &staffTunnelPendingLease{staffTunnelAdmission: admission, until: now.Add(staffTunnelPendingLeaseLifetime)}
 	}
 	if admission.enrollment != req.enrollment || admission.openNonce != req.nonce ||
-		admission.payload != req.payload || admission.candidate != req.candidate {
+		admission.fleet != req.fleet || admission.payload != req.payload || admission.candidate != req.candidate {
 		return staffTunnelResponse{State: staffTunnelUnavailableState}
 	}
 	return staffTunnelLeaseResponse(req, "opened", admission.lease)

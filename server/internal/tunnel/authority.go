@@ -14,12 +14,13 @@ import (
 const (
 	PurposeStaff = "staff"
 
-	InitialJoinBudget    = 12 * time.Second
-	MaxProgressAllowance = 8 * time.Second
-	MaxHardLifetime      = 24 * time.Hour
-	MaxLeaseTTL          = 3 * time.Second
-	MaxLeaseTTLMs        = int64(MaxLeaseTTL / time.Millisecond)
-	StopConfirmBudget    = 3 * time.Second
+	InitialJoinBudget          = 12 * time.Second
+	MaxProgressAllowance       = 8 * time.Second
+	MaxHardLifetime            = 24 * time.Hour
+	RenewableExpiryMs    int64 = 253402300799000 // v2 no-fixed-end marker for grant-managed console sessions
+	MaxLeaseTTL                = 3 * time.Second
+	MaxLeaseTTLMs              = int64(MaxLeaseTTL / time.Millisecond)
+	StopConfirmBudget          = 3 * time.Second
 
 	TypeManifest  = "frontera-manifest-v2"
 	TypeChallenge = "frontera-challenge-v2"
@@ -201,6 +202,7 @@ type SessionConfig struct {
 	HostOrigin   string
 	HardExpiry   time.Time
 	GrantExpiry  time.Time
+	Renewable    bool
 }
 
 // Tickets holds the single-use raw base64url WSS admission tickets for a role.
@@ -371,7 +373,12 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 		return nil, ErrInvalidScope
 	}
 	hardExpiry := stripMonoUTC(cfg.HardExpiry)
-	if !hardExpiry.After(effCreate) || hardExpiry.Sub(callerWall) > MaxHardLifetime || hardExpiry.Sub(effCreate) > MaxHardLifetime {
+	if cfg.Renewable {
+		if !cfg.Payload.Console() || cfg.Purpose != PurposeStaff || cfg.GrantExpiry.IsZero() ||
+			!hardExpiry.Equal(time.UnixMilli(RenewableExpiryMs)) || cfg.GrantExpiry.After(effCreate.Add(time.Minute)) {
+			return nil, ErrInvalidScope
+		}
+	} else if !hardExpiry.After(effCreate) || hardExpiry.Sub(callerWall) > MaxHardLifetime || hardExpiry.Sub(effCreate) > MaxHardLifetime {
 		return nil, ErrInvalidScope
 	}
 	if hardExpiry.UnixMilli() <= effCreate.UnixMilli() {
@@ -853,7 +860,7 @@ func validateGrantDeadline(raw, effNow, hardExpiry time.Time) (time.Time, error)
 		return time.Time{}, ErrInvalidScope
 	}
 	d := stripMonoUTC(raw)
-	if d.After(hardExpiry) {
+	if d.After(hardExpiry) || (hardExpiry.UnixMilli() == RenewableExpiryMs && d.After(effNow.Add(time.Minute))) {
 		return time.Time{}, ErrInvalidScope
 	}
 	floored := time.UnixMilli(d.UnixMilli()).UTC()

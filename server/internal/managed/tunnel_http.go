@@ -25,6 +25,7 @@ const (
 )
 
 type staffTunnelRequest struct {
+	fleet bool // private registration_open only
 	milepostRequest
 	kx                [staffTunnelKeyBytes]byte
 	sign              [staffTunnelKeyBytes]byte
@@ -317,6 +318,13 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 		fieldCount++
 		switch request.op {
 		case "registration_open":
+			if flag, ok := fields["fleet"]; ok {
+				if string(flag) != "true" {
+					return staffTunnelRequest{}, false
+				}
+				request.fleet = true
+				fieldCount++
+			}
 			if !unmarshalStaffTunnelHexNonzero(fields["candidate_sha256"], request.candidate[:]) {
 				return staffTunnelRequest{}, false
 			}

@@ -2528,3 +2528,33 @@ func TestConcurrentAtomicTransitions(t *testing.T) {
 		t.Fatalf("expected terminal confirmed stopped state, got %+v", finalStatus)
 	}
 }
+
+func TestRenewableConsoleNeedsShortLiveGrant(t *testing.T) {
+	now := testBaseTime()
+	auth, _ := newTestAuthority(t, now)
+	cfg := validConfig(now)
+	cfg.Payload = PayloadConsoleV2
+	cfg.HardExpiry = time.UnixMilli(RenewableExpiryMs).UTC()
+	cfg.GrantExpiry = now.Add(time.Minute)
+	cfg.Renewable = true
+	for name, change := range map[string]func(*SessionConfig){
+		"fixed":      func(c *SessionConfig) { c.Renewable = false },
+		"plain":      func(c *SessionConfig) { c.Payload = PayloadNone },
+		"no grant":   func(c *SessionConfig) { c.GrantExpiry = time.Time{} },
+		"long grant": func(c *SessionConfig) { c.GrantExpiry = c.GrantExpiry.Add(time.Millisecond) },
+		"other end":  func(c *SessionConfig) { c.HardExpiry = c.HardExpiry.Add(-time.Millisecond) },
+	} {
+		bad := cfg
+		change(&bad)
+		if _, err := auth.NewSession(bad, now); !errors.Is(err, ErrInvalidScope) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	s, err := auth.NewSession(cfg, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ExtendGrant(now.Add(time.Minute+time.Millisecond), now); !errors.Is(err, ErrInvalidScope) {
+		t.Fatalf("extended beyond one minute: %v", err)
+	}
+}

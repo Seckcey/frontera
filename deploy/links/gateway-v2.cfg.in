@@ -72,7 +72,13 @@ listen host
     http-request deny deny_status 400 unless { req.fhdr_cnt(Sec-WebSocket-Version) eq 1 } { req.fhdr(Sec-WebSocket-Version) -m str 13 }
     http-request deny deny_status 400 unless { req.fhdr_cnt(Sec-WebSocket-Key) eq 1 } { req.fhdr(Sec-WebSocket-Key) -m reg ^[A-Za-z0-9+/]{21}[AQgw]==$ }
     http-request set-var(txn.ws_key) req.fhdr(Sec-WebSocket-Key)
+    # Only the local edge connector may feed this listener. Never relay a
+    # caller-supplied source header. No edge address shares the loopback bucket.
+    acl wake_request url -m str /frontera/v2/wake
+    http-request deny deny_status 400 if wake_request { req.fhdr_cnt(CF-Connecting-IP) gt 1 }
+    http-request set-var(txn.wake_source) req.hdr_ip(CF-Connecting-IP) if wake_request
     http-request del-header ^.*$ -m reg
+    http-request set-header X-Frontera-Wake-Source %[var(txn.wake_source)] if { var(txn.wake_source) -m found }
     http-request set-header Host @HOST_TARGET_HOST@
     http-request set-header Origin @HOST_ORIGIN@
     http-request set-header Upgrade websocket

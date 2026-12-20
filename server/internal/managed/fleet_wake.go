@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/Seckcey/frontera/server/internal/tunnel"
@@ -89,6 +90,52 @@ func (f *DynamicFleet) subscribe(id int64, key []byte) (*fleetWake, func()) {
 	}
 }
 
+// The private loopback proxy rebuilds this one header from the edge IP
+// after deleting all caller headers. Direct loopback uses a single bucket.
+func wakeSource(r *http.Request) (netip.Addr, bool) {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil || !peer.Addr().IsLoopback() {
+		return netip.Addr{}, false
+	}
+	ips := r.Header.Values("X-Frontera-Wake-Source")
+	if len(ips) == 0 {
+		return peer.Addr().Unmap(), true
+	}
+	ip, err := netip.ParseAddr(ips[0])
+	if len(ips) != 1 || err != nil || ip.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
+}
+
+// Count only incomplete handshakes. A shared NAT may have many authenticated
+// idle sockets. The source map can never grow past the global limit.
+func (f *DynamicFleet) reserveWake(ip netip.Addr) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	select {
+	case <-f.stopping:
+		return false
+	default:
+	}
+	if f.pending >= fleetHandshakes || f.handshakes[ip] >= fleetHandshakesPerSource {
+		return false
+	}
+	f.pending++
+	f.handshakes[ip]++
+	return true
+}
+
+func (f *DynamicFleet) releaseWake(ip netip.Addr) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pending--
+	f.handshakes[ip]--
+	if f.handshakes[ip] == 0 {
+		delete(f.handshakes, ip)
+	}
+}
+
 func (f *DynamicFleet) HostHandler(next http.Handler, host string) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if r.URL == nil || r.URL.Path != tunnel.PathWake {
@@ -99,14 +146,19 @@ func (f *DynamicFleet) HostHandler(next http.Handler, host string) http.Handler 
 			rw.WriteHeader(code)
 			return
 		}
-		select {
-		case f.handshakes <- struct{}{}:
-		default:
+		ip, ok := wakeSource(r)
+		if !ok {
+			rw.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !f.reserveWake(ip) {
 			rw.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		conn, w, release := f.acceptWake(rw, r)
-		<-f.handshakes
+		conn, w, release := func() (*websocket.Conn, *fleetWake, func()) {
+			defer f.releaseWake(ip)
+			return f.acceptWake(rw, r)
+		}()
 		if w == nil {
 			return
 		}
@@ -123,7 +175,7 @@ func (f *DynamicFleet) HostHandler(next http.Handler, host string) http.Handler 
 			return
 		case <-w.demand:
 			msg = "poll"
-		case <-time.After(20 * time.Second):
+		case <-time.After(fleetIdleInterval):
 		}
 		send, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
