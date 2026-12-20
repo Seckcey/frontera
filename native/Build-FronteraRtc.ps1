@@ -85,7 +85,12 @@ foreach ($library in 'datachannel-static','usrsctp','juice','libssl','libcrypto'
     $headers = & dumpbin.exe /nologo /headers $file | Select-String 'machine \('
     if ($LASTEXITCODE -or !$headers -or ($headers -notmatch '8664 machine \(x64\)')) { throw "$library is not exclusively x64." }
     $crt = (& dumpbin.exe /nologo /directives $file | Select-String 'DEFAULTLIB|RuntimeLibrary') -join ' '
-    if ($LASTEXITCODE -or $crt -match 'MSVCRT|LIBCMTD|MD_Dynamic|/DEFAULTLIB:"?MSVCP' -or $crt -notmatch 'LIBCMT|MT_Static') { throw "Check /MT on $library." }
+    if ($LASTEXITCODE -or $crt -match 'MSVCRT|LIBCMTD|MD_Dynamic|/DEFAULTLIB:"?MSVCP') { throw "Check /MT on $library." }
+    if ($library -in 'libssl','libcrypto') {
+        # OpenSSL compiles its static libraries with /Zl, so they name no runtime at all. With /MD they would import it from a DLL.
+        $imports = @(& dumpbin.exe /nologo /symbols $file | Select-String 'UNDEF.*\b__imp_(malloc|free|realloc|memcpy|strlen|abort|fopen|_errno|__stdio_common_\w+)\b')
+        if ($LASTEXITCODE -or $crt -or $imports.Count) { throw "Check /MT on $library." }
+    } elseif ($crt -notmatch 'LIBCMT|MT_Static') { throw "Check /MT on $library." }
 }
 [IO.File]::WriteAllText("$dist\Frontera-RTC-NOTICES.txt",$notices.ToString(),[Text.UTF8Encoding]::new($false))
 $files = [ordered]@{}
