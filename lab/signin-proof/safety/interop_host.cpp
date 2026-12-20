@@ -79,8 +79,6 @@ struct Desk final : secure_console::InputDesk {
     secure_console::Pixel at;
     bool enter(secure_console::Desktop) override { return true; }
     bool settled(const secure_console::InputPermit& permit) override { return permit.context == front; }
-    std::optional<secure_console::FocusShape> focus(const secure_console::LayoutIdentity&) override { return password_box; }
-    secure_console::FocusReading after(const secure_console::LayoutIdentity&) override { return {password_box, true, false}; }
     std::unique_ptr<secure_console::Keyboard> keyboard() override { return std::make_unique<Keys>(); }
     bool reachable(bool) override { return true; }
     bool modifiers_down(bool) override { return false; }
@@ -96,6 +94,11 @@ struct Desk final : secure_console::InputDesk {
         }
         return strokes.size();
     }
+};
+
+struct Focus final : secure_console::FocusSource {
+    std::optional<secure_console::FocusShape> read(secure_console::Desktop, const secure_console::LayoutIdentity&) override { return password_box; }
+    secure_console::FocusReading after(secure_console::Desktop, const secure_console::LayoutIdentity&) override { return {password_box, true, false}; }
 };
 
 // Both ends of the real link, in one process. Each end holds the other one to the order, and every record is really written and read.
@@ -132,7 +135,7 @@ struct Helper {
     std::shared_ptr<Wire> wire = std::make_shared<Wire>();
     std::vector<std::uint8_t> memory = std::vector<std::uint8_t>(secure_console::slot_header_bytes + std::size_t{width} * height * 4);
     End link{wire, true};
-    secure_console::InputLane input{secure_console::console_input([] { return std::make_unique<Desk>(); }, shared_now, secure_console::signed_by), [this](const SlotMessage& news) { return !closed && link.send(news); }};
+    secure_console::InputLane input{secure_console::console_input([] { return std::make_unique<Desk>(); }, [] { return std::make_unique<Focus>(); }, shared_now, secure_console::signed_by), [this](const SlotMessage& news) { return !closed && link.send(news); }};
     std::optional<CaptureAsk> ask;
     secure_console::InputPermit leave;
     std::uint64_t asked_at = 0;

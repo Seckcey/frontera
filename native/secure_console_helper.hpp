@@ -135,8 +135,8 @@ public:
                   std::unique_ptr<ConsoleInput> input = nullptr); // Without one, nothing can be typed.
     ~ConsoleHelper();
 
-    // From the thread that looks, at a steady pace. `at` was read before Windows was asked anything.
-    void looked(const std::optional<SurfaceFacts>& facts, std::uint64_t at);
+    // From the thread that looks, at a steady pace. `at` was read before Windows was asked anything. `keys` is of the same moment.
+    void looked(const std::optional<SurfaceFacts>& facts, std::uint64_t at, agent_link::Keys keys = agent_link::Keys::unknown);
 
     void step();
     std::uint64_t next_wake(); // On the shared clock.
@@ -146,7 +146,7 @@ public:
     std::uint64_t pages_told() const { return pages_told_; } // Goes up with each comparison. Worth a look at once, because the Agent judges both together.
 
 private:
-    struct Look { SurfaceFacts facts; std::uint64_t at = 0; PanelEvidence panel; };
+    struct Look { SurfaceFacts facts; std::uint64_t at = 0; PanelEvidence panel; agent_link::Keys keys{}; };
 
     void take(const agent_link::Message& message);
     void take_looks();
