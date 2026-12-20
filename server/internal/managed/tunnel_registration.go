@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Seckcey/frontera/server/internal/tunnel"
 )
 
 const (
@@ -55,13 +57,13 @@ type staffTunnelScope struct {
 	hostSocketTarget string
 
 	// Only of a session that follows the Windows screen.
-	console           bool
+	payload           tunnel.Payload
 	candidate         [sha256.Size]byte
 	admissionRevision uint64
 }
 
-func (s staffTunnelScope) withConsole(candidate [sha256.Size]byte, admissionRevision uint64) staffTunnelScope {
-	s.console, s.candidate, s.admissionRevision = true, candidate, admissionRevision
+func (s staffTunnelScope) withConsole(payload tunnel.Payload, candidate [sha256.Size]byte, admissionRevision uint64) staffTunnelScope {
+	s.payload, s.candidate, s.admissionRevision = payload, candidate, admissionRevision
 	return s
 }
 
@@ -138,8 +140,9 @@ func (s staffTunnelScope) valid() bool {
 		s.attempt != ([milepostAttemptBytes]byte{}) &&
 		s.launchNonce != ([sha256.Size]byte{}) &&
 		s.authorityKey != ([ed25519.PublicKeySize]byte{}) &&
-		s.console == (s.candidate != ([sha256.Size]byte{})) &&
-		s.console == (s.admissionRevision != 0) &&
+		s.payload.Valid() &&
+		s.payload.Console() == (s.candidate != ([sha256.Size]byte{})) &&
+		s.payload.Console() == (s.admissionRevision != 0) &&
 		validStaffTunnelOrigins(s.viewerOrigin, s.hostOrigin, s.hostSocketTarget)
 }
 
@@ -150,7 +153,7 @@ func (s staffTunnelScope) bindingBytes() [sha256.Size]byte {
 	}
 	total := staffTunnelScopeFixedBytes + len(s.viewerOrigin) + len(s.hostOrigin) + len(s.hostSocketTarget)
 	buf := make([]byte, 0, total)
-	if s.console {
+	if s.payload.Console() {
 		buf = append(buf, staffTunnelConsoleScopeDomain...)
 	} else {
 		buf = append(buf, staffTunnelScopeDomain...)
@@ -175,9 +178,9 @@ func (s staffTunnelScope) bindingBytes() [sha256.Size]byte {
 		buf = binary.BigEndian.AppendUint16(buf, uint16(len(target)))
 		buf = append(buf, target...)
 	}
-	if s.console {
-		buf = binary.BigEndian.AppendUint16(buf, uint16(len(staffTunnelConsolePayload)))
-		buf = append(buf, staffTunnelConsolePayload...)
+	if s.payload.Console() { // The payload is in it by name, so the two kinds never have the same digest.
+		buf = binary.BigEndian.AppendUint16(buf, uint16(len(s.payload)))
+		buf = append(buf, s.payload...)
 		buf = append(buf, s.candidate[:]...)
 		buf = binary.BigEndian.AppendUint64(buf, s.admissionRevision)
 	}

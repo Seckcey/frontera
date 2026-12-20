@@ -73,12 +73,16 @@ func relayTestNewEnv(t *testing.T) *relayTestEnv {
 }
 
 func relayTestNewSession(t *testing.T, env *relayTestEnv) *Session {
+	return relayTestNewPayloadSession(t, env, PayloadNone)
+}
+
+func relayTestNewPayloadSession(t *testing.T, env *relayTestEnv, payload Payload) *Session {
 	t.Helper()
 	var binding [32]byte
 	binding[0] = 0x7a
 	now := time.Now().UTC()
 	sess, err := env.auth.NewSession(SessionConfig{
-		Binding: binding, Purpose: PurposeStaff,
+		Binding: binding, Purpose: PurposeStaff, Payload: payload,
 		ViewerOrigin: relayTestViewerOrigin, HostOrigin: relayTestHostOrigin,
 		HardExpiry: now.Add(2 * time.Minute),
 	}, now)
@@ -246,7 +250,7 @@ func relayTestBootstrapWithOption(t *testing.T, env *relayTestEnv, sess *Session
 	_ = json.Unmarshal(relayTestReadText(t, host.ctrl, 3*time.Second), &hCh1)
 
 	vL1 := relayTestAnswerChallenge(t, authPub, &viewer, RoleViewer, digest, vCh1.Nonce, 1)
-	if vL1.Seq != 1 || vL1.TTLMs <= 0 || vL1.TTLMs > MaxLeaseTTLMs || sess.CanForward(time.Now().UTC()) {
+	if vL1.Seq != 1 || vL1.TTLMs <= 0 || vL1.TTLMs > sess.limits.lease.Milliseconds() || sess.CanForward(time.Now().UTC()) {
 		t.Fatalf("viewer lease1 or premature forward: %+v", vL1)
 	}
 	if hL1 := relayTestAnswerChallenge(t, authPub, &host, RoleHost, digest, hCh1.Nonce, 1); hL1.Seq != 1 {
@@ -485,6 +489,25 @@ func TestRelayTwoRoleProgressBinaryAndConfirmedStop(t *testing.T) {
 	}
 	if confirmed, ok := <-sess.Result(); !ok || !confirmed {
 		t.Fatalf("expected intact confirmed=true result, got %v ok=%v", confirmed, ok)
+	}
+}
+
+// Over real sockets: both ends read the payload in the manifest that they check, and their leases have its length.
+func TestRelayCarriesThePayloadToBothEnds(t *testing.T) {
+	for _, test := range payloadTimes {
+		env := relayTestNewEnv(t)
+		sess := relayTestNewPayloadSession(t, env, test.payload)
+		viewer, host, digest := relayTestBootstrap(t, env, sess)
+		if wire, err := sess.SignedManifestBytes(); err != nil || relayTestVerifySigned[Manifest](t, env.auth.PublicKey(), wire).Payload != test.payload {
+			t.Fatalf("manifest of %q: %v", test.payload, err)
+		}
+		for role, peer := range map[Role]*relayTestPeer{RoleViewer: &viewer, RoleHost: &host} {
+			if lease := relayTestAnswerChallenge(t, env.auth.PublicKey(), peer, role, digest, peer.nextNonce, 2); lease.TTLMs != test.lease.Milliseconds() && lease.TTLMs != test.lease.Milliseconds()-1 {
+				t.Fatalf("%q: lease of the %s with %d ms", test.payload, role, lease.TTLMs)
+			}
+		}
+		relayTestAssertBinaryRelay(t, host.media, viewer.media, bytes.Repeat([]byte{0x31}, largestPicture))
+		relayTestAssertBinaryRelay(t, viewer.media, host.media, []byte{0x41})
 	}
 }
 
