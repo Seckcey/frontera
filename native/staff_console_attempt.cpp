@@ -374,29 +374,33 @@ void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     const bool later = capture_ != capture_at_receipt_ && static_cast<Time>(std::floor(begun_)) >= line_.heard();
     auto room = stopping_ || pending_ || !later ? 0 : transport_->record_room();
     const bool ordinary = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary;
-    const bool recovers = line_.recovering();
-    if (recovers) room = std::min(room, line_.failed() ? small_recovery_room : recovery_room);
-    // The next capture would be as slow as this one. When that would be too late for a resting screen, this one goes out.
-    const bool late = judged + std::max(pace_ms, judged - begun_) >= published_at_ + staff_console::timing::refresh_ms;
+    const bool compact = line_.recovering() || (ordinary && line_.trim_desktop());
+    if (compact) room = std::min(room, line_.failed() ? small_recovery_room : recovery_room);
+    // Choose the capture closest to the half-second mark on a resting desktop.
+    // A slow capture still counts as part of the interval.
+    const auto interval = std::max(pace_ms, judged - begun_);
+    const bool late = ordinary ? judged + interval / 2 >= published_at_ + 500 :
+                                 judged + interval >= published_at_ + staff_console::timing::refresh_ms;
     const auto left = picture_until_ - sockets_.now().monotonic; // Leave can end sooner. Then its screen ends as well, and the encoder hears that.
     EncodeTask task;
     task.tiles = ordinary && staff_console::tile_count(answer.ask.width, answer.ask.height) > 0;
     task.offer_quality = ordinary && !shown_.shown;
     task.offer_move = task.offer_quality && announced_control_;
-    if (ordinary && !recovers) task.quality = quality_;
+    if (ordinary && !compact) task.quality = quality_;
     if (task.quality == staff_console::Quality::faster) room = std::min(room, faster_bytes);
     // A screen without tiles gets better only with another whole picture. That is worth it when the last one had filled its room, and
     // there is more room now.
     const bool better = !task.tiles && room > whole_room_ && counts_.last_bytes * 2 >= whole_room_ && judged >= published_at_ + better_ms;
-    const bool due = state_->needs_frame() || line_.hurries() || late || better || (ordinary && !recovers && quality_ != published_quality_);
+    const bool due = state_->needs_frame() || line_.hurries() || late || better || (ordinary && !compact && quality_ != published_quality_);
     task.ref = {scope_, 0, helper_id_, answer.ask.desktop, answer.ask.stamp, answer.ask.context, {}, capture_, GetTickCount64()};
     task.picture = std::move(answer.picture);
     task.room = room;
     task.until_ms = GetTickCount64() + static_cast<std::uint64_t>(std::max(left, 0.0));
     task.due = due;
-    // Until typing is back nothing is made sharper, because that would make this picture larger. So the encoder is told that all of it is.
-    task.shown = recovers && shown_.shown ? marked(*shown_.shown, std::vector<std::uint8_t>(shown_.shown->sharp.size(), 1)) : shown_.shown;
-    encoding_changes_ = recovers;
+    // Defer optional sharpening only. Digests still require every changed tile or a complete overview.
+    // publish() restores the actual sharpness of tiles that didn't travel.
+    task.shown = compact && shown_.shown ? marked(*shown_.shown, std::vector<std::uint8_t>(shown_.shown->sharp.size(), 1)) : shown_.shown;
+    encoding_changes_ = compact;
     encoding_quality_ = task.quality;
     if (room && left > 0 && encoder_.begin(std::move(task))) {
         encoding_ = true;

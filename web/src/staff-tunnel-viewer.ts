@@ -675,6 +675,7 @@ function bootStaffTunnelViewer(): void {
       button.type = 'button';
       button.textContent = down ? '\u2193' : '\u2191';
       button.setAttribute('aria-label', 'Move Stop tab ' + (down ? 'down' : 'up'));
+      button.setAttribute('aria-keyshortcuts', down ? 'Alt+ArrowDown' : 'Alt+ArrowUp');
       button.title = moveUnavailable;
       button.setAttribute('aria-disabled', 'true');
       button.addEventListener('keydown', event => {
@@ -757,7 +758,8 @@ function bootStaffTunnelViewer(): void {
       },
       onMovement: (enabled, reason = moveUnavailable) => {
         for (const step of steps) {
-          const title = enabled ? step.getAttribute('aria-label')! : reason;
+          const title = enabled ? step.getAttribute('aria-label') + '. With control, point away from the tab and press ' +
+            step.getAttribute('aria-keyshortcuts') + '.' : reason;
           if (step.getAttribute('aria-disabled') === String(!enabled) && step.title === title) continue;
           step.setAttribute('aria-disabled', String(!enabled));
           step.title = title;

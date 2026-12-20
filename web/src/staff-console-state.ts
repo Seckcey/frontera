@@ -503,6 +503,12 @@ export class ViewerLine {
 
   paused(paused: boolean): void { this.#refused = paused; }
 
+  // Presentation only. A late picture does not buy more time, and a pause in
+  // renewals alone must not cover pictures which are still fresh.
+  ordinaryWarningAt(pausedAt: number): number {
+    return (this.#late ? this.#fresh : pausedAt) + 5_000;
+  }
+
   look(now: number): LineLook {
     this.#check(now);
     if (this.#late) return now - this.#fresh < CONSOLE_COVERED_MS ? 'slow' : 'covered';

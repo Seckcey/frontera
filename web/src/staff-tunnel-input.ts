@@ -21,6 +21,8 @@ export interface StaffCanvasInputOptions {
   readonly onlyNewKeys?: boolean;
   // Control comes back by itself in a moment. Until then keys and the wheel do nothing here, so that the page does not scroll.
   readonly waits?: () => boolean;
+  readonly onPausedInput?: () => void;
+  readonly onTabStep?: (down: boolean, at: number) => boolean;
   // Somebody pressed a key that can never be sent. Nobody is told which one. Escape has already let go of the keyboard.
   readonly onImpossibleKey?: (why: ImpossibleKey) => void;
   readonly onInteractionStateChange?: (
@@ -239,6 +241,7 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
         return;
       }
       if (!isCanvasVisible() || !canSendInput(event.timeStamp)) {
+        if (isCanvasVisible() && waits?.()) options.onPausedInput?.();
         return;
       }
       windowFocused = true;
@@ -316,7 +319,10 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
     'wheel',
     (event: WheelEvent): void => {
       if (!isInputActive() || !event.deltaY || !Number.isFinite(event.deltaY)) {
-        if (waits?.() && document.activeElement === canvas) event.preventDefault();
+        if (waits?.() && document.activeElement === canvas) {
+          options.onPausedInput?.();
+          event.preventDefault();
+        }
         return;
       }
       const notches = Math.min(4, Math.max(1, Math.round(Math.abs(event.deltaY) / 120)));
@@ -340,7 +346,18 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       const vk = event.keyCode;
       const key = event.key;
       if (!isInputActive()) {
-        if (waits?.() && typingKey(vk) && !event.altKey && !event.ctrlKey && !event.metaKey) event.preventDefault();
+        if (waits?.() && typingKey(vk) && !event.altKey && !event.ctrlKey && !event.metaKey) {
+          options.onPausedInput?.();
+          event.preventDefault();
+        }
+        return;
+      }
+      // The technician can leave the shared pointer where they deliberately
+      // placed it. Never synthesize a move away from somebody reaching for Stop.
+      if (event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.isComposing &&
+          (key === 'ArrowUp' || key === 'ArrowDown') && !event.repeat && !keys.size && !buttons.size && !pointers.size &&
+          options.onTabStep?.(key === 'ArrowDown', event.timeStamp)) {
+        event.preventDefault();
         return;
       }
       if (onlyNewKeys && event.repeat && !keys.has(vk)) {

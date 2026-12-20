@@ -496,7 +496,7 @@ async function controlStill(page: Page, kind = 'ordinary'): Promise<void> {
   await page.evaluate(() => { window.h.sent.length = 0; window.h.looks.length = 0; });
 }
 
-test('a silent line on the desktop: the picture fades, is covered and comes back, all by itself', async ({ page }) => {
+test('the desktop stays clear for five seconds and stops taking input after 1.5 seconds', async ({ page }) => {
   await controlStill(page);
   const active = (await look(page)).status;
   expect(active).toBe('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
@@ -509,7 +509,7 @@ test('a silent line on the desktop: the picture fades, is covered and comes back
   expect([(await look(page)).status, await looks(page), (await look(page)).sent]).toEqual([active, [], []]);
   await page.clock.runFor(20);
   let now = await look(page);
-  expect([now.status, now.color, now.sent.map((it) => it.split(' ').at(-1)), await looks(page)], 'what is held is let go, once').toEqual([SLOW, red, ['release'], ['slow']]);
+  expect([now.status, now.color, now.sent.map((it) => it.split(' ').at(-1)), await looks(page)], 'what is held is let go, once').toEqual([active, red, ['release'], []]);
   await page.keyboard.up('a');
   await page.keyboard.press('b');
   await page.mouse.up();
@@ -517,19 +517,21 @@ test('a silent line on the desktop: the picture fades, is covered and comes back
   await page.mouse.wheel(0, 120);
   await page.keyboard.down('c');
   expect((await look(page)).sent).toHaveLength(1);
-  await page.clock.runFor(1_480);
-  expect(await looks(page)).toEqual(['slow']);
-  await page.clock.runFor(20);
-  expect([await looks(page), (await look(page)).status, await focused()]).toEqual([['slow', 'covered'], SLOW, true]);
+  expect((await look(page)).status).toBe(MISSED);
+  const last = await page.evaluate(() => window.h.paintedAt);
+  await to(page, last + 4_999);
+  expect([await looks(page), (await look(page)).color]).toEqual([[], red]);
+  await to(page, last + 5_000);
+  expect([await looks(page), (await look(page)).status, await focused()]).toEqual([['covered'], SLOW, true]);
 
   // The picture that was on its way is painted under the cover and answered. It shows how the computer was before.
   await page.clock.runFor(700);
   await next(page, 3);
-  expect([await looks(page), (await look(page)).status, (await look(page)).color]).toEqual([['slow', 'covered'], SLOW, blue]);
+  expect([await looks(page), (await look(page)).status, (await look(page)).color]).toEqual([['covered'], SLOW, blue]);
   await page.keyboard.press('d');
   await page.clock.runFor(200);
   await next(page, 4, '#f00');
-  expect(await looks(page)).toEqual(['slow', 'covered', 'live']);
+  expect(await looks(page)).toEqual(['covered', 'live']);
   now = await look(page);
   expect([now.status, await focused(), now.sent.map((it) => it.split(' ')[0])], 'without a click, and nothing is typed later').toEqual([active, true, ['input', 'ack', 'ack']]);
 
@@ -543,22 +545,22 @@ test('a silent line on the desktop: the picture fades, is covered and comes back
   expect(keys.map((it) => it.split(' ').at(-1))).toEqual(['key', 'key']);
   const released = Number(now.sent[0]!.split(' ')[3]);
   expect(keys.map((it) => Number(it.split(' ')[3])), 'no number is missing').toEqual([released + 1, released + 2]);
-  expect(await page.evaluate(() => window.h.view.counts)).toMatchObject({ slow: 1, covered: 1, restarts: 0, failed: 0 });
+  expect(await page.evaluate(() => window.h.view.counts)).toMatchObject({ slow: 0, covered: 1, restarts: 0, failed: 0 });
 });
 
 test('after a silence only a picture that follows its receipt at once shows the desktop as it is', async ({ page }) => {
   await controlStill(page);
-  await page.clock.runFor(4_000);
+  await page.clock.runFor(5_000);
   for (const [sequence, wait] of [[3, 0], [4, 1_000], [5, 1_300]] as const) { // The line is still bad.
     await page.clock.runFor(wait);
     await next(page, sequence);
-    expect(await looks(page)).toEqual(['slow', 'covered']);
+    expect(await looks(page)).toEqual(['covered']);
   }
   await page.clock.runFor(900);
   await next(page, 6);
-  expect(await looks(page)).toEqual(['slow', 'covered', 'live']);
+  expect(await looks(page)).toEqual(['covered', 'live']);
   await page.clock.runFor(1_500);
-  expect((await looks(page)).at(-1), 'and the next silence is like the first').toBe('slow');
+  expect(await looks(page), 'and the next silence is quiet too').toEqual(['covered', 'live']);
 });
 
 test('what was done during the silence is not typed when the browser hands it over later', async ({ page }) => {
@@ -570,7 +572,7 @@ test('what was done during the silence is not typed when the browser hands it ov
   await next(page, 4);
   const before = await page.evaluate(() => performance.now());
   await page.clock.runFor(10);
-  expect((await looks(page)).at(-1)).toBe('live');
+  expect(await looks(page)).toEqual([]);
   const press = (at: number | null) => page.evaluate((at) => {
     const event = new KeyboardEvent('keydown', { key: 'x', keyCode: 88, bubbles: true, cancelable: true } as KeyboardEventInit);
     if (at !== null) Object.defineProperty(event, 'timeStamp', { value: at });
@@ -588,6 +590,7 @@ test('late timers of the browser give nobody more time', async ({ page }) => {
   });
   await page.keyboard.press('a');
   expect((await look(page)).sent.filter((it) => it.endsWith('key'))).toEqual([]);
+  expect((await look(page)).status).toBe(MISSED);
 });
 
 for (const kind of ['sign_in', 'locked'] as const) {
@@ -636,9 +639,16 @@ test('a first sign-in picture that is late is not a reason to begin again, but a
   expect([(await look(page)).sent, (await looks(page)).at(-1)]).toEqual([['ack 1.1 #1', 'resync 1.1 #1'], 'covered']);
 });
 
-test('a screen that the line kept away says after three seconds what else it can be', async ({ page }) => {
+test('a switch during the quiet interval still clears the desktop immediately', async ({ page }) => {
   await controlStill(page);
   await page.clock.runFor(1_600);
+  await say(page, 'switch', 2);
+  expect([(await look(page)).color, (await look(page)).sent, await looks(page)]).toEqual([null, ['cleared 1.1 #2'], []]);
+});
+
+test('a screen that the line kept away says after three seconds what else it can be', async ({ page }) => {
+  await controlStill(page);
+  await page.clock.runFor(5_100);
   await say(page, 'switch', 2);
   expect([(await looks(page)).at(-1), (await look(page)).status]).toEqual(['covered', SLOW]);
   await page.clock.runFor(3_000);
@@ -654,6 +664,7 @@ async function to(page: Page, at: number): Promise<void> {
   if (left > 0) await page.clock.runFor(Math.ceil(left));
 }
 const renew = (page: Page): Promise<number> => page.evaluate(() => { const now = performance.now(); window.h.view.renewed(now); return now; });
+const MISSED = 'Input paused. That action was not sent.';
 const hostPauses = (page: Page, paused: boolean, mapping = 1) => page.evaluate(({ paused, mapping }) => window.h.view.receive({ op: 'paused', generation: 1, mapping, paused }), { paused, mapping });
 const inputs = async (page: Page): Promise<string[]> => (await look(page)).sent.filter((it) => it.startsWith('input')).map((it) => it.split(' ').at(-1)!);
 
@@ -675,16 +686,16 @@ test('pictures go on and the own renewals do not: typing waits, and the technici
   await page.mouse.wheel(0, 120);
   expect(await inputs(page)).toEqual(['release']);
   await to(page, began + 1_901);
-  expect([await looks(page), (await look(page)).status, (await look(page)).color], 'the picture is new and stays as it is').toEqual([['paused'], PAUSED, blue]);
+  expect([await looks(page), (await look(page)).status, (await look(page)).color], 'the picture is new and stays as it is').toEqual([[], MISSED, blue]);
   await to(page, began + 2_300);
   await next(page, 6);
-  expect(await looks(page)).toEqual(['paused']);
+  expect(await looks(page)).toEqual([]);
 
   await renew(page);
   await page.clock.runFor(100);
-  expect(await looks(page), 'first one more picture').toEqual(['paused']);
+  expect(await looks(page), 'first one more picture').toEqual([]);
   await next(page, 7);
-  expect([await looks(page), (await look(page)).status, await inputs(page)]).toEqual([['paused', 'live'], active, ['release']]);
+  expect([await looks(page), (await look(page)).status, await inputs(page)]).toEqual([[], active, ['release']]);
   await page.clock.runFor(5);
   await page.keyboard.down('c'); // The browser repeats it.
   await page.keyboard.up('c');
@@ -692,7 +703,7 @@ test('pictures go on and the own renewals do not: typing waits, and the technici
   expect(await inputs(page)).toEqual(['release', 'key', 'key']);
   const numbers = (await look(page)).sent.filter((it) => it.startsWith('input')).map((it) => Number(it.split(' ')[3]));
   expect(numbers, 'no number is missing').toEqual([numbers[0]!, numbers[0]! + 1, numbers[0]! + 2]);
-  expect(await page.evaluate(() => window.h.view.counts)).toMatchObject({ paused: 1, slow: 0, covered: 0, restarts: 0 });
+  expect(await page.evaluate(() => window.h.view.counts)).toMatchObject({ paused: 0, slow: 0, covered: 0, restarts: 0 });
 });
 
 test('a screen that begins while the own renewals are silent takes nothing until they are back', async ({ page }) => {
@@ -711,6 +722,22 @@ test('a screen that begins while the own renewals are silent takes nothing until
   await page.clock.runFor(5);
   await page.keyboard.press('b');
   expect(await inputs(page)).toEqual(['key', 'key']);
+});
+
+test('a five-second input-only pause explains itself without covering a fresh picture', async ({ page }) => {
+  await controlStill(page);
+  await hostPauses(page, true);
+  const start = await clock(page);
+  for (let frame = 3; frame <= 7; ++frame) {
+    await to(page, start + 900 * (frame - 2));
+    await next(page, frame);
+  }
+  await to(page, start + 4_999);
+  expect(await looks(page)).toEqual([]);
+  await to(page, start + 5_000);
+  expect([await looks(page), (await look(page)).status]).toEqual([['paused'], PAUSED]);
+  await hostPauses(page, false);
+  expect(await looks(page)).toEqual(['paused', 'live']);
 });
 
 test('while the host says that it does not listen, nothing is sent or kept', async ({ page }) => {
@@ -732,11 +759,11 @@ test('while the host says that it does not listen, nothing is sent or kept', asy
   await page.keyboard.press('b');
   await page.keyboard.down('c');
   await page.clock.runFor(400);
-  expect([await inputs(page), await looks(page), (await look(page)).status], 'not even a release: the host has let go already').toEqual([[], ['paused'], PAUSED]);
+  expect([await inputs(page), await looks(page), (await look(page)).status], 'not even a release: the host has let go already').toEqual([[], [], MISSED]);
   await hostPauses(page, false, 2);
-  expect(await looks(page), 'that was about another screen').toEqual(['paused']);
+  expect(await looks(page), 'that was about another screen').toEqual([]);
   await hostPauses(page, false);
-  expect([await looks(page), (await look(page)).status, await inputs(page)]).toEqual([['paused', 'live'], active, []]);
+  expect([await looks(page), (await look(page)).status, await inputs(page)]).toEqual([[], active, []]);
   await page.clock.runFor(5);
   await page.keyboard.down('c');
   await page.keyboard.up('c');
@@ -753,18 +780,18 @@ test('while the host says that it does not listen, nothing is sent or kept', asy
 test('after a silence the picture is back first, and typing only when the host has said so', async ({ page }) => {
   await controlStill(page);
   const active = (await look(page)).status;
-  await page.clock.runFor(3_100);
+  await page.clock.runFor(5_100);
   await hostPauses(page, true); // It has said this long ago.
   await next(page, 3);
   await page.clock.runFor(100);
   await next(page, 4);
   await page.keyboard.press('a');
-  expect([await looks(page), await inputs(page), (await look(page)).status], 'there is no other sentence for this moment').toEqual([['slow', 'covered', 'live'], [], SLOW]);
+  expect([await looks(page), await inputs(page), (await look(page)).status], 'control still awaits the host').toEqual([['covered', 'live'], [], MISSED]);
   await page.clock.runFor(60);
   await hostPauses(page, false);
   await page.clock.runFor(5);
   await page.keyboard.press('b');
-  expect([await looks(page), await inputs(page), (await look(page)).status]).toEqual([['slow', 'covered', 'live'], ['key', 'key'], active]);
+  expect([await looks(page), await inputs(page), (await look(page)).status]).toEqual([['covered', 'live'], ['key', 'key'], active]);
 });
 
 test('on a sign-in page silent renewals need a new beginning as well, and only one', async ({ page }) => {
@@ -1135,6 +1162,52 @@ test('typing is mentioned only where somebody typed', async ({ page }) => {
   await page.evaluate(() => { window.h.sendFails = true; });
   await page.mouse.down();
   expect((await look(page)).status).not.toBe(TYPING_STOPPED);
+});
+
+test('ordinary input refusal keeps focus and never replays the action', async ({ page }) => {
+  await control(page);
+  await page.evaluate(() => { window.h.sendFails = true; });
+  await page.keyboard.press('a');
+  await expect(page.locator('canvas')).toBeFocused();
+  expect((await look(page)).status).toBe('Some input did not arrive. Check the remote screen.');
+  await page.evaluate(() => { window.h.sendFails = false; });
+  await page.keyboard.press('b');
+  expect(await page.evaluate(() => window.h.sent.map(m => m.op === 'input' && m.input.type === 'key' && m.input.key))).toEqual(['b', 'b']);
+});
+
+test('an ordinary replacement waits for rendering with the old input mapping intact', async ({ page }) => {
+  await controlStill(page);
+  await picture(page, 1, 1, 3, '#00f');
+  await expect.poll(() => page.evaluate(() => window.h.bitmaps.closed)).toBe(3);
+  expect((await look(page)).color).toEqual(red);
+  await page.keyboard.press('a');
+  expect((await look(page)).sent).toEqual(['input 1.1 #2 5 key', 'input 1.1 #2 6 key']);
+  await page.clock.runFor(20);
+  expect((await look(page)).color).toEqual(blue);
+  await page.keyboard.press('b');
+  expect((await look(page)).sent.slice(-3)).toEqual(['ack 1.1 #3', 'input 1.1 #3 7 key', 'input 1.1 #3 8 key']);
+});
+
+test('a hidden desktop holds a replacement without a receipt or key and cancels it on switch or Stop', async ({ page }) => {
+  const hidden = (value: boolean) => page.evaluate(value => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, value);
+  for (const end of ['resume', 'switch', 'stop']) {
+    await control(page);
+    await hidden(true);
+    await picture(page, 1, 1, 2, '#00f');
+    await expect.poll(() => page.evaluate(() => window.h.bitmaps.closed)).toBe(2);
+    await page.keyboard.press('a');
+    expect([(await look(page)).color, (await look(page)).sent]).toEqual([red, []]);
+    if (end === 'switch') await say(page, 'switch', 2);
+    if (end === 'stop') await page.evaluate(() => window.h.view.close());
+    await hidden(false);
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    const after = await look(page);
+    expect(after.color).toEqual(end === 'resume' ? blue : null);
+    expect(after.sent).toEqual(end === 'resume' ? ['ack 1.1 #2'] : end === 'switch' ? ['cleared 1.1 #2'] : []);
+  }
 });
 
 test('a hidden tab says that control is paused', async ({ page }) => {

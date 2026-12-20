@@ -519,6 +519,8 @@ public:
     // are enough, and it takes two quick ones to end it.
     bool recovering() const { return suspended_ || small_; }
     bool failed() const { return recovering() && failed_; }
+    // This is only a size hint. It cannot suspend or restore control, or change the capture pace.
+    bool trim_desktop() const { return trim_; }
     Time silent_at() const { return open_ && !suspended_ ? std::min(heard_, renewed_) + timing::slow_ms : std::numeric_limits<Time>::max(); }
 
     // A renewal from the viewer. A gap before it counts, also when nobody has looked at the clock in between.
@@ -546,6 +548,16 @@ public:
     // The viewer has painted the picture that was published last. True when he may type again with it: it was begun after the
     // acknowledgment before it, its whole way there and back took less than `recovery_ms`, and everything was let go of.
     bool acknowledged(Time now, bool let_go) {
+        // Measure the trip of this picture, excluding the wait for a resting desktop to be due.
+        if (published_ && now > *published_) {
+            if (now - *published_ > 400) {
+                fast_receipts_ = 0;
+                if (++slow_receipts_ >= 2) trim_ = true;
+            } else {
+                slow_receipts_ = 0;
+                if (++fast_receipts_ >= 3) trim_ = false;
+            }
+        }
         if (follow_) --follow_;
         const bool quick = answered_ && now - *answered_ < timing::recovery_ms, slow = recovering() && answered_ && !quick;
         const bool good = suspended_ && let_go && quick && begun_ >= *answered_ && now - renewed_ < timing::slow_ms;
@@ -576,6 +588,8 @@ private:
 
     bool open_ = false, painted_ = false, suspended_ = false, viewer_waits_ = false, small_ = false, failed_ = false, gap_ = false;
     int follow_ = 0;
+    bool trim_ = false;
+    int slow_receipts_ = 0, fast_receipts_ = 0;
     int quicks_ = 0, slows_ = 0; // Answers in a row that came soon after the one before, or late.
     Time heard_ = 0, renewed_ = 0, before_ = 0, begun_ = 0;
     std::optional<Time> published_, answered_; // The second one only counts from the silence on.

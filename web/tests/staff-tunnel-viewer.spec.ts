@@ -2305,6 +2305,33 @@ test('only a current movement offer enables the Stop tab arrows by keyboard and 
   await expect(page.locator('#ft-delay')).toBeHidden();
 });
 
+test('a technician can step Stop without moving the shared pointer back to the toolbar', async ({ page }) => {
+  await consolePage(page);
+  const canvas = page.locator('#ft-screen');
+  const sent = () => harness(page, h => h.consoleSent());
+  await showLines(page, 800, 600, 1, false, true);
+  await canvas.click();
+  await page.keyboard.press('Alt+ArrowDown');
+  expect(await sent()).not.toContain('moveTab');
+  for (const [turn, key] of [[2, 'ArrowUp'], [3, 'ArrowDown']] as const) {
+    await showLines(page, 800, 600, turn, false, true, true);
+    await canvas.click({ position: { x: 60, y: 90 } });
+    await page.mouse.down();
+    const held = await sent();
+    await page.keyboard.press('Alt+' + key);
+    expect(await sent()).toEqual(held);
+    await page.mouse.up();
+    const before = await sent();
+    await page.keyboard.down('Alt');
+    await page.keyboard.down(key);
+    await page.keyboard.down(key);
+    await page.keyboard.up(key);
+    await page.keyboard.up('Alt');
+    expect((await sent()).slice(before.length)).toEqual(['moveTab']);
+    await expect(page.getByRole('button', { name: 'Move Stop tab up' })).toBeDisabled();
+  }
+});
+
 test('held Enter cannot repeat a tab step after a refusal, silence or a switch', async ({ page }) => {
   await consolePage(page);
   await showLines(page, 800, 600, 1, false, true, true);
@@ -2329,13 +2356,13 @@ test('held Enter cannot repeat a tab step after a refusal, silence or a switch',
   expect(await picture(4)).toBe('ack');
   await expect(up).toBeEnabled();
   await expect(status).toContainText('Stop tab did not move');
-  await expect(status).toContainText('The pointer may be too close. Click the screen to resume control. Move the pointer away from the tab and try again.');
+  await expect(status).toContainText('Point well away from the tab and press Alt+Up or Alt+Down.');
   await page.keyboard.down('Enter');
   expect(await count()).toBe(1);
   await page.keyboard.up('Enter');
   await page.keyboard.down('Enter');
   expect(await count()).toBe(2);
-  await expect(page.locator('#ft-root')).toHaveAttribute('data-line', 'slow');
+  await expect(page.locator('#ft-root')).toHaveAttribute('data-line', 'covered');
   await expect(up).toBeDisabled();
   await expect(status).toContainText('Waiting for the picture');
   await showLines(page, 800, 600, 3, false, true, true); // The last picture was already number four.
@@ -2487,7 +2514,11 @@ test('a silent line moves nothing on the page and leaves the keyboard where it w
     await expect(status).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
     await expect(cover).toBeHidden();
     const before = await boxes(page);
-    await expect(root).toHaveAttribute('data-line', 'slow');
+    await page.waitForTimeout(1_600);
+    await page.keyboard.press('a');
+    await expect(status).toHaveText('Input paused. That action was not sent.');
+    await expect(cover).toBeHidden();
+    await expect(root).toHaveAttribute('data-line', 'covered');
     expect(await boxes(page), `slow at ${width}`).toEqual(before);
     await expect(status).toHaveText('Connection is slow. Waiting for the picture…');
     await expect(cover).toBeVisible();
@@ -2512,7 +2543,7 @@ test('a silent line moves nothing on the page and leaves the keyboard where it w
   }
 });
 
-test('a pause says so above a picture that stays clear, and moves nothing', async ({ page }) => {
+test('a short host pause gives feedback only in the status bar and moves nothing', async ({ page }) => {
   await consolePage(page);
   await showLines(page, 1_280, 720);
   await page.locator('#ft-screen').click();
@@ -2520,17 +2551,16 @@ test('a pause says so above a picture that stays clear, and moves nothing', asyn
   const pause = (paused: boolean) => page.evaluate((paused) => (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport.console({ op: 'paused', generation: 1, mapping: 1, paused }), paused);
   await pause(true);
   const cover = page.locator('#ft-cover');
-  await expect(page.locator('#ft-root')).toHaveAttribute('data-line', 'paused');
-  await expect(cover).toHaveText('Keyboard and mouse are paused until the connection recovers.');
-  await expect(page.locator('#ft-status')).toHaveText('Keyboard and mouse are paused until the connection recovers.');
-  const [clear, words, stage] = await page.evaluate(() => [getComputedStyle(document.getElementById('ft-cover')!).backgroundColor, document.querySelector('#ft-cover > p')!.getBoundingClientRect().top, document.getElementById('ft-stage')!.getBoundingClientRect().top] as const);
-  expect([clear, words - stage < 40]).toEqual(['rgba(0, 0, 0, 0)', true]);
+  await page.waitForTimeout(450);
+  await page.keyboard.press('a');
+  await expect(page.locator('#ft-status')).toHaveText('Input paused. That action was not sent.');
+  await expect(cover).toBeHidden();
   expect(await boxes(page)).toEqual(before);
   await pause(false);
   await expect(page.locator('#ft-status')).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
   await expect(page.locator('#ft-root')).not.toHaveAttribute('data-line', /./);
   // The line is silent now, as nothing comes here. Then the words are the other ones again.
-  await expect(page.locator('#ft-root')).toHaveAttribute('data-line', 'slow');
+  await expect(page.locator('#ft-root')).toHaveAttribute('data-line', 'covered');
   await expect(cover).toHaveText('Connection is slow. Waiting for the picture…');
 });
 

@@ -2525,13 +2525,15 @@ void pauses() {
 // The viewer has waited too long for a lease of its own, and the host got that renewal in time. So only the viewer has stopped, on a line on
 // which a picture of the usual size takes more than the second that it may take.
 void only_the_viewer_waits() {
-    for (const double takes : {20.0, 150.0, 230.0}) { // A desktop at rest gets its picture a little sooner than every second, also from a slow computer. That alone is no reason for small ones.
+    for (const double takes : {20.0, 150.0, 230.0}) { // Allow for another slow capture when approaching the half-second mark.
         Desk it;
         it.stage.takes_ms = takes;
         it.run(3'000);
         const auto pictures = it.pictures;
         for (int at = 0; at < 6'000; ++at) { if (at % 50 == 0) it.lines.delay[viewer_side] = 10 + at / 50 % 4 * 5; it.turn(); }
-        check(it.pictures - pictures >= 60 && it.pictures - pictures <= 85 && it.goes_on(), "a minute of rest: " + std::to_string(it.pictures - pictures) + " pictures, each taken in " + std::to_string(takes) + " ms");
+        const auto count = it.pictures - pictures;
+        check(count >= 60'000 / (500 + takes / 2) && count <= 60'000 / (500 - takes / 2) && it.goes_on(),
+              "a minute of rest: " + std::to_string(count) + " pictures, each taken in " + std::to_string(takes) + " ms");
     }
     for (const bool scrolls : {true, false}) for (const double offset : {0.0, 150.0, 300.0, 450.0, 600.0, 750.0, 900.0}) {
         Desk it(20);
@@ -2561,6 +2563,17 @@ void only_the_viewer_waits() {
 
 // Pictures that are as large as they may be, while somebody scrolls without a pause, on lines that need a second for one of them.
 void slow_lines() {
+    {
+        Desk it;
+        for (int n = 0; n < 5; ++n) {
+            const auto at = it.port.time.monotonic;
+            const auto tiles = it.tiles;
+            check(it.until([&] { return it.tiles > tiles; }, 520) && it.tiles == tiles + 1 &&
+                  it.port.time.monotonic - at >= 480 && it.wholes == 1 && it.goes_on(),
+                  "one genuine tile per half second on an unchanged desktop");
+        }
+        check(!it.script->rooms.empty() && it.script->rooms.back() > 16 * 1024, "time at rest does not count as transit");
+    }
     struct Case { double kbit; std::size_t most; };
     for (const auto& line : {Case{240, 16 * 1'024}, Case{130, 8 * 1'024}}) {
         Desk it(20);
@@ -2581,7 +2594,9 @@ void slow_lines() {
         std::cout << "At " << line.kbit << " kbit/s the technician goes on " << took << " ms after the line is back\n";
         if (line.kbit < 200) continue; // Below what this is made for, it only has to come back.
         it.run(3'000);
-        check(*std::max_element(rooms.end() - 3, rooms.end()) >= 32 * 1'024 && it.goes_on(), "and then they are as large as before");
+        check(rooms.back() <= 16 * 1'024 && it.goes_on(), "at 240 kbit/s even 16 KiB still takes over 400 ms");
+        it.lines.rate[viewer_side] = 10'000;
+        check(it.until([&] { return rooms.back() >= 32 * 1'024; }, 2'000) && it.goes_on(), "quality returns on the faster line");
     }
     { // Nothing is made sharper until typing is back, and nothing is taken for sharp that is not.
         Desk it;
