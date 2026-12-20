@@ -35,6 +35,7 @@ type lineSlot struct {
 }
 
 type lineRun struct {
+	Payload         Payload
 	Port            string
 	SingleProcess   bool
 	Mode            string
@@ -59,6 +60,12 @@ func readLineRun(t *testing.T, path string) *lineRun {
 	r := &lineRun{ready: make(chan int64, 1), result: make(chan json.RawMessage, 1)}
 	if err := json.Unmarshal(data, r); err != nil {
 		t.Fatal(err)
+	}
+	if r.Payload == "" {
+		r.Payload = PayloadConsoleV2
+	}
+	if r.Payload != PayloadConsoleV2 && r.Payload != PayloadConsoleV3 {
+		t.Fatal("unknown console line payload")
 	}
 	if r.Port == "" {
 		r.Port = "line"

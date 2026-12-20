@@ -15,7 +15,7 @@ import sys
 import time
 
 
-def private_network():
+def private_network(viewer_udp=None):
     before = os.stat("/proc/self/ns/net")
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.unshare(0x40000000) != 0:  # CLONE_NEWNET
@@ -29,6 +29,13 @@ def private_network():
     run("ethtool", "-K", "lo", "tso", "off", "gso", "off", "gro", "off")
     run("tc", "qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", "3",
         "priomap", *(["0"] * 16))
+    viewer_filters(viewer_udp)
+
+
+def viewer_filters(viewer_udp=None):
+    # Only the isolated fixture may supply the selected browser port.
+    if viewer_udp is not None and (type(viewer_udp) is not int or not 49152 <= viewer_udp <= 65535):
+        raise ValueError("expected ephemeral viewer UDP port")
     # No qdisc on host-to-relay traffic. Match the viewer port in both
     # directions, including TCP ACKs, renewals and HTTP progress.
     for i, field in enumerate(("sport", "dport")):
@@ -36,6 +43,12 @@ def private_network():
         run("tc", "filter", "add", "dev", "lo", "parent", "1:", "protocol", "ip", "prio", str(i+1),
             "u32", "match", "ip", "protocol", "6", "0xff", "match", "ip", field, "28877", "0xffff",
             "flowid", "1:"+str(i+2))
+        if viewer_udp is not None:
+            # TCP uses the gateway port. Direct UDP uses the opposite end,
+            # feeding the very same directional qdiscs, with no second pass.
+            run("tc", "filter", "add", "dev", "lo", "parent", "1:", "protocol", "ip", "prio", str(i+3),
+                "u32", "match", "ip", "protocol", "17", "0xff", "match", "ip", ("dport", "sport")[i],
+                str(viewer_udp), "0xffff", "flowid", "1:"+str(i+2))
 
 
 def run(*args):
@@ -108,7 +121,7 @@ def main():
         launch = ["setpriv","--reuid="+uid,"--regid="+gid,"--clear-groups","--"]
     else:
         raise ValueError("expected user or admin")
-    private_network()
+    private_network(plan.get("viewerUdp"))
     env = dict(PATH=os.environ["PATH"], HOME=str(directory), TMPDIR=str(directory), GOMAXPROCS="2",
                FRONTERA_INTEROP_HOST=str(directory/"line_peer"), FRONTERA_INTEROP_BROWSER=browser,
                FRONTERA_INTEROP_PAGE=str(directory/"page.js"), FRONTERA_LINE_PLAN=str(directory/"plan.json"),

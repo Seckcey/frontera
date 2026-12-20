@@ -4,7 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { build } from 'esbuild';
 import sodium from 'libsodium-wrappers-sumo';
-import { openConsoleProof, signConsole } from '../src/staff-console-proof';
+import { Sender, Op, encodeDirect, decodeDirect, DIRECT_PAYLOAD } from '../src/staff-direct-contract';
+import type { DirectSurface } from '../src/staff-direct';
+import { openConsoleProof, signConsole, directKeys, signDirect } from '../src/staff-console-proof';
 import { CONSOLE_LEASE_MS, type ConsoleMessage, decodeConsole, encodeConsole, MAX_SCREEN_DIMENSION, PAYLOAD_CONSOLE, type TileFormat, tileRect } from '../src/staff-console-records';
 import { readJpegSize } from '../src/staff-jpeg';
 import { type ConsoleNumbers, prepareTunnel, type TunnelEndStatus } from '../src/tunnel-client';
@@ -36,7 +38,7 @@ interface Harness {
 }
 declare global { interface Window { h: Harness } }
 
-async function open(page: Page): Promise<void> {
+async function open(page: Page, direct = false): Promise<void> {
   const bundle = await build({
     stdin: {
       contents: `
@@ -55,7 +57,7 @@ async function open(page: Page): Promise<void> {
         };
         h.releaseDecode = () => { for (const go of held.splice(0)) go(); };
         h.view = createConsoleView({
-          canvas, live: () => h.live, fillsStage: () => false, signal: new AbortController().signal,
+          canvas, direct: ${direct}, live: () => h.live, fillsStage: () => false, signal: new AbortController().signal,
           send: (message, at = performance.now()) => { // The connection sends nothing that was done before its picture was painted.
             if (h.sendFails || (message.op === 'input' && at < h.paintedAt)) return false;
             if (message.op === 'ack') h.paintedAt = at;
@@ -1224,7 +1226,7 @@ class MemorySocket {
   receive(data: string | ArrayBuffer) { this.onmessage?.({ data }); }
 }
 
-interface Marks { readonly bootstrap?: Record<string, unknown>; readonly manifest?: Record<string, unknown> }
+interface Marks { readonly release?: () => Promise<boolean>; readonly direct?: DirectSurface; readonly bootstrap?: Record<string, unknown>; readonly manifest?: Record<string, unknown> }
 const CONSOLE: Marks = { bootstrap: { payload: PAYLOAD_CONSOLE }, manifest: { payload: PAYLOAD_CONSOLE } };
 
 async function connect(run: (world: Awaited<ReturnType<typeof start>>) => void | Promise<void>, console = true, marks: Marks = console ? CONSOLE : {}): Promise<void> {
@@ -1254,8 +1256,8 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   let cleanup: { trigger?: string; numbers?: ConsoleNumbers } | undefined;
   const renewals: number[] = [];
   const session = viewer.start({ role: 'viewer', ...scope, sourceOrigin: scope.viewerOrigin, socketTarget: 'wss://viewer.example.com', authorityPublicKey: toBase64Url(authority.publicKey), tickets: { control: token(3), media: token(4) }, ...marks.bootstrap },
-    { ...(console ? { staffViewer: true as const, staffConsole: { onMessage: (message: ConsoleMessage) => { messages.push(message); }, onRenewed: (at: number) => { renewals.push(at); } } } : {}),
-      onCleanup: (trigger, _, numbers) => { cleanup ??= { trigger, numbers }; }, onEnd: (status) => { end = status; } });
+    { ...(console ? { staffViewer: true as const, staffConsole: { direct: marks.direct, onMessage: (message: ConsoleMessage) => { messages.push(message); }, onRenewed: (at: number) => { renewals.push(at); } } } : {}),
+      onCleanup: (trigger, _, numbers) => { cleanup ??= { trigger, numbers }; return marks.release?.(); }, onEnd: (status) => { end = status; } });
   const [control, media] = sockets as [MemorySocket, MemorySocket];
   control.open();
   media.open();
@@ -1270,12 +1272,13 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   control.receive(lease('viewer', 1, token(5)));
   control.receive(JSON.stringify({ type: 'ready' }));
   const keys = sodium.crypto_kx_server_session_keys(hostKx.publicKey, hostKx.privateKey, Buffer.from(viewer.kx, 'base64url'));
-  const tx = new RecordStreamTx(new Uint8Array(keys.sharedTx), digestBytes, StreamDirection.HostToViewer, MAX_HOST_MEDIA_BYTES);
+  const direct = marks.direct ? directKeys(keys.sharedTx, keys.sharedRx, digestBytes) : undefined;
+  const tx = new RecordStreamTx(new Uint8Array(direct?.sharedRx ?? keys.sharedTx), digestBytes, StreamDirection.HostToViewer, MAX_HOST_MEDIA_BYTES);
   const buffer = (bytes: Uint8Array) => Uint8Array.from(bytes).buffer;
   media.receive(buffer(tx.header));
   media.receive(buffer(tx.encrypt(RecordKind.Ready, 1, encodeUtf8(lease('host', 1, token(6))))!));
   const records = media.sent.filter((data): data is ArrayBuffer => data instanceof ArrayBuffer);
-  const rx = RecordStreamRx.open(new Uint8Array(records[0]!), new Uint8Array(keys.sharedRx), digestBytes, StreamDirection.ViewerToHost, MAX_VIEWER_MEDIA_BYTES)!;
+  const rx = RecordStreamRx.open(new Uint8Array(records[0]!), new Uint8Array(direct?.sharedTx ?? keys.sharedRx), digestBytes, StreamDirection.ViewerToHost, MAX_VIEWER_MEDIA_BYTES)!;
   expect(rx.decrypt(new Uint8Array(records[1]!))?.kind).toBe(RecordKind.Ready);
   let read = 2;
   let theirs = 1, mine = 1, asked = '';
@@ -1295,6 +1298,9 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   const screen = (generation: number, mapping: number): ConsoleMessage => ({ op: 'screen', generation, mapping, kind: 'sign_in', coverage: 'milepost', width: 1280, height: 800, control: true });
   return {
     session, messages, renewals, raw, screen, renewPeer, copy, cleanup: () => cleanup,
+    digestBytes, hostSign, authority, control, buffer, viewerKey: new Uint8Array(Buffer.from(viewer.sign, 'base64url')),
+    packets: () => media.sent.filter((data): data is ArrayBuffer => data instanceof ArrayBuffer).slice(read)
+      .map(packet => { read++; return rx.decrypt(new Uint8Array(packet))!; }),
     renew: () => { control.receive(ask()); mine++; control.receive(lease('viewer', mine, asked)); renewPeer(); },
     host: (message: ConsoleMessage) => raw(RecordKind.Frame, encodeConsole(message, 'host')!),
     frame: (generation: number, mapping: number, sequence: number): ConsoleMessage => ({ op: 'frame', generation, mapping, frame: new Uint8Array(id(sequence)), jpeg: new Uint8Array([1, 2, 3]) }),
@@ -1447,7 +1453,7 @@ test('what the viewer signs is what the PC checks', async () => {
 
 test('the page, the bootstrap and the signed manifest must name the same kind of session', async () => {
   const good = { payload: PAYLOAD_CONSOLE };
-  const others: (Record<string, unknown> | undefined)[] = [undefined, { payload: '' }, { payload: null }, { payload: 'console' }, { payload: 'frontera_console_v1' }, { payload: [PAYLOAD_CONSOLE] }, { Payload: PAYLOAD_CONSOLE }, { ...good, more: 1 }];
+  const others: (Record<string, unknown> | undefined)[] = [undefined, { payload: '' }, { payload: null }, { payload: 'console' }, { payload: 'frontera_console_v1' }, { payload: DIRECT_PAYLOAD }, { payload: [PAYLOAD_CONSOLE] }, { Payload: PAYLOAD_CONSOLE }, { ...good, more: 1 }];
   const reached = async (console: boolean, marks: Marks): Promise<string> => {
     let state = '';
     try {
@@ -1712,4 +1718,97 @@ test('every end has its numbers, and they are only numbers', async () => {
     session.stop();
     expect(cleanup(), 'and no other kind of session').toEqual({ trigger: undefined, numbers: undefined });
   }, false);
+});
+
+test('FC03 encrypted WSS fallback, separate lease feedback and matching two-party terminal proof', async () => {
+  const payload = {payload:DIRECT_PAYLOAD};
+  let clears = 0;
+  const surface: DirectSurface = {
+    screen: (s, path) => { expect(s.kind).toBe('sign_in'); expect(path).toBe('WSS'); },
+    visible: () => true, clear: async () => { clears++; }, pause: () => {}, display: async () => {},
+  };
+  await connect(async w => {
+    const zero = {digest:w.digestBytes, epoch:0, generation:0, mapping:0};
+    const header = {...zero, role:Sender.Host, epoch:1, generation:1, mapping:1};
+    const send = (record: Parameters<typeof encodeDirect>[0]) => w.raw(RecordKind.Frame, encodeDirect(record)!);
+    const answers = () => w.packets().map(x => decodeDirect(x.payload,Sender.Viewer));
+    expect(answers()).toMatchObject([{op:Op.Hello,features:7}]);
+    send({...zero, role:Sender.Host, op:Op.Hello,features:15,chunk:900,lifetime:150,turn:0});
+    send({...header, op:Op.Open,route:1,first:1,screen:encodeConsole(w.screen(1,1),'host')!});
+    expect(answers()).toMatchObject([{op:Op.LeaseSeen,lease:1}]);
+    w.renewPeer();
+    expect(answers()).toMatchObject([{op:Op.LeaseSeen,lease:2}]);
+    send({...header,op:Op.WssFrame,picture:encodeConsole(w.frame(1,1,1),'host')!,pause:0,echo:new Uint8Array(24)});
+    const frame = new Uint8Array(id(1));
+    expect(w.session.sendConsole!({op:'ack',generation:1,mapping:1,frame})).toBe(true);
+    const ack = answers()[0]!;
+    expect(ack).toMatchObject({op:Op.Ack,lease:2,pause:0,recovery:0});
+    if (ack.op !== Op.Ack) throw Error();
+    expect(openConsoleProof(ack.proof,w.digestBytes,w.viewerKey)?.paintedMs).toBe(0);
+    const challenge = sodium.randombytes_buf(32), started = Date.now();
+    const notice = signDirect({...zero, role:Sender.Authority, op:Op.Stop, challenge, started, deadline:started+3000}, w.authority.privateKey);
+    w.control.receive(w.buffer(notice));
+    w.control.receive(w.buffer(notice));
+    for (let i=0;i<6;i++) await Promise.resolve();
+    expect(w.session.state).toBe('stopping');
+    const proofs = w.control.sent.filter(b => typeof b !== 'string');
+    expect(proofs).toHaveLength(1);
+    const viewer = new Uint8Array(proofs[0]!);
+    expect(decodeDirect(viewer,Sender.Viewer)).toMatchObject({op:Op.ViewerStopped,flags:7});
+    const host = signDirect({...zero,role:Sender.Host,op:Op.HostStopped,challenge,flags:7,settled:1},w.hostSign.privateKey);
+    const verdict = signDirect({...zero,role:Sender.Authority,op:Op.Ended,challenge,reason:1,ended:Date.now(),
+      evidence:Uint8Array.from([...host,...viewer])},w.authority.privateKey);
+    w.control.receive(w.buffer(verdict));
+    expect(w.end()).toMatchObject({signedEnded:true,confirmed:true,reason:'stop_confirmed'});
+    expect(clears).toBe(1);
+  },true,{bootstrap:payload,manifest:payload,direct:surface});
+});
+
+test('FC03 canvas swaps require visible presentation and a retired decode cannot repaint', async ({page}) => {
+  await open(page, true);
+  const result = await page.evaluate(async () => {
+    const h = window.h, s = (h.view as any).surface;
+    const stamp = {generation:1,mapping:1};
+    const frame = async (n: number) => ({...stamp, op:'frame', frame:Uint8Array.from([0,0,0,0,0,0,0,n,...Array(16).fill(n)]),
+      jpeg:await h.jpeg(640,400,'red')});
+    s.screen({...stamp, op:'screen', kind:'ordinary', control:true, coverage:'local',width:640,height:400},'WSS');
+    await s.display(await frame(1), () => true);
+    const painted = h.color();
+    await s.display(await frame(2), () => false);
+    h.holdDecode = true;
+    const delayed = s.display(await frame(3), () => true);
+    while (h.bitmaps.made < 3) await new Promise(requestAnimationFrame);
+    const cleared = s.clear();
+    h.releaseDecode();
+    await Promise.all([delayed,cleared]);
+    return [painted,h.color(),h.sent.map(m => m.op),h.bitmaps];
+  });
+  expect(result).toEqual([red,null,['ack'],{made:3,closed:3}]);
+});
+
+test('FC03 local Stop preempts media, retains the challenge, and waits for successful viewer release',async()=>{
+  const payload={payload:DIRECT_PAYLOAD};
+  for(const success of [true,false]){
+    let settle!:(clean:boolean)=>void;
+    const cleanup=new Promise<boolean>(done=>{settle=done;});
+    const surface:DirectSurface={screen:()=>{},visible:()=>true,clear:async()=>{},pause:()=>{},display:async()=>{}};
+    await connect(async w=>{
+      w.session.stop();w.session.stop();
+      expect(w.control.sent.filter(x=>x==='{"type":"stop"}')).toHaveLength(1);
+      const scope={digest:w.digestBytes,epoch:0,generation:0,mapping:0};
+      const challenge=sodium.randombytes_buf(32), started=Date.now();
+      const stop=signDirect({...scope,role:Sender.Authority,op:Op.Stop,challenge,started,deadline:started+3000},w.authority.privateKey);
+      w.control.receive(w.buffer(stop));
+      const receipts=()=>w.control.sent.filter(x=>typeof x!=='string');
+      for(let i=0;i<8;i++)await Promise.resolve();
+      expect(receipts()).toHaveLength(0);
+      settle(success);
+      for(let i=0;i<8;i++)await Promise.resolve();
+      expect(receipts()).toHaveLength(success?1:0);
+      const negative=signDirect({...scope,role:Sender.Authority,op:Op.Ended,challenge,reason:2,ended:Date.now(),
+        evidence:new Uint8Array()},w.authority.privateKey);
+      w.control.receive(w.buffer(negative));
+      expect(w.end()).toMatchObject({signedEnded:true,confirmed:false,reason:'stop_unconfirmed'});
+    },true,{bootstrap:payload,manifest:payload,direct:surface,release:()=>cleanup});
+  }
 });

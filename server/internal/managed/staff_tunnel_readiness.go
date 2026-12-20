@@ -3,6 +3,8 @@ package managed
 import (
 	"encoding/hex"
 	"time"
+
+	"github.com/Seckcey/frontera/server/internal/tunnel"
 )
 
 // A PC can offer sessions that follow its Windows screen, also while it is locked and before anybody has signed in. Such a
@@ -63,7 +65,7 @@ func (h *StaffTunnelHandler) acceptConsoleReportLocked(now time.Time, req staffT
 	}
 	same, named := cur.admissionRevision == req.admissionRevision, cur.id == req.attempt
 	switch {
-	case req.consoleState == staffTunnelConsoleActive && named && cur.hostRegistered():
+	case req.consoleState == staffTunnelConsoleActive && named && cur.hostRegistered() && (same || cur.payload != tunnel.PayloadConsoleV3):
 		cur.begun = true
 		return staffTunnelRetireWork{}, true
 	case req.consoleState == staffTunnelConsoleStarting && named && same,

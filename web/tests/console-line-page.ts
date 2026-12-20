@@ -1,5 +1,18 @@
 // Test only. Keep observation off the delayed sockets until the session is over.
 // All times are on this test machine. Only synthetic ordinals leave this page.
+import { DIRECT_PAYLOAD } from '../src/staff-direct-contract';
+import type { DirectProfile } from '../src/staff-direct';
+
+// The same audited, build-linked provider as the viewer. No plan flag,
+// test-page field or requested payload is evidence of silent gathering.
+declare const qualifiedFronteraProfile: undefined | (() => Pick<DirectProfile,'qualified'|'allows'>);
+function lineProfile(): DirectProfile | undefined {
+  try {
+    if (typeof qualifiedFronteraProfile !== 'function') return;
+    const p = qualifiedFronteraProfile();
+    return { qualified: () => p.qualified(), allows: (addr,local) => p.allows(addr,local) };
+  } catch { return; }
+}
 import { createConsoleView } from '../src/staff-console-view';
 import { prepareTunnel, type TunnelBootstrap, type TunnelSession } from '../src/tunnel-client';
 
@@ -17,7 +30,15 @@ async function run() {
   const paints: [number, number][] = [], keys: [number, boolean][] = [];
   let lastLook = 'live', lastControl = false, sent = false;
   const active = () => session?.getSnapshot().state === 'active';
+  const prepared = await prepareTunnel('viewer');
+  const bootstrap = await (await post('/register', { kx: prepared.kx, sign: prepared.sign })).json() as TunnelBootstrap;
+  const direct = bootstrap.payload === DIRECT_PAYLOAD;
+  const routes: [number, 'WSS' | 'Direct'][] = [];
+  const selected = (path: 'WSS' | 'Direct') => {
+    if (routes.at(-1)?.[1] !== path) routes.push([time(), path]);
+  };
   const view = createConsoleView({
+    direct, onRoute: selected,
     canvas, live: active, fillsStage: () => false, signal: new AbortController().signal,
     onStatus: () => {}, onFirstPaint: () => {}, onSize: () => {},
     clearCanvas: c => { c.width = c.height = 0; },
@@ -39,13 +60,12 @@ async function run() {
       return true;
     },
   });
-  const prepared = await prepareTunnel('viewer');
-  const bootstrap = await (await post('/register', { kx: prepared.kx, sign: prepared.sign })).json() as TunnelBootstrap;
   let stopping = false;
-  const submit = () => post('/result', { looks, controls, paints, keys, fault, until: time(), stopping });
+  const submit = () => post('/result', { looks, controls, paints, keys, routes, fault, until: time(), stopping });
   session = prepared.start(bootstrap, {
     staffViewer: true,
-    staffConsole: { onMessage: message => {
+    staffConsole: { ...(direct ? { direct: view.surface, profile: lineProfile() } : {}), onMessage: message => {
+      if (!direct && message.op === 'screen') selected('WSS');
       if (message.op === 'screen' && (message.kind !== 'ordinary' || !message.control)) fault = 'expected controllable desktop';
       view.receive(message);
     }, onRenewed: view.renewed },
@@ -59,7 +79,7 @@ async function run() {
   const progress = setInterval(() => {
     if (active()) void post('/progress');
     else if (finished) clearInterval(progress);
-  }, 900);
+  }, direct ? 2000 : 900);
   while (!finished && !paints.length) await sleep(20);
   if (finished) return;
   canvas.focus();

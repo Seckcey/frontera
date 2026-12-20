@@ -516,6 +516,8 @@ test('packaging outputs self-contained ES2022 bundle, digest manifest, strict CS
   expect(realBundleJs).not.toContain('sourceMappingURL');
   expect(realBundleCss).not.toContain('sourceMappingURL');
   expect(realBundleJs).not.toContain('__ftFakeTransport');
+  expect(realBundleJs).not.toContain('qualifiedFronteraProfile');
+  for (const kind of ['frontera_console_v2','frontera_console_v3']) expect(realBundleJs).toContain(kind);
   expect(realBundleJs).not.toMatch(/\bimport\s*\(/);
   expect(realBundleCss).not.toMatch(/@import\b|url\s*\(/i);
 
@@ -2646,4 +2648,14 @@ test('the progress call outlasts a silent line, one at a time, and ends at once 
   await begin();
   await expect(status).toHaveText('Milepost could not renew this session. Session ended, confirmed by the computer.');
   expect([seen.length, Date.now() - seen[0]!.at < 3_000]).toEqual([1, true]);
+});
+
+test('FC03 selects exactly the page payload and never confirms on a broker response alone', async ({page}) => {
+  const direct = 'frontera_console_v3';
+  const { posts } = await openWith(page, direct, direct);
+  await expect.poll(async () => (await getHarnessSummary(page)).startCalls).toBe(1);
+  await page.locator('#ft-stop').click();
+  await expect.poll(() => posts.length).toBe(4);
+  expect(posts.map(it => it.get('payload'))).toEqual([direct,direct,direct,null]);
+  await expect(page.locator('#ft-status')).not.toHaveText('Session ended. The computer confirmed that it stopped.');
 });

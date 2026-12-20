@@ -9,7 +9,9 @@ import {
   type TunnelSession,
 } from './tunnel-client';
 import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-records';
-import { connectionIndicator } from './staff-console-health';
+import { DIRECT_PAYLOAD } from './staff-direct-contract';
+import type { DirectProfile } from './staff-direct';
+import { connectionIndicator, routeLabel } from './staff-console-health';
 import { createStage, type ViewMode } from './staff-console-layout';
 import { CONSOLE_LEASE_MS, PAYLOAD_CONSOLE } from './staff-console-records';
 import { type ConsoleCounts, type ConsoleView, controlStatus, createConsoleView, PAUSED, type PictureSize, SLOW } from './staff-console-view';
@@ -157,7 +159,8 @@ interface FormCredentials {
   readonly endpointUrl: string;
   readonly csrf: string;
   readonly handle: string;
-  readonly console: boolean; // The page is for a session that follows the Windows screen.
+  readonly console: boolean;
+  readonly payload: string; // The page is for a session that follows the Windows screen.
 }
 
 interface ActionReply {
@@ -265,7 +268,7 @@ async function sendActionRequest(
   }
   // Says that this viewer can show such a session. Stop works without it.
   if (credentials.console && action !== 'stop') {
-    params.set('payload', PAYLOAD_CONSOLE);
+    params.set('payload', credentials.payload);
   }
 
   const keepalive = action === 'stop';
@@ -318,6 +321,7 @@ function extractFormCredentials(
   form: HTMLFormElement,
   stopControl: HTMLButtonElement | HTMLInputElement,
   consoleSession: boolean,
+  payload: string,
 ): FormCredentials | null {
   if (!isAllowedViewerOrigin()) {
     return null;
@@ -378,7 +382,7 @@ function extractFormCredentials(
     endpointUrl: endpoint.href,
     csrf,
     handle,
-    console: consoleSession,
+    console: consoleSession, payload,
   });
 }
 
@@ -430,6 +434,17 @@ function createSizeButtons(fill: HTMLButtonElement, choose: (mode: ViewMode) => 
     mark: (mode) => { for (const [each, button] of buttons) button.setAttribute('aria-pressed', String(each === mode)); },
     enable: (enabled) => { for (const button of buttons.values()) button.disabled = !enabled; },
   };
+}
+
+// Bound by the pinned build, never by the DOM, a server response or remote SDP.
+// Production always uses the browser's own RTCPeerConnection.
+declare const qualifiedFronteraProfile: undefined | (() => Pick<DirectProfile, 'qualified' | 'allows'>);
+function pilotProfile(): DirectProfile | undefined {
+  try {
+    if (typeof qualifiedFronteraProfile !== 'function') return;
+    const profile = qualifiedFronteraProfile();
+    return { qualified: () => profile.qualified(), allows: (address, local) => profile.allows(address, local) };
+  } catch { return; }
 }
 
 function bootStaffTunnelViewer(): void {
@@ -489,7 +504,10 @@ function bootStaffTunnelViewer(): void {
 
   // Milepost sets this on the page only for a computer whose Agent agreed to it. Without it this is the older kind of session.
   const payloadMark = root.getAttribute('data-payload');
-  const consoleSession = payloadMark === 'console';
+  const direct = payloadMark === DIRECT_PAYLOAD;
+  const payload = direct ? DIRECT_PAYLOAD : PAYLOAD_CONSOLE;
+  const consoleSession = direct || payloadMark === 'console';
+  let route: 'WSS' | 'Direct' | null = null;
 
   // The end, large in the empty stage. The status line says the same to a screen reader, so this one is silent.
   const endNote = document.createElement('p');
@@ -526,7 +544,7 @@ function bootStaffTunnelViewer(): void {
   root.removeAttribute('data-live');
   root.removeAttribute('data-ended');
 
-  const credentials = extractFormCredentials(form, stopBtn, consoleSession);
+  const credentials = extractFormCredentials(form, stopBtn, consoleSession, payload);
 
   let cleanedUp = false;
   let stopRequestSent = false;
@@ -573,7 +591,7 @@ function bootStaffTunnelViewer(): void {
     const reason = terminalReason ?? 'unavailable';
     const serverConfirmed = serverStopOutcome === 'stop_confirmed';
     const serverExplicitUnconfirmed = serverStopOutcome === 'stop_unconfirmed';
-    const confirmed = serverConfirmed || (transportStopConfirmed && !serverExplicitUnconfirmed);
+    const confirmed = direct ? serverConfirmed && transportStopConfirmed : serverConfirmed || (transportStopConfirmed && !serverExplicitUnconfirmed);
     const neverOpened = serverStopOutcome === 'stopped' && !tunnelWasStarted;
     const neverConnected = reason === 'unavailable' && !tunnelWasStarted;
 
@@ -740,13 +758,14 @@ function bootStaffTunnelViewer(): void {
 
   if (consoleSession) {
     consoleView = createConsoleView({
-      canvas,
+      canvas, direct,
+      onRoute: value => { route = value; },
       live: () => !cleanedUp && tunnelSession?.getSnapshot().state === 'active',
       send: (message, at) => !cleanedUp && tunnelSession?.sendConsole?.(message, at) === true,
       fillsStage: () => true, // The canvas is always exactly as large as the picture on it.
       clearCanvas: clearCanvasPixels,
       onStatus: (text) => {
-        if (!cleanedUp) setStatusText(text);
+        if (!cleanedUp) setStatusText(route ? routeLabel(route) + ' \u00b7 ' + text : text);
       },
       onFirstPaint: markLive,
       onQuality: (choice) => {
@@ -819,6 +838,7 @@ function bootStaffTunnelViewer(): void {
   };
 
   const readStopReply = (reply: ActionReply | null): void => {
+    if (direct && serverStopOutcome === 'stop_unconfirmed') return;
     stopRefused = reply !== null && reply.status >= 400 && reply.status < 500;
     if (!reply || !hasExactKeys(reply.body, ['state'])) {
       return;
@@ -1227,7 +1247,7 @@ function bootStaffTunnelViewer(): void {
     }
 
     // The page, the bootstrap and later the signed manifest must all name the same kind of session.
-    if (viewerReply.body.bootstrap.payload !== (consoleSession ? PAYLOAD_CONSOLE : undefined)) {
+    if (viewerReply.body.bootstrap.payload !== (consoleSession ? payload : undefined)) {
       unavailable = consoleSession ? UPDATED_VIEWER : MISMATCH;
       cleanup('unavailable');
       return;
@@ -1245,6 +1265,7 @@ function bootStaffTunnelViewer(): void {
           onActive: handleTunnelActive,
           ...(consoleView ? { staffConsole: {
             onMessage: consoleView.receive,
+            ...(direct ? { direct: consoleView.surface, profile: pilotProfile() } : {}),
             onRenewed: (at: number, delay: number) => {
               consoleView?.renewed(at);
               connection?.renewed(at, delay);

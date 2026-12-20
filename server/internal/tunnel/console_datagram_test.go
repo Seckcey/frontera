@@ -7,6 +7,7 @@ import (
 	"container/heap"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -329,4 +331,81 @@ func TestDatagramPlanReplay(t *testing.T) {
 		t.Fatal("replay mismatch")
 	}
 	t.Logf("delivery %x counts %+v", digest, counts)
+}
+
+// Play the frozen opaque bytes, not a regenerated packet of nominal size.
+// Interleave mandatory traffic on exactly the same serialization ledger.
+func TestDatagramFrozenPair(t *testing.T) {
+	data, err := os.ReadFile("../../../native/direct_vectors.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wires := map[string][]byte{}
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 4 || (f[0] != "ok" && f[0] != "signed") {
+			continue
+		}
+		wire, err := hex.DecodeString(f[3])
+		if err != nil {
+			t.Fatal(err)
+		}
+		wires[f[1]] = wire
+	}
+	type runResult struct {
+		counts  [2]packetCounts
+		packets []linePacket
+		ordered [2]time.Time
+	}
+	play := func(seed int64) runResult {
+		r := packetPlan(t)
+		r.Seed = seed
+		r.Slots[1].Loss = []float64{.18, .10}
+		line, err := newDatagramLine(r, datagramFaults{.3, .4, 40 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var output runResult
+		for i := 0; i < 100; i++ {
+			at := r.start.Add(time.Duration(i) * 9 * time.Millisecond)
+			output.packets = append(output.packets, line.drain(at)...)
+			for dir, labels := range [][]string{{"full_piece", "piece", "last_byte", "boundary"}, {"probe", "hint"}} {
+				if i%4 == 0 {
+					output.ordered[dir] = r.due(at, len(wires[[]string{"wss", "ack"}[dir]]), dir)
+				}
+				ttl := 150 * time.Millisecond
+				if i%9 == 0 {
+					ttl = 3 * time.Millisecond
+				}
+				if err := line.send(at, dir, wires[labels[i%len(labels)]], ttl); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		output.packets = append(output.packets, line.drain(r.start.Add(2*time.Second))...)
+		output.counts = line.counts
+		for _, c := range output.counts {
+			if c.Submitted != 100 || c.Copies*c.Held*c.Expired*c.Dropped*c.Delivered == 0 || c.Overflow != 0 || c.Submitted+c.Copies != c.Delivered+c.Dropped+c.Expired {
+				t.Fatal(c)
+			}
+		}
+		reordered := false
+		for i, p := range output.packets {
+			if i > 0 && output.packets[i-1].Order > p.Order {
+				reordered = true
+			}
+			if _, e := DecodeDirect(p.Data, []DirectRole{DirectHost, DirectViewer}[p.Direction]); e != nil {
+				t.Fatal("wire changed in flight")
+			}
+		}
+		if !reordered {
+			t.Fatal("did not exercise reordering")
+		}
+		return output
+	}
+	a := play(61)
+	if !reflect.DeepEqual(a, play(61)) || reflect.DeepEqual(a, play(62)) {
+		t.Fatal("unpaired replay")
+	}
+	t.Logf("frozen packets down/up %+v", a.counts)
 }

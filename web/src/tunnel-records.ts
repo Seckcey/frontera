@@ -879,6 +879,10 @@ export class RecordStreamTx {
     this.maxPacketBytes = maxPacketBytes;
   }
 
+  // The CopyFrom marker names the next record after itself. Reading the
+  // counter never reserves or encrypts another packet.
+  get pendingIndex(): number { return this.nextIndex; }
+
   encryptedByteLength(plaintextBytes: number): number {
     return RECORD_PREFIX_BYTES + plaintextBytes + sodium.crypto_secretstream_xchacha20poly1305_ABYTES;
   }

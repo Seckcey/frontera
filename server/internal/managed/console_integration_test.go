@@ -56,6 +56,7 @@ const (
 )
 
 type integration struct {
+	payload             string
 	t                   *testing.T
 	dir, browser        string
 	broker              *StaffTunnelHandler
@@ -85,6 +86,13 @@ func newIntegration(t *testing.T, dir, browser string) *integration {
 	}
 	w := &integration{t: t, dir: dir, browser: browser, scope: defaultTestScope(), began: time.Now(), log: log,
 		ways: map[string]*way{"viewer": {silent: map[string]time.Time{}}, "pc": {silent: map[string]time.Time{}}}}
+	w.payload = os.Getenv("FRONTERA_INTEGRATION_PAYLOAD")
+	if w.payload == "" {
+		w.payload = staffTunnelConsolePayload
+	}
+	if w.payload != staffTunnelConsolePayload && w.payload != string(tunnel.PayloadConsoleV3) {
+		t.Fatal("unknown integration payload")
+	}
 	auth, err := tunnel.NewAuthority()
 	if err != nil {
 		t.Fatal(err)
@@ -221,12 +229,12 @@ func (w *integration) approve() {
 	w.enrolled, _ = number(fmt.Sprintf("milepost-frontera-generation-v1\n%d\n%d\n%d\n%s", d.TenantID, d.ClientID, d.AgentID, hex.EncodeToString(bearer[:])))
 	w.from, w.until = time.Now().Add(-time.Hour).Unix(), time.Now().Add(24*time.Hour).Unix()
 	w.gen, w.policy = number(fmt.Sprintf("frontera-staff-policy-console-v1\n%d\n%d\n%d\n%d\n%d\n%s\nscreen_and_control\n%s\n%d\n%d\n%s\n%s",
-		d.TenantID, d.ClientID, d.AgentID, w.enrolled, w.scope.StaffID, RoleTech, integrationReference, w.from, w.until, staffTunnelConsolePayload, integrationCandidate))
+		d.TenantID, d.ClientID, d.AgentID, w.enrolled, w.scope.StaffID, RoleTech, integrationReference, w.from, w.until, w.payload, integrationCandidate))
 }
 
 func (w *integration) offer(out http.ResponseWriter, _ *http.Request) {
 	writeIntegrationJSON(out, http.StatusOK, map[string]any{"ok": true, "agent_id": w.scope.Destination.AgentID, "frontera": map[string]any{
-		"contract": staffTunnelProtocol, "generation": w.gen, "ttl_seconds": 90, "payload": staffTunnelConsolePayload, "candidate_sha256": integrationCandidate,
+		"contract": staffTunnelProtocol, "generation": w.gen, "ttl_seconds": 90, "payload": w.payload, "candidate_sha256": integrationCandidate,
 	}})
 }
 
@@ -273,7 +281,7 @@ func (w *integration) device(out http.ResponseWriter, r *http.Request, secret st
 	if reply["state"] == "launch" && r.Header.Get("X-Frontera-Support") == "v1" {
 		binding := sha256.Sum256([]byte(fmt.Sprintf("frontera-staff-launch-v1\n%s\n%s\n%s", w.policy, reply["attempt"], reply["challenge"])))
 		reply["support"] = map[string]any{"scope": "screen_and_control", "enrollment_generation": w.enrolled, "reference_hash": integrationReference, "valid_from": w.from,
-			"expires_at": w.until, "binding": hex.EncodeToString(binding[:]), "payload": staffTunnelConsolePayload, "candidate_sha256": integrationCandidate}
+			"expires_at": w.until, "binding": hex.EncodeToString(binding[:]), "payload": w.payload, "candidate_sha256": integrationCandidate}
 	}
 	if reply["state"] == "unavailable" {
 		w.say(fmt.Sprintf("pc's %v refused", fields["op"]))
@@ -304,13 +312,17 @@ func (w *integration) staffPage(out http.ResponseWriter, secret string) {
 	handle := w.handle
 	w.mu.Unlock()
 	// The markup of portal/public/frontera-v2.php.
+	mark := "console"
+	if w.payload == string(tunnel.PayloadConsoleV3) {
+		mark = w.payload
+	}
 	out.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = fmt.Fprintf(out, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Frontera</title>
-<link rel="stylesheet" href="/frontera-v2-css.php"><script src="/frontera-v2-js.php" defer></script></head><body><main id="ft-root" data-payload="console"><header><div>
+<link rel="stylesheet" href="/frontera-v2-css.php"><script src="/frontera-v2-js.php" defer></script></head><body><main id="ft-root" data-payload="%s"><header><div>
 <h1 id="ft-device">Test computer</h1><p id="ft-status" role="status">Preparing the Frontera viewer.</p></div><div><button type="button" id="ft-fullscreen" disabled>Fullscreen</button>
 <form method="post" action="/frontera-v2.php" id="ft-form"><input type="hidden" name="csrf" value="synthetic"><input type="hidden" name="handle" value="%s">
 <button type="submit" id="ft-stop" name="action" value="stop">Stop</button></form><a id="ft-back" href="/agent.php?id=33">Back to computer</a></div></header>
-<canvas id="ft-screen" tabindex="0" hidden></canvas></main></body></html>`, handle)
+<canvas id="ft-screen" tabindex="0" hidden></canvas></main></body></html>`, mark, handle)
 }
 
 func (w *integration) staffAction(out http.ResponseWriter, r *http.Request, secret string) {
@@ -325,14 +337,14 @@ func (w *integration) staffAction(out http.ResponseWriter, r *http.Request, secr
 	w.mu.Lock()
 	known, attempt, binding, revision := r.PostForm.Get("handle") == w.handle && w.handle != "", w.attempt, w.binding, w.revision
 	w.mu.Unlock()
-	if !known || (action != "stop" && r.PostForm.Get("payload") != staffTunnelConsolePayload) {
+	if !known || (action != "stop" && r.PostForm.Get("payload") != w.payload) {
 		unavailable()
 		return
 	}
-	same := map[string]any{"binding": binding, "attempt": attempt, "payload": staffTunnelConsolePayload}
+	same := map[string]any{"binding": binding, "attempt": attempt, "payload": w.payload}
 	switch action {
 	case "connect":
-		reply := w.ask(secret, w.staff("connect", map[string]any{"binding": binding, "payload": staffTunnelConsolePayload, "admission_revision": revision}))
+		reply := w.ask(secret, w.staff("connect", map[string]any{"binding": binding, "payload": w.payload, "admission_revision": revision}))
 		if reply["state"] != "pending" {
 			w.say("connect refused")
 			unavailable()

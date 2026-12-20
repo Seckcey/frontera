@@ -16,7 +16,10 @@ function resolveEntryPath(fileName) {
   return join(scriptDir, fileName);
 }
 
-export async function buildStaffTunnel() {
+// A separately reviewed pilot build may link a local provider exporting
+// qualifiedFronteraProfile(). It must check the current browser on every
+// qualification call. The default bundle has no runtime lookup or page flag.
+export async function buildStaffTunnel({ profileModule } = {}) {
   const jsEntry = resolveEntryPath('staff-tunnel-viewer.ts');
   const cssEntry = resolveEntryPath('staff-tunnel-viewer.css');
   const outDir = join(scriptDir, 'dist-staff-tunnel');
@@ -30,6 +33,7 @@ export async function buildStaffTunnel() {
   await build({
     entryPoints: [jsEntry],
     plugins: [withoutProductionHostProof],
+    ...(profileModule ? { inject: [profileModule] } : { define: { qualifiedFronteraProfile: 'undefined' } }),
     outfile: jsOut,
     bundle: true,
     platform: 'browser',
@@ -57,6 +61,9 @@ export async function buildStaffTunnel() {
 
   const jsText = jsBytes.toString('utf8');
   const cssText = cssBytes.toString('utf8');
+  for (const payload of ['frontera_console_v2', 'frontera_console_v3']) {
+    if (!jsText.includes(payload)) throw new Error('Missing staff console parser');
+  }
   if (jsText.includes('sourceMappingURL') || cssText.includes('sourceMappingURL')) {
     throw new Error('Source maps are not permitted in staff tunnel output');
   }

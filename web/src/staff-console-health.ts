@@ -1,6 +1,10 @@
 import { CONSOLE_SLOW_MS } from './staff-console-records';
 import type { LineLook } from './staff-console-state';
 
+export function routeLabel(route: 'Direct' | 'WSS' | null): string {
+  return route === 'Direct' ? 'Direct' : route === 'WSS' ? 'WSS' : '';
+}
+
 const WARNING_MS = 750;
 const RECENT_MS = 5 * 60_000;
 

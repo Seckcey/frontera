@@ -170,8 +170,13 @@ if __name__ == "__main__":
     parser.add_argument("--direction", choices=SHARES, default="split")
     parser.add_argument("--offset", type=int, help="start ms within source")
     parser.add_argument("--mode", choices=("ordered","datagram","netem"), default="ordered")
+    parser.add_argument("--payload", choices=("frontera_console_v2", "frontera_console_v3"))
     parser.add_argument("--pipe", action="store_true")
     parser.add_argument("--single", action="store_true")
     args = vars(parser.parse_args())
     output = args.pop("output")
-    output.write_text(json.dumps(plan(**args), separators=(",",":")), encoding="utf-8")
+    payload = args.pop("payload")
+    result = plan(**args)
+    if payload:
+        result["payload"] = payload
+    output.write_text(json.dumps(result, separators=(",",":")), encoding="utf-8")

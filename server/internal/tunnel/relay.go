@@ -1005,10 +1005,10 @@ func (h *sessionHub) syncState(now time.Time) {
 	}
 
 	var (
-		m0, m1         *laneConn
-		c1             *laneConn
-		cleanupNow     bool
-		dropHostUnconf bool
+		m0, m1                           *laneConn
+		c1                               *laneConn
+		cleanupNow                       bool
+		dropHostUnconf, dropViewerUnconf bool
 	)
 	h.mu.Lock()
 	h.forwarding.Store(false)
@@ -1028,7 +1028,9 @@ func (h *sessionHub) syncState(now time.Time) {
 	}
 	if hasStop && !h.stopSent {
 		h.stopSent = true
-		_ = c0.stageStopLocked(stopWire)
+		if !c0.stageStopLocked(stopWire) && h.sess.payload == PayloadConsoleV3 && !isTerm {
+			dropViewerUnconf = true
+		}
 		if !c1.stageStopLocked(stopWire) && !isTerm {
 			dropHostUnconf = true
 		}
@@ -1047,11 +1049,23 @@ func (h *sessionHub) syncState(now time.Time) {
 	}
 	h.mu.Unlock()
 
+	// Revoke forwarding and cancel writes immediately. For FC03, leave the
+	// inert media readers until terminal so a server-initiated media close
+	// cannot race the signed Stop on the other socket.
 	h.mediaCancel()
 	for _, m := range []*laneConn{m0, m1} {
-		if m != nil {
+		if m != nil && (isTerm || h.sess.payload != PayloadConsoleV3) {
 			_ = m.conn.CloseNow()
 		}
+	}
+	if dropViewerUnconf {
+		latest := h.now()
+		h.sess.Disconnect(RoleViewer, LaneControl, latest)
+		if c0 != nil {
+			_ = c0.conn.CloseNow()
+		}
+		h.syncState(latest)
+		return
 	}
 	if dropHostUnconf {
 		latest := h.now()
@@ -1138,6 +1152,11 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 	if isCtrl {
 		laneCtx, msgType = h.relay.ctx, websocket.MessageText
 	}
+	readCtx := laneCtx
+	directMedia := !isCtrl && h.sess.payload == PayloadConsoleV3
+	if directMedia {
+		readCtx = h.termCtx
+	}
 	lc.conn.SetReadLimit(int64(lc.maxInFrameBytes + 1))
 
 	var writerWG sync.WaitGroup
@@ -1177,7 +1196,13 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 				if err := h.writeWithTimeout(laneCtx, lc.conn, typ, msg, rem); err != nil {
 					now := h.now()
 					h.syncState(now)
-					if !h.isStopping() {
+					if directMedia {
+						if h.isStopping() {
+							return
+						}
+						h.sess.Disconnect(lc.role, LaneMedia, now)
+						h.syncState(now)
+					} else if !h.isStopping() {
 						h.triggerStop(now)
 					}
 					_ = lc.conn.CloseNow()
@@ -1209,8 +1234,8 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 				lc.abortSendLocked()
 				h.mu.Unlock()
 				now := h.now()
-				if lc.role == RoleHost {
-					h.sess.Disconnect(RoleHost, LaneControl, now)
+				if lc.role == RoleHost || h.sess.payload == PayloadConsoleV3 {
+					h.sess.Disconnect(lc.role, LaneControl, now)
 					h.syncState(now)
 				} else {
 					h.syncState(now)
@@ -1228,12 +1253,13 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 	frameLim, byteLim, maxFrames, maxBytes := laneRateLimits(lc)
 	abortConn := !isCtrl
 	for {
-		typ, raw, err := lc.conn.Read(laneCtx)
+		typ, raw, err := lc.conn.Read(readCtx)
 		if err != nil {
 			break
 		}
 		now := h.now()
-		okFrame := typ == msgType && len(raw) >= 1 && len(raw) <= lc.maxInFrameBytes &&
+		binaryProof := isCtrl && h.sess.payload == PayloadConsoleV3 && typ == websocket.MessageBinary
+		okFrame := (typ == msgType || binaryProof) && len(raw) >= 1 && len(raw) <= lc.maxInFrameBytes &&
 			lc.inFrames.Add(1) <= maxFrames && lc.inBytes.Add(uint64(len(raw))) <= maxBytes &&
 			frameLim.allow(now, 1) && byteLim.allow(now, float64(len(raw)))
 		if !okFrame {
@@ -1244,17 +1270,35 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 				}
 				continue
 			}
-			h.triggerStop(now)
+			if h.sess.payload == PayloadConsoleV3 {
+				h.sess.Disconnect(lc.role, LaneMedia, now)
+				h.syncState(now)
+			} else {
+				h.triggerStop(now)
+			}
 			break
 		}
 		if isCtrl {
+			if binaryProof {
+				if err := h.sess.ConfirmDirectStop(lc.role, raw, now); err == ErrSessionNotStopping {
+					h.sess.Disconnect(lc.role, LaneControl, now)
+				}
+				h.syncState(now)
+				continue
+			}
 			if !h.handleControlFrame(lc, raw, now) {
 				abortConn = true
 				break
 			}
 		} else if !h.forwarding.Load() || !h.sess.CanForward(now) || !h.forwardMedia(lc.role, raw) {
 			h.syncState(now)
-			if !h.isStopping() {
+			if directMedia {
+				if h.isStopping() {
+					continue
+				} // discard a media record already in flight
+				h.sess.Disconnect(lc.role, LaneMedia, now)
+				h.syncState(now)
+			} else if !h.isStopping() {
 				h.triggerStop(now)
 			}
 			break
@@ -1292,6 +1336,11 @@ func (h *sessionHub) recordControlFault(lc *laneConn, now time.Time) bool {
 	abort := lc.faulted || h.stopping || h.terminal
 	lc.faulted = true
 	h.mu.Unlock()
+	if h.sess.payload == PayloadConsoleV3 {
+		h.sess.Disconnect(lc.role, LaneControl, now)
+		h.syncState(now)
+		return true
+	}
 	if !abort {
 		h.triggerStop(now)
 	}
@@ -1382,7 +1431,7 @@ func (h *sessionHub) handleStoppingControlFrame(lc *laneConn, raw []byte, now ti
 	if h.isBenignStoppingRenewal(lc, raw) {
 		return true
 	}
-	if lc.role != RoleHost {
+	if h.sess.payload == PayloadConsoleV3 || lc.role != RoleHost {
 		return false
 	}
 	if _, err := h.sess.ConfirmStop(raw, now); err != nil {
@@ -1448,7 +1497,11 @@ func (h *sessionHub) writeControl(parent context.Context, conn laneSocket, paylo
 		})()
 		parent = ctx
 	}
-	return h.writeWithTimeout(parent, conn, websocket.MessageText, payload, timeout)
+	typ := websocket.MessageText
+	if h.sess.payload == PayloadConsoleV3 && bytes.HasPrefix(payload, []byte("FC03")) {
+		typ = websocket.MessageBinary
+	}
+	return h.writeWithTimeout(parent, conn, typ, payload, timeout)
 }
 
 func (h *sessionHub) writeWithTimeout(parent context.Context, conn laneSocket, typ websocket.MessageType, payload []byte, timeout time.Duration) error {
@@ -1529,6 +1582,9 @@ func (s *Session) mediaWriteBudget() (time.Duration, bool) {
 	if s.hasGrantBound {
 		deadline = minTime(deadline, s.grantExpiry)
 	}
+	if !s.direct.grant.IsZero() {
+		deadline = minTime(deadline, s.direct.grant)
+	}
 	rem := deadline.Sub(now)
 	if rem <= 0 {
 		return 0, false
@@ -1538,6 +1594,16 @@ func (s *Session) mediaWriteBudget() (time.Duration, bool) {
 
 func (s *Session) ctrlWriteBudget(kind ctrlFrameKind, role Role) (time.Duration, bool) {
 	if kind == ctrlFrameEnded {
+		if s.payload == PayloadConsoleV3 {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			deadline := s.hardExpiry
+			if !s.direct.start.IsZero() {
+				deadline = minTime(deadline, s.direct.start.Add(8*time.Second))
+			}
+			remaining := deadline.Sub(s.observeTrustedLocked())
+			return min(terminalWriteTimeout, remaining), remaining > 0
+		}
 		return terminalWriteTimeout, true
 	}
 	s.mu.Lock()

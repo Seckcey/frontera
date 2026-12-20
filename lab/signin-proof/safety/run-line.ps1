@@ -13,6 +13,8 @@ param(
     [ValidateSet('normal','4/1')][string]$Rate = 'normal',
     [ValidateSet('split','up','down')][string]$Direction = 'split',
     [int]$Seed = 61,
+    [ValidateSet('frontera_console_v2','frontera_console_v3')][string]$Payload = 'frontera_console_v2',
+    [string]$ProfileModule,
     [switch]$HostPipe
 )
 $ErrorActionPreference = 'Stop'
@@ -49,7 +51,11 @@ try {
     } else {
         $label = 'Chrome ' + (Get-Item -LiteralPath $Browser).VersionInfo.ProductVersion
     }
-    & (Join-Path $root 'web\node_modules\.bin\esbuild.cmd') (Join-Path $root 'web\tests\console-line-page.ts') --bundle --platform=browser --target=es2022 "--outfile=$page"
+    $provider = '--define:qualifiedFronteraProfile=undefined'
+    if ($Payload -eq 'frontera_console_v3' -and $ProfileModule) {
+        $provider = '--inject:' + (Resolve-Path -LiteralPath $ProfileModule).Path
+    }
+    & (Join-Path $root 'web\node_modules\.bin\esbuild.cmd') (Join-Path $root 'web\tests\console-line-page.ts') --bundle --platform=browser --target=es2022 $provider "--outfile=$page"
     if ($LASTEXITCODE) {throw 'Build the test page with the locked web dependencies.'}
     & (Join-Path $PSScriptRoot 'run-interop.ps1') -Out $Out -Sodium $Sodium -Page $page -Browser $Browser -BuildOnly |
         ForEach-Object { [Console]::Error.WriteLine($_) }
@@ -61,7 +67,7 @@ try {
         $stem = Join-Path $Out ($profile + '-' + [Guid]::NewGuid().ToString('N'))
         $env:FRONTERA_LINE_PLAN = "$stem.plan.json"
         $env:FRONTERA_LINE_RECORD = "$stem.record.json"
-        & python (Join-Path $PSScriptRoot 'line_plan.py') $Traces $profile $duration $env:FRONTERA_LINE_PLAN --direction $Direction --seed $Seed --rate $Rate @flags
+        & python (Join-Path $PSScriptRoot 'line_plan.py') $Traces $profile $duration $env:FRONTERA_LINE_PLAN --payload $Payload --direction $Direction --seed $Seed --rate $Rate @flags
         if ($LASTEXITCODE) {throw 'Invalid test schedule.'}
         & (Join-Path $Out 'console_browser_test.exe') '-test.run=^TestConsoleBrowser$' '-test.v' '-test.timeout=12m' |
             ForEach-Object { [Console]::Error.WriteLine($_) }

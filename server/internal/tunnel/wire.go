@@ -364,3 +364,15 @@ func decodeB64URLFixed(s string, size int) ([]byte, error) {
 	}
 	return b, nil
 }
+
+func (a *Authority) signDirect(r DirectRecord) ([]byte, error) {
+	if r.Role != DirectAuthority || (r.Op != DirectStop && r.Op != DirectEnded) {
+		return nil, ErrMalformedPayload
+	}
+	text, err := r.SigningBytes()
+	if err != nil {
+		return nil, err
+	}
+	r.Signature = ed25519.Sign(a.priv, text)
+	return r.Encode()
+}

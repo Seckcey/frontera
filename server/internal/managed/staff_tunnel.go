@@ -73,7 +73,7 @@ func (o *staffTunnelOutcome) finish(confirmed bool) {
 	o.mu.Lock()
 	if !o.resolved {
 		o.resolved = true
-		o.confirmed = confirmed
+		o.confirmed = confirmed && o.sess != nil && o.sess.VerifiedStopResult()
 		close(o.done)
 	}
 	o.mu.Unlock()
