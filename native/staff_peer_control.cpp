@@ -33,7 +33,9 @@ template <class F, class M> bool walk(F& f, M& m) {
         return f.number(m.helper) && m.helper && f.number(m.process) && m.process && f.number(m.section) && m.section && f.number(m.size) && m.size && f.number(m.channel) && m.channel && m.channel != m.section && f.raw(m.link) && any(m.link);
     case Op::helper_gone: return f.number(m.helper) && m.helper && yes(m.planned);
     case Op::stop: return choice(f, m.reason, 2) && m.reason;
-    case Op::closing: return moment(m.until);
+    case Op::closing:
+        return moment(m.until) && word(m.trigger, max_trigger) && f.text(m.summary, max_summary) && m.summary.size() <= max_summary &&
+               std::all_of(m.summary.begin(), m.summary.end(), [](char letter) { return letter >= 0x20 && letter < 0x7F; });
     case Op::finish:
     case Op::finished: return true;
     case Op::keys: return f.raw(m.exchange_key) && any(m.exchange_key) && f.raw(m.signing_key) && any(m.signing_key) && m.exchange_key != m.signing_key;

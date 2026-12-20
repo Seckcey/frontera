@@ -1,6 +1,7 @@
 #include "staff_console_cases.hpp"
 #include "staff_console_state.hpp"
 
+#include <functional>
 #include <map>
 
 using namespace frontera::staff_console;
@@ -142,8 +143,207 @@ void quiet_screen() {
         }
         check(state.control(), "control never lapses on a healthy quiet screen");
     }
-    check(state.phase() == Phase::controlling && state.stamp().generation == 1 && pictures >= 80 && pictures <= 91 &&
-          captures >= 170 && captures <= 181, "three quiet minutes stay on one screen");
+    check(state.phase() == Phase::controlling && state.stamp().generation == 1 && pictures >= 170 && pictures <= 181 &&
+          captures >= 170 && captures <= 181, "three quiet minutes stay on one screen, with a new picture every second");
+}
+
+// One screen with control, and its first picture painted.
+struct Shown {
+    Scope scope = scope_until(100'000);
+    ConsoleState state{scope, 0, 100'000};
+    FrameRef frame;
+    std::uint32_t capture = 0;
+
+    explicit Shown(bool control = true) {
+        check(state.authority(0, scope, true, control) && state.observe(0, scope, lock_screen()) && state.screen(0), "a screen opens");
+        picture(10, 1);
+    }
+    void picture(Time now, std::uint64_t sequence, bool painted = true) {
+        capture = state.begin_capture(now, state.stamp());
+        frame = numbered(state.stamp(), sequence);
+        check(capture && state.end_capture(now, scope, capture, true) && state.frame(now, scope, capture, frame) && (!painted || state.ack(now, frame)), "a picture");
+    }
+};
+
+// A silent line takes away typing and nothing else.
+void silence_is_no_withdrawal() {
+    Shown it;
+    auto& state = it.state;
+    const auto before = state.stamp();
+    const auto first = state.begin_input(20, it.frame, 1, 1, Effect::down, 7);
+    check(first && state.complete_input(21, it.scope, first, Delivery::delivered) && state.control(), "a key is held");
+    state.suspend();
+    check(!state.control() && state.showing() && state.phase() == Phase::controlling && state.stamp() == before && !state.owed(), "the screen and its numbers stay");
+    const auto under_way = state.pass_input(Effect::down, 8);
+    check(!state.begin_input(22, it.frame, 2, 2, Effect::up, 8) && under_way, "an event is refused, also when another one of the same key is under way");
+    const auto passed = state.pass_input(Effect::up, 8);
+    check(passed == under_way + 1 && state.complete_input(23, it.scope, under_way, Delivery::refused) && state.complete_input(23, it.scope, passed, Delivery::refused), "and still has a number for the helper");
+    state.let_go();
+    it.picture(30, 2);
+    check(!state.control() && state.stamp() == before, "pictures go on, and typing does not come back with them");
+    check(!state.begin_input(31, it.frame, 3, 3, Effect::none, 0), "nor with the next event");
+    state.resume();
+    check(state.control() && state.begin_input(32, it.frame, 4, 4, Effect::none, 0), "then the next number counts again, and none was lost");
+    Shown gap;
+    gap.state.suspend();
+    check(!gap.state.begin_input(20, gap.frame, 2, 1, Effect::none, 0) && gap.state.stamp().generation == 2, "a number that is missing ends the screen, also in a silence");
+
+    Shown unsent; // One that could not be given to the helper. The next one gets its number, also on another screen.
+    const auto number = unsent.state.begin_input(20, unsent.frame, 1, 1, Effect::down, 7);
+    unsent.state.input_not_sent(number);
+    check(number && unsent.state.restart(21) && !unsent.state.owed() && unsent.state.screen(22), "what never left is owed by nobody");
+    unsent.picture(23, 2);
+    check(unsent.state.begin_input(24, unsent.frame, 1, 1, Effect::none, 0) == number, "and its number is free");
+    const auto next = unsent.state.pass_input(Effect::none, 0);
+    unsent.state.input_not_sent(number);
+    check(next == number + 1 && unsent.state.pass_input(Effect::none, 0) == number + 2, "but never one that is followed by another");
+
+    // What was let go of is owed by nobody when the screen changes.
+    for (const bool let_go : {true, false}) {
+        Shown held;
+        const auto key = held.state.begin_input(20, held.frame, 1, 1, Effect::down, 7);
+        held.state.complete_input(21, held.scope, key, Delivery::delivered);
+        held.state.suspend();
+        if (let_go) held.state.let_go();
+        auto other = lock_screen();
+        other.layout = 2;
+        check(held.state.observe(30, held.scope, other) && held.state.owed() == (let_go ? 0u : static_cast<unsigned>(Owed::input)), "a key that was let go of is not owed any more");
+        check(held.state.screen(31) == let_go, "so the next screen opens");
+        if (let_go) { held.picture(32, 2); check(held.state.control(), "and a new screen begins without the silence"); }
+    }
+    // A key that went down and is up again, because its page has closed.
+    Shown page;
+    const auto tap = page.state.begin_input(20, page.frame, 1, 1, Effect::down, 7);
+    check(page.state.complete_input(21, page.scope, tap, Delivery::delivered, false) && page.state.restart(22) && !page.state.owed(), "a key that is up again is not held");
+}
+
+void the_same_screen_again() {
+    for (const bool control : {true, false}) {
+        Shown it(control);
+        it.picture(20, 2, false);
+        check(it.state.restart(30) && it.state.stamp().generation == 2 && it.state.owed() == 14 && !it.state.screen(31), "a new beginning waits for what was on its way");
+        check(it.state.settle(32, it.scope, 1, Owed::helper, true) && it.state.settle(32, it.scope, 1, Owed::peer, true) && it.state.cleared(33, it.frame) && it.state.screen(34), "then the same screen opens");
+        it.picture(40, 3);
+        check(it.state.control() == control, "with the permission that it had");
+        check(!ConsoleState(it.scope, 0, 1'000).restart(0), "without a screen there is nothing to begin again");
+    }
+}
+
+// Which debt has ended an attempt.
+void what_was_not_paid() {
+    const auto run = [](const std::function<void(Shown&)>& act) { Shown it; it.picture(20, 2, false); act(it); return it.state.unpaid(); };
+    const auto pay = [](Shown& it, Owed kind) { check(it.state.settle(31, it.scope, 1, kind, true), "paid"); };
+    check(run([&](Shown& it) { it.state.restart(30); pay(it, Owed::peer); it.state.tick(2'530); }) == static_cast<unsigned>(Owed::helper), "the helper's memory after two and a half seconds");
+    check(run([&](Shown& it) { it.state.restart(30); pay(it, Owed::peer); pay(it, Owed::helper); it.state.tick(12'029); check(it.state.reason() == End::none, "the viewer has longer"); it.state.tick(12'030); }) == static_cast<unsigned>(Owed::viewer), "the viewer's receipt after twelve");
+    check(run([&](Shown& it) { it.state.settle(30, it.scope, 1, Owed::peer, false); }) == 0, "nothing is owed while a screen is shown");
+    check(run([&](Shown& it) { const auto key = it.state.pass_input(Effect::down, 1); it.state.complete_input(30, it.scope, key, Delivery::unknown); }) == static_cast<unsigned>(Owed::input), "a key that nobody can account for");
+}
+
+constexpr Time slow = timing::slow_ms, recovery = timing::recovery_ms;
+
+void silent_lines() {
+    { // A resting desktop on a good line.
+        LineWatch line;
+        line.renewed(100);
+        line.announced(100);
+        for (Time at = 200; at < 60'000; at += 1'000) {
+            line.published(at, at - 50);
+            check(!line.suspend(at + 400), "a new picture every second is no silence");
+            line.renewed(at + 390);
+            check(!line.acknowledged(at + 400, true) && !line.suspended() && !line.hurries(), "and needs no hurry");
+        }
+    }
+    for (const bool renewals : {true, false}) { // To the millisecond, whichever of the two stops first.
+        LineWatch line;
+        line.renewed(renewals ? 1'000 : 1'700);
+        line.announced(1'000);
+        line.published(1'100, 1'050);
+        line.acknowledged(renewals ? 1'700 : 1'200, true);
+        const Time last = renewals ? 1'000 : 1'200;
+        check(line.silent_at() == last + slow && !line.suspend(last + slow - 1) && line.suspend(last + slow) && line.suspended() && !line.suspend(last + slow + 1), "the line is silent after a second and a half, once");
+    }
+    const auto fallen = [] { // The last acknowledgment came at 1,200. One picture is on its way since 1,300.
+        LineWatch line;
+        line.renewed(1'200);
+        line.announced(1'000);
+        line.published(1'100, 1'050);
+        line.acknowledged(1'200, true);
+        line.published(1'300, 1'250);
+        check(line.suspend(2'700), "silent");
+        return line;
+    };
+    { // The late picture proves nothing. The next one does, when everything about it is right.
+        auto line = fallen();
+        line.renewed(7'000);
+        check(!line.acknowledged(7'000, true) && line.suspended() && line.heard() == 7'000, "a late answer alone brings nothing back");
+        line.published(7'150, 7'000);
+        check(line.acknowledged(7'200, true) && !line.suspended(), "the next picture does");
+        check(line.silent_at() == 7'000 + slow, "and from then on the line is watched again");
+        check(line.hurries(), "perhaps only the answer was late, and the viewer goes on waiting");
+        line.published(7'300, 7'250);
+        line.acknowledged(7'350, true);
+        check(!line.hurries(), "so one more comes quickly");
+    }
+    struct Case { const char* what; Time begun, published, painted, renewed; bool let_go, good; };
+    for (const auto& one : std::vector<Case>{
+             {"a picture from before the answer came", 6'999, 7'100, 7'200, 7'000, true, false},
+             {"one that left in the last moment", 7'000, 7'000 + recovery - 1, 8'400, 7'000, true, true},
+             {"one that left too late, so the viewer goes on waiting too", 7'000, 7'000 + recovery, 8'050, 7'000, true, false},
+             {"something is still held", 7'010, 7'100, 7'200, 7'000, false, false},
+             {"no renewal from the viewer", 7'010, 7'100, 7'200, 7'200 - slow, true, false},
+             {"the last good moment of a renewal", 7'010, 7'100, 7'200, 7'201 - slow, true, true}}) {
+        auto line = fallen();
+        line.renewed(one.renewed);
+        line.acknowledged(7'000, true);
+        line.published(one.published, one.begun);
+        check(line.acknowledged(one.painted, one.let_go) == one.good && line.suspended() != one.good, one.what);
+        if (one.good) continue;
+        line.renewed(one.painted + 10);
+        line.published(one.painted + 100, one.painted + 20);
+        check(line.acknowledged(one.painted + 150, true), "and the one after it makes up for that");
+    }
+    { // Nobody has looked at the clock in between. A renewal that comes after a gap does not hide it.
+        LineWatch line;
+        line.renewed(1'000);
+        line.announced(1'000);
+        line.published(2'000, 1'950);
+        line.acknowledged(2'050, true);
+        line.renewed(1'000 + slow);
+        check(line.suspend(1'000 + slow + 1), "a gap between two renewals was a silence");
+        LineWatch close;
+        close.renewed(1'000);
+        close.announced(1'000);
+        close.renewed(999 + slow);
+        check(!close.suspend(999 + slow) && close.silent_at() == 1'000 + slow, "one that is shorter was none");
+    }
+    { // The viewer can be waiting without anybody here knowing it. Then the next picture comes soon.
+        LineWatch line;
+        line.renewed(1'000);
+        line.announced(1'000);
+        line.published(1'100, 1'050);
+        line.renewed(2'000);
+        line.acknowledged(2'400, true);
+        check(!line.suspended() && !line.hurries(), "a first picture in time");
+        line.renewed(2'500);
+        line.published(2'500, 2'450);
+        line.acknowledged(2'600, true); // For the viewer up to 1,500 ms can lie between the two.
+        check(!line.suspended() && line.hurries(), "perhaps it was too late for the viewer");
+        line.published(2'700, 2'650);
+        line.acknowledged(2'800, true);
+        check(!line.hurries(), "a quick one is certain to bring it back");
+    }
+    { // Another screen.
+        auto line = fallen();
+        line.left();
+        check(!line.suspended() && !line.suspend(60'000) && !line.hurries(), "between screens nobody waits for a picture");
+        line.renewed(60'000);
+        line.announced(60'000);
+        check(!line.suspend(60'000) && line.heard() == 60'000, "and a new one begins with its own time");
+        LineWatch dead;
+        dead.renewed(1'000);
+        dead.announced(9'000);
+        check(dead.suspend(9'000), "unless nothing comes from the viewer anyway");
+    }
 }
 
 void every_scope_field_counts() {
@@ -199,8 +399,12 @@ int main(int count, char** values) {
                   state->control() == control && state->stamp() == stamp && state->reason() == named(ends, reason) &&
                   state->confirmed() == confirmed, trace + ": " + line);
         }
-        check(traces >= 95, "the shared traces were read");
+        check(traces >= 111, "the shared traces were read");
         quiet_screen();
         every_scope_field_counts();
+        silence_is_no_withdrawal();
+        the_same_screen_again();
+        what_was_not_paid();
+        silent_lines();
     });
 }

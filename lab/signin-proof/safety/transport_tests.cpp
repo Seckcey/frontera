@@ -3,6 +3,7 @@
 // Usage: transport_tests <transport_vectors.txt>
 
 #include "../../../native/staff_peer_transport.hpp"
+#include "fake_viewer.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 using namespace frontera::staff_peer;
 
@@ -869,6 +871,219 @@ void kinds() {
     }
 }
 
+// ---- a session that follows the Windows screen
+
+// Ten seconds, and only there.
+void long_leases() {
+    namespace timing = frontera::staff_console::timing;
+    struct Case { Payload kind; std::int64_t life; bool good; };
+    for (const auto& one : std::vector<Case>{{Payload::console, timing::lease_ms, true}, {Payload::console, timing::lease_ms + 1, false}, {Payload::pictures, 3'000, true}, {Payload::pictures, 3'001, false}})
+        for (const int whose : {0, 1, 2}) {
+            World world(one.kind);
+            const auto what = std::to_string(one.life) + " ms, " + (whose == 0 ? "the host's" : whose == 1 ? "the viewer's" : "the viewer's first");
+            if (whose == 2) {
+                world.begin();
+                world.open_lanes();
+                world.send_manifest();
+                world.challenge();
+                world.answer();
+                world.server_ready();
+                world.ttl = one.life;
+                world.viewer_hello();
+            } else {
+                world.join();
+                world.port.pass(300);
+                if (whose == 0) { world.challenge(); world.answer(one.life); } else world.viewer_renews(RecordKind::lease, one.life);
+            }
+            check((world.host->phase() == TransportPhase::active) == one.good, "a lease of " + what);
+            if (!one.good) check(world.host->reason() == (whose == 0 ? "invalid_lease" : whose == 1 ? "invalid_peer_lease_renewal" : "invalid_peer_ready_lease"), "is refused for that: " + world.host->reason());
+        }
+
+    // A renewal that was late has used up that time, on both sides, and one whose time is over renews nothing.
+    for (const double late : {3'000.0, 8'000.0, 9'600.0}) {
+        World world(Payload::console);
+        world.ttl = timing::lease_ms;
+        world.join();
+        world.port.pass(300);
+        world.challenge();
+        world.texts();
+        const auto issued = world.port.time.monotonic;
+        const auto own = world.lease("host", world.question->first, world.question->second), theirs = world.lease("viewer", 2, world.nonce());
+        world.port.pass(late);
+        world.host->tick();
+        check(world.host->phase() == TransportPhase::active, "nothing has run out yet");
+        world.host->text(Lane::control, own);
+        world.viewer_lease = 2;
+        world.viewer_record(RecordKind::lease, view_of(theirs));
+        check(world.host->phase() == TransportPhase::active && world.seen.grants.size() == 2 && world.seen.grants.back().monotonic_cutoff == issued + timing::lease_ms && world.host->leased_until() == issued + timing::lease_ms, "a late renewal counts from when it was asked for");
+        world.port.pass(timing::lease_ms - late - 1);
+        world.host->tick();
+        check(world.host->phase() == TransportPhase::active, "to its last millisecond");
+        world.port.pass(1);
+        world.host->tick();
+        check(world.host->phase() == TransportPhase::stopping && world.host->reason() == "lease_expired" && !world.host->ended_by_relay(), "and not one longer");
+    }
+    { // Eight seconds of them at once, the oldest first.
+        World world(Payload::console);
+        world.ttl = timing::lease_ms;
+        world.join();
+        std::vector<std::pair<std::int64_t, std::string>> waiting;
+        for (std::int64_t sequence = 2; world.port.time.monotonic < 13'000; ++sequence) { world.port.pass(300); world.host->tick(); waiting.emplace_back(sequence, world.lease("viewer", sequence, world.nonce())); }
+        for (const auto& [sequence, text] : waiting) { world.viewer_lease = sequence; world.viewer_record(RecordKind::lease, view_of(text)); }
+        check(waiting.size() > 25 && world.host->phase() == TransportPhase::active && world.host->peer_renewed_at() == world.port.time.monotonic, "a burst of renewals is taken one after another");
+    }
+}
+
+// Design 48, D2.1, line by line.
+void console_budget() {
+    constexpr std::size_t kib = 1'024;
+    ConsoleBudget fresh;
+    check(fresh.limit(0) == 40 * kib && ConsoleBudget::most == 245'760, "it begins with 40 KiB");
+    const auto after = [](std::size_t start, double took, std::size_t bytes) { // A budget that had reached `start`.
+        ConsoleBudget budget;
+        double now = 1'000;
+        for (int at = 0; at < 100 && budget.limit(now) < start; ++at) { const auto left = start - budget.limit(now); budget.painted(now, now + 50, left > 8 * 1'024 ? budget.limit(now) : budget.limit(now) / 2 - 1); now += 51; }
+        check(budget.limit(now) >= start, "the budget grows on a fast line");
+        const auto before = budget.limit(now);
+        budget.painted(now, now + took, bytes ? bytes : before);
+        return std::pair{before, budget.limit(now + took)};
+    };
+    { const auto [before, next] = after(100 * kib, 50, 0); check(next == before + 32 * kib, "fast and full: 32 KiB more"); }
+    { const auto [before, next] = after(100 * kib, 150, 60 * kib); check(next == std::max(before, std::min(before + 32 * kib, 120 * kib)), "but not more than the line would take in 300 ms"); }
+    { const auto [before, next] = after(100 * kib, 50, 20 * kib); check(next == std::min(before + 8 * kib, std::max(before, 120 * kib)), "fast and less than half full: 8 KiB more"); }
+    { const auto [before, next] = after(100 * kib, 10, 8'191); check(next == before, "a tiny picture says nothing"); }
+    { const auto [before, next] = after(100 * kib, 10, 8'192); check(next == before + 8 * kib, "from 8 KiB on it does"); }
+    for (const double took : {151.0, 300.0}) { const auto [before, next] = after(100 * kib, took, 0); check(next == before, "what is fast enough stays"); }
+    { const auto [before, next] = after(100 * kib, 301, 0); check(next == std::min(before * 3 / 4, before * 250 / 301), "slower: three quarters at most"); }
+    { const auto [before, next] = after(100 * kib, 600, 0); check(next == before * 250 / 600, "or what the line takes in 250 ms"); }
+    { const auto [before, next] = after(100 * kib, 601, 0); check(next == 32 * kib && before > next, "and after that the least"); }
+    { const auto [before, next] = after(240 * kib, 50, 0); check(before == 240 * kib && next == 240 * kib, "240 KiB is the most"); }
+    for (const double took : {0.0, -5.0}) { const auto [before, next] = after(100 * kib, took, 0); check(next == before, "a time that cannot be says nothing"); }
+    ConsoleBudget idle;
+    idle.painted(1'000, 1'050, 40 * kib);
+    check(idle.limit(4'049) == 72 * kib && idle.limit(4'050) == 40 * kib, "after three seconds without an answer it begins again");
+    idle.painted(5'000, 11'000, 40 * kib);
+    check(idle.limit(11'000) == 32 * kib, "and a picture that has waited for a silent line is a slow one");
+}
+
+struct Nobody final : TransportObserver { // Says yes to everything.
+    int acknowledged = 0, resyncs = 0;
+    bool evidence(Evidence, std::string_view) override { return true; }
+    bool granted(const TransportGrant&) override { return true; }
+    bool painted(std::int64_t) override { return false; }
+    bool input(View) override { return false; }
+    bool console(const frontera::staff_console::Message& message, View) override { acknowledged += message.op == frontera::staff_console::Op::ack; resyncs += message.op == frontera::staff_console::Op::resync; return true; }
+    void clean_up() override {}
+    void ended(const TransportEnd&) override {}
+};
+struct Screen { // A connection with one desktop on it.
+    testing::Port port;
+    testing::Relay relay{port};
+    Nobody nobody;
+    PeerTransport host;
+    frontera::staff_console::Stamp stamp{1, 1};
+
+    explicit Screen(frontera::staff_console::ScreenKind kind = frontera::staff_console::ScreenKind::ordinary) : host(std::move(*HostKeys::make()), port, nobody, Payload::console) {
+        check(host.start(relay.scope, {relay.scope, token(3), token(4)}), "started");
+        relay.join(host);
+        announce(1, 1, kind);
+    }
+    void announce(std::uint32_t generation, std::uint32_t mapping, frontera::staff_console::ScreenKind kind = frontera::staff_console::ScreenKind::ordinary) {
+        using namespace frontera::staff_console;
+        Message screen;
+        screen.op = Op::screen;
+        screen.generation = generation;
+        screen.mapping = mapping;
+        screen.kind = kind;
+        screen.coverage = kind == ScreenKind::ordinary ? Coverage::local_verified : Coverage::milepost_only;
+        screen.width = 1'920;
+        screen.height = 1'080;
+        check(host.send_switch(generation) && host.send_screen(screen), "a screen is announced");
+        stamp = {generation, mapping};
+    }
+    void answer(frontera::staff_console::Op op, const frontera::staff_console::FrameRef& frame) {
+        frontera::staff_console::Message made;
+        made.op = op;
+        made.generation = frame.stamp.generation;
+        made.mapping = frame.stamp.mapping;
+        made.frame = frame.id;
+        relay.answer(made);
+    }
+    frontera::staff_console::FrameRef shown(std::size_t size = 3'000) { const auto frame = relay.show(stamp, Bytes(size, 7)); check(frame.has_value(), "a picture is sent"); answer(frontera::staff_console::Op::ack, *frame); return *frame; }
+    static std::vector<frontera::staff_console::Tile> tiles(std::initializer_list<std::uint16_t> which, std::size_t size = 500) { std::vector<frontera::staff_console::Tile> all; for (const auto index : which) all.push_back({index, frontera::staff_console::TileFormat::png, Bytes(size, 7)}); return all; }
+    std::optional<frontera::staff_console::FrameRef> send(std::vector<frontera::staff_console::Tile> parts, const frontera::staff_console::FrameId& base) {
+        return host.send_console_tiles(stamp, std::move(parts), base, relay.nonce_of_picture(), port.time.monotonic + 400, [](const auto&) { return true; });
+    }
+};
+
+// A picture is only offered to an empty queue. Once it is part of the stream, the line has its own time for it.
+void console_queue() {
+    namespace timing = frontera::staff_console::timing;
+    Screen it;
+    const auto until = [&] { return it.port.leaves_by.back(); };
+    it.shown();
+    check(until() == it.port.time.monotonic + timing::lease_ms, "it has to leave while the leases last");
+    it.port.waiting = 1;
+    const auto sent = it.port.media.size();
+    int asked = 0;
+    check(!it.host.record_room() && !it.host.picture_room() && !it.host.send_console_picture(it.stamp, Bytes(100, 7), it.relay.nonce_of_picture(), it.port.time.monotonic + 400, [&](const auto&) { ++asked; return true; }), "nothing is made or sent while something waits");
+    check(!asked && it.port.media.size() == sent && it.host.phase() == TransportPhase::active, "and that is no fault");
+    it.port.waiting = 0;
+    check(!it.host.send_console_picture(it.stamp, Bytes(100, 7), it.relay.nonce_of_picture(), it.port.time.monotonic + 400, [&](const auto&) { it.port.waiting = 1; return true; }) && it.host.phase() == TransportPhase::stopping, "the last look at the queue comes after everything else");
+
+    // Nothing that comes after the last look can refuse it, and the last look counts.
+    int gone = 0, ended = 0;
+    for (int at = 1; at < 100; ++at) {
+        Screen late;
+        late.shown();
+        const auto before = late.port.media.size();
+        const auto end = late.port.time.monotonic + 400;
+        const auto frame = late.host.send_console_picture(late.stamp, Bytes(100, 7), late.relay.nonce_of_picture(), end, [&](const auto&) { late.port.jump_at = at; late.port.jump_to = end; return true; });
+        const bool left = late.port.media.size() > before;
+        check(frame.has_value() == left && (left || late.host.phase() == TransportPhase::stopping), "it leaves, or the attempt ends");
+        if (left) check(late.port.sent_at.back() < end, "and never after its time");
+        ++(left ? gone : ended);
+        if (late.port.jump_at > 0) break;
+    }
+    check(gone >= 1 && ended >= 5, "every look was tried: " + std::to_string(ended));
+
+    { // The end of everything is nearer than any lease.
+        Screen end;
+        end.port.pass(500);
+        end.relay.renew_host();
+        end.relay.renew_viewer();
+        end.shown();
+        check(end.port.leaves_by.back() == end.port.time.monotonic + timing::lease_ms, "a lease that was just renewed");
+    }
+}
+
+void console_tiles() {
+    using namespace frontera::staff_console;
+    using frontera::staff_peer::Bytes;
+    Screen it;
+    const FrameId none{};
+    check(!it.send(Screen::tiles({0}), none), "no tiles before a whole picture");
+    const auto first = it.relay.show(it.stamp, Bytes(3'000, 7));
+    check(!it.send(Screen::tiles({0}), first->id), "nor before it was painted");
+    it.answer(Op::ack, *first);
+    it.relay.messages();
+    for (const auto& [what, parts, base] : std::vector<std::tuple<const char*, std::vector<Tile>, FrameId>>{
+             {"over no picture", Screen::tiles({0}), none}, {"over another picture", Screen::tiles({0}), [&] { auto id = first->id; id[20] ^= 1; return id; }()}, {"none", {}, first->id},
+             {"beyond the screen", Screen::tiles({67, 68}), first->id}, {"out of order", Screen::tiles({2, 1}), first->id}, {"too many bytes", Screen::tiles({0, 1}, 122'830), first->id}})
+        check(!it.send(parts, base) && it.relay.messages().empty() && it.host.phase() == TransportPhase::active, std::string("tiles that do not fit are not sent: ") + what);
+    const auto over = it.send(Screen::tiles({0, 5, 67}), first->id);
+    const auto got = it.relay.messages();
+    check(over && got.size() == 1 && got[0].op == Op::tiles && got[0].base == first->id && got[0].frame == over->id && got[0].tiles.size() == 3, "those that fit are");
+    check(it.port.media.back().size() == tiles_overhead_bytes + 3 * (tile_overhead_bytes + 500), "with exactly the counted size");
+    check(!it.send(Screen::tiles({1}), first->id) && !it.relay.show(it.stamp, Bytes(100, 7)), "and nothing follows before the answer");
+    it.answer(Op::ack, *over);
+    check(!it.send(Screen::tiles({1}), first->id) && it.send(Screen::tiles({1}, (max_picture_record_bytes - tiles_overhead_bytes - tile_overhead_bytes)), over->id), "then they go over the new one, up to the last byte");
+    it.announce(2, 2);
+    check(!it.send(Screen::tiles({1}), over->id) && it.host.phase() == TransportPhase::active, "another screen begins with a whole picture");
+    Screen page(ScreenKind::sign_in);
+    check(!page.send(Screen::tiles({0}), page.shown().id), "and a sign-in page has only those");
+}
+
 int main(int count, char** values) {
     try {
         if (count != 2) throw std::runtime_error("Give the shared cases file");
@@ -884,6 +1099,10 @@ int main(int count, char** values) {
         pictures();
         sockets();
         kinds();
+        long_leases();
+        console_budget();
+        console_queue();
+        console_tiles();
         std::cout << "Frontera peer transport (native) passed " << checks << " checks\n";
         return 0;
     } catch (const std::exception& error) {

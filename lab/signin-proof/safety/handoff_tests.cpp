@@ -609,6 +609,46 @@ void covered() {
     check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == agent_link::PanelEnd::covered, "only then the desktop's part is over");
 }
 
+// The line to the technician is silent. The helper lets go of everything, the screen stays, and typing goes on with the first picture
+// that was begun after that.
+void silent_line() {
+    const auto noted = std::make_shared<Noted>();
+    const auto now = std::make_shared<std::shared_ptr<std::atomic<std::uint64_t>>>();
+    World it(true, true, console_input([noted] { return std::make_unique<Desk>(noted); }, [] { return std::unique_ptr<FocusSource>(); }, [now] { return *now ? (*now)->load() : 0; },
+                                       [](const auto&, auto, const auto&) { return true; }));
+    *now = it.now;
+    it.types = true;
+    std::uint32_t number = 0, event = 0;
+    std::string typed;
+    const auto press = [&](bool down) { // What becomes of one key.
+        check(it.peer->dispatch(it.stamp, ++number, *it.now + 200'000, it.proof(staff_console::Op::input, std::string("{\"type\":\"key\",\"key\":\"Shift\",\"vk\":16,\"down\":") + (down ? "true}" : "false}"), ++event)), "an event goes to the helper, also in a silence");
+        std::optional<staff_peer::InputAnswer> answer;
+        check(it.until([&] { if (!answer) answer = it.peer->answered(); return answer.has_value(); }) && answer->dispatch == number, "and has its answer");
+        return answer->delivery;
+    };
+    check(!it.peer->suspend() && !it.peer->let_go(), "before a picture was painted there is nothing to let go of");
+    check(it.picture() && it.peer->painted(it.stamp, it.proof(staff_console::Op::ack)), "shown");
+    for (int round = 0; round < 3; ++round) {
+        check(press(true) == staff_console::Delivery::delivered, "a key is down");
+        typed += "+16 ";
+        check(noted->read() == typed && it.peer->suspend() && !it.peer->suspend(), "silent, said once");
+        bool done = false;
+        check(it.until([&] { return done = done || it.peer->let_go(); }, 30) && !it.peer->let_go(), "everything is let go of, and that is said once");
+        typed += "-16 ";
+        check(noted->read() == typed && !it.peer->input_closed() && !it.peer->input_lost() && !it.peer->input_settled(), "and the screen stays");
+        check(press(false) == staff_console::Delivery::refused && press(true) == staff_console::Delivery::refused && noted->read() == typed, "what comes late is never typed");
+        check(it.picture(), "pictures go on");
+        check(press(true) == staff_console::Delivery::refused, "and do not bring it back by themselves");
+        check(it.peer->painted(it.stamp, it.proof(staff_console::Op::ack)) && press(true) == staff_console::Delivery::delivered && press(false) == staff_console::Delivery::delivered, "one that was painted does, with the next number");
+        typed += "+16 -16 ";
+        check(noted->read() == typed, "and nothing was typed twice: " + noted->read());
+    }
+    check(press(true) == staff_console::Delivery::delivered && it.peer->suspend(), "silent once more");
+    it.peer->leave_input(); // The screen changes before the helper has answered.
+    check(it.until([&] { return it.peer->input_settled(); }, 50) && !it.peer->input_lost() && !it.peer->let_go() && !it.peer->suspend(), "then the word about the whole screen is enough");
+    check(noted->read() == typed + "+16 -16 ", "and nothing is down");
+}
+
 // What the Stop tab says. It goes by what the Agent allows on this screen, and not by every moment without leave.
 void words() {
     const auto noted = std::make_shared<Noted>();
@@ -746,6 +786,7 @@ int main() {
         proofs();
         ends();
         covered();
+        silent_line();
         words();
         asked();
         stuck();

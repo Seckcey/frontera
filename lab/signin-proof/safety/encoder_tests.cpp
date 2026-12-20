@@ -789,16 +789,17 @@ void limits() {
         }
     };
     const auto shown = [&](Session& it) { it.host->send_switch(1); it.host->send_screen(message(Op::screen, {1, 1})); it.answer(message(Op::ack, {1, 1}, it.show({1, 1}, jpeg)->id)); };
-    ends("a screen without a picture", first_frame_ms, [&](Session& it) { it.host->send_switch(1); it.host->send_screen(message(Op::screen, {1, 1})); });
-    ends("a picture without an answer", outstanding_frame_ms, [&](Session& it) { it.host->send_switch(1); it.host->send_screen(message(Op::screen, {1, 1})); it.show({1, 1}, jpeg); });
-    ends("a picture nobody replaced", visible_frame_ms, shown);
+    namespace timing = staff_console::timing;
+    ends("a screen without a picture", timing::first_picture_ms, [&](Session& it) { it.host->send_switch(1); it.host->send_screen(message(Op::screen, {1, 1})); });
+    ends("a picture without an answer", timing::outstanding_ms, [&](Session& it) { it.host->send_switch(1); it.host->send_screen(message(Op::screen, {1, 1})); it.show({1, 1}, jpeg); });
+    ends("a picture nobody replaced", timing::visible_ms, shown);
     Session between;
     shown(between);
     between.host->send_switch(2);
     between.pass(60'000);
     check(between.host->phase() == TransportPhase::active, "between screens only the leases count");
     between.host->send_screen(message(Op::screen, {2, 2}));
-    between.pass(first_frame_ms);
+    between.pass(timing::first_picture_ms);
     check(between.host->phase() == TransportPhase::stopping, "and a new screen starts its own time");
 }
 

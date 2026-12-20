@@ -19,7 +19,7 @@
 
 namespace frontera::staff_peer::control {
 
-inline constexpr std::size_t header_bytes = 44, max_bytes = 4'608, max_envelope = 2'048;
+inline constexpr std::size_t header_bytes = 44, max_bytes = 4'608, max_envelope = 2'048, max_trigger = 32, max_summary = 1'024;
 
 using Id = std::array<std::uint8_t, 16>;
 using Open32 = std::array<std::uint8_t, 32>;
@@ -82,6 +82,7 @@ struct Message {
     bool complete = false;                            // settled, account, release
     bool expired = false, is_signed = false, confirmed = false; // ended
     std::string why;                                  // ended
+    std::string trigger, summary;                     // closing: the first reason in one fixed word, and numbers about the connection as "name=value", or nothing
     bool operator==(const Message&) const = default;
 };
 

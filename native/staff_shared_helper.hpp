@@ -26,6 +26,8 @@ public:
     bool painted(staff_console::Stamp stamp, View proof) override;
     bool dispatch(staff_console::Stamp stamp, std::uint32_t number, std::uint64_t until_us, View proof) override;
     std::optional<InputAnswer> answered() override;
+    bool suspend() override;
+    bool let_go() override;
     void leave_input() override;
     bool input_closed() override;
     bool input_settled() override;
@@ -43,6 +45,7 @@ private:
 
     std::optional<staff_console::Stamp> screen_; // The one that has input, or that is not settled yet.
     bool left_ = false, shut_ = false, lost_ = false; // We have left it; the helper has closed it.
+    bool suspending_ = false, let_go_ = false;        // It was asked to let go of everything, and has not answered yet; it has.
     std::uint32_t sent_ = 0, heard_ = 0;         // The last event that went to this helper, and the last one that came back.
     std::deque<InputAnswer> answers_;
 };
