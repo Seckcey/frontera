@@ -274,6 +274,20 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 		ClientID: positiveMilepostID(fields["client_id"]),
 		AgentID:  positiveMilepostID(fields["agent_id"]),
 	}
+	if request.op == "revoke" {
+		d := request.enrollment.Destination
+		n := 3
+		if d.ClientID > 0 {
+			n++
+		}
+		if d.AgentID > 0 {
+			n++
+		}
+		if d.TenantID <= 0 || len(fields) != n || (d.AgentID > 0 && d.ClientID == 0) {
+			return staffTunnelRequest{}, false
+		}
+		return request, true
+	}
 	request.enrollment.Generation = uint64(positiveMilepostID(fields["generation"]))
 	if !request.enrollment.Destination.valid() || request.enrollment.Generation == 0 ||
 		(staffTunnelLeaseDeviceOp(request.op) && request.enrollment.Generation > 1<<60) {

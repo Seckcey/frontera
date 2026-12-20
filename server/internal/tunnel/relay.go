@@ -551,7 +551,20 @@ func isValidWebSocketKey(s string) bool {
 	return err == nil && len(raw) == 16 && base64.StdEncoding.EncodeToString(raw) == s
 }
 
+const PathWake = "/frontera/v2/wake"
+
+// ValidateWakeUpgrade applies the same host, origin and loopback checks without
+// admitting a wake request as a control or media connection.
+func ValidateWakeUpgrade(r *http.Request, host, origin string) int {
+	_, code := validateUpgrade(r, host, origin, true)
+	return code
+}
+
 func validateUpgradeRequest(r *http.Request, expectedHost, expectedOrigin string) (Lane, int) {
+	return validateUpgrade(r, expectedHost, expectedOrigin, false)
+}
+
+func validateUpgrade(r *http.Request, expectedHost, expectedOrigin string, wake bool) (Lane, int) {
 	if r.Method != http.MethodGet {
 		return "", http.StatusMethodNotAllowed
 	}
@@ -573,7 +586,11 @@ func validateUpgradeRequest(r *http.Request, expectedHost, expectedOrigin string
 		return "", http.StatusBadRequest
 	}
 	var lane Lane
+	if wake != (r.RequestURI == PathWake) {
+		return "", http.StatusNotFound
+	}
 	switch r.RequestURI {
+	case PathWake:
 	case PathControl:
 		lane = LaneControl
 	case PathMedia:

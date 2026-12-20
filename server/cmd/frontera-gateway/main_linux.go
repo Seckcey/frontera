@@ -74,6 +74,7 @@ type cliCommand struct {
 }
 
 type gatewayConfig struct {
+	dynamicFleet      bool
 	adminListen       string
 	viewerListen      string
 	hostListen        string
@@ -190,7 +191,9 @@ func runWithEnv(ctx context.Context, args []string, stderr io.Writer, env gatewa
 		HostSocketTarget: cfg.hostSocketTarget,
 	}
 	var staffHandler staffTunnelHandler
-	if len(cfg.additionalDevices) == 0 {
+	if cfg.dynamicFleet {
+		staffHandler, err = managed.NewDynamicFleet(staffConfig)
+	} else if len(cfg.additionalDevices) == 0 {
 		staffHandler, err = env.newStaffHandler(staffConfig)
 	} else {
 		staffHandler, err = managed.NewStaffTunnelFleet(staffConfig, cfg.additionalDevices)
@@ -232,6 +235,9 @@ func runWithEnv(ctx context.Context, args []string, stderr io.Writer, env gatewa
 	var draining atomic.Bool
 	adminHandler := newAdminHandler(staffHandler, &draining)
 	viewerHandler := newAudienceGate(viewerTunnel, &draining)
+	if fleet, ok := staffHandler.(*managed.DynamicFleet); ok {
+		hostTunnel = fleet.HostHandler(hostTunnel, cfg.hostTargetHost)
+	}
 	hostHandler := newAudienceGate(hostTunnel, &draining)
 
 	if !cmd.serve {
@@ -766,6 +772,8 @@ func decodeGatewayConfig(data []byte, configPath string) (gatewayConfig, error) 
 			valid = readPositiveID(&cfg.clientID)
 		case "agent_id":
 			valid = readPositiveID(&cfg.agentID)
+		case "dynamic_fleet":
+			cfg.dynamicFleet, valid = valTok.(bool)
 		case "staff_user_id":
 			valid = readPositiveID(&cfg.staffUserID)
 		default:
@@ -786,7 +794,8 @@ func decodeGatewayConfig(data []byte, configPath string) (gatewayConfig, error) 
 	if _, err := dec.Token(); err != io.EOF {
 		return gatewayConfig{}, errInvalidConfig
 	}
-	if len(seen) != 10 {
+	delete(seen, "dynamic_fleet")
+	if len(seen) != 10 || (cfg.dynamicFleet && len(cfg.additionalDevices) != 0) {
 		return gatewayConfig{}, errInvalidConfig
 	}
 
@@ -1177,7 +1186,8 @@ func newAdminHandler(staffHandler http.Handler, draining *atomic.Bool) http.Hand
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if draining.Load() {
+			capacity, dynamic := staffHandler.(interface{ Ready() bool })
+			if draining.Load() || (dynamic && !capacity.Ready()) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}

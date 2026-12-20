@@ -191,7 +191,9 @@ def links_values(links):
 
 
 def config_values(config):
-    require(isinstance(config, dict) and config.keys() == CONFIG_KEYS, "unexpected gateway config members")
+    require(isinstance(config, dict) and (config.keys() == CONFIG_KEYS or (
+        config.keys() == CONFIG_KEYS | {"dynamic_fleet"} and type(config["dynamic_fleet"]) is bool
+    )), "unexpected gateway config members")
     for key in SCOPE_KEYS:
         value = config[key]
         require(type(value) is int and 1 <= value <= MAX_INT64, "scope identifiers must be positive signed int64")

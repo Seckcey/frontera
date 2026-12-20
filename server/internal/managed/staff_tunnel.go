@@ -37,6 +37,7 @@ const (
 
 // StaffTunnelConfig configures a single-scope v2 staff remote-support control gateway.
 type StaffTunnelConfig struct {
+	slots            chan struct{} // shared only by the dynamic fleet
 	Secret           string
 	Scope            MilepostScope
 	Authority        *tunnel.Authority
@@ -151,6 +152,8 @@ type staffTunnelRetireWork struct {
 // StaffTunnelHandler serves the private authenticated POST /v2/milepost control plane
 // for one pinned staff user and destination.
 type StaffTunnelHandler struct {
+	slots              chan struct{}
+	wake               *fleetWake
 	httpHandler        http.Handler
 	scope              MilepostScope
 	authorityKey       [ed25519.PublicKeySize]byte
@@ -232,6 +235,7 @@ func newStaffTunnelHandler(
 
 	h := &StaffTunnelHandler{
 		scope:              cfg.Scope,
+		slots:              cfg.slots,
 		authorityKey:       authorityKey,
 		authorityPubB64:    base64.RawURLEncoding.EncodeToString(authorityKey[:]),
 		relay:              cfg.Relay,
@@ -253,8 +257,10 @@ func newStaffTunnelHandler(
 		return nil, err
 	}
 	h.httpHandler = httpHandler
-	h.sweepWG.Add(1)
-	go h.sweepLoop()
+	if h.slots == nil {
+		h.sweepWG.Add(1)
+		go h.sweepLoop()
+	}
 	return h, nil
 }
 
@@ -282,6 +288,7 @@ func (h *StaffTunnelHandler) Shutdown(ctx context.Context) error {
 		}
 	}
 	h.closed = true
+	h.closeWakeLocked()
 	now := h.now()
 	h.online = nil
 	h.pendingLease = nil
@@ -429,6 +436,7 @@ func (h *StaffTunnelHandler) expireTimestampsLocked(now time.Time) staffTunnelRe
 		h.pendingLease = nil
 	}
 	if h.online != nil && !now.Before(h.online.expiresAt) {
+		h.closeWakeLocked()
 		h.retiredLease = h.online.staffTunnelAdmission
 		h.online = nil
 		return h.detachAttemptLocked(now, true)
@@ -457,6 +465,9 @@ func (h *StaffTunnelHandler) detachAttemptLocked(now time.Time, preservePreSessi
 		return staffTunnelRetireWork{}
 	}
 	h.attempt = nil
+	if h.slots != nil {
+		<-h.slots
+	}
 	cur.cancelled = true
 	h.voidConsoleReportLocked(cur)
 	if cur.outcome != nil || cur.phase == attemptPhaseCreatingSession {
@@ -576,7 +587,7 @@ func (h *StaffTunnelHandler) dispatch(ctx context.Context, req staffTunnelReques
 		return unavailable
 	}
 	if req.enrollment.Destination != h.scope.Destination ||
-		(!staffTunnelLeaseDeviceOp(req.op) && req.actor != h.scope.StaffID) {
+		(!staffTunnelLeaseDeviceOp(req.op) && (req.actor <= 0 || (h.slots == nil && req.actor != h.scope.StaffID))) {
 		return unavailable
 	}
 
@@ -592,6 +603,7 @@ func (h *StaffTunnelHandler) dispatch(ctx context.Context, req staffTunnelReques
 	case "registration_status":
 		return h.applyRegistrationStatus(ctx, req)
 	case "status":
+		h.wakeForStatus(ctx, req)
 		return h.applyStatus(req)
 	case "connect":
 		return h.applyConnect(ctx, req)
@@ -700,6 +712,7 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 		}
 	}
 	h.online.expiresAt = now.Add(milepostOnlineLifetime)
+	h.signalReportLocked()
 	h.online.awaitingPoll = h.consoleLocked(now, req.enrollment.Generation)
 	cur := h.attempt
 	if !h.online.awaitingPoll && cur != nil && cur.phase == attemptPhaseLaunch &&
@@ -833,6 +846,14 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 
 			admissionRevision: req.admissionRevision,
 		}
+		if h.slots != nil {
+			select {
+			case h.slots <- struct{}{}:
+			default:
+				h.mu.Unlock()
+				return unavailable
+			}
+		}
 		h.attempt = pending
 		h.reserveDestinationLocked()
 		h.mu.Unlock()
@@ -850,6 +871,9 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			h.online.payload != pending.payload || (pending.payload.Console() && !h.online.report.fresh(now)) {
 			if h.attempt == pending {
 				h.attempt = nil
+				if h.slots != nil {
+					<-h.slots
+				}
 				pending.cancelled = true
 				h.voidConsoleReportLocked(pending)
 			}
@@ -1673,9 +1697,9 @@ func (h *StaffTunnelHandler) sanitizeSharedResponse(req staffTunnelRequest, resp
 		case "launch":
 			if resp.Binding != "" || resp.Session != "" || resp.Registration != nil || resp.Bootstrap != nil ||
 				!validLowerHexNonzero(resp.Attempt, milepostAttemptBytes) ||
-				resp.StaffID != h.scope.StaffID ||
+				resp.StaffID <= 0 || (h.slots == nil && resp.StaffID != h.scope.StaffID) ||
 				(resp.Role != RoleAdmin && resp.Role != RoleTech) ||
-				!h.validChallengeResponse(req, resp.Challenge, LaunchDeviceProof) {
+				!h.validChallengeResponse(req, resp.Challenge, LaunchDeviceProof, resp.StaffID) {
 				return unavailable
 			}
 			return staffTunnelResponse{
@@ -1773,7 +1797,7 @@ func (h *StaffTunnelHandler) sanitizeSharedResponse(req staffTunnelRequest, resp
 		if resp.State == "renewal" &&
 			resp.Binding == "" && resp.Attempt == "" && resp.StaffID == 0 && resp.Role == "" &&
 			resp.Session == "" && resp.Registration == nil && resp.Bootstrap == nil &&
-			h.validChallengeResponse(req, resp.Challenge, RenewDeviceProof) {
+			h.validChallengeResponse(req, resp.Challenge, RenewDeviceProof, req.actor) {
 			return staffTunnelResponse{
 				Protocol:  staffTunnelProtocol,
 				State:     "renewal",
@@ -1869,14 +1893,20 @@ func validLowerHexNonzero(encoded string, byteLen int) bool {
 }
 
 func (h *StaffTunnelHandler) validChallengeResponse(
-	req staffTunnelRequest, encoded string, operation DeviceOperation,
+	req staffTunnelRequest, encoded string, operation DeviceOperation, actor StaffID,
 ) bool {
 	if !req.enrollment.valid() || req.enrollment.Destination != h.scope.Destination {
 		return false
 	}
+	if h.slots == nil {
+		actor = h.scope.StaffID
+	}
+	if actor <= 0 {
+		return false
+	}
 	expected := DeviceChallenge{
 		Operation:  operation,
-		StaffID:    h.scope.StaffID,
+		StaffID:    actor,
 		Enrollment: req.enrollment,
 	}
 	if operation == RenewDeviceProof {
