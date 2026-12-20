@@ -74,6 +74,7 @@ export function createStage({ canvas, onPlace, signal }: StageOptions): Stage {
     query.addEventListener('change', () => { watchRatio(); place(); }, { once: true, signal });
   };
   watchRatio();
+  window.addEventListener('scroll', place, { passive: true, signal });
   const watched = new ResizeObserver(place);
   watched.observe(element);
   signal.addEventListener('abort', () => watched.disconnect(), { once: true });

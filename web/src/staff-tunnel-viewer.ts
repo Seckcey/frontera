@@ -755,11 +755,12 @@ function bootStaffTunnelViewer(): void {
         quality.disabled = choice === null;
         quality.title = choice ? 'Picture quality on the desktop' : 'Requires a desktop with picture quality support';
       },
-      onMovement: enabled => {
+      onMovement: (enabled, reason = moveUnavailable) => {
         for (const step of steps) {
-          if (step.getAttribute('aria-disabled') === String(!enabled)) continue;
+          const title = enabled ? step.getAttribute('aria-label')! : reason;
+          if (step.getAttribute('aria-disabled') === String(!enabled) && step.title === title) continue;
           step.setAttribute('aria-disabled', String(!enabled));
-          step.title = enabled ? step.getAttribute('aria-label')! : moveUnavailable;
+          step.title = title;
         }
       },
       onHealth: look => connection?.picture(look),

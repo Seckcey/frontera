@@ -70,9 +70,11 @@ public:
     void hear(UINT message, WPARAM flags) {
         const auto id = GET_POINTERID_WPARAM(flags);
         switch (message) {
-        case WM_POINTERDOWN: case WM_POINTERUPDATE: case WM_POINTERUP: case WM_POINTERCAPTURECHANGED:
-            if (message == WM_POINTERUP || message == WM_POINTERCAPTURECHANGED ||
-                IS_POINTER_CANCELED_WPARAM(flags) || !IS_POINTER_INCONTACT_WPARAM(flags)) active_.erase(id);
+        case WM_POINTERUP: case WM_POINTERLEAVE: case WM_POINTERCAPTURECHANGED:
+            active_.erase(id);
+            break;
+        case WM_POINTERDOWN: case WM_POINTERUPDATE:
+            if (IS_POINTER_CANCELED_WPARAM(flags) || !IS_POINTER_INCONTACT_WPARAM(flags)) active_.erase(id);
             else active_.insert(id);
             break;
         }

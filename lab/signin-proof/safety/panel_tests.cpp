@@ -781,6 +781,9 @@ void viewer_steps() {
     check(contacts.any(), "a pen touching without a promoted click counts");
     contacts.hear(WM_POINTERCAPTURECHANGED, MAKEWPARAM(3, 0));
     check(!contacts.any(), "capture change ends tracking");
+    contacts.hear(WM_POINTERDOWN, MAKEWPARAM(4, POINTER_MESSAGE_FLAG_INCONTACT));
+    contacts.hear(WM_POINTERLEAVE, MAKEWPARAM(4, POINTER_MESSAGE_FLAG_INCONTACT));
+    check(!contacts.any(), "leaving the panel ends tracking even without a pointer up");
     World it;
     it.played->held = false;
     it.shown();
@@ -874,15 +877,34 @@ void viewer_stop() {
             check(it.until([&] { return !it.panel->deciding_step(); }) && World::place().top == before.top, "same-pass Stop down wins");
             SendMessageW(button, WM_LBUTTONUP, 0, MAKELPARAM(12, 12));
         } else {
-            it.panel->move_tab(true, [] { return true; });
-            check(it.until([&] { return !it.panel->deciding_step() && World::place().top > before.top; }), "the viewer moved it");
+            it.panel->move_tab(true, [] {
+                const auto behind = GetWindow(World::window(), GW_HWNDNEXT);
+                return behind && !GetUpdateRect(behind, nullptr, FALSE);
+            });
+            check(it.until([&] { return !it.panel->deciding_step() && World::place().top > before.top; }),
+                  "the viewer moved it with no paint outstanding at the old position");
             const auto previous = WindowFromPoint({stop.left + 12, stop.top + 12});
             wchar_t type[80]{};
             check(previous && GetClassNameW(previous, type, ARRAYSIZE(type)) && std::wstring_view(type) == L"Frontera.PreviousStop",
                   "the old Stop position is still hit-testable above the application");
+            SendMessageW(previous, WM_CLOSE, 0, 0);
+            check(IsWindowVisible(previous), "a close message cannot take the old Stop away");
             SendMessageW(previous, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(stop.left + 12 - before.left, stop.top + 12 - before.top));
         }
         it.ends(PanelLoss::stop, late ? "the old Stop is still heard" : "the held Stop is heard");
+    }
+    for (const auto message : {WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_POINTERDOWN}) {
+        World it;
+        it.played->held = false;
+        it.shown();
+        const auto stop = World::place(panel::stop_id);
+        const auto button = GetDlgItem(World::window(), panel::stop_id);
+        it.panel->move_tab(true, [] { return true; });
+        check(it.until([&] { return !it.panel->deciding_step() && World::place(panel::stop_id).top > stop.top; }), "Stop moved");
+        if (message == WM_POINTERDOWN)
+            SendMessageW(button, message, MAKEWPARAM(1, POINTER_MESSAGE_FLAG_INCONTACT), MAKELPARAM(stop.left + 12, stop.top + 12));
+        else SendMessageW(button, message, MK_LBUTTON, MAKELPARAM(12, 12));
+        it.ends(PanelLoss::stop, "a press routed to the real Stop needs no release while the old position is kept");
     }
 }
 

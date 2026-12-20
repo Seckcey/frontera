@@ -145,14 +145,19 @@ private:
         return panel::local_source(message, source, queued, sent);
     }
 
-    // Stop always uses Windows' own button behavior. Layout gestures must come from the person at the PC.
+    // During a move Windows can route the press to the real Stop but the release elsewhere.
     static LRESULT CALLBACK button_proc(HWND button, UINT message, WPARAM wparam, LPARAM lparam) {
         const auto panel = reinterpret_cast<Panel*>(GetWindowLongPtrW(GetParent(button), GWLP_USERDATA));
         if (!panel) return DefWindowProcW(button, message, wparam, lparam);
+        if (button == panel->controls_.stop && panel->previous_ &&
+            (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_POINTERDOWN)) {
+            panel->press(button);
+            return 0;
+        }
         if (button != panel->controls_.stop && panel->pointer(button, message, wparam, lparam)) return 0;
         if (message == WM_KEYDOWN && button == panel->focused()) {
             const bool local = panel->take_input(button, message, wparam, lparam) == PanelInput::keyboard;
-            if (wparam == VK_RETURN || (wparam == VK_SPACE && button != panel->controls_.stop)) {
+            if (wparam == VK_RETURN || (wparam == VK_SPACE && (button != panel->controls_.stop || panel->previous_))) {
                 if (button == panel->controls_.stop || (!(lparam & (1L << 30)) && local)) panel->press(button);
                 return 0;
             }
@@ -531,6 +536,7 @@ private:
         const auto panel = reinterpret_cast<Panel*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (!panel || panel->previous_ != window) return DefWindowProcW(window, message, wparam, lparam);
         switch (message) {
+        case WM_CLOSE: return 0;
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_PAINT: {
             PAINTSTRUCT paint{};
@@ -584,7 +590,8 @@ private:
         RECT actual{};
         return previous_ && SetWindowPos(previous_, window_, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW) &&
                GetWindow(previous_, GW_HWNDPREV) == window_ && IsWindowVisible(previous_) && GetWindowRect(previous_, &actual) &&
-               actual.left == box.left && actual.top == box.top && actual.right == box.right && actual.bottom == box.bottom;
+               actual.left == box.left && actual.top == box.top && actual.right == box.right && actual.bottom == box.bottom &&
+               UpdateWindow(previous_); // Paint while the real tab still covers it.
     }
 
     void viewer_step(bool input) {

@@ -44,6 +44,7 @@ const CHANGED_WHILE_TYPING = 'Windows changed the sign-in screen while you were 
 const CHECK_SIGN_IN = 'Check the sign-in screen before continuing. Some keys may not have arrived. Click the screen to control it.';
 export const SLOW = 'Connection is slow. Waiting for the picture…';
 export const PAUSED = 'Keyboard and mouse are paused until the connection recovers.';
+const MOVING = 'Stop tab move requested. Keyboard and mouse paused.';
 
 // A pause that is over by then is not worth a word. The host needs this long at least to say that it listens again.
 const TELL_PAUSE_MS = 400;
@@ -60,7 +61,7 @@ export interface ConsoleViewOptions {
   readonly onLook: (look: LineLook) => void; // `paused`: nothing is typed. `slow`: the picture is old. `covered`: it must not be seen any more.
   // The computer's screen, and how large the picture of it is that came. Nothing between screens.
   readonly onSize: (screen: PictureSize | null, picture: PictureSize | null) => void;
-  readonly onMovement?: (enabled: boolean) => void;
+  readonly onMovement?: (enabled: boolean, reason?: string) => void;
   readonly onHealth?: (look: LineLook) => void; // Even a short pause that does not need a banner.
   readonly onQuality?: (choice: PictureQuality | null) => void; // Null while the displayed desktop has no offer.
   // How many pixels of the display the picture takes. Without it, as many as the picture has.
@@ -183,7 +184,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
         lettingGo = false;
       }
     }
-    options.onMovement?.(canMove && !pendingMove && typing);
+    const reason = pendingMove ? MOVING : typing ? undefined : PAUSED;
+    options.onMovement?.(canMove && !reason, canMove ? reason : undefined);
     pausedAt = seen === 'paused' ? pausedAt ?? now : null;
     untold = pausedAt !== null && now - pausedAt < TELL_PAUSE_MS;
     const next = stalled && !shown ? 'covered' : untold ? 'live' : seen;
@@ -215,7 +217,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (!current) return options.onStatus(waitedLong ? explain(before) : before === null && !switched ? 'Waiting for remote screen…' : 'Switching screens…');
     if (current.kind === 'uac') return options.onStatus(APPROVAL);
     if (!shown) return options.onStatus('Waiting for remote screen…');
-    if (pendingMove) return options.onStatus('Stop tab move requested. Keyboard and mouse paused.');
+    if (pendingMove) return options.onStatus(MOVING);
     const active = input.isInputActive();
     if (active) {
       pageChanged = false;
@@ -433,7 +435,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     // A move interrupts proof and starts a new screen. A picture in flight can cross
     // the request. Wait for the capture after its receipt before reporting no change.
     pendingMove = 2;
-    options.onMovement?.(false);
+    options.onMovement?.(false, MOVING);
     refreshStatus();
   };
 
@@ -464,7 +466,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     line.painted(drawn, answered);
     if (pendingMove && --pendingMove === 0) {
       controlSince = answered;
-      note = 'Stop tab did not move. Click the screen to resume control.';
+      note = 'Stop tab did not move. The pointer may be too close. Click the screen to resume control. Move the pointer away from the tab and try again.';
     }
     if (!shown) {
       controlSince = drawn;

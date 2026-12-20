@@ -2243,6 +2243,18 @@ test('no pixel is mixed with another one when the page is enlarged after it was 
   }
 });
 
+test('a page scroll realigns the picture when the stage moves by part of a pixel without resizing', async ({ page }) => {
+  await consolePage(page);
+  await showLines(page, 800, 600, 1, false);
+  const offset = await page.evaluate(() => {
+    document.getElementById('ft-stage')!.style.top = `${0.5 / devicePixelRatio}px`;
+    window.dispatchEvent(new Event('scroll'));
+    const top = document.getElementById('ft-screen')!.getBoundingClientRect().top * devicePixelRatio;
+    return Math.abs(top - Math.round(top));
+  });
+  expect(offset).toBeLessThan(0.05);
+});
+
 test('a 1.33.10 desktop receives painted and cleared receipts but no quality preference across switches', async ({ page }) => {
   await consolePage(page);
   await showLines(page, 800, 600, 1, false);
@@ -2273,6 +2285,7 @@ test('only a current movement offer enables the Stop tab arrows by keyboard and 
   await showLines(page, 800, 600, 2, false, true, true);
   await up.press('Enter');
   await expect(down).toBeDisabled();
+  expect(await down.getAttribute('title')).toContain('Stop tab move requested');
   await expect(page.locator('#ft-status')).toContainText('Stop tab move requested');
   await page.locator('#ft-screen').click();
   await page.keyboard.press('ArrowRight');
@@ -2316,6 +2329,7 @@ test('held Enter cannot repeat a tab step after a refusal, silence or a switch',
   expect(await picture(4)).toBe('ack');
   await expect(up).toBeEnabled();
   await expect(status).toContainText('Stop tab did not move');
+  await expect(status).toContainText('The pointer may be too close. Click the screen to resume control. Move the pointer away from the tab and try again.');
   await page.keyboard.down('Enter');
   expect(await count()).toBe(1);
   await page.keyboard.up('Enter');
@@ -2334,7 +2348,9 @@ test('held Enter cannot repeat a tab step after a refusal, silence or a switch',
 
 test('the indicator omits hidden time and reports a host pause before the banner appears', async ({ page }) => {
   await consolePage(page);
-  await showLines(page, 800, 600, 1, false);
+  await showLines(page, 800, 600, 1, false, true, true);
+  const up = page.getByRole('button', { name: 'Move Stop tab up' });
+  await expect(up).toBeEnabled();
   const health = page.locator('#ft-connection');
   const state = await harness(page, h => {
     h.renewed(63);
@@ -2344,6 +2360,8 @@ test('the indicator omits hidden time and reports a host pause before the banner
     return [good, label(), document.getElementById('ft-root')!.dataset.line ?? null];
   });
   expect(state).toEqual(['Good', 'Unsteady', null]);
+  await expect(up).toBeDisabled();
+  expect(await up.getAttribute('title')).toContain('Keyboard and mouse are paused');
   await expect(page.locator('#ft-delay')).toContainText('Frontera service (not the computer) took 63 ms');
   const visibility = (hidden: boolean) => page.evaluate(hidden => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
@@ -2448,10 +2466,20 @@ test('a rough picture turns sharp in its place, without a flash', async ({ page 
 });
 
 test('a silent line moves nothing on the page and leaves the keyboard where it was', async ({ page }) => {
+  const freshPair = (first: number) => page.evaluate(async first => {
+    const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
+    const jpeg = new Uint8Array(await h.makeQuadrantJpeg(1_280, 720));
+    for (const sequence of [first, first + 1]) {
+      const acks = h.consoleSent().filter((it) => it === 'ack').length;
+      h.console({ op: 'frame', generation: 1, mapping: 1, frame: new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(sequence)]), jpeg });
+      while (h.consoleSent().filter((it) => it === 'ack').length === acks) await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }, first);
   for (const width of [1_320, 700]) {
     await page.setViewportSize({ width, height: 800 });
     await consolePage(page);
     await showLines(page, 1_280, 720);
+    await freshPair(48); // Preparing the tiles can itself take longer than the silence limit.
     await page.locator('#ft-screen').click();
     const status = page.locator('#ft-status');
     const root = page.locator('#ft-root');
@@ -2472,15 +2500,7 @@ test('a silent line moves nothing on the page and leaves the keyboard where it w
     await page.evaluate(() => { document.getElementById('ft-scroll')!.scrollTop = 0; });
 
     // Two pictures close together, and everything is as it was.
-    await page.evaluate(async () => {
-      const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
-      const jpeg = new Uint8Array(await h.makeQuadrantJpeg(1_280, 720));
-      for (const sequence of [50, 51]) {
-        const acks = h.consoleSent().filter((it) => it === 'ack').length;
-        h.console({ op: 'frame', generation: 1, mapping: 1, frame: new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(sequence)]), jpeg });
-        while (h.consoleSent().filter((it) => it === 'ack').length === acks) await new Promise((resolve) => setTimeout(resolve, 5));
-      }
-    });
+    await freshPair(50);
     await expect(root).not.toHaveAttribute('data-line', /./);
     expect(await cover.evaluate(it => getComputedStyle(it).transitionDuration)).toBe('0s');
     await expect(status).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
