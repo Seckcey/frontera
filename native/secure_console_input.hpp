@@ -154,6 +154,10 @@ public:
     virtual agent_link::Keys read(Desktop desktop) = 0; // Nobody can say it when the input is on another desktop than this one.
 };
 std::unique_ptr<KeyWatch> windows_keys();
+// The same, but never sooner than this after the last time was over. Looks in between say that nobody has asked. The time of a look says
+// when its desktop was looked at first, and the keyboard can come a good while after that.
+inline constexpr std::uint64_t key_pace_us = 100'000;
+std::unique_ptr<KeyWatch> paced_keys(std::unique_ptr<KeyWatch> watch, std::function<std::uint64_t()> clock);
 // All of them, when the same complete access was there from before the first one until after the last one.
 agent_link::Keys keys_held(const std::function<KeyAccess()>& access, const std::function<bool(int key)>& down);
 

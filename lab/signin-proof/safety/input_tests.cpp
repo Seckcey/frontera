@@ -1315,6 +1315,161 @@ void watching() {
     }
 }
 
+// Two looks count as two only when there was time between them. The clock of a look does not show that, because the keyboard is asked
+// last, and Windows can take its time with everything before it.
+void pace() {
+    using agent_link::Keys;
+    struct Asked final : KeyWatch {
+        std::uint64_t* now;
+        std::uint64_t takes = 0;
+        Keys says = Keys::clear;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> scans; // From and to.
+        explicit Asked(std::uint64_t* clock) : now(clock) {}
+        Keys read(Desktop) override { const auto began = *now; *now += takes; scans.emplace_back(began, *now); return says; }
+    };
+    std::uint64_t now = 5'000'000;
+    auto made = std::make_unique<Asked>(&now);
+    auto& asked = *made;
+    const auto keyboard = paced_keys(std::move(made), [&] { return now; });
+    for (const auto says : {Keys::clear, Keys::down, Keys::unknown}) // Whatever it has said, the next one waits.
+        for (const std::uint64_t takes : {std::uint64_t{0}, std::uint64_t{300}, std::uint64_t{180'000}}) {
+            now += 1'000'000;
+            asked.says = says;
+            asked.takes = takes;
+            const auto before = asked.scans.size();
+            const auto name = std::to_string(static_cast<int>(says)) + " after " + std::to_string(takes) + " us";
+            check(keyboard->read(Desktop::winlogon) == says && asked.scans.size() == before + 1, "the keyboard is asked, " + name);
+            const auto over = now;
+            for (const std::uint64_t later : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{60'000}, std::uint64_t{99'999}}) {
+                now = over + later;
+                check(keyboard->read(Desktop::winlogon) == Keys::not_read && asked.scans.size() == before + 1 && now == over + later, "nobody asks so soon again, and the look says so, " + name);
+            }
+            check(keyboard->read(Desktop::other) == Keys::unknown && asked.scans.size() == before + 1, "on no desktop of ours nobody can say it, and that needs no question, " + name);
+            now = over + 100'000;
+            check(keyboard->read(Desktop::standard) == says && asked.scans.size() == before + 2, "a tenth of a second after the last one was over it is asked again, also on another desktop, " + name);
+        }
+    std::mt19937 random(52); // Looks at any pace, each with any delay.
+    asked.scans.clear();
+    for (int at = 0; at < 3'000; ++at) {
+        now += random() % 90'000;
+        asked.takes = random() % 4 ? random() % 400 : random() % 250'000;
+        static_cast<void>(keyboard->read(random() % 9 ? Desktop::standard : Desktop::other));
+    }
+    bool apart = true;
+    for (std::size_t at = 1; at < asked.scans.size(); ++at) apart = apart && asked.scans[at].first - asked.scans[at - 1].second >= 100'000;
+    check(apart && asked.scans.size() > 300, "never two within a tenth of a second, and still often: " + std::to_string(asked.scans.size()));
+}
+
+// On a lock or sign-in screen a click goes down and up in one step, like a key. Windows can open another page or desktop at any moment
+// of it, and then nobody could let go of a button that is still down: the session ended in doubt with the very first click.
+void clicks() {
+    for (const auto kind : {ScreenKind::sign_in, ScreenKind::locked})
+        for (int button = 0; button < 3; ++button) {
+            const auto down = "+b" + std::to_string(button), up = "-b" + std::to_string(button), both = down + " " + up;
+            const auto name = std::string(kind == ScreenKind::locked ? "the curtain" : "the sign-in page") + ", button " + std::to_string(button);
+            const auto point = [&](World& it) { // Where the click will be. Only the click itself is looked at after this.
+                it.say(World::move(0, 0));
+                check(it.outcome() == InputOutcome::delivered, "the technician points somewhere, " + name);
+                it.clear();
+            };
+            const auto clean = [&](World& it, const std::string& what) {
+                const auto account = it.settled();
+                check(account.held == 0 && account.inputs_released && !account.delivery_doubted && account.started == account.finished, what + ": nothing is down and nothing is in doubt, " + name);
+            };
+            {
+                World it(kind);
+                point(it);
+                for (int round = 0; round < 3; ++round) {
+                    it.clear();
+                    it.say(World::button(button, true));
+                    check(it.took(InputPlacement::same) && it.typed() == both && it.input->account().held == 0, "down and up in one step, " + name);
+                    it.say(World::move(0, 0)); // A hand is never quite still.
+                    it.say(World::button(button, false));
+                    check(it.took(InputPlacement::same) && it.typed() == both + " m0,0" && !it.input->ended(), "its end comes later and is used up, without a second one for Windows, " + name);
+                }
+                check(it.input->account().started == 7, "the account counts each click once, " + name);
+                clean(it, "three clicks");
+                it.say(World::button(button, true));
+                it.say("{\"type\":\"release\"}");
+                check(it.outcome() == InputOutcome::delivered && it.typed().ends_with(both) && !it.input->ended(), "there is nothing to let go of, " + name);
+            }
+            for (const auto moment : {InputStage::after_delivery, InputStage::queued}) { // Windows opens the next page with the click itself, or before its end has come.
+                World it(kind);
+                point(it);
+                const bool at_once = moment == InputStage::after_delivery;
+                if (at_once) it.stage->at = [&](InputStage here) { if (here == InputStage::after_delivery) it.stage->screen = 2; };
+                it.say(World::button(button, true));
+                check(it.took(at_once ? InputPlacement::closed : InputPlacement::same) && it.typed() == both, "Windows has taken the whole click, " + name);
+                if (!at_once) it.stage->screen = 2;
+                it.say(World::button(button, false));
+                check(it.outcome() == (at_once ? InputOutcome::refused : InputOutcome::delivered) && it.typed() == both && it.only_here(), "and nothing of it ever reaches the next one, " + name);
+                check(it.input->ended() == at_once, "a page that is gone is over, " + name);
+                clean(it, at_once ? "a click that opens the next page" : "a page that changes under a click");
+            }
+            for (const std::string then : {"all", "nothing", "gone"}) { // Windows takes only its beginning. Then it takes the rest, nothing more, or its desktop goes away.
+                World it(kind);
+                point(it);
+                it.stage->takes = 1;
+                it.stage->at = [&](InputStage here) { if (here == InputStage::after_delivery) { if (then == "gone") it.stage->screen = 2; else it.stage->takes = then == "all" ? 1'000 : 0; } };
+                it.say(World::button(button, true));
+                if (then == "all") {
+                    check(it.took(InputPlacement::unanswered) && it.typed() == both, "half a click is let go at once, " + name);
+                    clean(it, "half a click");
+                } else {
+                    check(it.outcome() == InputOutcome::unknown && it.typed() == down, "a button that is still down is never called up, " + then + ", " + name);
+                    const auto account = it.settled();
+                    check(account.held == 1 && !account.inputs_released && account.delivery_doubted, "and stays in the account, " + then + ", " + name);
+                }
+                check(it.input->ended(), "and the technician looks again, " + name);
+            }
+            {
+                World it(kind);
+                point(it);
+                it.stage->takes = 0;
+                it.say(World::button(button, true));
+                check(it.outcome() == InputOutcome::refused && it.typed().empty() && it.input->ended(), "none of it is a clear no, " + name);
+                clean(it, "no click");
+                World held(kind);
+                point(held);
+                held.stage->down.push_back({Stroke::Kind::button, static_cast<std::uint16_t>(button), false, false, 0, 0});
+                held.say(World::button(button, true));
+                check(held.outcome() == InputOutcome::refused && held.typed().empty(), "somebody at the computer holds this very button, " + name);
+            }
+        }
+    { // On a desktop it is held as before, because that is how things are dragged. Nothing is assumed about a button whose desktop is gone.
+        World it(ScreenKind::ordinary);
+        it.say(World::move(0, 0));
+        it.say(World::button(0, true));
+        it.say(World::move(65'535, 65'535));
+        check(it.outcome() == InputOutcome::delivered && it.typed() == "m0,0 +b0 m1919,1079" && it.input->account().held == 1, "a button is held while something is dragged");
+        it.say(World::button(0, false));
+        check(it.outcome() == InputOutcome::delivered && it.typed() == "m0,0 +b0 m1919,1079 -b0" && it.settled().inputs_released, "until it is let go there");
+        it.say(World::button(0, true));
+        check(it.outcome() == InputOutcome::delivered, "held again");
+        it.stage->screen = 2;
+        it.say(World::button(0, false));
+        check(it.outcome() == InputOutcome::unknown && it.settled().delivery_doubted && it.input->account().held == 1, "and when its desktop is gone, nobody says that it is up");
+    }
+}
+
+// The media peer keeps its own books about what is held, by the same rule as this helper. It asks the action, and never the helper.
+void same_books() {
+    for (const auto kind : {ScreenKind::sign_in, ScreenKind::locked, ScreenKind::ordinary}) {
+        const bool ordinary = kind == ScreenKind::ordinary;
+        std::vector<std::string> presses{World::button(0, true), World::button(1, true), World::button(2, true), World::key("Enter", 13), World::key("Backspace", 8), World::key("ArrowLeft", 37), World::key(" ", 32)};
+        if (kind != ScreenKind::locked) presses.push_back(World::key("a", 65));
+        if (ordinary) presses.push_back(World::key("Shift", 16));
+        for (const auto& press : presses) {
+            World it(kind);
+            it.say(World::move(0, 0));
+            it.say(press);
+            check(it.outcome() == InputOutcome::delivered, "pressed: " + press);
+            const auto action = staff_console::read_action({reinterpret_cast<const std::uint8_t*>(press.data()), press.size()});
+            check(action && action->tap(ordinary) == (it.input->account().held == 0), std::string("both sides agree whether this is held, ") + (ordinary ? "on a desktop: " : "on a lock or sign-in screen: ") + press);
+        }
+    }
+}
+
 // A click belongs to the place where the technician has pointed last, and to no other one.
 void pointing() {
     for (const auto kind : {ScreenKind::ordinary, ScreenKind::locked}) {
@@ -1591,6 +1746,20 @@ void lanes() {
         it.fence();
         check(it.until([&] { return it.lane->settled(); }) && last(it).work_settled && last(it).inputs_released && !last(it).delivery_doubted && !it.lane->account().delivery_doubted, "which settles without any doubt");
     }
+    { // The first click on the curtain. Windows opens the sign-in page before the technician's finger is up again.
+        Lane it(ScreenKind::locked);
+        it.permit();
+        it.show();
+        it.say(World::move(0, 0));
+        it.say(World::button(0, true));
+        check(it.until([&] { return it.count(Op::result) == 2; }) && last(it).outcome == InputOutcome::delivered && last(it).placement == InputPlacement::same, "the click is delivered");
+        it.it.stage->screen = 2;
+        it.lane->withdraw(*it.it.now); // The helper has seen the other desktop.
+        it.say(World::button(0, false)); // The peer has not.
+        it.fence();
+        check(it.until([&] { return it.lane->settled(); }) && last(it).op == Op::released && last(it).work_settled && last(it).inputs_released && !last(it).delivery_doubted, "the screen settles, and no button is in doubt");
+        check(it.it.typed() == "m0,0 +b0 -b0" && it.it.only_here(), "which went up where it went down");
+    }
     { // The line is silent, two times on one screen.
         Lane it(ScreenKind::ordinary);
         it.permit();
@@ -1819,6 +1988,9 @@ int main(int count, char** values) {
         silence();
         receipts();
         watching();
+        pace();
+        clicks();
+        same_books();
         pointing();
         cleanup();
         lanes();

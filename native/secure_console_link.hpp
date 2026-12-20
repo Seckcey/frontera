@@ -66,8 +66,9 @@ enum class Panel : std::uint8_t { none, starting, visible, lost };
 enum class PanelEnd : std::uint8_t { none, stop, closed, covered, broken, hung, destroyed };
 
 // Whether any key or mouse button is down in this session, whoever holds it. Never which one. Windows gives the same answer for a key
-// that is up and for a question that it refuses, so "clear" is said only when it can not have refused.
-enum class Keys : std::uint8_t { unknown, down, clear };
+// that is up and for a question that it refuses, so "clear" is said only when it can not have refused. Not read means that nobody has
+// asked for this look, because the last time was only just before. So two looks that say something are always of two different moments.
+enum class Keys : std::uint8_t { unknown, down, clear, not_read };
 
 // What became of the one event that wakes a display.
 enum class Wake : std::uint8_t { none, sent, late, other_screen, screen_saver, unknown, refused, display_on, unlocked };
@@ -103,7 +104,7 @@ struct Message {
     bool delivery_doubted = false;                    // account: something went down, or may have, that nobody can account for. Never because of a whole tap
     Panel panel{};                                    // look
     std::uint64_t panel_sequence = 0, panel_at = 0;   // look: the panel's own last proof, and when that was
-    Keys keys{};                                      // look: of the same moment and the same desktop
+    Keys keys{};                                      // look: of the same moment and the same desktop, or not read for this one
     PanelEnd panel_end{};                             // panel_end, with the helper, its last look or zero, and the time
     bool on = false;                                  // keep; display: it is being kept on
     Wake woken{};                                     // display

@@ -76,9 +76,9 @@ constexpr auto walk = [](auto& f, auto& m) {
     case Op::look: {
         bool shown = m.display.has_value();
         if (!moment(m.look) || !moment(m.at) || !f.number(m.session) || !choice(f, m.desktop, 2) || !yes(m.ui_access) || !yes(shown)) return false;
-        if (!shown) return walk_panel() && choice(f, m.keys, 2);
+        if (!shown) return walk_panel() && choice(f, m.keys, 3);
         if constexpr (!std::is_const_v<std::remove_reference_t<decltype(m)>>) if (!m.display) m.display.emplace();
-        return walk_display(f, *m.display) && walk_panel() && choice(f, m.keys, 2);
+        return walk_display(f, *m.display) && walk_panel() && choice(f, m.keys, 3);
     }
     case Op::page: return moment(m.sequence) && moment(m.look) && moment(m.at) && f.number(m.page_revision) && choice(f, m.comparison, 3);
     case Op::account:

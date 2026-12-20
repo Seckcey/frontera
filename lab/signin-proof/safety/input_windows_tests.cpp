@@ -122,6 +122,8 @@ void watching() {
         }
         std::cout << "the keyboard could be watched in " << told << " of " << rounds << " looks, " << all / rounds << " us each, the slowest " << slowest << " us\n";
         check(all / rounds < 10'000, "and a look at it takes a small part of the pace of the looks");
+        const auto paced = paced_keys(windows_keys(), now_us); // As the helper has it.
+        check(paced->read(facts->desktop) != agent_link::Keys::not_read && paced->read(facts->desktop) == agent_link::Keys::not_read, "and it is not asked two times in a row");
     }).join();
 }
 
