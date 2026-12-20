@@ -119,6 +119,9 @@ public:
     // How old a picture may get, from before it is taken. It also needs leave at every step, without a gap since then. That leave is
     // never older than `fresh_us`, so what is given out was seen in front within that time.
     static constexpr std::uint64_t picture_us = 500'000;
+    // For how long the panel goes on saying that the technician can control this PC, after leave has ended. One screen follows another
+    // in less time than that, and the words do not change back and forth meanwhile.
+    static constexpr std::uint64_t control_rests_us = 3'000'000;
 
     struct Attachment {                   // What the Agent's Open brings.
         std::shared_ptr<void> owner;      // Whatever keeps the two below alive. First, so that it goes last.
@@ -128,7 +131,8 @@ public:
         std::function<bool()> input_cancelled; // The Agent wants nothing typed or clicked now. Asked on any thread.
         std::shared_ptr<PanelPort> panel; // The Stop panel of an ordinary helper. Any other one has none.
     };
-    using Attach = std::function<Attachment(const agent_link::Message& open)>;
+    // The second one is what the Stop panel asks, from its own thread: whether the Agent lets the technician type and click here.
+    using Attach = std::function<Attachment(const agent_link::Message& open, std::function<bool()> control)>;
     using Clock = std::function<std::uint64_t()>;
 
     ConsoleHelper(AgentPort& agent, Attach attach, std::unique_ptr<ScreenSource> source, Clock clock, std::unique_ptr<DisplayPort> display = nullptr,
@@ -183,6 +187,9 @@ private:
     std::uint32_t breaks_ = 0; // Of the panel, as far as they have been dealt with.
     std::uint32_t breaks_told_ = 0; // The Agent knows about these.
     PanelLoss panel_told_ = PanelLoss::none; // How the Agent was told that the panel ended. It can be told once.
+    // Until when the panel says that the technician has control. Zero until the Agent has said so.
+    static constexpr std::uint64_t while_permitted = ~std::uint64_t{0};
+    std::shared_ptr<std::atomic<std::uint64_t>> control_until_ = std::make_shared<std::atomic<std::uint64_t>>(0);
 
     std::mutex looks_lock_;
     std::vector<std::optional<Look>> arrived_;

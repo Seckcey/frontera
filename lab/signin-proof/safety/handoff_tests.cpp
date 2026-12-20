@@ -64,7 +64,8 @@ public:
     bool hangs = false;
     std::function<void()> at_close; // Somebody is faster than the end.
     void beat(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.beat = at; }
-    void prove(std::uint64_t at) { const std::scoped_lock held(lock_); evidence_.state = PanelState::visible; evidence_.at = evidence_.beat = at; evidence_.quiet = interruptions_; ++evidence_.sequence; }
+    std::function<bool()> control; // What the real one asks before every proof, and then shows.
+    void prove(std::uint64_t at) { const bool says = control && control(); const std::scoped_lock held(lock_); evidence_.control = says; evidence_.state = PanelState::visible; evidence_.at = evidence_.beat = at; evidence_.quiet = interruptions_; ++evidence_.sequence; }
     void doubt() { ++interruptions_; const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::starting; }
     void lose(PanelLoss why) { ++interruptions_; const std::scoped_lock held(lock_); if (evidence_.state == PanelState::visible) ++evidence_.breaks; evidence_.state = PanelState::lost; evidence_.loss = why; }
 
@@ -111,13 +112,13 @@ template <class M> struct End final : LinkPort<M> {
     bool failed() const override { return cut; }
 };
 
-// A keyboard that only notes what arrives. Shift, as a key, is all that these tests need.
+// A keyboard that only notes what arrives. Shift and the digits are all that these tests need.
 struct Noted { std::mutex lock; std::string all; std::string read() { const std::scoped_lock held(lock); return all; } };
 struct Desk final : InputDesk {
     struct Keys final : Keyboard {
-        std::optional<Place> find(wchar_t) const override { return std::nullopt; }
+        std::optional<Place> find(wchar_t digit) const override { return Place{static_cast<std::uint16_t>(digit), false, false}; }
         std::uint16_t scan(std::uint16_t key) const override { return key; }
-        std::optional<wchar_t> gives(std::uint16_t, std::uint16_t, bool) const override { return std::nullopt; }
+        std::optional<wchar_t> gives(std::uint16_t key, std::uint16_t, bool) const override { return static_cast<wchar_t>(key); }
     };
     std::shared_ptr<Noted> noted;
     explicit Desk(std::shared_ptr<Noted> on) : noted(std::move(on)) {}
@@ -144,6 +145,7 @@ struct Told final : ConsoleInput {
     bool dispatch(const InputDispatch&) override { return false; }
     void withdraw() override {}
     void suspend() override {}
+    void resume() override {}
     void fence(const InputFence&) override {}
     std::optional<InputResult> completed() override { return std::nullopt; }
     InputAccount account() const override { return said; }
@@ -162,6 +164,8 @@ struct World {
     std::unique_ptr<staff_peer::SharedHelper> peer;
     bool ordinary = true, gives_panel = true, beating = true, proving = true, looking = true, permitting = true;
     bool types = false; // The technician may type as well.
+    bool signs_in = false; // A protected helper, on the sign-in page.
+    std::function<bool()> control; // As the panel gets it.
     std::uint64_t revision = 0, look = 0;
     staff_console::Stamp stamp{1, 1};
     std::vector<AgentMessage> heard;
@@ -170,7 +174,8 @@ struct World {
     explicit World(bool is_ordinary = true, bool with_panel = true, std::unique_ptr<ConsoleInput> input = nullptr) : ordinary(is_ordinary), gives_panel(with_panel) {
         helper_end.from = agent.to = &agent_out;
         helper_end.to = agent.from = &agent_in;
-        helper = std::make_unique<ConsoleHelper>(helper_end, [this](const AgentMessage& open) {
+        helper = std::make_unique<ConsoleHelper>(helper_end, [this](const AgentMessage& open, std::function<bool()> asks) {
+            control = panel->control = std::move(asks);
             ConsoleHelper::Attachment made;
             check(open.session == session, "Open names the session");
             auto end = std::make_unique<End<SlotMessage>>();
@@ -215,7 +220,13 @@ struct World {
         made.stamp = stamp;
         made.layout = 1;
         made.kind = kind;
-        if (types) {
+        if (signs_in) { // A page is only compared until it has a name.
+            const auto* compared = last(AgentOp::page);
+            made.context = 1;
+            made.page_revision = compared ? compared->page_revision : 0;
+            if (!made.page_revision) made.stamp = {};
+        }
+        if (types && made.stamp.mapping) {
             made.control = true;
             made.manifest.fill(1);
             made.viewer.fill(2);
@@ -250,14 +261,14 @@ struct World {
             if (looking) see();
             step();
             const auto* seen = last(AgentOp::look);
-            if (permitting && seen && seen->panel == agent_link::Panel::visible) agent.send(permission());
+            if (permitting && seen && (signs_in || seen->panel == agent_link::Panel::visible)) agent.send(permission(signs_in ? ScreenKind::sign_in : ScreenKind::ordinary));
         }
         step();
         Sleep(1);
     }
     bool until(auto&& reached, int turns = 100) { for (int at = 0; at < turns; ++at) { if (reached()) return true; turn(); } return reached(); }
     void run(std::uint64_t time) { for (const auto end = *now + time; *now < end;) turn(); }
-    CaptureAsk wanted() { return {stamp, ++number, 0, 1, width, height, stage->front, false}; }
+    CaptureAsk wanted() { return {stamp, ++number, signs_in ? 1u : 0u, 1, width, height, stage->front, signs_in}; }
     std::uint32_t number = 0;
     // One picture, or none.
     bool picture(int turns = 100) {
@@ -598,8 +609,120 @@ void covered() {
     check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == agent_link::PanelEnd::covered, "only then the desktop's part is over");
 }
 
-// A question about the keyboard that never comes back. The keys are accounted for without it, so the account waits for nothing. It only
-// names it, and then the Agent replaces this helper.
+// What the Stop tab says. It goes by what the Agent allows on this screen, and not by every moment without leave.
+void words() {
+    const auto noted = std::make_shared<Noted>();
+    const auto now = std::make_shared<std::shared_ptr<std::atomic<std::uint64_t>>>();
+    World it(true, true, console_input([noted] { return std::make_unique<Desk>(noted); }, [] { return std::unique_ptr<FocusSource>(); }, [now] { return *now ? (*now)->load() : 0; },
+                                       [](const auto&, auto, const auto&) { return true; }));
+    *now = it.now;
+    const auto next = [&] { ++it.stamp.generation; ++it.stamp.mapping; it.proving = it.permitting = true; };
+    const auto taken_back = [&] { it.permitting = false; it.revoke(); it.step(); };
+    it.permitting = false;
+    it.run(300'000);
+    check(it.control && !it.control() && it.last(AgentOp::look)->panel == agent_link::Panel::visible, "before the Agent has said anything, the technician can only look");
+    it.permitting = true;
+    it.run(300'000);
+    check(it.picture() && !it.control(), "also when the Agent lets him only look, as while an old key is still open");
+    taken_back();
+    check(!it.control(), "and afterwards");
+
+    it.types = true;
+    next();
+    check(it.until([&] { return it.control(); }, 30), "control is said as soon as the Agent allows it");
+    for (int round = 0; round < 3; ++round) { // Covered, or another screen. All of that is over in a moment.
+        if (round % 2) { it.proving = false; it.panel->doubt(); }
+        taken_back();
+        bool same = true;
+        for (const auto end = *it.now + 2'500'000; *it.now < end; it.turn()) same = same && it.control();
+        check(same, "a short break changes no words");
+        next();
+        it.run(300'000);
+        check(it.control() && it.picture(), "and then it goes on");
+    }
+    taken_back();
+    const auto began = it.now->load();
+    check(it.until([&] { return !it.control(); }, 400) && *it.now - began >= 2'990'000 && *it.now - began <= 3'050'000, "without leave it is looking only again, after three seconds");
+    check(!it.until([&] { return it.control(); }, 100), "for as long as that lasts");
+    next();
+    it.run(300'000);
+    check(it.control(), "control again");
+    taken_back();
+    it.types = false;
+    next();
+    it.permitting = false;
+    it.see();
+    it.step();
+    it.panel->prove(*it.now);
+    it.agent.send(it.permission());
+    it.step();
+    check(!it.control(), "and a screen that is only for looking says so at once");
+
+    // Nobody types before whoever sits there can read it. The panel looks ten times a second, and leave can come in between.
+    World strict(true, true, console_input([noted] { return std::make_unique<Desk>(noted); }, [] { return std::unique_ptr<FocusSource>(); }, [now] { return (*now)->load(); },
+                                           [](const auto&, auto, const auto&) { return true; }));
+    *now = strict.now;
+    strict.types = true;
+    const auto says = std::exchange(strict.panel->control, [] { return false; }); // It has not written it down yet.
+    check(strict.picture() && strict.control(), "leave is there, and a picture is shown");
+    std::uint32_t events = 0;
+    const auto shift = [&] {
+        ++events;
+        check(strict.peer->painted(strict.stamp, strict.proof(staff_console::Op::ack)) && strict.peer->dispatch(strict.stamp, events, *strict.now + 200'000, strict.proof(staff_console::Op::input, "{\"type\":\"key\",\"key\":\"Shift\",\"vk\":16,\"down\":true}", events)), "a key comes");
+        std::optional<staff_peer::InputAnswer> answer;
+        check(strict.until([&] { if (!answer) answer = strict.peer->answered(); return answer.has_value(); }), "and has a result");
+        return answer->delivery;
+    };
+    check(shift() == staff_console::Delivery::refused && noted->read().empty(), "nobody types while the tab says that he can only look");
+    strict.panel->control = says;
+    check(strict.until([&] { return strict.panel->now().control; }, 20), "the tab is proven with the new words");
+    check(strict.picture() && shift() == staff_console::Delivery::delivered && noted->read() == "+16 ", "and as soon as it says that he has control, it works");
+}
+
+// Somebody takes leave back while Windows is asked what has the keyboard, before a digit or after it, and Windows does not come back.
+// There is one account for that, and it comes at once.
+void asked() {
+    struct Slow final : FocusSource {
+        struct Seen { std::atomic<int> mute{0}; std::atomic<bool> out{false}; HANDLE speak = CreateEventW(nullptr, TRUE, FALSE, nullptr); ~Seen() { CloseHandle(speak); } };
+        std::shared_ptr<Seen> seen;
+        explicit Slow(std::shared_ptr<Seen> on) : seen(std::move(on)) {}
+        void wait(int which) const { if (seen->mute == which) { seen->mute = 0; seen->out = true; WaitForSingleObject(seen->speak, INFINITE); } }
+        static FocusShape box() { return {7, {42}, 50004, true, true, {10, 10, 30, 20}}; }
+        std::optional<FocusShape> read(Desktop, const LayoutIdentity&) override { wait(1); return box(); }
+        FocusReading after(Desktop, const LayoutIdentity&) override { wait(2); return {box(), true, false}; }
+    };
+    for (const int which : {1, 2}) {
+        const auto noted = std::make_shared<Noted>();
+        const auto seen = std::make_shared<Slow::Seen>();
+        const auto now = std::make_shared<std::shared_ptr<std::atomic<std::uint64_t>>>();
+        World it(false, false, console_input([noted] { return std::make_unique<Desk>(noted); }, [seen] { return std::make_unique<Slow>(seen); }, [now] { return *now ? (*now)->load() : 0; },
+                                             [](const auto&, auto, const auto&) { return true; }));
+        *now = it.now;
+        it.stage->front = Desktop::winlogon;
+        it.signs_in = it.types = true;
+        check(it.until([&] { return it.last(AgentOp::page) && it.last(AgentOp::page)->page_revision; }) && it.picture(), "the sign-in page is shown");
+        seen->mute = which;
+        check(it.peer->painted(it.stamp, it.proof(staff_console::Op::ack)) && it.peer->dispatch(it.stamp, 1, *it.now + 200'000, it.proof(staff_console::Op::input, "{\"type\":\"key\",\"key\":\"7\",\"vk\":55,\"down\":true}", 1)), "a digit comes");
+        it.helper->step();
+        for (const auto end = GetTickCount64() + 2'000; !seen->out && GetTickCount64() < end;) Sleep(0);
+        const std::string typed = which == 1 ? "" : "+55 -55 ";
+        check(seen->out && noted->read() == typed, which == 1 ? "Windows is asked before the digit" : "Windows is asked after the digit");
+
+        it.permitting = false;
+        it.revoke();
+        const auto began = it.now->load();
+        check(it.until([&] { return it.count(AgentOp::account) == 1; }, 60) && *it.now - began < 200'000, "the account is there at once");
+        const auto account = *it.last(AgentOp::account);
+        check(!account.work_settled, "and the first one already says that something is still going on");
+        check(account.inputs_released && !account.delivery_doubted && !account.held && account.last_dispatch == 1 && account.started == static_cast<std::uint32_t>(which - 1) && account.ended == account.started, "with the truth about every key");
+        check(account.private_wiped && account.shared_returned, "and everything else came back");
+        check(it.until([&] { return it.peer->input_settled(); }, 60) && !it.peer->input_lost() && noted->read() == typed, "no key is missing for the peer either");
+        SetEvent(seen->speak);
+        check(it.until([&] { it.revoke(); it.step(); return it.last(AgentOp::account)->work_settled; }, 60) && noted->read() == typed, "once it is back, nothing is going on any more, and its late answer has done nothing");
+    }
+}
+
+// The same, as the account names it.
 void stuck() {
     for (const bool never : {false, true}) {
         auto input = std::make_unique<Told>();
@@ -623,6 +746,8 @@ int main() {
         proofs();
         ends();
         covered();
+        words();
+        asked();
         stuck();
         std::cout << checks << " handoff checks passed.\n";
         return 0;

@@ -77,7 +77,7 @@ std::optional<std::uint64_t> Allowance::panel_proof(std::uint32_t breaks, std::u
     const std::scoped_lock held(lock_);
     if (!now_.panel) return std::nullopt;
     const auto panel = now_.panel->now(); // One look, so the number belongs to this very proof.
-    return proven(panel, at) && panel.breaks == breaks ? std::optional(panel.quiet) : std::nullopt;
+    return proven(panel, at) && panel.breaks == breaks && panel.control ? std::optional(panel.quiet) : std::nullopt; // This one is for typing. Whoever sits there has to be able to read that first.
 }
 
 bool Allowance::fits(const CaptureRef& ref, std::uint64_t at) const {
@@ -189,7 +189,7 @@ void ConsoleHelper::take(const agent_link::Message& message) {
     using agent_link::Op;
     switch (message.op) {
     case Op::open: {
-        attachment_ = attach_(message);
+        attachment_ = attach_(message, [until = control_until_, clock = clock_] { return clock() < *until; });
         const bool ordinary = message.role == agent_link::Role::ordinary;
         if (!attachment_.peer || attachment_.memory.size() < slot_header_bytes || ordinary != (attachment_.panel != nullptr)) {
             finishing_ = true;
@@ -218,7 +218,10 @@ void ConsoleHelper::take(const agent_link::Message& message) {
         if (!same) capture_.invalidate(); // Another screen. A picture that began for the one before is worthless.
         revision_ = message.revision;
         permit_ = leave;
-        if (leave.stamp.mapping) last_stamp_ = leave.stamp;
+        if (leave.stamp.mapping) {
+            last_stamp_ = leave.stamp;
+            *control_until_ = leave.control ? while_permitted : 0;
+        }
         return refresh();
     }
     case Op::revoke:
@@ -286,6 +289,7 @@ void ConsoleHelper::withdraw() {
     page_ = 0;
     if (permit_) forget_ = true; // What the page was compared with goes too, whoever ends this.
     void_ = true;
+    if (*control_until_ == while_permitted) *control_until_ = clock_() + control_rests_us;
     permit_.reset();
     allowance_->close();
     input_.withdraw(clock_());

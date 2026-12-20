@@ -1,5 +1,6 @@
 #include "secure_console_panel.hpp"
 
+#include "secure_console_observation.hpp"
 #include "secure_console_panel_drawing.hpp"
 
 #include <initguid.h> // The names in the next one are made here.
@@ -271,6 +272,7 @@ private:
             now.state = PanelState::visible;
             now.at = at;
             now.quiet = shared_->interruptions; // They all happen on this thread as well.
+            now.control = control_;
             ++now.sequence;
         }
         if (!shown_at_) shown_at_ = at;
@@ -353,7 +355,8 @@ private:
             if (show) RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         };
         write(controls_.title, title_, panel::title_text(drawn_as_->folded, shown_for(at)));
-        write(controls_.status, status_, panel::status_text(drawn_as_->folded, !world_.control || world_.control()));
+        control_ = world_.control && world_.control();
+        write(controls_.status, status_, panel::status_text(drawn_as_->folded, control_));
     }
 
     void press(HWND button) {
@@ -439,6 +442,7 @@ private:
     bool folded_ = true; // Only somebody who uses the button changes it.
     panel::Covering covering_;
     std::wstring title_, status_;
+    bool control_ = false; // What the second one says.
     std::optional<Place> place_, drawn_as_; // The second one stays while the first one is being changed.
     std::optional<panel::Layout> layout_;
     HPOWERNOTIFY power_ = nullptr;
@@ -476,5 +480,14 @@ private:
 } // namespace
 
 std::unique_ptr<PanelPort> windows_panel(PanelWorld world) { return std::make_unique<WindowsPanel>(std::move(world)); }
+
+std::unique_ptr<PanelPort> session_panel(std::uint32_t session, std::function<std::uint64_t()> clock, std::function<bool()> control, std::function<void()> news) {
+    PanelWorld world;
+    world.clock = std::move(clock);
+    world.ordinary = [session] { return ordinary_desktop(session); };
+    world.news = std::move(news);
+    world.control = std::move(control);
+    return windows_panel(std::move(world));
+}
 
 } // namespace frontera::secure_console

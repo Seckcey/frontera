@@ -58,7 +58,7 @@ struct InputAccount {
     bool delivery_doubted = false; // Something went down, or may have, and nobody can account for it. A whole tap never does that, wherever its character went.
     std::uint32_t last_dispatch = 0, started = 0, finished = 0; // The last one that it heard of, how many Windows was asked for, and how many of these have an end.
     std::uint16_t held = 0;
-    bool stuck = false; // A question about the keyboard has been out for so long that it will never come back. This helper is of no more use, and nobody waits for it.
+    bool stuck = false; // A question about the keyboard was given up, and Windows is still at it. This helper cannot ask another one, and nobody waits for it.
 };
 
 class ConsoleInput {
@@ -70,6 +70,7 @@ public:
     virtual bool dispatch(const InputDispatch& event) = 0; // False when it was refused at once. It has a result in either case.
     virtual void withdraw() = 0;                           // Nothing more is typed from here on, and everything that is held is let go.
     virtual void suspend() = 0;                            // Everything that is held is let go, and only a picture that begins after this counts for an event again. The screen stays.
+    virtual void resume() = 0;                             // The peer has been told that this is done. Until then no event counts, whatever was painted meanwhile.
     virtual void fence(const InputFence& fence) = 0;       // The last event that the peer has sent for this screen.
     virtual std::optional<InputResult> completed() = 0;    // Once for each event, in their order.
     virtual InputAccount account() const = 0;
@@ -133,6 +134,18 @@ public:
     virtual FocusReading after(Desktop desktop, const LayoutIdentity& layout) = 0; // The same once more, when a character went into the box that was read last.
 };
 
+// On what one look at the keyboard rests. Windows says the same about a key that is up and about one that it will not speak of, and gives
+// no sign of that. So each of these is found out by itself, before and after.
+struct KeyAccess {
+    bool here = false;      // This thread is on the desktop that has the input, and that is the one that was meant.
+    bool granted = false;   // With the right to watch the keys there.
+    bool beneath = false;   // The program in front stands no higher than this one.
+    std::uint32_t process = 0, thread = 0; // That program.
+    std::optional<std::uint32_t> interruptions; // How often the input or the window in front has changed. So nothing that was right again by the end goes unseen.
+    bool complete() const { return here && granted && beneath && process && thread && interruptions; }
+    bool operator==(const KeyAccess&) const = default;
+};
+
 // Whether any key or mouse button of this session is down, whoever holds it. One of three words leaves this, and never which key it was.
 // It belongs to one thread, and moves that thread to the desktop that has the input.
 class KeyWatch {
@@ -141,8 +154,8 @@ public:
     virtual agent_link::Keys read(Desktop desktop) = 0; // Nobody can say it when the input is on another desktop than this one.
 };
 std::unique_ptr<KeyWatch> windows_keys();
-// All of them, for as long as Windows would really tell. Down gives nothing for a key that Windows refuses to speak of.
-agent_link::Keys keys_held(const std::function<bool()>& readable, const std::function<std::optional<bool>(int key)>& down);
+// All of them, when the same complete access was there from before the first one until after the last one.
+agent_link::Keys keys_held(const std::function<KeyAccess()>& access, const std::function<bool(int key)>& down);
 
 using Verify = std::function<bool(const staff_console::Key32& signer, staff_console::Bytes text, const std::array<std::uint8_t, staff_console::signature_bytes>& signature)>;
 // The real check, with libsodium. It is the only thing in the helper that needs the library.

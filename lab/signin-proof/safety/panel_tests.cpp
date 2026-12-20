@@ -280,6 +280,28 @@ void shows() {
     check(it.until([&] { return it.now().sequence >= before + 4; }) && it.now().breaks == 1, "a window beside it does not matter");
 }
 
+// Exactly as the product makes it, in both sizes: who answers for control is asked, and whoever sits there reads it before it counts.
+void product(DWORD session) {
+    const auto control = std::make_shared<std::atomic<bool>>(false);
+    const auto panel = session_panel(session, clock_us, [control] { return control->load(); }, [] {});
+    const auto until = [](auto&& reached) { for (const auto end = GetTickCount64() + 3'000; GetTickCount64() < end; Sleep(1)) { pump(); if (reached()) return true; } return false; };
+    const auto fits = [&](bool folded, bool says) { // The proof and the words are the same thing.
+        return until([&] { const auto now = panel->now(); return proven(now, clock_us()) && now.control == says; }) && World::words(102) == panel::status_text(folded, says);
+    };
+    check(fits(true, false) && World::words(102) == L"View only", "it starts with looking only");
+    for (const bool folded : {true, false, true}) {
+        if (folded == (World::words(103) == L"Hide details")) World::press(103);
+        for (const bool says : {true, false, true, false}) {
+            *control = says;
+            check(fits(folded, says), std::string(says ? "control" : "only looking") + (folded ? " on the small one" : " on the large one"));
+            const auto before = panel->now();
+            check(until([&] { return panel->now().sequence >= before.sequence + 2; }) && panel->now().breaks == before.breaks, "and changing the words interrupts nothing");
+        }
+    }
+    const auto nobody = windows_panel({clock_us, [] { return true; }, [] {}});
+    check(until([&] { return proven(nobody->now(), clock_us()); }) && !nobody->now().control, "a tab that nobody answers for says that the technician can only look");
+}
+
 void comes_and_goes() {
     World it;
     it.shown();
@@ -938,6 +960,7 @@ int main(int count, char** arguments) {
             return 0;
         }
         shows();
+        product(session);
         comes_and_goes();
         covered();
         folds();

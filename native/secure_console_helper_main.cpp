@@ -62,7 +62,7 @@ int run(const LinkId& link, const std::wstring& name) {
     PeerEnd* peer = nullptr;
     std::uint32_t number = 0;
     bool panel = false;
-    ConsoleHelper helper(agent, [&](const agent_link::Message& open) {
+    ConsoleHelper helper(agent, [&](const agent_link::Message& open, std::function<bool()> control) {
         ConsoleHelper::Attachment made;
         const auto owned = std::make_shared<Attached>();
         owned->section = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(open.section));
@@ -76,7 +76,7 @@ int run(const LinkId& link, const std::wstring& name) {
         peer = end.get();
         number = open.helper;
         panel = open.role == agent_link::Role::ordinary;
-        if (panel) made.panel = windows_panel({shared_now, [session = open.session] { return ordinary_desktop(session); }, [=] { SetEvent(again); SetEvent(looked); }});
+        if (panel) made.panel = session_panel(open.session, shared_now, std::move(control), [=] { SetEvent(again); SetEvent(looked); });
         made.peer = std::move(end);
         made.memory = {static_cast<std::uint8_t*>(owned->view), open.section_bytes};
         made.cancelled = [owned] { return WaitForSingleObject(owned->cancel, 0) != WAIT_TIMEOUT; }; // Also when nobody can tell.

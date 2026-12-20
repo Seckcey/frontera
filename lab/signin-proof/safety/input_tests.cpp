@@ -1011,6 +1011,9 @@ void questions() {
         if (what == "a Stop") it.input->stop(); else if (what == "a withdrawal") it.input->withdraw(); else it.input->suspend();
         const auto account = it.settled();
         check(GetTickCount64() - began < 100 && account.inputs_released && !account.delivery_doubted && account.held == 0, what + " waits for nothing, and the account is there at once");
+        check(account.stuck, "and the first one already says that a question is still out");
+        SetEvent(it.stage->speak);
+        check(it.until([&] { return !it.input->account().stuck; }) && it.typed() == "+55 -55", "which is over once it is back. Nobody hears what it says");
         check(it.took(InputPlacement::withdrawn) && it.typed() == "+55 -55", "the character was taken, and nobody looks for it after " + what);
         if (what == "a silent line") check(it.input->ended(), "nobody goes on with a password whose last letter was lost sight of");
     }
@@ -1026,6 +1029,9 @@ void questions() {
         check(took < (withdrawn ? 100u : 600u), "and nobody waits long for that: " + std::to_string(took) + " ms");
         const auto account = it.settled();
         check(account.started == 0 && account.inputs_released && !account.delivery_doubted && it.input->ended() == !withdrawn, "Windows was never asked for a key");
+        check(account.stuck, "the first account already says that the question is still out, whoever has given it up");
+        SetEvent(it.stage->speak);
+        check(it.until([&] { return !it.input->account().stuck; }) && it.outcome() == InputOutcome::refused && it.typed().empty(), "and its late answer types nothing");
     }
     { // The next digit is there already.
         World it;
@@ -1062,12 +1068,21 @@ void questions() {
         check(it.took(InputPlacement::same) && it.typed() == "+57 -57" && !it.input->ended(), "the late answer is thrown away, and the key has one of its own");
         check(!it.settled().delivery_doubted && !it.input->account().stuck, "with nothing in doubt");
     }
+    for (const bool desktop : {false, true}) { // Somebody knows more before the answer is there: the page is gone, or the answer comes in time after all.
+        World it;
+        it.stage->mute = true;
+        if (desktop) it.stage->signs_in = true;
+        it.say(World::key("7", 55));
+        check(it.until([&] { return it.stage->muted.load(); }), "somebody asks");
+        if (!desktop) SetEvent(it.stage->speak);
+        check(it.took(desktop ? InputPlacement::closed : InputPlacement::same) && it.settled().stuck == desktop, "a question that nobody needs any more is still out, and one that was answered is not");
+    }
     { // It never comes back. That says nothing about any key, but this helper is of no more use.
         World it;
         asked(it);
-        check(it.took(InputPlacement::unanswered) && !it.input->account().stuck, "that can still be a page that takes its time");
+        check(!it.input->account().stuck, "somebody still waits for it");
+        check(it.took(InputPlacement::unanswered) && it.input->account().stuck, "and then nobody does any more");
         it.input->withdraw();
-        check(it.until([&] { return it.input->account().stuck; }), "and after a while it is not any more");
         const auto account = it.settled();
         check(account.work_settled && account.inputs_released && !account.delivery_doubted && account.held == 0, "the keys are accounted for all the same");
         const auto began = GetTickCount64();
@@ -1081,6 +1096,7 @@ void silence() {
     const auto shift = World::key("Shift", 16, false);
     {
         World it(ScreenKind::ordinary);
+        it.input->resume(); // Nobody was silent. This changes nothing.
         it.say(World::key("Shift", 16));
         it.say(World::move(0, 0));
         it.say(World::button(0, true));
@@ -1102,6 +1118,9 @@ void silence() {
         it.say(World::key("a", 65));
         check(it.outcome() == InputOutcome::refused, "so nothing is typed on it");
         check(!it.show(), "nor one that was begun in the same moment");
+        it.input->resume(); // The peer knows now.
+        it.say(World::key("a", 65));
+        check(it.outcome() == InputOutcome::refused && it.typed().empty(), "that alone is not enough either");
         *it.now += 1;
         it.permit();
         check(it.show(), "one that was begun after that counts");
@@ -1123,6 +1142,7 @@ void silence() {
         check(it.outcome() == InputOutcome::delivered, "a letter of a password");
         it.input->suspend();
         check(it.settled().inputs_released && !it.input->ended(), "nothing was lost");
+        it.input->resume();
         *it.now += 1;
         it.permit();
         check(it.show(), "the same page again");
@@ -1141,6 +1161,7 @@ void silence() {
         *it.now += 1;
         it.permit();
         check(it.settled().inputs_released && it.show(), "the line is back");
+        it.input->resume();
         it.clear();
         it.say(World::button(0, true));
         check(it.outcome() == InputOutcome::refused && it.typed().empty(), "a click needs a new place");
@@ -1196,6 +1217,9 @@ void silence() {
         const auto account = it.settled();
         check(account.inputs_released == ever && account.delivery_doubted == !ever && account.held == (ever ? 0 : 1), "what became of the key is said truthfully");
         if (!ever) continue;
+        it.say(World::key("c", 67));
+        check(it.outcome() == InputOutcome::refused && !it.input->ended(), "the key is up and a new picture is painted, but the peer has not been told yet");
+        it.input->resume();
         it.clear();
         it.say(World::key("b", 66));
         check(it.outcome() == InputOutcome::delivered && it.typed() == "+U98 -U98", "then it goes on");
@@ -1252,9 +1276,20 @@ void receipts() {
 void watching() {
     using agent_link::Keys;
     struct Seen { Keys keys; int asked; };
-    const auto look = [](const std::set<int>& down, int refused = 0, int readable = 2) {
+    const KeyAccess good{true, true, true, 700, 70, 5};
+    // Like Windows: what it will not speak of looks exactly like a key that is up, and the last error stays as it was. `change` happens
+    // before the key with that number is asked, and whoever has no access then hears nothing but zero.
+    const auto look = [&](const std::set<int>& down, const std::function<void(KeyAccess&)>& change = {}, int when = 0) {
+        auto real = good;
         int asked = 0;
-        const auto keys = keys_held([&] { return readable-- > 0; }, [&](int key) { ++asked; return key == refused ? std::nullopt : std::optional(down.contains(key)); });
+        if (change && when == 0) change(real);
+        SetLastError(ERROR_SUCCESS);
+        const auto keys = keys_held([&] { return real; }, [&](int key) {
+            ++asked;
+            if (change && key == when) change(real);
+            return real.here && real.granted && real.beneath && down.contains(key);
+        });
+        check(GetLastError() == ERROR_SUCCESS, "nothing but these facts says that Windows has refused");
         return Seen{keys, asked};
     };
     const auto nothing = look({});
@@ -1262,11 +1297,21 @@ void watching() {
     for (int key = 1; key < 255; ++key) { // 1, 2, 4, 5 and 6 are the mouse buttons, whichever of them is the first one for this person.
         const auto one = look({key});
         check(one.keys == Keys::down && one.asked == 254, "one key is enough, and nothing shows which one");
-        check(look({}, key).keys == Keys::unknown && look({1, 254}, key).keys == Keys::unknown, "one that Windows does not speak of makes all of it worthless");
     }
-    for (const auto& down : {std::set<int>{}, {65}}) {
-        check(look(down, 0, 0).keys == Keys::unknown && look(down, 0, 0).asked == 0, "Windows would not tell, so nobody asks");
-        check(look(down, 0, 1).keys == Keys::unknown, "and what it said meanwhile is worth nothing when it would not tell any more");
+    const std::pair<const char*, std::function<void(KeyAccess&)>> losses[] = {
+        {"this thread is not on the desktop in front", [](auto& it) { it.here = false; }}, {"without the right to watch", [](auto& it) { it.granted = false; }},
+        {"a program in front that stands higher", [](auto& it) { it.beneath = false; }}, {"no window in front", [](auto& it) { it.process = it.thread = 0; }},
+        {"nobody knows whose thread that is", [](auto& it) { it.thread = 0; }}, {"nobody can say whether anything has changed", [](auto& it) { it.interruptions.reset(); }}};
+    const std::pair<const char*, std::function<void(KeyAccess&)>> changes[] = {
+        {"another program", [](auto& it) { ++it.process; }}, {"another thread of it", [](auto& it) { ++it.thread; }}, {"away and back again", [](auto& it) { ++*it.interruptions; }}};
+    for (const auto& down : {std::set<int>{}, {254}}) {
+        for (const auto& [what, lose] : losses) {
+            const auto never = look(down, lose);
+            check(never.keys == Keys::unknown && never.asked == 0, std::string("Windows would not tell, so nobody asks: ") + what);
+            for (const int when : {1, 100, 254}) check(look(down, lose, when).keys == Keys::unknown, std::string("and what it said until then is worth nothing: ") + what);
+        }
+        for (const auto& [what, change] : changes)
+            for (const int when : {1, 100, 254}) check(look(down, change, when).keys == Keys::unknown, std::string("a scan that was interrupted is none: ") + what);
     }
 }
 
@@ -1397,6 +1442,7 @@ struct Lane {
     std::vector<peer_link::Message> said;
     std::unique_ptr<InputLane> lane;
     std::uint32_t dispatched = 0;
+    bool cut = false; // The peer cannot be told that everything is let go.
 
     explicit Lane(ScreenKind kind) : it(kind, false) {
         const CaptureAsk ask{{1, 1}, 1, 1, 1, 64, 48, Desktop::winlogon, true};
@@ -1405,6 +1451,7 @@ struct Lane {
         one.publication = 1;
         for (const auto op : {peer_link::Op::ask, peer_link::Op::answer, peer_link::Op::give_back, peer_link::Op::wiped}) { one.op = op; check(order.next(one), "a picture came before"); }
         lane = std::make_unique<InputLane>(std::move(it.input), [this](const peer_link::Message& news) {
+            if (cut && news.op == peer_link::Op::suspended) return false;
             check(peer_link::encode(news, LinkId{1}, 1).has_value() && order.next(news), "the helper says only what follows: " + std::to_string(static_cast<int>(news.op)));
             said.push_back(news);
             return true;
@@ -1565,6 +1612,33 @@ void lanes() {
         it.fence();
         check(it.until([&] { return it.lane->settled(); }) && it.count(Op::suspended) == 3 && it.count(Op::input_closed) == 1 && last(it).op == Op::released && last(it).inputs_released, "leaving the screen waits for no answer, and still both are said");
     }
+    for (const auto kind : {ScreenKind::ordinary, ScreenKind::sign_in}) // Everything is let go, and a fresh picture is painted. Only the peer has not been told yet, or cannot be told at all.
+        for (const bool cut : {false, true}) {
+            Lane it(kind);
+            it.cut = cut;
+            it.permit();
+            it.show();
+            it.say(kind == ScreenKind::ordinary ? World::key("Shift", 16) : World::key("a", 65));
+            check(it.until([&] { return it.count(Op::result) == 1; }), "one key before");
+            it.suspend();
+            for (const auto end = GetTickCount64() + 2'000; !it.lane->account().inputs_released && GetTickCount64() < end;) Sleep(0);
+            check(it.lane->account().inputs_released && it.lane->account().work_settled && !it.count(Op::suspended), "nothing is down any more, and nobody has said so");
+            *it.it.now += 1;
+            it.permit();
+            it.show();
+            it.it.clear();
+            it.say(World::key("b", 66));
+            check(it.until([&] { return it.count(Op::result) == 2 && it.count(Op::suspended) == !cut; }), "it has its result");
+            const auto early = std::find_if(it.said.begin(), it.said.end(), [](const auto& one) { return one.op == Op::result && one.dispatch == 2; });
+            const auto word = std::find_if(it.said.begin(), it.said.end(), [](const auto& one) { return one.op == Op::suspended; });
+            check(early < word && early->outcome == InputOutcome::refused && it.it.typed().empty(), "it came before that word, so it is used up and refused");
+            if (kind == ScreenKind::sign_in) {
+                check(it.until([&] { return it.count(Op::input_closed) == 1; }), "and a page with a letter missing ends, as always");
+                continue;
+            }
+            it.say(World::key("c", 67));
+            check(it.until([&] { return it.count(Op::result) == 3; }) && it.it.typed() == (cut ? "" : "+U99 -U99") && it.count(Op::suspended) == !cut, cut ? "nothing is ever typed again without that word" : "after that word the next one counts, with the same picture");
+        }
     { // The helper has closed the screen already, and the peer does not know that yet.
         Lane it(ScreenKind::ordinary);
         it.permit();
