@@ -31,9 +31,12 @@ export type ConsoleMessage = ScreenStamp & (
   // Asks for a new screen that begins with a whole picture, and names the last picture that came. It allows nothing. Only for lock,
   // sign-in and UAC screens after a silent line, and when the picture under tiles is lost.
   | { readonly op: 'resync'; readonly frame: Uint8Array }
+  // The host refuses input on the desktop that is shown, because it has not heard from the viewer for too long, or it takes input
+  // again. The viewer cannot always see that for itself. It allows nothing: the host decides about every event.
+  | { readonly op: 'paused'; readonly paused: boolean }
   | { readonly op: 'input'; readonly frame: Uint8Array; readonly sequence: number; readonly elapsedMs: number; readonly input: RemoteInput });
 
-const OPS = ['switch', 'screen', 'frame', 'ack', 'input', 'cleared', 'tiles', 'resync'] as const;
+const OPS = ['switch', 'screen', 'frame', 'ack', 'input', 'cleared', 'tiles', 'resync', 'paused'] as const;
 const KINDS = ['locked', 'sign_in', 'ordinary', 'uac', 'unknown'] as const;
 const COVERAGES = ['none', 'local', 'milepost'] as const;
 const TILE_FORMATS = ['jpeg', 'png'] as const; // 1 and 2.
@@ -215,6 +218,7 @@ function bodyOf(message: ConsoleMessage): Uint8Array | null {
       }
       return body;
     }
+    case 'paused': return typeof message.paused === 'boolean' ? new Uint8Array([message.paused ? 1 : 0]) : null;
     case 'ack':
     case 'cleared':
     case 'resync': return validFrame(message.frame) ? message.frame : null;
@@ -232,7 +236,7 @@ function bodyOf(message: ConsoleMessage): Uint8Array | null {
   }
 }
 
-const fromHost = (op: ConsoleMessage['op']): boolean => op === 'switch' || op === 'screen' || op === 'frame' || op === 'tiles';
+const fromHost = (op: ConsoleMessage['op']): boolean => op === 'switch' || op === 'screen' || op === 'frame' || op === 'tiles' || op === 'paused';
 
 export function encodeConsole(message: ConsoleMessage, direction: ConsoleDirection): Uint8Array | null {
   if (fromHost(message.op) !== (direction === 'host') || !uint32(message.generation, 1) || !uint32(message.mapping)
@@ -259,6 +263,7 @@ export function decodeConsole(bytes: Uint8Array, direction: ConsoleDirection): C
   const body = new Uint8Array(bytes.subarray(HEADER_BYTES)); // A copy, also when given a Buffer.
 
   if (op === 'switch') return body.length ? null : { op, ...stamp };
+  if (op === 'paused') return body.length === 1 && body[0]! <= 1 ? { op, ...stamp, paused: body[0] === 1 } : null;
   if (op === 'screen') {
     if (body.length !== 11 || body[10]! > 1) return null;
     const kind = KINDS[body[0]!];

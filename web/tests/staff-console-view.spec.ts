@@ -29,7 +29,7 @@ interface Harness {
   bitmaps: { made: number; closed: number };
   looks: string[];
   size: (number[] | null)[];
-  view: { start: () => void; receive: (message: ConsoleMessage) => void; counts: Record<string, number>; close: () => void };
+  view: { start: () => void; receive: (message: ConsoleMessage) => void; renewed: (at: number) => void; counts: Record<string, number>; close: () => void };
   jpeg: (width: number, height: number, color: string) => Promise<Uint8Array>;
   releaseDecode: () => void;
   color: () => number[] | null;
@@ -618,6 +618,175 @@ test('a screen that the line kept away says after three seconds what else it can
   expect((await looks(page)).at(-1)).toBe('live');
 });
 
+// The clock of the page, and forward to one moment of it.
+const clock = (page: Page) => page.evaluate(() => performance.now());
+async function to(page: Page, at: number): Promise<void> {
+  const left = at - await clock(page);
+  if (left > 0) await page.clock.runFor(Math.ceil(left));
+}
+const renew = (page: Page): Promise<number> => page.evaluate(() => { const now = performance.now(); window.h.view.renewed(now); return now; });
+const hostPauses = (page: Page, paused: boolean, mapping = 1) => page.evaluate(({ paused, mapping }) => window.h.view.receive({ op: 'paused', generation: 1, mapping, paused }), { paused, mapping });
+const inputs = async (page: Page): Promise<string[]> => (await look(page)).sent.filter((it) => it.startsWith('input')).map((it) => it.split(' ').at(-1)!);
+
+test('pictures go on and the own renewals do not: typing waits, and the technician is told in one sentence', async ({ page }) => {
+  await controlStill(page);
+  const active = (await look(page)).status;
+  const began = await renew(page);
+  await page.keyboard.down('a');
+  await page.evaluate(() => { window.h.sent.length = 0; });
+  for (const [sequence, at] of [[3, 500], [4, 1_000], [5, 1_400]] as const) { await to(page, began + at); await next(page, sequence); }
+  await to(page, began + 1_490);
+  expect([await inputs(page), await looks(page), (await look(page)).status]).toEqual([[], [], active]);
+  await to(page, began + 1_500);
+  expect([await inputs(page), await looks(page)], 'what is held is let go at once').toEqual([['release'], []]);
+  await page.keyboard.up('a');
+  await page.keyboard.press('b');
+  await page.keyboard.down('c');
+  await page.mouse.move(130, 90);
+  await page.mouse.wheel(0, 120);
+  expect(await inputs(page)).toEqual(['release']);
+  await to(page, began + 1_901);
+  expect([await looks(page), (await look(page)).status, (await look(page)).color], 'the picture is new and stays as it is').toEqual([['paused'], PAUSED, blue]);
+  await to(page, began + 2_300);
+  await next(page, 6);
+  expect(await looks(page)).toEqual(['paused']);
+
+  await renew(page);
+  await page.clock.runFor(100);
+  expect(await looks(page), 'first one more picture').toEqual(['paused']);
+  await next(page, 7);
+  expect([await looks(page), (await look(page)).status, await inputs(page)]).toEqual([['paused', 'live'], active, ['release']]);
+  await page.clock.runFor(5);
+  await page.keyboard.down('c'); // The browser repeats it.
+  await page.keyboard.up('c');
+  await page.keyboard.press('e');
+  expect(await inputs(page)).toEqual(['release', 'key', 'key']);
+  const numbers = (await look(page)).sent.filter((it) => it.startsWith('input')).map((it) => Number(it.split(' ')[3]));
+  expect(numbers, 'no number is missing').toEqual([numbers[0]!, numbers[0]! + 1, numbers[0]! + 2]);
+  expect(await page.evaluate(() => window.h.view.counts)).toMatchObject({ paused: 1, slow: 0, covered: 0, restarts: 0 });
+});
+
+test('a screen that begins while the own renewals are silent takes nothing until they are back', async ({ page }) => {
+  await controlStill(page);
+  const began = await renew(page);
+  await to(page, began + 1_000);
+  await say(page, 'switch', 2);
+  await to(page, began + 1_600);
+  await say(page, 'screen', 2, 2, 'ordinary', 'local');
+  for (const sequence of [3, 4]) { await next(page, sequence, '#f00', 2); await page.clock.runFor(300); }
+  await page.locator('canvas').click();
+  await page.keyboard.press('a');
+  expect(await inputs(page)).toEqual([]);
+  await renew(page);
+  await next(page, 5, '#f00', 2);
+  await page.clock.runFor(5);
+  await page.keyboard.press('b');
+  expect(await inputs(page)).toEqual(['key', 'key']);
+});
+
+test('while the host says that it does not listen, nothing is sent or kept', async ({ page }) => {
+  await controlStill(page);
+  const active = (await look(page)).status;
+  await hostPauses(page, true);
+  await page.clock.runFor(300);
+  await hostPauses(page, false);
+  expect([await looks(page), (await look(page)).status], 'one that is over in a moment is nothing to mention').toEqual([[], active]);
+
+  await page.clock.runFor(5);
+  await page.keyboard.down('a');
+  await page.mouse.down();
+  await page.evaluate(() => { window.h.sent.length = 0; });
+  await hostPauses(page, true);
+  const during = await clock(page);
+  await page.keyboard.up('a');
+  await page.mouse.up();
+  await page.keyboard.press('b');
+  await page.keyboard.down('c');
+  await page.clock.runFor(400);
+  expect([await inputs(page), await looks(page), (await look(page)).status], 'not even a release: the host has let go already').toEqual([[], ['paused'], PAUSED]);
+  await hostPauses(page, false, 2);
+  expect(await looks(page), 'that was about another screen').toEqual(['paused']);
+  await hostPauses(page, false);
+  expect([await looks(page), (await look(page)).status, await inputs(page)]).toEqual([['paused', 'live'], active, []]);
+  await page.clock.runFor(5);
+  await page.keyboard.down('c');
+  await page.keyboard.up('c');
+  await page.evaluate((at) => {
+    const event = new KeyboardEvent('keydown', { key: 'x', keyCode: 88, bubbles: true, cancelable: true } as KeyboardEventInit);
+    Object.defineProperty(event, 'timeStamp', { value: at });
+    document.querySelector('canvas')!.dispatchEvent(event);
+  }, during);
+  expect(await inputs(page), 'nothing of it is typed later').toEqual([]);
+  await page.keyboard.press('e');
+  expect(await inputs(page)).toEqual(['key', 'key']);
+});
+
+test('after a silence the picture is back first, and typing only when the host has said so', async ({ page }) => {
+  await controlStill(page);
+  const active = (await look(page)).status;
+  await page.clock.runFor(3_100);
+  await hostPauses(page, true); // It has said this long ago.
+  await next(page, 3);
+  await page.clock.runFor(100);
+  await next(page, 4);
+  await page.keyboard.press('a');
+  expect([await looks(page), await inputs(page), (await look(page)).status], 'there is no other sentence for this moment').toEqual([['slow', 'covered', 'live'], [], SLOW]);
+  await page.clock.runFor(60);
+  await hostPauses(page, false);
+  await page.clock.runFor(5);
+  await page.keyboard.press('b');
+  expect([await looks(page), await inputs(page), (await look(page)).status]).toEqual([['slow', 'covered', 'live'], ['key', 'key'], active]);
+});
+
+test('on a sign-in page silent renewals need a new beginning as well, and only one', async ({ page }) => {
+  await controlStill(page, 'sign_in');
+  const began = await renew(page);
+  await page.keyboard.press('a');
+  await page.evaluate(() => { window.h.sent.length = 0; });
+  for (const [sequence, at] of [[3, 700], [4, 1_300]] as const) { await to(page, began + at); await next(page, sequence); }
+  await to(page, began + 1_490);
+  expect((await look(page)).sent.at(-1)).toBe('ack 1.1 #4');
+  await to(page, began + 1_500);
+  expect((await look(page)).sent.at(-1)).toBe('resync 1.1 #4');
+  await page.keyboard.press('b');
+  await say(page, 'switch', 2);
+  await say(page, 'screen', 2, 2, 'sign_in');
+  for (const sequence of [5, 6, 7]) { await next(page, sequence, '#f00', 2); await page.clock.runFor(400); } // The renewals are still silent.
+  expect((await look(page)).sent.filter((it) => it.startsWith('resync'))).toEqual(['resync 1.1 #4']);
+  await renew(page);
+  await next(page, 8, '#f00', 2);
+  expect((await look(page)).status).toBe(CHECK_SIGN_IN);
+  await page.clock.runFor(5);
+  await page.keyboard.press('c');
+  expect(await inputs(page), 'nothing without a click').toEqual([]);
+  await page.locator('canvas').click();
+  await page.keyboard.press('c');
+  expect(await inputs(page)).toEqual(['move', 'button', 'move', 'button', 'key', 'key']);
+});
+
+for (const kind of ['sign_in', 'locked'] as const) {
+  test(`a click that Windows answers between down and up leaves nothing behind (${kind})`, async ({ page }) => {
+    await control(page, kind);
+    await page.evaluate(() => { window.h.sent.length = 0; });
+    await page.mouse.down();
+    await page.mouse.up();
+    await page.locator('button').focus();
+    expect(await inputs(page), 'one click, and nothing is held after it').toEqual(['move', 'button', 'move', 'button']);
+
+    await page.locator('canvas').hover();
+    await page.mouse.down(); // For the computer this is the whole click.
+    expect(await inputs(page)).toEqual(['move', 'button', 'move', 'button', 'move', 'button']);
+    await say(page, 'switch', 2);
+    await say(page, 'screen', 2, 2, 'sign_in');
+    await picture(page, 2, 2, 2, '#00f', 400, 250, true);
+    await page.mouse.up();
+    await page.mouse.move(150, 100);
+    expect((await look(page)).sent.slice(-2), 'the next screen gets neither the up nor a release').toEqual(['cleared 1.1 #1', 'ack 2.2 #2']);
+    await page.locator('canvas').click();
+    expect((await look(page)).sent.slice(-4)).toEqual(['input 2.2 #2 1 move', 'input 2.2 #2 2 button', 'input 2.2 #2 3 move', 'input 2.2 #2 4 button']);
+  });
+}
+
 test('a screen that may only be looked at says so and takes nothing', async ({ page }) => {
   await open(page);
   await say(page, 'switch', 1);
@@ -814,6 +983,7 @@ test('input is numbered without gaps, its time never goes back, and it stays bel
 const CHANGED_WHILE_TYPING = 'Windows changed the sign-in screen while you were typing. Some characters may already be in the box. Click the screen, clear the box and type it again.';
 const CHECK_SIGN_IN = 'Check the sign-in screen before continuing. Some keys may not have arrived. Click the screen to control it.';
 const SLOW = 'Connection is slow. Waiting for the picture…';
+const PAUSED = 'Your keyboard and mouse are paused for a moment, until the connection has recovered.';
 const IMPOSSIBLE = 'This key cannot be sent. Use another key or type at the computer.';
 const SHORTCUT = 'Ctrl, Alt and Windows-key shortcuts are not sent to the computer.';
 const ESCAPED = 'Keyboard released. Click the screen to control it again. Esc is not sent to the computer.';
@@ -1053,8 +1223,9 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   const messages: ConsoleMessage[] = [];
   let end: TunnelEndStatus | undefined;
   let cleanup: { trigger?: string; numbers?: ConsoleNumbers } | undefined;
+  const renewals: number[] = [];
   const session = viewer.start({ role: 'viewer', ...scope, sourceOrigin: scope.viewerOrigin, socketTarget: 'wss://viewer.example.com', authorityPublicKey: toBase64Url(authority.publicKey), tickets: { control: token(3), media: token(4) }, ...marks.bootstrap },
-    { ...(console ? { staffViewer: true as const, staffConsole: { onMessage: (message: ConsoleMessage) => { messages.push(message); } } } : {}),
+    { ...(console ? { staffViewer: true as const, staffConsole: { onMessage: (message: ConsoleMessage) => { messages.push(message); }, onRenewed: (at: number) => { renewals.push(at); } } } : {}),
       onCleanup: (trigger, _, numbers) => { cleanup ??= { trigger, numbers }; }, onEnd: (status) => { end = status; } });
   const [control, media] = sockets as [MemorySocket, MemorySocket];
   control.open();
@@ -1094,7 +1265,7 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   };
   const screen = (generation: number, mapping: number): ConsoleMessage => ({ op: 'screen', generation, mapping, kind: 'sign_in', coverage: 'milepost', width: 1280, height: 800, control: true });
   return {
-    session, messages, raw, screen, renewPeer, copy, cleanup: () => cleanup,
+    session, messages, renewals, raw, screen, renewPeer, copy, cleanup: () => cleanup,
     renew: () => { control.receive(ask()); mine++; control.receive(lease('viewer', mine, asked)); renewPeer(); },
     host: (message: ConsoleMessage) => raw(RecordKind.Frame, encodeConsole(message, 'host')!),
     frame: (generation: number, mapping: number, sequence: number): ConsoleMessage => ({ op: 'frame', generation, mapping, frame: new Uint8Array(id(sequence)), jpeg: new Uint8Array([1, 2, 3]) }),
@@ -1330,6 +1501,45 @@ test('tiles only follow the picture that was answered last, on a desktop that ha
     ['a skipped number', (world) => { begin(world); world.host(tiles(3, 1)); }], ['between screens', (world) => { begin(world); world.host({ op: 'switch', generation: 2, mapping: 0 }); world.host(tiles(2, 1)); }],
   ];
   for (const [what, act] of faults) await connect((world) => { try { act(world); } catch { /* The host itself refuses to write some of them. */ } expect(world.messages.filter((it) => it.op === 'tiles').length, what).toBe(what === 'while one waits' ? 1 : 0); });
+});
+
+test('the word of the host is passed on for the desktop that is shown, and is nothing when it is late', async () => {
+  type World = Awaited<ReturnType<typeof start>>;
+  const desktop: ConsoleMessage = { op: 'screen', generation: 1, mapping: 1, kind: 'ordinary', coverage: 'local', width: 1_920, height: 1_080, control: true };
+  const pause = (generation: number, mapping: number, paused = true): ConsoleMessage => ({ op: 'paused', generation, mapping, paused });
+  await connect(({ session, messages, host, screen }) => {
+    host({ op: 'switch', generation: 1, mapping: 0 });
+    host(desktop);
+    host(pause(1, 1));
+    host(pause(1, 1, false));
+    expect(messages.map((it) => it.op)).toEqual(['switch', 'screen', 'paused', 'paused']);
+    host({ op: 'switch', generation: 2, mapping: 0 });
+    host(pause(1, 1));
+    host(screen(2, 2));
+    host(pause(1, 1, false));
+    expect([session.state, messages.length], 'that screen is gone').toEqual(['active', 6]);
+  });
+  const others: [string, (world: World) => void][] = [
+    ['a sign-in page', ({ host, screen }) => { host(screen(1, 1)); host(pause(1, 1)); }], ['another mapping', ({ host }) => { host(desktop); host(pause(1, 2)); }],
+    ['another generation', ({ host }) => { host(desktop); host(pause(2, 1)); }], ['between screens', ({ host }) => host(pause(1, 1))],
+  ];
+  for (const [what, act] of others) await connect((world) => {
+    world.host({ op: 'switch', generation: 1, mapping: 0 });
+    act(world);
+    expect([world.session.state, world.messages.some((it) => it.op === 'paused')], what).toEqual(['active', false]);
+  });
+});
+
+test('the page hears of every renewal of its own lease, and not of the other one', async () => {
+  await ahead(async (wait) => {
+    await connect(({ session, renewals, renew, renewPeer }) => {
+      expect(renewals, 'the first one').toHaveLength(1);
+      wait(1_000);
+      renew();
+      renewPeer();
+      expect([session.state, renewals.length, renewals[1]! - renewals[0]! >= 1_000]).toEqual(['active', 2, true]);
+    });
+  });
 });
 
 test('a new beginning is asked for once, and after that nothing else is said about that screen', async () => {

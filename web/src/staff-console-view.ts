@@ -43,6 +43,10 @@ const PAGE_CHANGED = 'Windows changed the sign-in screen. Click it, then check w
 const CHANGED_WHILE_TYPING = 'Windows changed the sign-in screen while you were typing. Some characters may already be in the box. Click the screen, clear the box and type it again.';
 const CHECK_SIGN_IN = 'Check the sign-in screen before continuing. Some keys may not have arrived. Click the screen to control it.';
 export const SLOW = 'Connection is slow. Waiting for the picture…';
+export const PAUSED = 'Your keyboard and mouse are paused for a moment, until the connection has recovered.';
+
+// A pause that is over by then is not worth a word. The host needs this long at least to say that it listens again.
+const TELL_PAUSE_MS = 400;
 const NEEDS_KEYBOARD = 'Windows sign-in. Typing a password needs a physical keyboard. Sign in from a computer.';
 
 export interface ConsoleViewOptions {
@@ -53,7 +57,7 @@ export interface ConsoleViewOptions {
   readonly clearCanvas: (canvas: HTMLCanvasElement) => void;
   readonly onStatus: (text: string) => void;
   readonly onFirstPaint: () => void;
-  readonly onLook: (look: LineLook) => void; // `slow`: the picture is old. `covered`: it must not be seen any more.
+  readonly onLook: (look: LineLook) => void; // `paused`: nothing is typed. `slow`: the picture is old. `covered`: it must not be seen any more.
   // The computer's screen, and how large the picture of it is that came. Nothing between screens.
   readonly onSize: (screen: PictureSize | null, picture: PictureSize | null) => void;
   // How many pixels of the display the picture takes. Without it, as many as the picture has.
@@ -64,12 +68,13 @@ export interface ConsoleViewOptions {
 export interface PictureSize { readonly width: number; readonly height: number }
 
 // How often something happened, for whoever looks into it afterwards.
-export interface ConsoleCounts { pictures: number; tiles: number; slow: number; covered: number; restarts: number; failed: number }
+export interface ConsoleCounts { pictures: number; tiles: number; paused: number; slow: number; covered: number; restarts: number; failed: number }
 
 export interface ConsoleView {
   readonly input: StaffCanvasInputBinding;
   readonly start: () => void; // The connection is up, and the first screen is still to come.
   readonly receive: (message: ConsoleMessage) => void;
+  readonly renewed: (at: number) => void; // This viewer's own lease was renewed, also before and between screens.
   readonly refreshStatus: () => void;
   readonly redraw: () => void; // The picture takes another number of pixels of the display now.
   readonly counts: Readonly<ConsoleCounts>;
@@ -113,11 +118,16 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let blurred: Set<number> | null = null; // The tiles that the technician still sees enlarged from a smaller picture.
   let line: ViewerLine | null = null; // For the current screen.
   let look: LineLook = 'live'; // What the page was told last.
+  let renewedAt: number | null = null;
+  let typing = true; // The line does not stand in the way. It can do so a moment before the page is told.
+  let pausedAt: number | null = null;
   let lineTimer: ReturnType<typeof setTimeout> | undefined;
   let stalled = false; // The screen before ended while the line was silent. Its cover stays until there is something new to see.
   let lettingGo = false;
+  let hostPaused = false;
+  let untold = false; // There is a pause, and the page was not told yet.
   let broken = false; // A picture could not be shown, and this has asked for a new beginning since.
-  const counts: ConsoleCounts = { pictures: 0, tiles: 0, slow: 0, covered: 0, restarts: 0, failed: 0 };
+  const counts: ConsoleCounts = { pictures: 0, tiles: 0, paused: 0, slow: 0, covered: 0, restarts: 0, failed: 0 };
   let before: ScreenKind | null = null;
   let switched = false;
   let pageChanged = false;
@@ -155,22 +165,29 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (closed) return;
     const now = performance.now();
     const seen = line?.look(now) ?? 'live';
-    if (seen !== 'live' && look === 'live') {
-      counts.slow++;
-      lettingGo = true; // What is held is let go now, and nothing of it comes back later. The keyboard stays where it is.
-      input.release();
-      lettingGo = false;
+    if (typing !== (seen === 'live')) {
+      typing = !typing;
+      if (typing) controlSince = now; // What was done meanwhile is not typed now.
+      else {
+        lettingGo = !hostPaused; // What is held is let go now, and nothing of it comes back later. The keyboard stays where it is.
+        input.release(); // When the host has paused, it has let go of everything already, and nothing is sent.
+        lettingGo = false;
+      }
     }
-    const next = stalled && !shown ? 'covered' : seen;
+    pausedAt = seen === 'paused' ? pausedAt ?? now : null;
+    untold = pausedAt !== null && now - pausedAt < TELL_PAUSE_MS;
+    const next = stalled && !shown ? 'covered' : untold ? 'live' : seen;
     if (next !== look) {
       if (next === 'covered') counts.covered++;
+      else if (next === 'paused') counts.paused++;
+      else if (next === 'slow') counts.slow++;
       look = next;
       options.onLook(look);
       refreshStatus();
     }
     // A desktop goes on by itself. On the other screens a key may be missing in a password, so they begin again.
     if (current && current.kind !== 'ordinary' && line?.silent(now)) startAgain();
-    const at = line?.next(now) ?? null;
+    const at = untold ? Math.min(pausedAt! + TELL_PAUSE_MS, line?.next(now) ?? Infinity) : line?.next(now) ?? null;
     if (at !== null) lineTimer = setTimeout(followLine, Math.max(1, Math.ceil(at - now)));
   };
 
@@ -183,7 +200,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
 
   const refreshStatus = (): void => {
     if (closed) return;
-    if (look !== 'live') return options.onStatus(SLOW);
+    if (look !== 'live') return options.onStatus(look === 'paused' ? PAUSED : SLOW);
+    if (untold) return; // What it says now is right again in a moment, or there is something to tell.
     if (!current) return options.onStatus(waitedLong ? explain(before) : before === null && !switched ? 'Waiting for remote screen…' : 'Switching screens…');
     if (current.kind === 'uac') return options.onStatus(APPROVAL);
     if (!shown) return options.onStatus('Waiting for remote screen…');
@@ -294,7 +312,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     },
     fillsStage: options.fillsStage,
     onlyNewKeys: true,
-    waits: () => look !== 'live' && shown !== null,
+    waits: () => !typing && shown !== null,
     // Pointing at something changes how a sign-in page looks, and then it counts as another page. A click brings its own place.
     followsPointer: () => current?.kind === 'ordinary',
     onImpossibleKey: (why) => say(why === 'escape' ? ESCAPED : why === 'shortcut' ? SHORTCUT : IMPOSSIBLE_KEY),
@@ -407,12 +425,10 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     const answer = screen.painted(ref, done);
     if (!answer || !send(answer, drawn)) return lose();
     const answered = performance.now();
-    const late = line.look(drawn) !== 'live';
     line.painted(drawn, answered);
-    if (line.look(answered) === 'live') {
-      if (!shown || late) controlSince = late ? answered : drawn;
-      stalled = false;
-    }
+    if (!shown) controlSince = drawn;
+    const seen = line.look(answered);
+    if (seen === 'live' || seen === 'paused') stalled = false; // There is something new to see.
     broken = false;
     counts.pictures++;
     shown = ref;
@@ -431,11 +447,11 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const receive = (message: ConsoleMessage): void => {
     if (closed) return;
     const { clear, decode, cleared } = screen.receive(message);
-    const silent = look !== 'live';
+    const [old, stopped] = [look === 'slow' || look === 'covered', !typing];
     if (clear) drop();
     if (message.op === 'switch' && clear) {
-      interrupted = silent && current !== null && current.kind !== 'ordinary';
-      stalled = silent;
+      interrupted = stopped && current !== null && current.kind !== 'ordinary';
+      stalled = old;
       line = null;
       options.onSize(null, null);
       before = current?.kind ?? before;
@@ -452,18 +468,32 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       pressed = typed = interrupted = false;
       note = null;
       current = { kind: message.kind, coverage: message.coverage, width: message.width, height: message.height, control: message.control };
-      line = new ViewerLine(performance.now());
+      line = new ViewerLine(performance.now(), renewedAt);
+      hostPaused = false;
       options.onSize(current, null);
       clearTimeout(explainTimer);
       sequence = 0;
       elapsed = 0;
       began = performance.now();
     }
+    if (message.op === 'paused' && screen.shows(message)) {
+      hostPaused = message.paused;
+      line?.paused(hostPaused);
+      followLine();
+      refreshStatus();
+    }
     if (clear) {
       followLine();
       refreshStatus();
     }
     if (decode && (message.op === 'frame' || message.op === 'tiles')) void show(decode, message);
+  };
+
+  // Four times a second, so nothing else is done as long as everything is well. The timer looks again in time.
+  const renewed = (at: number): void => {
+    renewedAt = at;
+    line?.renewed(at);
+    if (line && line.look(at) !== 'live') followLine();
   };
 
   const start = (): void => {
@@ -489,5 +519,5 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     options.onSize(null, null);
   };
 
-  return Object.freeze({ input, start, receive, refreshStatus, redraw, counts, close });
+  return Object.freeze({ input, start, receive, renewed, refreshStatus, redraw, counts, close });
 }

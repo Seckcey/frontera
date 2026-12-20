@@ -162,7 +162,8 @@ export interface TunnelCallbacks {
   // Chosen before connecting, never guessed. The bootstrap and the signed manifest must then both name frontera_console_v2, and
   // every picture, answer and input record carries it: screens that change, one picture at a time. Without it this client works as
   // it always has, and refuses a bootstrap or manifest that names a payload.
-  readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void };
+  // `onRenewed` tells when this viewer got its own lease renewed, on the clock of performance.now(). The host gets it right after that.
+  readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void; readonly onRenewed?: (at: number) => void };
   /* staff-viewer:end */
   readonly onActive?: () => void;
   readonly onGrant?: (sequence: number, ttlRemainingMs: number) => void;
@@ -2084,11 +2085,13 @@ function runTunnelSession(
   const receiveConsole = (payload: Uint8Array): void => {
     const message = decodeConsole(payload, 'host');
     const now = performance.now();
+    // Only about the desktop that is shown. Everything else is about a screen that is gone.
+    if (message?.op === 'paused' && (consoleScreen?.kind !== 'ordinary' || message.generation !== consoleGeneration || message.mapping !== consoleMapping)) return;
     const follows = message !== null && (
       message.op === 'switch' ? message.generation > consoleGeneration :
       message.generation === consoleGeneration && (
         message.op === 'screen' ? consoleScreenAt === null && message.mapping > consoleMapping :
-        (message.op === 'frame' || message.op === 'tiles') && consoleScreen !== null && message.mapping === consoleMapping && consoleReceivedAt === null &&
+        message.op === 'paused' || (message.op === 'frame' || message.op === 'tiles') && consoleScreen !== null && message.mapping === consoleMapping && consoleReceivedAt === null &&
           decodeFrameAckPayload(message.frame)?.frameSeq === expectedRxFrameSeq &&
           (message.op === 'frame' || tilesFit(message, consoleScreen, consoleShown?.frame ?? null))));
     if (!staffConsole || !message || !follows) {
@@ -2099,7 +2102,7 @@ function runTunnelSession(
       expectedRxFrameSeq++;
       consoleReceivedAt = consoleLastAt = now;
       consoleReceived = { generation: message.generation, mapping: message.mapping, frame: new Uint8Array(message.frame) };
-    } else {
+    } else if (message.op !== 'paused') {
       consoleGeneration = message.generation;
       if (message.op === 'screen') consoleMapping = message.mapping;
       consoleScreen = message.op === 'screen' ? message : null;
@@ -2725,6 +2728,12 @@ function runTunnelSession(
       replyMs = Math.max(0, Math.min(9999, Math.round(commitMono - sentMonoMs)));
       worstDisplayGap = 0;
       lastDisplayAt = commitMono;
+      try {
+        staffConsole?.onRenewed?.(commitMono);
+      } catch {
+        enterStopping('callback_error', true);
+        return;
+      }
       /* staff-viewer:end */
       currentLocalLeaseWire = frame.rawText;
 

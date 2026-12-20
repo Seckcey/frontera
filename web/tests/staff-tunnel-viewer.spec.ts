@@ -2051,6 +2051,7 @@ test('no status sentence moves a button or the picture while a session is live',
     `Windows sign-in. Typing a password needs a physical keyboard. Sign in from a computer.${stop}`,
     'Typing stopped. Some keys may not have arrived. Click the screen, clear the password box and type it again.',
     'Connection is slow. Waiting for the picture…',
+    'Your keyboard and mouse are paused for a moment, until the connection has recovered.',
     'Windows changed the sign-in screen while you were typing. Some characters may already be in the box. Click the screen, clear the box and type it again.',
     'Check the sign-in screen before continuing. Some keys may not have arrived. Click the screen to control it.',
     "Waiting for the computer's screen. Something may be covering its Stop button. Windows may also be showing an administrator prompt, which only somebody at the computer can answer.",
@@ -2350,6 +2351,28 @@ test('a silent line moves nothing on the page and leaves the keyboard where it w
   }
 });
 
+test('a pause says so above a picture that stays clear, and moves nothing', async ({ page }) => {
+  await consolePage(page);
+  await showLines(page, 1_280, 720);
+  await page.locator('#ft-screen').click();
+  const before = await boxes(page);
+  const pause = (paused: boolean) => page.evaluate((paused) => (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport.console({ op: 'paused', generation: 1, mapping: 1, paused }), paused);
+  await pause(true);
+  const cover = page.locator('#ft-cover');
+  await expect(page.locator('#ft-root')).toHaveAttribute('data-line', 'paused');
+  await expect(cover).toHaveText('Your keyboard and mouse are paused for a moment, until the connection has recovered.');
+  await expect(page.locator('#ft-status')).toHaveText('Your keyboard and mouse are paused for a moment, until the connection has recovered.');
+  const [clear, words, stage] = await page.evaluate(() => [getComputedStyle(document.getElementById('ft-cover')!).backgroundColor, document.querySelector('#ft-cover > p')!.getBoundingClientRect().top, document.getElementById('ft-stage')!.getBoundingClientRect().top] as const);
+  expect([clear, words - stage < 40]).toEqual(['rgba(0, 0, 0, 0)', true]);
+  expect(await boxes(page)).toEqual(before);
+  await pause(false);
+  await expect(page.locator('#ft-status')).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
+  await expect(page.locator('#ft-root')).not.toHaveAttribute('data-line', /./);
+  // The line is silent now, as nothing comes here. Then the words are the other ones again.
+  await expect(page.locator('#ft-root')).toHaveAttribute('data-line', 'slow');
+  await expect(cover).toHaveText('Connection is slow. Waiting for the picture…');
+});
+
 test('a session of another version ends before anything is shown, and says what to do', async ({ page }) => {
   const text = 'This computer needs an updated Frontera viewer. Refresh the page and try again.';
   // Milepost refuses to connect this viewer with a computer that speaks another version.
@@ -2392,7 +2415,7 @@ test('the reason comes first, and what only the computer knows is said as that',
     await expect(page.locator('#ft-status'), `${trigger} ${ended.reason}`).toHaveText(`${text} Session ended, confirmed by the computer.`);
     expect(logs, 'the numbers are there for every reason').toEqual([
       `Frontera: ended, trigger=${word} origin=${word === 'remote_stop' ? 'relay' : 'viewer'} local_lease_left_ms=8123 peer_lease_left_ms=none last_question_ms=40 last_reply_took_ms=12 last_peer_renewal_ms=77 `
-        + 'screen_ms=5000 last_picture_ms=99999 last_paint_ms=3 display_gap_ms=16 queued_kib=0 copies_used=2 hidden=false picture_count=0 tile_count=0 slow_count=0 covered_count=0 resync_count=0 failed_picture_count=0',
+        + 'screen_ms=5000 last_picture_ms=99999 last_paint_ms=3 display_gap_ms=16 queued_kib=0 copies_used=2 hidden=false picture_count=0 tile_count=0 paused_count=0 slow_count=0 covered_count=0 resync_count=0 failed_picture_count=0',
       `Frontera: terminal=${ended.reason} confirmed=${ended.confirmed}`]);
   }
 });
