@@ -426,6 +426,74 @@ body:has(#ft-root) {
   opacity: 0.56;
 }
 
+#ft-root #ft-move-tab {
+  display: inline-flex;
+  flex: none;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 0.25rem;
+  font-weight: 600;
+}
+
+#ft-root #ft-move-tab button {
+  min-width: 2.375rem;
+  padding-inline: 0.5rem;
+  font-size: 1.125rem;
+}
+
+#ft-root #ft-move-tab button[aria-disabled="true"] {
+  opacity: 0.56;
+  cursor: default;
+}
+
+/* Open details below the toolbar, clear of Stop even when the controls wrap. */
+#ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) {
+  position: relative;
+}
+
+#ft-root #ft-connection {
+  display: inline-flex;
+  align-items: center;
+  width: 7rem;
+  gap: 0.375rem;
+  color: var(--ft-muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: help;
+}
+
+#ft-root #ft-connection:focus-visible {
+  outline: 2px solid var(--ft-focus);
+  outline-offset: 2px;
+}
+
+#ft-connection::before {
+  content: "";
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+#ft-connection[data-state="Good"]::before { background: var(--ft-active-border); }
+#ft-connection[data-state="Unsteady"]::before { background: #f0c479; }
+#ft-connection[data-state="Interrupted"]::before { background: #ff938b; }
+
+#ft-root #ft-delay {
+  position: absolute;
+  z-index: 3;
+  top: 100%;
+  left: 1rem;
+  width: min(20rem, 100vw - 2.5rem);
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--ft-btn-border);
+  border-radius: 0.375rem;
+  background: var(--ft-well);
+  color: var(--ft-ink);
+  font-weight: 400;
+  line-height: 1.45;
+}
+
 /* The status line has the room for its longest sentence from the start, and on a smaller window a
    row of its own, so that nothing moves when the first picture comes or when the sentence changes. */
 #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) #ft-name {
@@ -436,14 +504,14 @@ body:has(#ft-root) {
   max-width: 100%;
 }
 
-@media (max-width: 97rem) {
+@media (max-width: 107rem) {
   #ft-root[data-payload="console"]:not([data-ended]) #ft-status {
     min-height: 4.2em;
     align-content: center;
   }
 }
 
-@media (max-width: 88rem) {
+@media (max-width: 98rem) {
   #ft-root[data-payload="console"] > :first-child:not(#ft-screen):not(:has(#ft-screen)) > div:has(#ft-status) {
     display: contents;
   }
@@ -520,7 +588,7 @@ body:has(#ft-root) {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
-  transition: opacity 240ms ease, visibility 0s linear 240ms;
+  transition: none; /* Uncover immediately once the replacement has passed the freshness checks. */
 }
 
 #ft-root[data-line] #ft-cover {

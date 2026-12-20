@@ -149,6 +149,7 @@ constexpr auto walk = [](auto& f, auto& m) {
     case Op::answer:
         return walk_ask(m.ask) && f.number(m.publication) && f.number(m.until) && m.until <= max_safe && (m.publication != 0) == (m.until != 0) && f.raw(m.nonce) && any(m.nonce) == (m.publication != 0);
     case Op::paint: return f.bytes(m.proof, staff_console::signed_ack_bytes) && proves(staff_console::Op::ack);
+    case Op::move_tab: return f.bytes(m.proof, staff_console::signed_ack_bytes + 1) && proves(staff_console::Op::move_tab);
     case Op::dispatch: {
         auto size = static_cast<std::uint16_t>(m.proof.size());
         return f.number(m.dispatch) && m.dispatch && f.number(m.until) && m.until && m.until <= max_safe && f.number(size) && size <= staff_console::max_signed_input_bytes && f.bytes(m.proof, size) &&
@@ -216,6 +217,8 @@ bool Order::next(const Message& message) {
         if (closing_) return true; // On its way when the helper closed, like the three below. Nobody hears of them any more.
         if (!publication_ || !enters(message.stamp) || fenced_) return false;
         return painted_ = true;
+    case Op::move_tab:
+        return closing_ || (!settled_ && painted_ && !fenced_ && message.stamp == screen_);
     case Op::dispatch:
         if (closing_) return true;
         if (settled_ || fenced_ || !painted_ || message.stamp != screen_ || (sent_ && message.dispatch != sent_ + 1)) return false;

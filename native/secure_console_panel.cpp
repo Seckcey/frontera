@@ -31,10 +31,16 @@ constexpr UINT_PTR look_timer = 1, doubt_timer = 2;
 constexpr UINT close_message = WM_APP + 41;
 constexpr int focus_tab = 1;
 
+struct TabStep {
+    bool down;
+    std::function<bool()> valid;
+};
+
 // What the panel's thread leaves for the others. It outlives both sides, because that thread can hang.
 struct Shared {
     mutable std::mutex lock;
     PanelEvidence evidence;
+    std::optional<TabStep> step;
     std::atomic<std::uint64_t> interruptions{0};
     HWND window = nullptr;
     bool closing = false;
@@ -82,6 +88,7 @@ public:
                 if (message.message == WM_QUIT) break;
                 handle(message, true);
             }
+            viewer_step();
             if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE | PM_QS_POSTMESSAGE | PM_QS_PAINT | PM_QS_SENDMESSAGE)) {
                 if (message.message == WM_QUIT) break;
                 handle(message, false);
@@ -484,8 +491,23 @@ private:
         if (GetCapture() == from) ReleaseCapture();
     }
 
+    void viewer_step() {
+        std::optional<TabStep> step;
+        {
+            const std::scoped_lock held(shared_->lock);
+            step = std::exchange(shared_->step, std::nullopt);
+            if (!step || shared_->closing || !proven(shared_->evidence, world_.clock())) return;
+        }
+        if (drag_ || !place_ || !layout_ || !control_ || primary_down() || stop_held() ||
+            !ground() || inspect() != Check::clear) return;
+        const auto distance = layout_->window.height() + managed_panel::scale(8, place_->dpi);
+        const auto center = indicator::center(layout_->window).y;
+        slide(panel::anchor_at(place_->work, center + (step->down ? distance : -distance)), &*step);
+        look();
+    }
+
     // Only translate the existing window during a gesture. Its fonts, child coordinates and region do not change.
-    void slide(std::int64_t anchor) {
+    void slide(std::int64_t anchor, const TabStep* step = nullptr) {
         if (!place_ || !layout_ || placing_ || stop_held() || state() == PanelState::lost) return;
         const auto& work = place_->work;
         const auto height = layout_->window.height();
@@ -495,6 +517,13 @@ private:
         if (!top) return;
         const auto dy = *top - layout_->window.top;
         if (!dy) return;
+        if (step) {
+            auto target = layout_->window;
+            target.top += dy;
+            target.bottom += dy;
+            if (panel::scan_above(window_, {target, target, target}) != managed_panel::Scan::clear ||
+                !ground() || find_place() != place_ || drag_ || primary_down() || stop_held() || !step->valid()) return;
+        }
         doubt();
         covering_.interrupted();
         anchor_ = anchor;
@@ -697,6 +726,12 @@ public:
         shared_->evidence.state = PanelState::starting;
         shared_->evidence.beat = world.clock();
         thread_ = std::thread([shared = shared_, world = std::move(world)] { Panel(shared, world).run(); });
+    }
+    void move_tab(bool down, std::function<bool()> valid) override {
+        const std::scoped_lock held(shared_->lock);
+        if (shared_->closing || !shared_->window || shared_->step || !valid) return;
+        shared_->step.emplace(TabStep{down, std::move(valid)});
+        PostMessageW(shared_->window, WM_NULL, 0, 0); // Wake only. The panel reads the private request itself.
     }
     void close() override {
         const std::scoped_lock held(shared_->lock);

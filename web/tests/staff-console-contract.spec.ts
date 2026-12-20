@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import sodium from 'libsodium-wrappers-sumo';
+import { ConnectionHealth } from '../src/staff-console-health';
 import { signConsole } from '../src/staff-console-proof';
 import { ConsoleState, ViewerLine, ViewerScreen, type ConsoleObservation, type ConsoleScope, type Delivery, type FrameRef, type InputEffect, type Owed } from '../src/staff-console-state';
 import * as records from '../src/staff-console-records';
@@ -31,6 +32,47 @@ test('quality needs the exact first JPEG comment with or without an APP0 header'
     }
   }
   expect(records.offersQuality(unhex('ffd8ffe0ffff' + mark + 'ffdb'))).toBe(false);
+});
+
+test('the Stop tab needs its own consecutive offer and a signed direction on the current picture', async () => {
+  const q = 'fffe000a464330322d513d31', move = 'fffe000a464330322d4d3d31';
+  for (const prefix of ['ffd8', 'ffd8ffe000044142']) {
+    const both = unhex(prefix + q + move + 'ffdb');
+    expect(records.offersQuality(both)).toBe(true);
+    expect(records.offersTabMove(both)).toBe(true);
+    for (const rest of [q, move, move + q, q + 'ffda0002' + move, q + move.slice(0, -2) + '32'])
+      expect(records.offersTabMove(unhex(prefix + rest + 'ffdb'))).toBe(false);
+  }
+  await sodium.ready;
+  const keys = sodium.crypto_sign_keypair();
+  const frame = new Uint8Array(24).fill(1).fill(0, 0, 7);
+  for (const down of [false, true]) {
+    const request = { op: 'moveTab', generation: 3, mapping: 4, frame, down } as const;
+    const bytes = encodeConsole(request, 'viewer')!;
+    expect(bytes).toEqual(new Uint8Array([70, 67, 48, 50, 11, 0, 0, 0, 3, 0, 0, 0, 4, ...frame, Number(down)]));
+    expect(decodeConsole(bytes, 'viewer')).toEqual(request);
+    expect(decodeConsole(bytes, 'host')).toBeNull();
+    expect(signConsole(bytes, 0, new Uint8Array(32), keys.privateKey)?.length).toBe(110);
+    for (const bad of [bytes.slice(0, -1), new Uint8Array([...bytes, 0]), bytes.slice().fill(2, -1)])
+      expect(decodeConsole(bad, 'viewer')).toBeNull();
+  }
+});
+
+test('renewal gaps count once, including a missed timer, and a stalled picture alone is not a renewal dropout', () => {
+  const health = new ConnectionHealth();
+  health.renewed(0, 63);
+  expect(health.read(250, 'live').state).toBe('Good');
+  expect(health.read(750, 'live').state).toBe('Unsteady');
+  expect(health.read(1500, 'live')).toMatchObject({ state: 'Interrupted', drops: 1 });
+  expect(health.read(2000, 'covered').drops).toBe(1);
+  health.renewed(2050, 1760);
+  expect(health.read(2050, 'live')).toMatchObject({ state: 'Unsteady', drops: 1 });
+  health.renewed(4050, 10);
+  for (let i = 1; i <= 14; ++i) health.renewed(4050 + i * 250, 42);
+  expect(health.read(7550, 'live')).toMatchObject({ state: 'Good', drops: 2 });
+  expect(health.read(7550, 'covered')).toMatchObject({ state: 'Unsteady', drops: 2 });
+  for (let i = 1; i <= 1200; ++i) health.renewed(7550 + i * 250, 35);
+  expect(health.read(307550, 'live').drops).toBe(0);
 });
 
 test('quality is a signed viewer preference with exactly one value byte', async () => {
@@ -73,7 +115,7 @@ test('tiles belong on exactly one picture of one ordinary desktop', () => {
 
 test('the grid of tiles is the same one everywhere and covers the screen once', () => {
   expect(cases('grid').length).toBeGreaterThanOrEqual(15);
-  for (const [width, height, count, ...places] of cases('grid') as [string, string, string, ...string[]]) {
+  for (const [width, height, count, ...places] of cases('grid') as [string, string, string, ...string[]][]) {
     const size = [Number(width), Number(height)] as const;
     expect(tileCount(...size), size.join(' x ')).toBe(Number(count));
     for (const place of places) {

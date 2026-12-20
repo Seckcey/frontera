@@ -60,7 +60,7 @@ struct Bench {
     std::function<std::optional<Written>(const Image&)> instead; // What the codec says without being asked. `tries` has only the calls before.
     Encode encode;
     staff_console::Quality quality = staff_console::Quality::automatic;
-    bool offer = false;
+    bool offer = false, movement = false, recovery = false;
 
     explicit Bench(int at_once = 0) {
         encode = windows_encoder({[this] { return time; }, [this](const Image& image, std::span<std::uint8_t> into, std::size_t& size, const std::function<bool()>& go_on) {
@@ -87,6 +87,8 @@ struct Bench {
         task.tiles = tiles;
         task.quality = quality;
         task.offer_quality = offer;
+        task.offer_move = movement;
+        task.recovery = recovery;
         task.due = due;
         task.shown = std::move(shown);
         return encode(task, wanted);
@@ -314,6 +316,19 @@ void preferences() {
           std::equal(offer.begin(), offer.end(), jpeg.begin() + at) && jpeg[at + offer.size()] == 255 &&
           testing::decode_jpeg(jpeg).bgr == testing::decode_jpeg(automatic.jpeg.view()).bgr,
           "old decoders see identical pixels and the desktop offer fits its budget");
+    bench.movement = true;
+    const auto both = bench.make(picture, start, true);
+    const auto bytes = both.jpeg.view();
+    const std::array<std::uint8_t, 12> move{255, 254, 0, 10, 'F', 'C', '0', '2', '-', 'M', '=', '1'};
+    check(both.outcome == Encoding::whole && bytes.size() + whole_overhead_bytes <= start && bytes.size() > at + 24 &&
+          std::equal(offer.begin(), offer.end(), bytes.begin() + at) && std::equal(move.begin(), move.end(), bytes.begin() + at + 12) &&
+          testing::decode_jpeg(bytes).bgr == testing::decode_jpeg(automatic.jpeg.view()).bgr,
+          "older viewers still see the quality offer and identical pixels");
+    bench.recovery = true;
+    const auto quick = bench.make(picture, start, true);
+    check(quick.outcome == Encoding::whole && quick.steps == 1, "recovery sends the first fitting whole JPEG");
+    bench.recovery = false;
+    bench.movement = false;
     bench.offer = false;
     bench.quality = Quality::faster;
     const auto still = bench.make(picture, start, true, automatic.after);

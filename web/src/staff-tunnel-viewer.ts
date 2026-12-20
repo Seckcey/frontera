@@ -9,6 +9,7 @@ import {
   type TunnelSession,
 } from './tunnel-client';
 import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-records';
+import { connectionIndicator } from './staff-console-health';
 import { createStage, type ViewMode } from './staff-console-layout';
 import { CONSOLE_LEASE_MS, PAYLOAD_CONSOLE } from './staff-console-records';
 import { type ConsoleCounts, type ConsoleView, controlStatus, createConsoleView, PAUSED, type PictureSize, SLOW } from './staff-console-view';
@@ -657,6 +658,29 @@ function bootStaffTunnelViewer(): void {
     }, { signal: workAbort.signal });
     sizes.element.before(quality);
   }
+  const connection = stage ? connectionIndicator(workAbort.signal) : null;
+  const steps: HTMLButtonElement[] = [];
+  if (quality) {
+    const group = document.createElement('div');
+    group.id = 'ft-move-tab';
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', 'Stop tab position');
+    group.append('Stop tab');
+    for (const down of [false, true]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = down ? '\u2193' : '\u2191';
+      button.title = 'Move Stop tab ' + (down ? 'down' : 'up');
+      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-disabled', 'true');
+      button.addEventListener('click', () => {
+        if (button.getAttribute('aria-disabled') === 'false') consoleView?.moveTab(down);
+      }, { signal: workAbort.signal });
+      steps.push(button);
+      group.append(button);
+    }
+    quality.before(group);
+  }
   const coverText = document.createElement('p');
   const sizeNote = document.createElement('p');
   sizeNote.id = 'ft-size';
@@ -665,6 +689,7 @@ function bootStaffTunnelViewer(): void {
     name.id = 'ft-name';
     deviceEl.replaceWith(name);
     name.append(deviceEl, sizeNote);
+    if (connection) name.append(connection.indicator);
     const cover = document.createElement('div');
     cover.id = 'ft-cover';
     cover.setAttribute('aria-hidden', 'true'); // The status line says the same to a screen reader.
@@ -723,7 +748,13 @@ function bootStaffTunnelViewer(): void {
         quality.disabled = choice === null;
         quality.title = choice ? 'Picture quality on the desktop' : 'Requires a desktop with picture quality support';
       },
+      onMovement: enabled => {
+        for (const step of steps) {
+          if (step.getAttribute('aria-disabled') !== String(!enabled)) step.setAttribute('aria-disabled', String(!enabled));
+        }
+      },
       onLook: (look) => {
+        connection?.picture(look);
         if (look === 'live') return root.removeAttribute('data-line');
         coverText.textContent = look === 'paused' ? PAUSED : SLOW;
         root.setAttribute('data-line', look);
@@ -1202,7 +1233,13 @@ function bootStaffTunnelViewer(): void {
         {
           staffViewer: true,
           onActive: handleTunnelActive,
-          ...(consoleView ? { staffConsole: { onMessage: consoleView.receive, onRenewed: consoleView.renewed } } : { onFrame: handleTunnelFrame }),
+          ...(consoleView ? { staffConsole: {
+            onMessage: consoleView.receive,
+            onRenewed: (at: number, delay: number) => {
+              consoleView?.renewed(at);
+              connection?.renewed(at, delay);
+            },
+          } } : { onFrame: handleTunnelFrame }),
           onCleanup: handleTunnelCleanup,
           onEnd: handleTunnelEnd,
         },

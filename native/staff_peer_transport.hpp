@@ -269,6 +269,7 @@ private:
     Payload payload_;
     staff_console::Stamp stamp_; // The screen that was announced last. No mapping while switching.
     staff_console::Message screen_;          // What was announced.
+    bool tab_requested_ = false;
     staff_console::FrameId acknowledged_{};  // The last picture that the viewer has painted on it. Zeros before the first one.
     std::uint32_t last_mapping_ = 0;
     std::optional<double> screen_at_;

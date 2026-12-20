@@ -291,6 +291,20 @@ inline bool corners_are(HWND window, const Layout& layout, Corners corners, unsi
     return same;
 }
 
+inline managed_panel::Scan scan_above(HWND window, const managed_panel::Protected& areas) {
+    const auto frame = [](HWND item) -> std::optional<Rect> {
+        RECT value{};
+        if (FAILED(DwmGetWindowAttribute(item, DWMWA_EXTENDED_FRAME_BOUNDS, &value, sizeof(value)))) return std::nullopt;
+        return Rect{value.left, value.top, value.right, value.bottom};
+    };
+    const auto cloaked = [](HWND item) -> std::optional<bool> {
+        DWORD value = 0;
+        if (FAILED(DwmGetWindowAttribute(item, DWMWA_CLOAKED, &value, sizeof(value)))) return std::nullopt;
+        return value != 0;
+    };
+    return managed_panel::scan_windows_above(window, areas, frame, cloaked);
+}
+
 // What the tab knows about itself, next to its place.
 struct Expected {
     HMONITOR monitor = nullptr;
@@ -342,21 +356,11 @@ inline Check inspect(HWND window, std::wstring_view type, const void* owner, con
     const bool hit = reached(actual.fold, pressed(controls.fold)) && (layout.handle ||
         (reached(actual.stop, pressed(controls.stop)) && reached(actual.toggle, pressed(controls.toggle)) &&
          reached(actual.title, read(controls.title)) && reached(actual.status, read(controls.status))));
-    const auto frame = [](HWND item) -> std::optional<Rect> {
-        RECT value{};
-        if (FAILED(DwmGetWindowAttribute(item, DWMWA_EXTENDED_FRAME_BOUNDS, &value, sizeof(value)))) return std::nullopt;
-        return Rect{value.left, value.top, value.right, value.bottom};
-    };
-    const auto cloaked = [](HWND item) -> std::optional<bool> {
-        DWORD value = 0;
-        if (FAILED(DwmGetWindowAttribute(item, DWMWA_CLOAKED, &value, sizeof(value)))) return std::nullopt;
-        return value != 0;
-    };
     const Rect text{actual.title.left, actual.title.top, actual.status.right, actual.status.bottom};
     const Rect buttons{actual.stop.left, actual.stop.top, actual.fold.right, actual.stop.bottom};
     const managed_panel::Protected areas = layout.handle ? managed_panel::Protected{actual.fold, actual.fold, actual.fold}
                                                        : managed_panel::Protected{text, actual.toggle, buttons};
-    const auto scan = managed_panel::scan_windows_above(window, areas, frame, cloaked);
+    const auto scan = scan_above(window, areas);
     if (scan == managed_panel::Scan::covered) return Check::covered;
     if (scan != managed_panel::Scan::clear) return Check::uncertain;
     return hit ? Check::clear : Check::missed;

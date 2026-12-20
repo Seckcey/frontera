@@ -36,6 +36,7 @@ enum class Op : std::uint8_t {
     paused = 9,  // The host refuses what is typed on this desktop, or takes it again. The viewer cannot see for itself why, see `timing`.
                  // It allows nothing: the host still decides about every event.
     quality = 10, // A preference for the ordinary desktop. Ends at the media peer. Never an acknowledgment or input.
+    move_tab = 11, // One vertical step on a painted desktop. The helper checks the signature again.
 };
 enum class Quality : std::uint8_t { automatic, text, faster };
 enum class ScreenKind : std::uint8_t { locked, sign_in, ordinary, uac, unknown };
@@ -158,6 +159,7 @@ struct Message {
     std::vector<std::uint8_t> body; // JPEG for a frame, validated JSON for input.
     std::vector<Tile> tiles; // In the order of their numbers.
     Quality quality = Quality::automatic;
+    bool down = false;
 };
 
 namespace detail {
@@ -296,6 +298,7 @@ inline bool valid(const Message& message, Direction direction) {
                sequence_of(message.frame) > sequence_of(message.base) && valid_tiles(message.tiles);
     case Op::ack:
     case Op::cleared:
+    case Op::move_tab:
     case Op::resync:
         return !from_host && valid_frame(message.frame);
     case Op::quality:
@@ -378,6 +381,10 @@ inline std::optional<Message> decode(Bytes bytes, Direction direction) {
     case Op::resync:
         if (!take(message.frame) || !rest.empty()) return std::nullopt;
         break;
+    case Op::move_tab:
+        if (!take(message.frame) || rest.size() != 1 || rest.front() > 1) return std::nullopt;
+        message.down = rest.front() == 1;
+        break;
     case Op::quality:
         if (!take(message.frame) || rest.size() != 1) return std::nullopt;
         message.quality = static_cast<Quality>(rest.front());
@@ -414,6 +421,7 @@ inline std::optional<std::vector<std::uint8_t>> encode(const Message& message, D
     if (message.op == Op::paused) out.push_back(message.paused ? 1 : 0);
     if (message.op != Op::screen_switch && message.op != Op::screen && message.op != Op::paused)
         out.insert(out.end(), message.frame.begin(), message.frame.end());
+    if (message.op == Op::move_tab) out.push_back(message.down ? 1 : 0);
     if (message.op == Op::quality) out.push_back(static_cast<std::uint8_t>(message.quality));
     if (message.op == Op::tiles) {
         out.insert(out.end(), message.base.begin(), message.base.end());

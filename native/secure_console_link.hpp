@@ -149,6 +149,7 @@ enum class Op : std::uint8_t {
     dispatch,    // From the peer: one event that the viewer has signed.
     fence,       // From the peer: it has left this screen, and that was the last event it sent.
     suspend,     // From the peer: the line is silent. Everything that is held is let go, and no picture from before counts for an event any more. The screen stays.
+    move_tab,    // From the peer: a signed vertical step, distinct from paint and dispatch.
     answer = 65, // From the helper: the picture lies in the shared memory under this number, or there is none.
     wiped,       // From the helper: the memory is empty again.
     closing,     // From the helper: it takes no more requests. One that crossed this gets no answer, and there is no picture of it.
@@ -164,7 +165,7 @@ struct Message {
     std::uint32_t publication = 0; // give_back, wiped; answer: zero without a picture
     std::uint64_t until = 0;       // answer: when this picture ends, from the leave that it was begun with. Zero without one. dispatch: the end of the leave under which the peer has sent it. It limits nothing in the helper, which has its own from the Agent.
     LinkId nonce{};                // answer: random, made by the helper for this one picture. Zero without one.
-    records::Buffer proof;         // paint, dispatch: exactly what the viewer has signed, see staff_console_proof.hpp
+    records::Buffer proof;         // paint, move_tab, dispatch: exactly what the viewer has signed, see staff_console_proof.hpp
     staff_console::Stamp stamp;    // paint and dispatch: the one in the proof. fence, suspend, result, input_closed, released, suspended
     std::uint32_t dispatch = 0;    // dispatch, result; fence, suspend and released: the last one that was sent on this link, or zero; suspended: the one in its suspend
     InputOutcome outcome{};        // result

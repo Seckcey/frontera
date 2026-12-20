@@ -766,6 +766,34 @@ void glow() {
     } else std::cout << "SKIPPED: Windows did not supply capture exclusion. Check on a supported display.\n";
 }
 
+void viewer_steps() {
+    World it;
+    it.played->held = false;
+    it.shown();
+    const auto at = World::place();
+    it.panel->move_tab(true, [] { return true; });
+    check(it.until([&] { return it.now().breaks && World::place().top > at.top; }), "one step interrupts proof");
+    it.shown();
+    const auto moved = World::place();
+    check(moved.left == at.left && moved.right == at.right && moved.bottom - moved.top == at.bottom - at.top &&
+          World::words(panel::stop_id) == L"Stop", "no change of size or horizontal position");
+    it.panel->move_tab(false, [] { return false; });
+    check(!it.until([&] { return World::place().top != moved.top; }, 300), "expired requests do nothing");
+    it.played->held = true;
+    it.panel->move_tab(false, [] { return true; });
+    check(!it.until([&] { return World::place().top != moved.top; }, 300), "local contact wins");
+    it.played->held = false;
+    {
+        Cover cover(at);
+        it.panel->move_tab(false, [] { return true; });
+        check(!it.until([&] { return World::place().top != moved.top; }, 300), "no step behind a window");
+    }
+    it.shown();
+    it.panel->move_tab(false, [] { return true; });
+    check(it.until([&] { return World::place().top < moved.top; }), "the next request can move it up");
+    it.shown();
+}
+
 void folds() {
     const auto size = [](int wide, int high) { const auto at = World::place(); return at.right - at.left == scale(wide, GetDpiForWindow(World::window())) && at.bottom - at.top == scale(high, GetDpiForWindow(World::window())); };
     const auto same = [](const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; };
@@ -1309,6 +1337,7 @@ int main(int count, char** arguments) {
         edge();
         handle_damage();
         glow();
+        viewer_steps();
         folds();
         undisturbed();
         own_corners();

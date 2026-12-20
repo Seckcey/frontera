@@ -94,6 +94,16 @@ bool SharedHelper::painted(staff_console::Stamp stamp, View proof) {
     return true;
 }
 
+void SharedHelper::move_tab(staff_console::Stamp stamp, View proof) {
+    poll();
+    if (stopped_ || closed_ || link_->failed() || screen_ != stamp || left_ || shut_ || suspending_) return;
+    PeerMessage message;
+    message.op = SlotOp::move_tab;
+    message.stamp = stamp;
+    message.proof.assign(proof.begin(), proof.end());
+    link_->send(message);
+}
+
 bool SharedHelper::dispatch(staff_console::Stamp stamp, std::uint32_t number, std::uint64_t until_us, View proof) {
     poll();
     if (stopped_ || closed_ || link_->failed() || screen_ != stamp || left_ || shut_) return false;

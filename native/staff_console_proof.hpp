@@ -46,7 +46,8 @@ inline std::optional<ViewerProof> read_proof(Bytes proof) {
     read.painted_ms = detail::read32(proof, 4);
     read.message = std::move(*message);
     std::copy_n(proof.end() - signature_bytes, signature_bytes, read.signature.begin());
-    if (read.message.op != Op::input && (read.painted_ms || proof.size() != signed_ack_bytes + (read.message.op == Op::quality ? 1u : 0u))) return std::nullopt;
+    const auto extra = read.message.op == Op::quality || read.message.op == Op::move_tab ? 1u : 0u;
+    if (read.message.op != Op::input && (read.painted_ms || proof.size() != signed_ack_bytes + extra)) return std::nullopt;
     return read;
 }
 

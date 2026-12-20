@@ -1368,6 +1368,31 @@ test('the encrypted connection sends quality only after the offering desktop is 
   });
 });
 
+test('movement is separate from quality, per screen and per painted frame', async () => {
+  await connect(({ session, host, answers }) => {
+    const marker = (name: string) => [255, 254, 0, 10, ...new TextEncoder().encode(name)];
+    for (const generation of [1, 2, 3, 4, 5]) {
+      const stamp = { generation, mapping: generation }, about = { ...stamp, frame: new Uint8Array(id(generation)) };
+      const ordinary = generation !== 4;
+      host({ op: 'switch', generation, mapping: 0 });
+      host({ op: 'screen', ...stamp, kind: ordinary ? 'ordinary' : 'locked', coverage: ordinary ? 'local' : 'milepost',
+        width: 800, height: 600, control: generation !== 5 });
+      const jpeg = new Uint8Array([255, 216, ...(generation === 3 ? [] : marker('FC02-Q=1')),
+        ...(generation === 1 ? [] : marker('FC02-M=1')), 255, 192, 0, 11, 8, 2, 88, 3, 32, 1, 1, 17, 0, 255, 217]);
+      expect(readJpegSize(jpeg, MAX_SCREEN_DIMENSION)).toEqual({ width: 800, height: 600 });
+      host({ op: 'frame', ...about, jpeg });
+      const move: ConsoleMessage = { op: 'moveTab', ...about, down: true };
+      expect(session.sendConsole!(move)).toBe(false);
+      expect(session.sendConsole!({ op: 'ack', ...about })).toBe(true);
+      expect(session.sendConsole!(move)).toBe(generation === 2);
+      expect(session.sendConsole!(move)).toBe(false);
+      const sent = answers();
+      expect(sent.map(it => it.message?.op)).toEqual(generation === 2 ? ['ack', 'moveTab'] : ['ack']);
+      expect(sent.every(it => it.kind === RecordKind.FrameAck && it.paintedMs === 0)).toBe(true);
+    }
+  });
+});
+
 test('every event says how old its picture was when the technician did it', async () => {
   await connect(async ({ session, host, frame, screen, answers }) => {
     const first = frame(1, 1, 1) as Extract<ConsoleMessage, { op: 'frame' }>;

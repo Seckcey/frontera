@@ -426,6 +426,7 @@ void PeerTransport::answered(const PictureId& id, staff_console::Stamp stamp, co
     if (!first_painted_) first_painted_ = now;
     if (payload_ == Payload::console) {
         acknowledged_ = shown.id;
+        tab_requested_ = false;
         console_budget_.painted(shown.at, now, shown.bytes);
     } else budget_.painted(now, now - shown.at, shown.bytes);
     if (!(message ? observer_.console(*message, proof) : observer_.painted(sequence))) refused();
@@ -453,11 +454,12 @@ void PeerTransport::console_record(const MediaRecord& record) {
         if (found == pictures_.end() || !crypto::same(found->second.id, message->frame)) return leave("forged_frame_ack", true);
         return answered(found->second.id, frame.stamp, message, record.payload);
     }
-    if (record.kind == RecordKind::frame_ack && message && message->op == Op::quality) {
-        // It can cross a switch. It never clears a debt, refreshes a clock, or reaches the input helper.
+    if (record.kind == RecordKind::frame_ack && message && (message->op == Op::quality || message->op == Op::move_tab)) {
+        // It can cross a switch. Neither request clears a debt or refreshes a clock.
         if (const auto* reason = overdue(port_.now())) return leave(reason, true);
         if (screen_.kind != staff_console::ScreenKind::ordinary || !painted_at_ ||
             staff_console::Stamp{message->generation, message->mapping} != stamp_ || message->frame != acknowledged_) return;
+        if (message->op == Op::move_tab && (!screen_.control || std::exchange(tab_requested_, true))) return;
         if (!observer_.console(*message, record.payload)) refused();
         return;
     }

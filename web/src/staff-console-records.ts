@@ -22,12 +22,17 @@ export type PictureQuality = typeof QUALITIES[number];
 // The 1.34 peer marks the first ordinary JPEG with a single FC02-Q=1 comment. Older peers reject
 // op 10. Never infer support from the relay, a previous screen, or bytes inside compressed pixels.
 const QUALITY_OFFER = [0xff, 0xfe, 0, 10, 70, 67, 48, 50, 45, 81, 61, 49];
-export function offersQuality(jpeg: Uint8Array): boolean {
+const MOVE_OFFER = [0xff, 0xfe, 0, 10, 70, 67, 48, 50, 45, 77, 61, 49]; // FC02-M=1, after the quality comment.
+function offers(jpeg: Uint8Array, movement: boolean): boolean {
   if (jpeg.length < 6 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg[2] !== 0xff) return false;
   const at = jpeg[3] === 0xe0 ? 4 + jpeg[4]! * 256 + jpeg[5]! : 2;
-  return (at === 2 || at >= 6) && jpeg[at + QUALITY_OFFER.length] === 0xff &&
-    QUALITY_OFFER.every((value, i) => jpeg[at + i] === value);
+  const next = at + QUALITY_OFFER.length;
+  return (at === 2 || at >= 6) && jpeg[next] === 0xff && QUALITY_OFFER.every((value, i) => jpeg[at + i] === value)
+    && (!movement || (jpeg[next + MOVE_OFFER.length] === 0xff && MOVE_OFFER.every((value, i) => jpeg[next + i] === value)));
 }
+
+export const offersQuality = (jpeg: Uint8Array): boolean => offers(jpeg, false);
+export const offersTabMove = (jpeg: Uint8Array): boolean => offers(jpeg, true);
 
 export interface ScreenStamp { readonly generation: number; readonly mapping: number }
 export interface Tile { readonly index: number; readonly format: TileFormat; readonly data: Uint8Array }
@@ -48,9 +53,10 @@ export type ConsoleMessage = ScreenStamp & (
   // again. The viewer cannot always see that for itself. It allows nothing: the host decides about every event.
   | { readonly op: 'paused'; readonly paused: boolean }
   | { readonly op: 'quality'; readonly frame: Uint8Array; readonly quality: PictureQuality }
+  | { readonly op: 'moveTab'; readonly frame: Uint8Array; readonly down: boolean }
   | { readonly op: 'input'; readonly frame: Uint8Array; readonly sequence: number; readonly elapsedMs: number; readonly input: RemoteInput });
 
-const OPS = ['switch', 'screen', 'frame', 'ack', 'input', 'cleared', 'tiles', 'resync', 'paused', 'quality'] as const;
+const OPS = ['switch', 'screen', 'frame', 'ack', 'input', 'cleared', 'tiles', 'resync', 'paused', 'quality', 'moveTab'] as const;
 const KINDS = ['locked', 'sign_in', 'ordinary', 'uac', 'unknown'] as const;
 const COVERAGES = ['none', 'local', 'milepost'] as const;
 const TILE_FORMATS = ['jpeg', 'png'] as const; // 1 and 2.
@@ -233,6 +239,8 @@ function bodyOf(message: ConsoleMessage): Uint8Array | null {
       return body;
     }
     case 'paused': return typeof message.paused === 'boolean' ? new Uint8Array([message.paused ? 1 : 0]) : null;
+    case 'moveTab': return typeof message.down === 'boolean' && validFrame(message.frame)
+      ? new Uint8Array([...message.frame, Number(message.down)]) : null;
     case 'quality': {
       const value = QUALITIES.indexOf(message.quality);
       return value >= 0 && validFrame(message.frame) ? new Uint8Array([...message.frame, value]) : null;
@@ -299,6 +307,7 @@ export function decodeConsole(bytes: Uint8Array, direction: ConsoleDirection): C
     return tiles && validTiles(frame, base, tiles) ? { op, ...stamp, frame, base, tiles } : null;
   }
   const rest = body.slice(FRAME_ID_BYTES);
+  if (op === 'moveTab') return rest.length === 1 && rest[0]! <= 1 ? { op, ...stamp, frame, down: rest[0] === 1 } : null;
   if (op === 'quality') {
     const quality = rest.length === 1 && QUALITIES[rest[0]!];
     return quality ? { op, ...stamp, frame, quality } : null;

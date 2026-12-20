@@ -568,6 +568,46 @@ void desktop() {
 
 // ---- everything that has to be refused. Nothing of any of these may ever land.
 
+void tab_requests() {
+    using staff_console::Op;
+    World it(ScreenKind::ordinary);
+    std::function<bool()> pending;
+    it.permission.move_tab = [&](bool down, std::function<bool()> allowed) {
+        check(down, "the signed direction reached the panel");
+        pending = std::move(allowed);
+    };
+    it.permit();
+    auto move = it.message(Op::move_tab);
+    move.down = true;
+    auto proof = it.sign(move);
+    auto altered = proof;
+    altered[staff_console::signed_ack_bytes - staff_console::signature_bytes] ^= 1;
+    const staff_console::Key32 other{6};
+    check(!it.input->move_tab({altered}) && !it.input->move_tab({it.sign(move, 0, &it.stranger)}) &&
+          !it.input->move_tab({it.sign(move, 0, nullptr, &other)}) && !it.input->move_tab({it.sign(it.message(Op::ack))}) && !pending,
+          "neither a forged or foreign move nor a receipt can move Stop");
+    it.stage->panel = false;
+    check(!it.input->move_tab({proof}), "no current proof");
+    it.stage->panel = true;
+    it.permit(900'000);
+    it.stage->checking = [&] { *it.now += 250'000; };
+    check(!it.input->move_tab({proof}) && !pending, "signature checking counts against the local movement deadline");
+    it.stage->checking = [] {};
+    check(it.input->move_tab({proof}) && pending && pending() && !it.input->move_tab({proof}), "one signed move on a painted desktop");
+    ++it.stage->interruptions;
+    check(!pending(), "a local change wins over a queued request");
+    it.stage->interruptions = 0;
+    check(it.show() && !it.input->move_tab({proof}), "never on an old picture");
+    move.frame = it.frame;
+    *it.now += 1'000'000;
+    it.permit();
+    check(!it.input->move_tab({it.sign(move)}), "never on a stale capture");
+    World locked;
+    locked.permission.move_tab = it.permission.move_tab;
+    locked.permit();
+    check(!locked.input->move_tab({locked.sign(locked.message(Op::move_tab))}), "no signed movement on a protected screen");
+}
+
 void refusals() {
     const auto refused = [](const std::string& what, const std::function<void(World&)>& change, ScreenKind kind = ScreenKind::sign_in, bool counts = true) {
         World it(kind);
@@ -1657,6 +1697,27 @@ void lanes() {
     const auto last = [](const Lane& it) { return it.said.back(); };
     {
         Lane it(ScreenKind::ordinary);
+        std::function<bool()> valid;
+        it.it.permission.move_tab = [&](bool down, std::function<bool()> allowed) {
+            check(!down, "the original direction reaches the helper");
+            valid = std::move(allowed);
+        };
+        it.permit();
+        it.show();
+        auto request = it.made(Op::move_tab, it.it.sign(it.it.message(staff_console::Op::move_tab)));
+        const auto bytes = peer_link::encode(request, LinkId{1}, 1);
+        check(bytes.has_value(), "a step can cross the private link");
+        auto decoded = peer_link::decode(*bytes, LinkId{1}, 1);
+        check(decoded && decoded->stamp == request.stamp && decoded->proof == request.proof, "signed bytes are unchanged");
+        it.hear(std::move(*decoded));
+        check(valid && valid() && !it.dispatched && it.said.empty(), "neither a dispatch nor a receipt");
+        it.suspend();
+        check(!valid(), "a queued move dies on suspension");
+        it.fence();
+        check(!it.order.next(request), "no more movement after a fence");
+    }
+    {
+        Lane it(ScreenKind::ordinary);
         it.permit();
         it.show();
         it.say(World::key("Shift", 16));
@@ -1976,6 +2037,7 @@ int main(int count, char** values) {
         sign_in();
         curtain();
         desktop();
+        tab_requests();
         refusals();
         limits();
         barriers();

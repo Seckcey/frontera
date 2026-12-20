@@ -967,7 +967,7 @@ void console_budget() {
 }
 
 struct Nobody final : TransportObserver { // Says yes to everything.
-    int acknowledged = 0, resyncs = 0, preferences = 0;
+    int acknowledged = 0, resyncs = 0, preferences = 0, movements = 0;
     bool evidence(Evidence, std::string_view) override { return true; }
     bool granted(const TransportGrant&) override { return true; }
     bool painted(std::int64_t) override { return false; }
@@ -976,6 +976,7 @@ struct Nobody final : TransportObserver { // Says yes to everything.
         acknowledged += message.op == frontera::staff_console::Op::ack;
         resyncs += message.op == frontera::staff_console::Op::resync;
         preferences += message.op == frontera::staff_console::Op::quality;
+        movements += message.op == frontera::staff_console::Op::move_tab;
         return true;
     }
     void clean_up() override {}
@@ -988,12 +989,12 @@ struct Screen { // A connection with one desktop on it.
     PeerTransport host;
     frontera::staff_console::Stamp stamp{1, 1};
 
-    explicit Screen(frontera::staff_console::ScreenKind kind = frontera::staff_console::ScreenKind::ordinary) : host(std::move(*HostKeys::make()), port, nobody, Payload::console) {
+    explicit Screen(frontera::staff_console::ScreenKind kind = frontera::staff_console::ScreenKind::ordinary, bool control = false) : host(std::move(*HostKeys::make()), port, nobody, Payload::console) {
         check(host.start(relay.scope, {relay.scope, token(3), token(4)}), "started");
         relay.join(host);
-        announce(1, 1, kind);
+        announce(1, 1, kind, control);
     }
-    void announce(std::uint32_t generation, std::uint32_t mapping, frontera::staff_console::ScreenKind kind = frontera::staff_console::ScreenKind::ordinary) {
+    void announce(std::uint32_t generation, std::uint32_t mapping, frontera::staff_console::ScreenKind kind = frontera::staff_console::ScreenKind::ordinary, bool control = false) {
         using namespace frontera::staff_console;
         Message screen;
         screen.op = Op::screen;
@@ -1001,6 +1002,7 @@ struct Screen { // A connection with one desktop on it.
         screen.mapping = mapping;
         screen.kind = kind;
         screen.coverage = kind == ScreenKind::ordinary ? Coverage::local_verified : Coverage::milepost_only;
+        screen.control = control;
         screen.width = 1'920;
         screen.height = 1'080;
         check(host.send_switch(generation) && host.send_screen(screen), "a screen is announced");
@@ -1023,25 +1025,36 @@ struct Screen { // A connection with one desktop on it.
 
 void quality_replies() {
     using namespace frontera::staff_console;
-    Screen it;
+    Screen it(ScreenKind::ordinary, true);
     const auto first = it.shown();
     const auto second = it.send(Screen::tiles({0}), first.id);
     check(second.has_value(), "a picture is outstanding");
     it.answer(Op::quality, first);
     check(it.nobody.preferences == 1 && it.nobody.acknowledged == 1 && !it.nobody.resyncs &&
           !it.send(Screen::tiles({1}), first.id), "quality does not settle the outstanding picture");
+    it.answer(Op::move_tab, first);
+    it.answer(Op::move_tab, first);
+    check(it.nobody.movements == 1 && it.nobody.acknowledged == 1, "one request per picture, never a receipt");
     it.answer(Op::ack, *second);
     it.announce(2, 2);
     it.answer(Op::quality, first);
     check(it.nobody.preferences == 1 && it.nobody.acknowledged == 2 && it.host.phase() == TransportPhase::active, "an old choice cannot cross a switch");
-    Screen locked(ScreenKind::locked);
+    Screen view;
+    const auto idle = view.shown();
+    view.answer(Op::move_tab, idle);
+    check(!view.nobody.movements, "no movement on a view-only desktop");
+    Screen locked(ScreenKind::locked, true);
     const auto screen = locked.shown();
     locked.answer(Op::quality, screen);
     check(!locked.nobody.preferences, "never applied to a lock screen");
-    Screen early;
+    Screen early(ScreenKind::ordinary, true);
     const auto sent = early.relay.show(early.stamp, std::vector<std::uint8_t>(500, 7));
     check(sent.has_value(), "the first picture is outstanding");
     early.answer(Op::quality, *sent);
+    early.answer(Op::move_tab, *sent);
+    locked.answer(Op::move_tab, screen);
+    it.answer(Op::move_tab, first);
+    check(!early.nobody.movements && !locked.nobody.movements && it.nobody.movements == 1, "a current painted desktop only");
     check(!early.nobody.preferences && !early.nobody.acknowledged, "the very first picture still needs its own ACK");
 }
 

@@ -23,6 +23,7 @@ public:
     void stop() override;
     bool given_back() override;
 
+    void move_tab(staff_console::Stamp stamp, View proof) override;
     bool painted(staff_console::Stamp stamp, View proof) override;
     bool dispatch(staff_console::Stamp stamp, std::uint32_t number, std::uint64_t until_us, View proof) override;
     std::optional<InputAnswer> answered() override;

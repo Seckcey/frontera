@@ -149,6 +149,21 @@ void pauses() {
 
 // What the signature covers is tested with real signatures in lab/signin-proof/safety. This is about the size and the place of things.
 void receipts() {
+    for (const bool down : {false, true}) {
+        Message move;
+        move.op = Op::move_tab;
+        move.generation = move.mapping = 1;
+        move.frame[7] = move.frame[8] = 1;
+        move.down = down;
+        auto bytes = *encode(move, Direction::viewer_to_host);
+        const auto read = decode(bytes, Direction::viewer_to_host);
+        check(read && bytes.size() == 38 && bytes[4] == 11 && read->down == down && bytes.back() == (down ? 1 : 0) &&
+              !decode(bytes, Direction::host_to_viewer), "only a viewer requests a vertical step");
+        bytes.back() = 2;
+        check(!decode(bytes, Direction::viewer_to_host), "no third direction");
+        bytes.pop_back();
+        check(!decode(bytes, Direction::viewer_to_host), "no missing direction");
+    }
     for (const auto mode : {Quality::automatic, Quality::text, Quality::faster}) {
         Message choice;
         choice.op = Op::quality;

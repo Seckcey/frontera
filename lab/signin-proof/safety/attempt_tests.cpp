@@ -75,6 +75,7 @@ using Content = std::vector<std::uint8_t>; // One color for each tile of a scree
 
 // What Windows shows. The helper sees it at once, the Agent a little later.
 struct Stage {
+    int movements = 0;
     int front = 1, shade = 0; // The shade makes another picture of the same screen.
     std::map<std::uint32_t, std::uint8_t> patches; // Other tiles of it.
     bool hangs = false, refuses = false, wrong = false, ordinary = false;
@@ -169,6 +170,12 @@ struct FakeHelper final : HelperPort {
         if (picture.number > silent_after) acknowledged = {read->message.frame, picture.begun};
         stage.paints.push_back(stamp);
         return true;
+    }
+    void move_tab(staff_console::Stamp stamp, View proof) override {
+        const auto read = staff_console::read_proof(proof);
+        check(read && read->message.op == staff_console::Op::move_tab && read->message.down && screen == stamp &&
+              acknowledged && read->message.frame == acknowledged->first, "only the signed move, on the picture that was painted");
+        ++stage.movements;
     }
     bool dispatch(staff_console::Stamp stamp, std::uint32_t number, std::uint64_t until_us, View proof) override {
         if (stopped || screen != stamp || left || stage.shuts) return false;
@@ -1822,6 +1829,21 @@ void new_beginnings() {
 }
 
 void quality_choices() {
+    {
+        Desk it;
+        it.run(100);
+        const auto frame = *it.acknowledged;
+        staff_console::Message move;
+        move.op = staff_console::Op::move_tab;
+        move.generation = frame.stamp.generation;
+        move.mapping = frame.stamp.mapping;
+        move.frame = frame.id;
+        move.down = true;
+        it.relay.answer(move);
+        it.relay.answer(move);
+        it.run(100);
+        check(it.stage.movements == 1 && it.stage.keys.empty(), "a single movement request without an input event");
+    }
     using staff_console::Quality;
     const auto choose = [](World& it, const staff_console::FrameRef& frame, Quality quality) {
         staff_console::Message choice;

@@ -3,7 +3,7 @@
 // picture on the canvas. A picture of a screen that is gone is never painted, and no key ever belongs to one.
 
 import type { RemoteInput } from './input';
-import { type ConsoleMessage, MAX_SCREEN_DIMENSION, offersQuality, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
+import { type ConsoleMessage, MAX_SCREEN_DIMENSION, offersQuality, offersTabMove, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
 import { type FrameRef, type LineLook, ViewerLine, ViewerScreen } from './staff-console-state';
 import { tilePictureFits } from './staff-console-tiles';
 import { readJpegSize } from './staff-jpeg';
@@ -60,6 +60,7 @@ export interface ConsoleViewOptions {
   readonly onLook: (look: LineLook) => void; // `paused`: nothing is typed. `slow`: the picture is old. `covered`: it must not be seen any more.
   // The computer's screen, and how large the picture of it is that came. Nothing between screens.
   readonly onSize: (screen: PictureSize | null, picture: PictureSize | null) => void;
+  readonly onMovement?: (enabled: boolean) => void;
   readonly onQuality?: (choice: PictureQuality | null) => void; // Null while the displayed desktop has no offer.
   // How many pixels of the display the picture takes. Without it, as many as the picture has.
   readonly shownAt?: () => PictureSize | null;
@@ -72,6 +73,7 @@ export interface PictureSize { readonly width: number; readonly height: number }
 export interface ConsoleCounts { pictures: number; tiles: number; paused: number; slow: number; covered: number; restarts: number; failed: number }
 
 export interface ConsoleView {
+  readonly moveTab: (down: boolean) => void;
   readonly quality: (mode: PictureQuality) => void;
   readonly input: StaffCanvasInputBinding;
   readonly start: () => void; // The connection is up, and the first screen is still to come.
@@ -115,6 +117,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let shown: FrameRef | null = null; // The picture on the canvas, after its acknowledgment was sent.
   let choice: PictureQuality = 'automatic', sentChoice: PictureQuality = 'automatic';
   let canChoose = false;
+  let canMove = false, pendingMove = 0;
   let current: { readonly kind: ScreenKind; readonly coverage: StopCoverage; readonly width: number; readonly height: number; readonly control: boolean } | null = null;
   // A desktop can come in parts. They are put together here, where nobody sees a picture that is only half there.
   const behind = document.createElement('canvas');
@@ -178,6 +181,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
         lettingGo = false;
       }
     }
+    options.onMovement?.(canMove && !pendingMove && typing);
     pausedAt = seen === 'paused' ? pausedAt ?? now : null;
     untold = pausedAt !== null && now - pausedAt < TELL_PAUSE_MS;
     const next = stalled && !shown ? 'covered' : untold ? 'live' : seen;
@@ -209,6 +213,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (!current) return options.onStatus(waitedLong ? explain(before) : before === null && !switched ? 'Waiting for remote screen…' : 'Switching screens…');
     if (current.kind === 'uac') return options.onStatus(APPROVAL);
     if (!shown) return options.onStatus('Waiting for remote screen…');
+    if (pendingMove) return options.onStatus('Moving the Stop tab. Keyboard and mouse paused.');
     const active = input.isInputActive();
     if (active) {
       pageChanged = false;
@@ -230,6 +235,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     work++;
     shown = null;
     canChoose = false;
+    canMove = false;
+    pendingMove = 0;
+    options.onMovement?.(false);
     options.onQuality?.(null);
     input.releaseFocus();
     options.clearCanvas(canvas);
@@ -252,7 +260,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   // Something done before this screen could be seen was meant for another one, also when the browser hands it over only now. The same
   // goes for what was done while the line was silent.
   const mayControl = (at = performance.now()): boolean =>
-    !closed && shown !== null && current !== null && takesInput(current.kind, current.control) && at >= controlSince &&
+    !closed && !pendingMove && shown !== null && current !== null && takesInput(current.kind, current.control) && at >= controlSince &&
     (lettingGo || line?.look(performance.now()) === 'live') && live();
 
   const say = (text: string | null): void => {
@@ -318,7 +326,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     },
     fillsStage: options.fillsStage,
     onlyNewKeys: true,
-    waits: () => !typing && shown !== null,
+    waits: () => (!typing || pendingMove > 0) && shown !== null,
     // Pointing at something changes how a sign-in page looks, and then it counts as another page. A click brings its own place.
     followsPointer: () => current?.kind === 'ordinary',
     onImpossibleKey: (why) => say(why === 'escape' ? ESCAPED : why === 'shortcut' ? SHORTCUT : IMPOSSIBLE_KEY),
@@ -415,6 +423,17 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (shown && behind.width && !halfway) present(); // The parts that are still missing bring it with them.
   };
 
+  const moveTab = (down: boolean): void => {
+    if (!canMove || !shown || broken || current?.kind !== 'ordinary' || !mayControl()) return;
+    input.releaseFocus();
+    if (!send({ op: 'moveTab', generation: shown.generation, mapping: shown.mapping, frame: shown.id, down })) return;
+    // A move breaks proof and changes screens. If the PC declined, an in-flight picture can cross the
+    // request. Its receipt retires the signed frame at the helper. Wait for the following capture too.
+    pendingMove = 2;
+    options.onMovement?.(false);
+    refreshStatus();
+  };
+
   // Remember the choice across screens. Send it only on a live desktop, after its own painted receipt.
   const quality = (mode: PictureQuality): void => {
     choice = mode;
@@ -440,9 +459,11 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (!answer || !send(answer, drawn)) return lose();
     const answered = performance.now();
     line.painted(drawn, answered);
+    if (pendingMove && --pendingMove === 0) controlSince = answered;
     if (!shown) {
       controlSince = drawn;
       canChoose = offer;
+      canMove = offer && current?.control === true && message.op === 'frame' && offersTabMove(message.jpeg);
       options.onQuality?.(canChoose ? choice : null);
     }
     const seen = line.look(answered);
@@ -526,6 +547,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (closed) return;
     clearTimeout(explainTimer);
     clearTimeout(lineTimer);
+    options.onMovement?.(false);
     input.dispose(); // While it may still say that held keys are let go.
     closed = true;
     work++;
@@ -539,5 +561,5 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     options.onSize(null, null);
   };
 
-  return Object.freeze({ input, start, receive, renewed, refreshStatus, redraw, quality, counts, close });
+  return Object.freeze({ input, start, receive, renewed, refreshStatus, redraw, quality, moveTab, counts, close });
 }

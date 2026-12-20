@@ -51,6 +51,7 @@ public:
 
     // Input. One screen after another: it gets input from the first paint that names it until either side leaves it, and the next
     // one has to wait until the helper has said that everything of this one came back. `proof` is what the viewer has signed.
+    virtual void move_tab(staff_console::Stamp, View) {}
     virtual bool painted(staff_console::Stamp /*stamp*/, View /*proof*/) { return false; }
     virtual bool dispatch(staff_console::Stamp /*stamp*/, std::uint32_t /*number*/, std::uint64_t /*until_us*/, View /*proof*/) { return false; } // False when it certainly never left.
     // Once for each event, in their order. Everything else that the helper says about input is heard only after the answers that came before
@@ -156,6 +157,7 @@ private:
     std::optional<CaptureAsk> capturing_;
     bool encoding_ = false;
     std::uint32_t capture_ = 0; // The state's number for what is being taken or encoded.
+    std::uint32_t capture_at_receipt_ = 0;
     double begun_ = -1e9;
     double captured_at_ = 0, painted_at_ = 0, published_at_ = -1e9; // The last genuine capture, from when it was asked for. The last acknowledgment. The last picture that left.
     double picture_until_ = 0; // Of the picture that is being made. Nothing extends it, and leave can end sooner.

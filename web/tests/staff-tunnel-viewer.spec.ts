@@ -2063,14 +2063,14 @@ test('no status sentence moves a button or the picture while a session is live',
     document.getElementById('ft-status')!.textContent = sentence;
     return ['ft-scale', 'ft-fullscreen', 'ft-stop', 'ft-back', 'ft-screen'].map((id) => JSON.stringify(document.getElementById(id)!.getBoundingClientRect()));
   }, sentence);
-  // A session that follows the Windows screen has three buttons more, and two lines for the name.
-  const name = '<div id="ft-name"><h1 id="ft-device">FINANCE-WS-0423</h1><p id="ft-size">1920 × 1080, now 50 %</p></div><p id="ft-status"></p>';
-  const three = buttons.replace('<button id="ft-scale">Fill view</button>', '<div id="ft-sizes"><button>Fit</button><button>Actual size</button><button id="ft-scale">Fill view</button></div>');
+  // Exercise the full console toolbar, including the longest connection label.
+  const name = '<div id="ft-name"><h1 id="ft-device">FINANCE-WS-0423</h1><p id="ft-size">1920 × 1080, now 50 %</p><span id="ft-connection">Interrupted</span></div><p id="ft-status"></p>';
+  const toolbar = '<div id="ft-move-tab">Stop tab<button>\u2191</button><button>\u2193</button></div><select id="ft-quality"><option>Sharper text</option></select>' + buttons.replace('<button id="ft-scale">Fill view</button>', '<div id="ft-sizes"><button>Fit</button><button>Actual size</button><button id="ft-scale">Fill view</button></div>');
   const older = sentences.slice(0, 6);
   for (const [where, header, mark, said] of [['Milepost', `<div>${text}</div><div>${buttons}</div>`, '', older], ['one row', text + buttons, '', older],
-    ['Windows screen', `<div>${name}</div><div>${three}</div>`, ' data-payload="console"', sentences], ['Windows screen, one row', name + three, ' data-payload="console"', sentences]] as const) {
+    ['Windows screen', `<div>${name}</div><div>${toolbar}</div>`, ' data-payload="console"', sentences], ['Windows screen, one row', name + toolbar, ' data-payload="console"', sentences]] as const) {
     await page.setContent(`<!doctype html><style>${fakeBundleCss}</style><main id="ft-root" data-live${mark}><header>${header}</header><canvas id="ft-screen" tabindex="0"></canvas></main>`);
-    for (const width of [360, 390, 480, 490, 700, 720, 800, 900, 1020, 1030, 1150, 1210, 1220, 1270, 1290, 1320, 1400, 1410, 1536, 1920]) {
+    for (const width of [360, 390, 480, 490, 700, 720, 800, 900, 1020, 1030, 1150, 1210, 1220, 1270, 1290, 1320, 1400, 1410, 1536, 1569, 1713, 1920]) {
       await page.setViewportSize({ width, height: 700 });
       const first = await boxes(sentences[0]!);
       for (const sentence of said) expect(await boxes(sentence), `${where} at ${width}: ${sentence}`).toEqual(first);
@@ -2092,7 +2092,7 @@ const consolePage = async (page: Page): Promise<{ posts: URLSearchParams[] }> =>
 
 // A screen of fine lines, so that every pixel is black or white and nothing in between. It is drawn as the host sends it: a whole
 // picture first, and then the same pixels as tiles.
-const showLines = (page: Page, width: number, height: number, turn = 1, sharp = true, offer = false): Promise<void> => page.evaluate(async ({ width, height, turn, sharp, offer }) => {
+const showLines = (page: Page, width: number, height: number, turn = 1, sharp = true, offer = false, movement = false): Promise<void> => page.evaluate(async ({ width, height, turn, sharp, offer, movement }) => {
   const h = (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport;
   const frame = (sequence: number) => new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(sequence)]);
   const acks = () => h.consoleSent().filter((it) => it === 'ack').length;
@@ -2104,7 +2104,8 @@ const showLines = (page: Page, width: number, height: number, turn = 1, sharp = 
   const jpeg = new Uint8Array(await h.makeQuadrantJpeg(...half));
   const at = jpeg[3] === 0xe0 ? 4 + new DataView(jpeg.buffer).getUint16(4) : 2;
   h.console({ op: 'frame', generation: turn, mapping: turn, frame: frame(2 * turn),
-    jpeg: offer ? new Uint8Array([...jpeg.slice(0, at), 255, 254, 0, 10, ...new TextEncoder().encode('FC02-Q=1'), ...jpeg.slice(at)]) : jpeg });
+    jpeg: offer ? new Uint8Array([...jpeg.slice(0, at), 255, 254, 0, 10, ...new TextEncoder().encode('FC02-Q=1'),
+      ...(movement ? [255, 254, 0, 10, ...new TextEncoder().encode('FC02-M=1')] : []), ...jpeg.slice(at)]) : jpeg });
   await until(before + 1);
   if (!sharp) return;
   const crc = (data: Uint8Array): number => {
@@ -2133,7 +2134,7 @@ const showLines = (page: Page, width: number, height: number, turn = 1, sharp = 
     tiles.push({ index, format: 'png', data: await png(left, top, Math.min(512, width - left), Math.min(64, height - top)) });
   h.console({ op: 'tiles', generation: turn, mapping: turn, frame: frame(2 * turn + 1), base: frame(2 * turn), tiles });
   await until(before + 2);
-}, { width, height, turn, sharp, offer });
+}, { width, height, turn, sharp, offer, movement });
 
 // How many pixels of the display differ from the ones on the computer, in the part of the picture that can be seen.
 // `moved`: the whole picture may be one pixel of the display beside the place that the page has asked for.
@@ -2229,7 +2230,7 @@ test('no pixel is mixed with another one when the page is enlarged after it was 
   }
 });
 
-test('a 1.33.10 desktop stays on Automatic and receives only the painted receipt', async ({ page }) => {
+test('a 1.33.10 desktop receives painted and cleared receipts but no quality preference across switches', async ({ page }) => {
   await consolePage(page);
   await showLines(page, 800, 600, 1, false);
   const quality = page.getByRole('combobox', { name: 'Picture quality' });
@@ -2247,6 +2248,32 @@ test('a 1.33.10 desktop stays on Automatic and receives only the painted receipt
   await showLines(page, 800, 600, 4, false, true);
   await expect(quality).toHaveValue('text');
   expect(await harness(page, (h) => h.consoleSent())).toEqual(['ack', 'cleared', 'ack', 'quality', 'cleared', 'ack', 'cleared', 'ack', 'quality']);
+});
+
+test('only a current movement offer enables the Stop tab arrows by keyboard and mouse', async ({ page }) => {
+  await consolePage(page);
+  const up = page.getByRole('button', { name: 'Move Stop tab up' });
+  const down = page.getByRole('button', { name: 'Move Stop tab down' });
+  await showLines(page, 800, 600, 1, false, true);
+  await expect(up).toBeDisabled();
+  await showLines(page, 800, 600, 2, false, true, true);
+  await up.press('Enter');
+  await expect(down).toBeDisabled();
+  await expect(page.locator('#ft-status')).toContainText('Moving the Stop tab');
+  await page.locator('#ft-screen').click();
+  await page.keyboard.press('ArrowRight');
+  expect((await harness(page, h => h.consoleSent())).some(op => op.startsWith('input'))).toBe(false);
+  await showLines(page, 800, 600, 3, false, true, true);
+  await down.click();
+  await showLines(page, 800, 600, 4, false);
+  await expect(down).toBeDisabled();
+  expect((await harness(page, h => h.consoleSent())).filter(op => op === 'moveTab')).toHaveLength(2);
+  const health = page.locator('#ft-connection');
+  await health.focus();
+  await expect(page.locator('#ft-delay')).toBeVisible();
+  await expect(page.locator('#ft-delay')).toContainText('5 min');
+  await health.press('Escape');
+  await expect(page.locator('#ft-delay')).toBeHidden();
 });
 
 test('the three sizes are one choice, follow the window until somebody chooses, and never move a button', async ({ page }) => {
@@ -2373,6 +2400,7 @@ test('a silent line moves nothing on the page and leaves the keyboard where it w
       }
     });
     await expect(root).not.toHaveAttribute('data-line', /./);
+    expect(await cover.evaluate(it => getComputedStyle(it).transitionDuration)).toBe('0s');
     await expect(status).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
     expect(await boxes(page), `back at ${width}`).toEqual(before);
     await expect(cover).toBeHidden();

@@ -7,7 +7,7 @@ import { StaffRenewalReplies } from './staff-renewal-replies';
 import { signConsole } from './staff-console-proof';
 import {
   CONSOLE_FIRST_PICTURE_MS, CONSOLE_LEASE_MS, CONSOLE_OUTSTANDING_MS, CONSOLE_VISIBLE_MS, type ConsoleMessage, decodeConsole, encodeConsole,
-  offersQuality, PAYLOAD_CONSOLE, tilesFit, verifyConsoleManifestPayload,
+  offersQuality, offersTabMove, PAYLOAD_CONSOLE, tilesFit, verifyConsoleManifestPayload,
 } from './staff-console-records';
 import type { VerifiedLease } from './tunnel-records';
 /* staff-viewer:end */
@@ -163,7 +163,7 @@ export interface TunnelCallbacks {
   // every picture, answer and input record carries it: screens that change, one picture at a time. Without it this client works as
   // it always has, and refuses a bootstrap or manifest that names a payload.
   // `onRenewed` tells when this viewer got its own lease renewed, on the clock of performance.now(). The host gets it right after that.
-  readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void; readonly onRenewed?: (at: number) => void };
+  readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void; readonly onRenewed?: (at: number, delay: number) => void };
   /* staff-viewer:end */
   readonly onActive?: () => void;
   readonly onGrant?: (sequence: number, ttlRemainingMs: number) => void;
@@ -665,6 +665,7 @@ function runTunnelSession(
   let consoleMapping = 0; // Zero between screens.
   let consoleScreen: Extract<ConsoleMessage, { op: 'screen' }> | null = null;
   let consoleQuality = false;
+  let consoleMovement = false, tabRequested = false;
   let consoleScreenAt: number | null = null;
   let consoleReceivedAt: number | null = null; // Of the picture that waits for its answer.
   let consoleLastAt: number | null = null; // Of the last picture, answered or not.
@@ -2100,7 +2101,10 @@ function runTunnelSession(
       return;
     }
     if (message.op === 'frame' || message.op === 'tiles') {
-      if (consoleLastAt === null) consoleQuality = consoleScreen?.kind === 'ordinary' && message.op === 'frame' && offersQuality(message.jpeg);
+      if (consoleLastAt === null && consoleScreen?.kind === 'ordinary' && message.op === 'frame') {
+        consoleQuality = offersQuality(message.jpeg);
+        consoleMovement = consoleScreen.control && offersTabMove(message.jpeg);
+      }
       expectedRxFrameSeq++;
       consoleReceivedAt = consoleLastAt = now;
       consoleReceived = { generation: message.generation, mapping: message.mapping, frame: new Uint8Array(message.frame) };
@@ -2109,6 +2113,7 @@ function runTunnelSession(
       if (message.op === 'screen') consoleMapping = message.mapping;
       consoleScreen = message.op === 'screen' ? message : null;
       consoleQuality = false;
+      consoleMovement = false;
       consoleScreenAt = message.op === 'screen' ? now : null;
       consoleReceivedAt = null;
       consoleLastAt = null;
@@ -2132,6 +2137,7 @@ function runTunnelSession(
     // came, and after that nothing else is said about this screen.
     const fits = message.op === 'cleared' ? isPicture(message, consoleLeft) :
       !consoleAsked && (message.op === 'ack' ? consoleReceivedAt !== null && isPicture(message, consoleReceived) :
+        message.op === 'moveTab' ? consoleMovement && !tabRequested && isPicture(message, consoleShown) :
         message.op === 'quality' ? consoleQuality && consoleScreen?.kind === 'ordinary' && isPicture(message, consoleShown) :
         message.op === 'input' ? isPicture(message, consoleShown) && consolePaintedAt !== null && at >= consolePaintedAt :
         message.op === 'resync' && isPicture(message, consoleReceived));
@@ -2150,7 +2156,9 @@ function runTunnelSession(
     }
     if (message.op === 'cleared') consoleLeft = null;
     if (message.op === 'resync') consoleAsked = true;
+    if (message.op === 'moveTab') tabRequested = true;
     if (message.op === 'ack') {
+      tabRequested = false;
       consoleShown = consoleReceived;
       consolePaintedAt = at;
       consoleReceivedAt = null;
@@ -2733,7 +2741,7 @@ function runTunnelSession(
       worstDisplayGap = 0;
       lastDisplayAt = commitMono;
       try {
-        staffConsole?.onRenewed?.(commitMono);
+        staffConsole?.onRenewed?.(commitMono, replyMs);
       } catch {
         enterStopping('callback_error', true);
         return;

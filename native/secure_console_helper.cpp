@@ -154,7 +154,8 @@ void ConsoleHelper::refresh() {
                    permit_->manifest, permit_->viewer, [cancelled = attachment_.input_cancelled] { return !cancelled || cancelled(); },
                    // Asked again right before every key. Stop on the panel counts here at once as well.
                    ordinary_ ? std::function<std::optional<std::uint64_t>()>([allowance = allowance_, clock = clock_, breaks = breaks_] { return allowance->panel_proof(breaks, clock()); }) : nullptr,
-                   ordinary_ ? std::function<std::uint64_t()>([panel = attachment_.panel] { return panel->interruptions(); }) : nullptr});
+                   ordinary_ ? std::function<std::uint64_t()>([panel = attachment_.panel] { return panel->interruptions(); }) : nullptr,
+                   [panel = attachment_.panel](bool down, std::function<bool()> valid) { if (panel) panel->move_tab(down, std::move(valid)); }});
 }
 
 void ConsoleHelper::looked(const std::optional<SurfaceFacts>& facts, std::uint64_t at, agent_link::Keys keys) {

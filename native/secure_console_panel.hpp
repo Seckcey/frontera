@@ -4,7 +4,7 @@
 // Nothing of that desktop is shown to anybody unless the tab has just been proven: its own thread looks at the real window and its
 // buttons, and at everything above them, about ten times a second.
 //
-// It starts small. Only the person at the PC moves it or folds it into the labeled button that brings Stop back.
+// It starts small. Either person can move it. Only the person at the PC can fold it into the button that brings Stop back.
 //
 // The panel permits nothing. It says what it has found out and when. Losing the proof counts at once, for everybody who asks. Every
 // change of its size, its colors, its scale or its display loses it first, so one count of interruptions stands for one such look.
@@ -43,7 +43,7 @@ struct PanelEvidence {
     bool closed = false;        // It was taken down on request, and nothing of this changes any more.
     std::uint64_t quiet = 0;    // The interruptions that there had been at the last proof. It holds for no other number, see PanelPort.
     bool control = false;       // At the last proof the tab said that the technician can control this PC. Nobody types while it says anything else.
-    std::uint32_t position = 0; // A local choice, in memory for this attempt. Never part of permission.
+    std::uint32_t position = 0; // A position, in memory for this attempt. Never part of permission.
     bool operator==(const PanelEvidence&) const = default;
 };
 
@@ -63,6 +63,8 @@ public:
     // ever waits here, not even for a lock. So it can still be asked when there is no time for anything else.
     virtual std::uint64_t interruptions() const noexcept = 0;
     // Takes it down, after everything that somebody has already pressed there. Returns at once, and `closed` says when it is done.
+    // Private to the helper. No message to a window carries or authorizes a request.
+    virtual void move_tab(bool, std::function<bool()>) {}
     virtual void close() = 0;
 };
 

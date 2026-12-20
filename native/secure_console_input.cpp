@@ -120,6 +120,29 @@ public:
         return true;
     }
 
+    bool move_tab(const SignedAck& request) override {
+        const auto until = it_->clock() + local_us;
+        const auto read = staff_console::read_proof(request.proof);
+        if (!read || read->message.op != staff_console::Op::move_tab) return false;
+        const std::scoped_lock held(it_->lock);
+        auto& it = *it_;
+        const auto frame = read->message.frame;
+        if (!it.open() || !it.allowed->move_tab || !it.allowed->panel_proof || !it.allowed->interruptions ||
+            staff_console::Stamp{read->message.generation, read->message.mapping} != it.allowed->stamp ||
+            !it.acknowledged || it.acknowledged->moved || !it.signed_by_viewer(*read, request.proof)) return false;
+        const auto quiet = it.allowed->panel_proof();
+        if (!quiet || !it.can_move(frame, *quiet) || it.clock() >= until) return false;
+        it.acknowledged->moved = true;
+        it.allowed->move_tab(read->message.down, [weak = std::weak_ptr(it_), frame, quiet, until, epoch = it.epoch.load(), grounds = it.grounds.load()] {
+            const auto state = weak.lock();
+            if (!state) return false;
+            const std::unique_lock guard(state->lock, std::try_to_lock); // Stop must never wait for input.
+            return guard && state->epoch == epoch && state->grounds == grounds &&
+                   state->can_move(frame, *quiet) && state->clock() < until;
+        });
+        return true;
+    }
+
     bool dispatch(const InputDispatch& event) override {
         const auto read = staff_console::read_proof(event.proof);
         const std::scoped_lock held(it_->lock);
@@ -212,7 +235,7 @@ private:
     };
     struct End { InputOutcome outcome = InputOutcome::refused; InputPlacement placement = InputPlacement::same; };
     struct Pointer { Pixel at; std::uint32_t dispatch = 0; };
-    struct Acknowledged { InputPicture picture; staff_console::FrameId frame{}; std::uint64_t at = 0; };
+    struct Acknowledged { InputPicture picture; staff_console::FrameId frame{}; std::uint64_t at = 0; bool moved = false; };
     struct Held { Strokes release; staff_console::Stamp stamp; Desktop desktop{}; std::function<bool()> unbroken; bool owed = false, given_up = false; }; // Owed: it goes up as soon as possible, also while its screen stays.
 
     struct Shared {
@@ -269,6 +292,14 @@ private:
         bool signed_by_viewer(const staff_console::ViewerProof& read, staff_console::Bytes proof) const {
             const staff_console::SignedText text(allowed->manifest, proof);
             return verify && records::any(allowed->viewer) && verify(allowed->viewer, text.view(), read.signature);
+        }
+
+        bool can_move(const staff_console::FrameId& frame, std::uint64_t quiet) const {
+            if (!open() || silent || !allowed->control || allowed->kind != ScreenKind::ordinary || allowed->desktop != Desktop::standard ||
+                !acknowledged || acknowledged->frame != frame || !allows(acknowledged->picture) || !allowed->panel_proof || !allowed->interruptions) return false;
+            const auto& picture = acknowledged->picture;
+            return picture.unbroken && picture.unbroken() && allowed->panel_proof() == quiet &&
+                   allowed->interruptions() == quiet && open() && clock() - picture.began_at < trip_us;
         }
 
         void close() {
@@ -826,6 +857,9 @@ bool InputLane::heard(const peer_link::Message& message, std::uint64_t now) {
     case Op::paint:
         if (!open_ && message.stamp.mapping > last_mapping_) begin(message.stamp); // Allowed here or not, this screen is closed and settled like any other.
         input_->painted({message.proof});
+        return true;
+    case Op::move_tab:
+        if (!closing_ && !fenced_ && !suspended_ && open_ == message.stamp) input_->move_tab({message.proof});
         return true;
     case Op::dispatch:
         input_->dispatch({message.dispatch, message.proof, now}); // Until when the peer had leave says nothing here. The Agent tells this helper itself, and sooner.

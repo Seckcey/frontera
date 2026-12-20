@@ -35,6 +35,7 @@ struct InputPermit {
     // that this proof holds for, and the second one gives the number of right now. That never waits, see PanelPort.
     std::function<std::optional<std::uint64_t>()> panel_proof;
     std::function<std::uint64_t()> interruptions;
+    std::function<void(bool, std::function<bool()>)> move_tab; // The panel asks again just before moving.
 };
 
 // A picture that this helper has really given out, and all that it was of.
@@ -66,6 +67,7 @@ public:
     virtual ~ConsoleInput() = default;
     virtual void permit(const InputPermit& permit) = 0; // Again and again. Each one replaces the one before.
     virtual void published(const InputPicture& picture) = 0;
+    virtual bool move_tab(const SignedAck&) { return false; }
     virtual bool painted(const SignedAck& ack) = 0;        // True when this very picture is now the one that events may belong to.
     virtual bool dispatch(const InputDispatch& event) = 0; // False when it was refused at once. It has a result in either case.
     virtual void withdraw() = 0;                           // Nothing more is typed from here on, and everything that is held is let go.
