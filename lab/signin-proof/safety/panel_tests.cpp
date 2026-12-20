@@ -507,9 +507,25 @@ void folds() {
     check(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= objects + 8, "and nothing is left over");
 
     // The finger is on Stop while the tab folds, and lets go afterwards.
+    const auto held = [&] {
+        GUITHREADINFO now{sizeof(now)};
+        return GetGUIThreadInfo(GetWindowThreadProcessId(end, nullptr), &now) && now.hwndCapture == end && (SendMessageW(end, BM_GETSTATE, 0, 0) & BST_PUSHED);
+    };
+    // Windows can take the mouse away from a button, for example because somebody moves the real one meanwhile. Then nothing was pressed.
     SendMessageW(end, WM_LBUTTONDOWN, MK_LBUTTON, middle);
-    World::press(103);
-    check(it.now().state == PanelState::visible, "it is not pressed yet");
+    SendMessageW(end, WM_CANCELMODE, 0, 0);
+    check(!held(), "the mouse is gone");
+    SendMessageW(end, WM_LBUTTONUP, 0, middle);
+    check(it.now().state == PanelState::visible, "and that is nobody's Stop");
+    // Only such a round does not count. If folding itself let go of the button, not one of them would.
+    for (int round = 0; round < 20; ++round) {
+        SendMessageW(end, WM_LBUTTONDOWN, MK_LBUTTON, middle);
+        World::press(103);
+        check(it.now().state == PanelState::visible, "it is not pressed yet");
+        if (held()) break;
+        SendMessageW(end, WM_CANCELMODE, 0, 0);
+    }
+    check(held(), "folding does not let go of the button");
     SendMessageW(end, WM_LBUTTONUP, 0, middle);
     check(it.now().state == PanelState::lost && it.now().loss == PanelLoss::stop, "Stop is heard, whatever the tab does meanwhile");
 }
