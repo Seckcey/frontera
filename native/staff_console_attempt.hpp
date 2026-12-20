@@ -53,7 +53,9 @@ public:
     // one has to wait until the helper has said that everything of this one came back. `proof` is what the viewer has signed.
     virtual bool painted(staff_console::Stamp /*stamp*/, View /*proof*/) { return false; }
     virtual bool dispatch(staff_console::Stamp /*stamp*/, std::uint32_t /*number*/, std::uint64_t /*until_us*/, View /*proof*/) { return false; } // False when it certainly never left.
-    virtual std::optional<InputAnswer> answered() { return std::nullopt; } // Once for each event, in their order.
+    // Once for each event, in their order. Everything else that the helper says about input is heard only after the answers that came before
+    // it were taken. So nothing below is ever true too early.
+    virtual std::optional<InputAnswer> answered() { return std::nullopt; }
     // The line to the technician is silent: let go of everything, and count no picture from before for an event any more. The screen
     // stays. False when there was nothing to ask for. One at a time, and `let_go` says once that it is done.
     virtual bool suspend() { return false; }
@@ -62,7 +64,7 @@ public:
     virtual std::optional<staff_console::Stamp> closed_screen() { return std::nullopt; } // Once: the helper has closed this screen, whoever wanted that. Everything of it can be settled by then.
     virtual bool input_settled() { return true; }  // Nothing of any screen is open.
     virtual bool input_lost() { return false; }    // Something that was typed or held will never be accounted for.
-    virtual std::optional<bool> input_released() { return std::nullopt; } // What its last account said: everything that was held is let go of.
+    virtual std::optional<bool> input_released() { return std::nullopt; } // What its last account said: everything that was held is let go of. Nothing once another event was sent after that.
     virtual bool spent() { return true; }          // Its process has ended, and everything that it had ever said was heard.
 };
 
@@ -207,7 +209,7 @@ private:
         staff_console::Stamp stamp;
         std::string_view kind = "none";  // Of that event: the one in doubt, or else the last one that was more than a move.
         std::size_t held = 0, started = 0, finished = 0; // Keys and buttons that are down as far as anybody here knows. Events that went to the helper, and those that it has answered.
-        std::optional<bool> released, unbroken;          // Only what the helper has said. A page that has closed was not unbroken.
+        std::optional<bool> released;                    // What the helper has said about exactly these events. Whether the desktop was the same all along is only known there.
     };
     void input_fails(std::string_view step, const Sent* word = nullptr);
     InputFacts input_;

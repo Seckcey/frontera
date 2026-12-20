@@ -246,7 +246,7 @@ void silent_lines() {
         LineWatch line;
         line.renewed(100);
         line.announced(100);
-        for (Time at = 200; at < 60'000; at += 1'000) {
+        for (Time at = 200; at < 60'000; at += 950) { // The host sends the next one a little before the second is over.
             line.published(at, at - 50);
             check(!line.suspend(at + 400), "a new picture every second is no silence");
             line.renewed(at + 390);
@@ -359,16 +359,36 @@ void silent_lines() {
         line.acknowledged(8'400, true);
         check(!line.recovering() && !line.hurries(), "and another one");
     }
-    { // A line that always takes a second for a picture is no silence. Its pictures stay as large as they are.
+    { // A line that takes a second for every picture is no silence, but a viewer that waits for a reason of its own would never come back
+      // with such pictures. So after two in a row they are small, until two in a row were quick. On a line like that it goes on in turns.
         LineWatch line;
         line.renewed(1'000);
         line.announced(1'000);
-        for (Time at = 1'000; at < 60'000; at += 1'200) {
-            line.published(at + 50, at + 20);
-            line.renewed(at + 1'190);
-            line.acknowledged(at + 1'200, true);
-            check(!line.suspended() && !line.recovering(), "nobody has to recover from a slow line");
-        }
+        Time at = 1'000;
+        const auto picture = [&](Time takes) { line.published(at + 50, at + 20); at += takes; line.renewed(at - 10); line.acknowledged(at, true); check(!line.suspended(), "and nothing is suspended for it"); return line.recovering(); };
+        check(!picture(1'200) && !picture(1'200) && picture(1'200) && line.hurries() && !line.failed(), "two slow answers after the first one");
+        check(picture(700) && !line.failed() && !picture(700) && !line.hurries(), "two quick ones end that");
+        for (int round = 0; round < 10; ++round) check(!picture(1'200) && !picture(700) && !picture(700), "one slow picture alone is nothing");
+        check(!picture(1'000) && picture(1'000) && picture(1'000) && line.failed(), "from exactly a second on, and one that fails makes the next one smaller");
+        check(picture(999) && line.failed() && !picture(999) && !line.failed(), "just below it is quick");
+        line = LineWatch();
+        line.renewed(at);
+        line.announced(at);
+        check(!picture(1'200) && !picture(1'200), "another screen begins to count anew");
+        line = LineWatch();
+        at = 60'000;
+        line.renewed(at);
+        line.announced(at);
+        check(!picture(300) && !picture(300), "a good line");
+        line.renewed(60'600);
+    }
+    {
+        LineWatch line;
+        line.renewed(60'000);
+        line.announced(60'000);
+        line.published(60'050, 60'020);
+        line.renewed(60'300);
+        line.acknowledged(60'300, true);
         line.renewed(61'500); // One answer comes nearly as late as the viewer would wait.
         const Time last = line.heard();
         line.published(last + 50, last + 20);

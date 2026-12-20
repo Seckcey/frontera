@@ -609,38 +609,78 @@ void covered() {
     check(it.count(AgentOp::panel_end) == 1 && it.last(AgentOp::panel_end)->panel_end == agent_link::PanelEnd::covered, "only then the desktop's part is over");
 }
 
-// The helper closes a screen and settles it before anybody here has looked again. Both words still count.
-void closed_and_settled_between_two_looks() {
+// The peer's end alone. The test says what the helper says, word by word.
+struct RawLink {
     std::deque<std::vector<std::uint8_t>> to_peer, to_helper;
-    std::vector<std::uint8_t> memory(slot_header_bytes);
+    std::vector<std::uint8_t> memory = std::vector<std::uint8_t>(slot_header_bytes);
     End<SlotMessage> helper;
-    helper.from = &to_helper;
-    helper.to = &to_peer;
-    auto end = std::make_unique<End<SlotMessage>>();
-    end->from = &to_peer;
-    end->to = &to_helper;
-    auto& link = *end;
-    staff_peer::SharedHelper peer(std::move(end), memory);
-    const staff_console::Stamp stamp{4, 2};
-    const auto say = [&](peer_link::Op op) {
+    End<SlotMessage>* end = nullptr;
+    std::unique_ptr<staff_peer::SharedHelper> peer;
+    staff_console::Stamp stamp{4, 2};
+
+    RawLink() {
+        helper.from = &to_helper;
+        helper.to = &to_peer;
+        auto made = std::make_unique<End<SlotMessage>>();
+        made->from = &to_peer;
+        made->to = &to_helper;
+        end = made.get();
+        peer = std::make_unique<staff_peer::SharedHelper>(std::move(made), memory);
+    }
+    void say(peer_link::Op op, bool released = true, std::uint32_t dispatch = 0) {
         SlotMessage message;
         message.op = op;
         message.stamp = stamp;
-        message.work_settled = message.inputs_released = true;
+        message.dispatch = dispatch;
+        if (op == peer_link::Op::result) message.outcome = InputOutcome::delivered;
+        else message.work_settled = message.inputs_released = released;
         helper.send(message);
-    };
-    say(peer_link::Op::input_closed);
+    }
+};
+
+// The helper closes a screen and settles it before anybody here has looked again. Both words still count.
+void closed_and_settled_between_two_looks() {
+    RawLink it;
+    auto& peer = *it.peer;
+    it.say(peer_link::Op::input_closed);
     check(peer.given_back(), "somebody asks for something else, and that reads the link"); // As every step of an attempt does.
-    const auto fence = helper.next();
-    check(fence && fence->op == peer_link::Op::fence && fence->stamp == stamp, "the helper hears at once that nothing more comes");
-    say(peer_link::Op::released);
+    const auto fence = it.helper.next();
+    check(fence && fence->op == peer_link::Op::fence && fence->stamp == it.stamp, "the helper hears at once that nothing more comes");
+    it.say(peer_link::Op::released);
     check(peer.given_back() && peer.input_settled() && !peer.input_lost() && peer.input_released() == true, "everything of that screen came back");
     check(!peer.spent(), "more could come");
     const auto closed = peer.closed_screen();
-    check(closed == stamp && !peer.closed_screen(), "and that it was closed is still told, once");
-    say(peer_link::Op::input_closed);
-    link.cut = true;
-    check(peer.spent() && peer.closed_screen() == stamp, "what had arrived before the link broke is still heard");
+    check(closed == it.stamp && !peer.closed_screen(), "and that it was closed is still told, once");
+    it.say(peer_link::Op::input_closed);
+    it.end->cut = true;
+    check(peer.spent() && peer.closed_screen() == it.stamp, "what had arrived before the link broke is still heard");
+}
+
+// The last result and everything behind it come just after somebody has asked for answers in vain. Whatever is asked next, nothing is
+// settled, lost or closed before that result was taken.
+void words_in_order() {
+    const std::vector<std::pair<const char*, std::function<void(staff_peer::SharedHelper&)>>> questions{
+        {"settled", [](auto& peer) { check(!peer.input_settled(), "not settled yet"); }}, {"lost", [](auto& peer) { check(!peer.input_lost(), "not lost yet"); }},
+        {"released", [](auto& peer) { check(!peer.input_released(), "no account yet"); }}, {"closed", [](auto& peer) { check(!peer.closed_screen(), "not closed yet"); }},
+        {"let go", [](auto& peer) { check(!peer.let_go(), "nothing let go of yet"); }}, {"given back", [](auto& peer) { check(peer.given_back(), "the memory is another matter"); }},
+        {"a picture", [](auto& peer) { check(!peer.finished(), "there is none"); }}, {"spent", [](auto& peer) { static_cast<void>(peer.spent()); }}};
+    for (const auto& [first, ask] : questions) for (const bool released : {true, false}) for (const bool over : {true, false}) {
+        RawLink it;
+        auto& peer = *it.peer;
+        check(!peer.answered(), "nothing has come yet");
+        for (const std::uint32_t number : {7u, 8u}) it.say(peer_link::Op::result, true, number);
+        it.say(peer_link::Op::suspended, released);
+        it.say(peer_link::Op::input_closed);
+        it.say(peer_link::Op::released, released);
+        it.end->cut = over; // Its process has ended right after that.
+        ask(peer);
+        for (const std::uint32_t number : {7u, 8u}) {
+            check(!peer.input_lost() && !peer.input_released() && !peer.closed_screen() && !peer.let_go(), std::string("nothing is known too early, asked first: ") + first);
+            const auto answer = peer.answered();
+            check(answer && answer->dispatch == number && answer->delivery == staff_console::Delivery::delivered, "one result after another");
+        }
+        check(!peer.answered() && peer.input_settled() && peer.input_lost() == !released && peer.input_released() == released && peer.closed_screen() == it.stamp, std::string("and then all of it, asked first: ") + first);
+    }
 }
 
 // The line to the technician is silent. The helper lets go of everything, the screen stays, and typing goes on with the first picture
@@ -669,8 +709,10 @@ void silent_line() {
         bool done = false;
         check(it.until([&] { return done = done || it.peer->let_go(); }, 30) && !it.peer->let_go(), "everything is let go of, and that is said once");
         typed += "-16 ";
+        check(it.peer->input_released() == true, "its account is about everything until then");
         check(noted->read() == typed && !it.peer->input_closed() && !it.peer->input_lost() && !it.peer->input_settled(), "and the screen stays");
         check(press(false) == staff_console::Delivery::refused && press(true) == staff_console::Delivery::refused && noted->read() == typed, "what comes late is never typed");
+        check(!it.peer->input_released(), "and about nothing that was sent after it");
         check(it.picture(), "pictures go on");
         check(press(true) == staff_console::Delivery::refused, "and do not bring it back by themselves");
         check(it.peer->painted(it.stamp, it.proof(staff_console::Op::ack)) && press(true) == staff_console::Delivery::delivered && press(false) == staff_console::Delivery::delivered, "one that was painted does, with the next number");
@@ -790,6 +832,10 @@ void asked() {
         check(!account.work_settled, "and the first one already says that something is still going on");
         check(account.inputs_released && !account.delivery_doubted && !account.held && account.last_dispatch == 1 && account.started == static_cast<std::uint32_t>(which - 1) && account.ended == account.started, "with the truth about every key");
         check(account.private_wiped && account.shared_returned, "and everything else came back");
+        it.run(300'000);
+        check(!it.peer->input_settled(), "nothing is settled for the peer while the result still waits for somebody to take it");
+        const auto answer = it.peer->answered();
+        check(answer && answer->dispatch == 1 && answer->delivery == (which == 1 ? staff_console::Delivery::refused : staff_console::Delivery::delivered) && !it.peer->answered(), "there is one, and it is the truth");
         check(it.until([&] { return it.peer->input_settled(); }, 60) && !it.peer->input_lost() && noted->read() == typed, "no key is missing for the peer either");
         SetEvent(seen->speak);
         check(it.until([&] { it.revoke(); it.step(); return it.last(AgentOp::account)->work_settled; }, 60) && noted->read() == typed, "once it is back, nothing is going on any more, and its late answer has done nothing");
@@ -822,6 +868,7 @@ int main() {
         covered();
         silent_line();
         closed_and_settled_between_two_looks();
+        words_in_order();
         words();
         asked();
         stuck();
