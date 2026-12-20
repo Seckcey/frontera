@@ -1622,7 +1622,8 @@ void crossing() {
     std::mt19937 random(20'261'219);
     const auto roll = [&](unsigned below) { return random() % below; };
     int screens = 0, events = 0, crossed = 0, silences = 0;
-    for (int round = 0; round < 120; ++round) {
+    const auto often = [&] { return screens > 300 && events > 2'000 && crossed > 200 && silences > 300; };
+    for (int round = 0; round < 120 || (round < 2'000 && !often()); ++round) { // On a busy PC the typing thread gets fewer turns, and then it takes more rounds.
         Lane it(ScreenKind::ordinary);
         peer_link::Order peer = it.order; // The helper's own view goes on in `it`.
         std::deque<peer_link::Message> to_helper, to_peer;
@@ -1684,7 +1685,7 @@ void crossing() {
             }
         }
     }
-    check(screens > 300 && events > 2'000 && crossed > 200 && silences > 300, "everything happened often: " + std::to_string(screens) + ", " + std::to_string(events) + ", " + std::to_string(crossed) + ", " + std::to_string(silences));
+    check(often(), "everything happened often: " + std::to_string(screens) + ", " + std::to_string(events) + ", " + std::to_string(crossed) + ", " + std::to_string(silences));
 }
 
 // What a viewer signs, with the cases that the browser runs too. Only the real encryption can tell who has signed them.
