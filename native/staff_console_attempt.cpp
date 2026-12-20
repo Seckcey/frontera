@@ -605,6 +605,7 @@ void ConsoleAttempt::type() {
             sent = allowed(sockets_.now().monotonic) && permit_->control && helper_ && helper_->dispatch(event.frame.stamp, number, static_cast<std::uint64_t>(cutoff() * 1'000), event.proof); // How old it may be is for the helper to say, which knows when the picture was taken.
             if (sent) {
                 under_way_.push_back({number, word.matters, word.effect, word.slot, word.kind});
+                input_.released.reset(); // What was let go of before says nothing about this one.
                 ++input_.started;
                 if (word.matters) { input_.dispatch = number; input_.kind = word.kind; }
             }

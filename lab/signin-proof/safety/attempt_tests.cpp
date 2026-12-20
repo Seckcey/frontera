@@ -2300,7 +2300,7 @@ void departures() {
 
 // Which step it was after which some input could never be accounted for.
 void first_failures() {
-    struct Way { std::string first, kind; std::function<void(World&)> act; };
+    struct Way { std::string first, kind; std::function<void(World&)> act; bool nothing_held = false; };
     const auto other_screen = [](World& it) { it.sees->layout = 9; };
     const std::vector<Way> ways{
         {"result_unknown", "key", [](World& it) { it.stage.outcomes = {staff_console::Delivery::unknown}; it.say(World::key("Home", 36)); it.say(World::move(3)); it.run(50); }},
@@ -2308,6 +2308,10 @@ void first_failures() {
             it.lines.hush(viewer_side, true); it.run(3'000); it.lines.hush(viewer_side, false);
             check(it.until([&] { return it.may_type() && !it.attempt->suspended(); }) && it.types(World::key("Shift", 16)), "it goes on after a silence");
             it.stage.outcomes = {staff_console::Delivery::unknown}; it.say("{\"type\":\"wheel\",\"delta\":120}"); it.run(50); }},
+        {"result_unknown", "wheel", [](World& it) { // The same with the very first event after it, whose result comes before anybody looks at the helper again.
+            it.lines.hush(viewer_side, true); it.run(3'000); it.lines.hush(viewer_side, false);
+            check(it.until([&] { return it.may_type() && !it.attempt->suspended(); }), "it goes on after a silence");
+            it.stage.outcomes = {staff_console::Delivery::unknown}; it.say("{\"type\":\"wheel\",\"delta\":120}"); it.run(50); }, true},
         {"result_unknown", "button", [](World& it) { it.stage.outcomes = {staff_console::Delivery::delivered, staff_console::Delivery::unknown}; it.say(World::move(3)); it.say("{\"type\":\"button\",\"button\":0,\"down\":true}"); it.say(World::key("Home", 36)); it.run(50); }},
         {"released_incomplete", "key", [](World& it) { it.say(World::move(3)); it.run(20); it.stage.loses = true; it.run(20); }},
         {"release_timeout", "key", [&](World& it) { it.say(World::key("Shift", 16, false)); it.run(30); it.stage.settles = false; other_screen(it); it.run(2'700); }},
@@ -2325,10 +2329,10 @@ void first_failures() {
         way.act(it);
         check(!it.active() && it.ending() == "input_unsettled" && it.number("input_first") == way.first, "the first step is " + way.first + ", not " + it.number("input_first") + " with " + it.ending());
         check(it.number("input_kind") == way.kind && it.number("input_helper") == "5" && it.number("input_generation") == generation && it.number("input_mapping") == mapping, "about the event and the screen that it was: " + it.agent.last(Op::closing)->summary);
-        check(it.number("input_held") == (way.first == "release_timeout" ? "0" : "1"), "with what was down by then: " + way.first + " " + it.number("input_held"));
+        check(it.number("input_held") == (way.first == "release_timeout" || way.nothing_held ? "0" : "1"), "with what was down by then: " + way.first + " " + it.number("input_held"));
         const auto started = std::stoi(it.number("input_started")), finished = std::stoi(it.number("input_finished")), dispatch = std::stoi(it.number("input_dispatch"));
         check(started >= 1 && finished <= started && dispatch >= 1 && dispatch <= started && started <= 4, "and how many events there were");
-        if (way.first == "result_unknown") check(dispatch == (way.kind == "button" ? 3 : way.kind == "wheel" ? 3 : 2) && it.number("input_released") == "missing", "the very one that nobody knows about, and nothing made up: " + std::to_string(dispatch));
+        if (way.first == "result_unknown") check(dispatch == (way.kind == "button" ? 3 : way.kind == "wheel" && !way.nothing_held ? 3 : 2) && it.number("input_released") == "missing", "the very one that nobody knows about, and nothing made up: " + std::to_string(dispatch));
         if (way.first == "released_incomplete") check(it.number("input_released") == "0", "its own word about it");
         check(it.number("input_unbroken") == "missing" && it.agent.last(Op::closing)->summary.size() <= control::max_summary, "what nobody knows is left out");
     }
