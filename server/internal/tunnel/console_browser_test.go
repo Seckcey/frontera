@@ -57,6 +57,9 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	lifetime := 3 * time.Minute
 	if line != nil {
 		kind = line.Payload
+		if line.Mode == "datagram" {
+			line.openUDP(t)
+		}
 		viewerHost = line.connect(t, viewerServer)
 		lifetime = 15 * time.Minute
 	}
@@ -165,6 +168,9 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 	}
 	if line != nil {
 		peer.Args = append(peer.Args, line.Port)
+		if line.udp != nil {
+			peer.Env = append(peer.Env, fmt.Sprintf("FRONTERA_LINE_GATE=%d", line.udp.port(1)), fmt.Sprintf("FRONTERA_LINE_LISTEN=%d", line.udp.port(0)))
+		}
 		linePriority(peer)
 	}
 	toPeer, _ := peer.StdinPipe()
@@ -189,6 +195,10 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 		defer bridge.close()
 		for lines.Scan() {
 			word := lines.Text()
+			if line != nil && line.udp != nil && strings.HasPrefix(word, "line-bind ") {
+				line.udp.bind(word)
+				continue
+			}
 			if line != nil && line.Port == "line-pipe" && strings.HasPrefix(word, "picture ") {
 				if !bridge.picture(word) {
 					say("host", "failed lab picture")
@@ -216,6 +226,9 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 		"--disable-component-update", "--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(key[:]), viewerOrigin+"/")
 	if line != nil || piped {
 		linePriority(chrome)
+		if line != nil && line.udp != nil {
+			chrome.Args = append(chrome.Args, "--force-webrtc-ip-handling-policy=default_public_interface_only")
+		}
 		chrome.Args = append(chrome.Args, "--disable-gpu", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server", "--disable-background-timer-throttling")
 		if (line != nil && line.SingleProcess) || (piped && os.Getenv("FRONTERA_INTEROP_SHELL") == "1") {
 			// Optional Chrome Headless Shell inside a restricted Windows job.

@@ -43,6 +43,10 @@ type lineRun struct {
 	Duration, Cycle int64
 	Kbps            [2]int64
 	Slots           []lineSlot
+	CutAt           int64
+	RestoreAt       int64
+	StopAt          int64
+	udp             *liveLine
 
 	mu     sync.Mutex
 	start  time.Time
@@ -74,7 +78,10 @@ func readLineRun(t *testing.T, path string) *lineRun {
 		t.Fatal("unknown host socket port")
 	}
 	if r.Duration < 1000 || r.Duration > 600000 || r.Cycle <= 0 || len(r.Slots) == 0 || r.Slots[0].At != 0 ||
-		r.Kbps[0] <= 0 || r.Kbps[1] <= 0 || (r.Mode != "ordered" && r.Mode != "datagram" && r.Mode != "netem") {
+		r.Kbps[0] <= 0 || r.Kbps[1] <= 0 || (r.Mode != "ordered" && r.Mode != "datagram" && r.Mode != "netem") ||
+		(r.CutAt != 0 && (r.Mode != "datagram" || r.CutAt < 0 || r.CutAt >= r.Duration)) ||
+		(r.RestoreAt != 0 && (r.CutAt == 0 || r.RestoreAt <= r.CutAt || r.RestoreAt >= r.Duration)) ||
+		(r.StopAt != 0 && (r.StopAt < 1000 || r.StopAt+8000 > r.Duration)) {
 		t.Fatal("invalid line plan")
 	}
 	return r
@@ -195,6 +202,11 @@ func (b *lineBridge) forward(word string) bool {
 }
 
 func (r *lineRun) routes(m *http.ServeMux) {
+	if r.udp != nil {
+		m.HandleFunc("POST /line-udp", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, map[string]int{"listen": r.udp.port(0), "gate": r.udp.port(1), "stun": r.udp.port(2), "attempts": int(r.udp.limit)})
+		})
+	}
 	m.HandleFunc("POST /ready", func(w http.ResponseWriter, _ *http.Request) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -208,7 +220,7 @@ func (r *lineRun) routes(m *http.ServeMux) {
 			fmt.Println("NETEM_START", start)
 		}
 		r.ready <- start
-		writeJSON(w, map[string]int64{"start": start, "duration": r.Duration})
+		writeJSON(w, map[string]int64{"start": start, "duration": r.Duration, "stopAt": r.StopAt})
 	})
 	m.HandleFunc("POST /result", func(w http.ResponseWriter, q *http.Request) {
 		data, err := io.ReadAll(io.LimitReader(q.Body, 1<<20))
@@ -356,6 +368,7 @@ func (r *lineRun) measure(t *testing.T, tell func(string), words <-chan string, 
 		Host   []string
 		Viewer json.RawMessage
 		End    string
+		UDP    *lineEvidence `json:",omitempty"`
 	}
 	deadline := time.After(30 * time.Second)
 	finished := false
@@ -393,6 +406,10 @@ func (r *lineRun) measure(t *testing.T, tell func(string), words <-chan string, 
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("host did not exit")
+	}
+	if r.udp != nil {
+		r.udp.close()
+		record.UDP = &r.udp.report
 	}
 	b, err := json.Marshal(record)
 	if err != nil {

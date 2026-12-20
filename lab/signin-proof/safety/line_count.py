@@ -75,7 +75,49 @@ def routes(view):
     return dict(selected=selected or ["unknown"], direct="Direct" in selected, fallback_count=fallbacks)
 
 
+def check_udp(plan, record, route, direct_ms):
+    """Retain failed observations, but never credit them to Direct."""
+    if plan["mode"] != "datagram":
+        return None
+    udp = record.get("UDP") or {}
+    ice = record["Viewer"].get("rtc") or {}
+    packets = udp.get("Packets", [])
+    errors = []
+    attempts = 2 if plan.get("restoreAt") else 1
+    legs = ice.get("legs", [])
+    if (ice.get("created") != attempts or ice.get("signalled") != attempts or ice.get("unexpected") != 0 or
+            ice.get("channels") != 3*attempts or ice.get("pair") != "srflx/host" or
+            [ice.get("remote"), ice.get("local")] != udp.get("Ports") or
+            ice.get("selected", 0) < 2 or ice.get("sent", 0) <= ice.get("firstSent", 0) or
+            ice.get("received", 0) <= ice.get("firstReceived", 0) or
+            record["Host"].count("line-pair") != attempts or record["Host"].count("line-probe") < 2*attempts):
+        errors.append("unverified selected pair or probes")
+    # The viewer reports before Stop. Every previous connection must be closed.
+    if (attempts == 2 or "legs" in ice) and (len(legs) != attempts or
+            any(l["samples"] < 2 or min(l["sent"], l["received"]) <= 0 for l in legs) or
+            any(not l["closed"] for l in legs[:-1])):
+        errors.append("missing traffic or closure on selected pair")
+    if (udp.get("Wrong") != 0 or not udp.get("Stun") or len(packets) != 2 or
+            any(not p["Submitted"] or not p["Delivered"] or not p["WireBytes"] or p["Overflow"] or
+                p["Submitted"] != p["Delivered"]+p["Dropped"]+p["Expired"] for p in packets)):
+        errors.append("unverified line")
+    if any(max(s["loss"]) > 0 for s in plan["slots"]) and not any(p["Dropped"] for p in packets):
+        errors.append("no observed loss")
+    cut = bool(plan.get("cutAt"))
+    if (not direct_ms or route["fallback_count"] != int(cut) or bool(udp.get("Cut")) != cut or
+            (attempts == 2 and route["selected"] != ["WSS", "Direct", "WSS", "Direct"]) or
+            (not cut and direct_ms != plan["duration"])):
+        errors.append("wrong route or fallback")
+    return dict(accepted=not errors, errors=errors, packets=packets, reordered=udp.get("Reordered"),
+                cut=udp.get("Cut"), pair=ice.get("pair"), selected_samples=ice.get("selected"),
+                sent_delta=ice.get("sent",0)-ice.get("firstSent",0),
+                received_delta=ice.get("received",0)-ice.get("firstReceived",0))
+
+
 def count(plan, record, version, revision, browser):
+    # For Stop faults the extra scheduled tail carries the actual exchange.
+    if plan.get("stopAt"):
+        plan = dict(plan, duration=plan["stopAt"])
     payload = plan.get("payload", "frontera_console_v2")
     if payload not in ("frontera_console_v2", "frontera_console_v3"):
         raise ValueError("unknown line payload")
@@ -101,6 +143,8 @@ def count(plan, record, version, revision, browser):
         raise ValueError("ended before the first observation")
     clean = record["End"] == SIGNED and SIGNED in host and "account complete" in host
     completed = stop and end == plan["duration"]
+    direct_ms = length(spans(view.get("routes", []), start, end, "WSS", lambda s: s == "Direct"))
+    udp = check_udp(plan, record, route, direct_ms)
     keys = view["keys"]
     delivered = set()
     clean_deliveries = set()
@@ -190,7 +234,9 @@ def count(plan, record, version, revision, browser):
                 observed_ms=end, moving_ms=moving, fresh_limit_ms=FRESH_MS,
                 bursts=sum(a < end for a, _ in plan["windows"]),
                 retry_slots=[sum(s["retry"][i] > 0 for s in slots) for i in (0,1)] if plan["mode"]=="ordered" else None,
-                raw=raw,
+                raw=raw, direct_ms=direct_ms, direct_percent=round(100*direct_ms/end, 2), udp_check=udp,
+                clean_line=bool(plan.get("cleanLine")), cut_at_ms=plan.get("cutAt"), restore_at_ms=plan.get("restoreAt"),
+                stop_at_ms=plan.get("stopAt"),
                 per_600s=rates, scaled=comparable and end!=600000,
                 rate_omitted=None if comparable else omitted,
                 attempted=len(keys), keyboard_deliveries=len(delivered),
@@ -223,5 +269,7 @@ if __name__ == "__main__":
     print(json.dumps(result, separators=(",",":")))
     if args.netem and not sum(result["netem"]["dropped"]):
         raise SystemExit("no kernel drops recorded")
+    if result["udp_check"] and not result["udp_check"]["accepted"]:
+        raise SystemExit("UDP rejected: " + ", ".join(result["udp_check"]["errors"]))
     if not result["input_ok"] or not result["stop_confirmed"] or result["raw"]["session_ends"]:
         raise SystemExit(1)

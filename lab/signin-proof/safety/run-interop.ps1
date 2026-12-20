@@ -3,7 +3,8 @@
 param([Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$Sodium, [Parameter(Mandatory)][string]$Page,
     [string]$Browser = 'C:\Program Files\Google\Chrome\Application\chrome.exe', [int]$Count = 1,
     [string]$VisualStudioPath = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools',
-    [switch]$BuildOnly, [switch]$TestSocketAdapter, [switch]$HeadlessShell, [switch]$V3)
+    [switch]$BuildOnly, [switch]$TestSocketAdapter, [switch]$HeadlessShell, [switch]$V3,
+    [string]$RtcDirectory, [string]$RtcInventorySha256)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 $native = Join-Path $root 'native'
@@ -20,7 +21,16 @@ Push-Location $Out
 try {
     . (Join-Path $native 'console_build.ps1')
     $parts = @('staff_console_attempt', 'staff_peer_control', 'staff_console_encoder', 'staff_peer_transport', 'staff_peer_records', 'staff_direct_host', 'staff_rtc_peer', 'staff_rtc_profile', 'staff_peer_sockets', 'staff_peer_crypto', 'staff_shared_helper', 'secure_console_signature') + $fronteraShared | ForEach-Object { Join-Path $native "$_.cpp" }
-    & cl.exe /nologo /std:c++20 /EHsc /W4 /WX /permissive- /utf-8 /O2 /MT /MP2 /DUNICODE /D_UNICODE /DFRONTERA_TEST_CERTIFICATE /DSODIUM_STATIC "/I$(Join-Path $Sodium 'include')" (Join-Path $PSScriptRoot 'interop_host.cpp') (Join-Path $PSScriptRoot 'played_rtc.cpp') @parts /Feinterop_host.exe /link $library iphlpapi.lib ws2_32.lib winhttp.lib crypt32.lib bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
+    $rtc = @((Join-Path $PSScriptRoot 'played_rtc.cpp'))
+    $libs = @()
+    if ($RtcDirectory -or $RtcInventorySha256) {
+        $target = Join-Path $Out ('rtc-' + [guid]::NewGuid().ToString('N'))
+        $libs = @(Copy-FronteraRtc $RtcDirectory $RtcInventorySha256 $target) + @('secur32.lib','ncrypt.lib')
+        $parts = $parts | Where-Object { (Split-Path -Leaf $_) -ne 'staff_rtc_profile.cpp' }
+        $rtc = @('/DFRONTERA_LINE_RTC','/DRTC_STATIC','/DRTC_ENABLE_MEDIA=0','/DRTC_ENABLE_WEBSOCKET=0',
+            "/I$target\include", "$native\staff_rtc_datachannel.cpp", "$PSScriptRoot\line_rtc.cpp")
+    }
+    & cl.exe /nologo /std:c++20 /EHsc /W4 /WX /permissive- /utf-8 /O2 /MT /MP2 /DUNICODE /D_UNICODE /DFRONTERA_TEST_CERTIFICATE /DSODIUM_STATIC "/I$(Join-Path $Sodium 'include')" (Join-Path $PSScriptRoot 'interop_host.cpp') @rtc @parts /Feinterop_host.exe /link $library @libs iphlpapi.lib ws2_32.lib winhttp.lib crypt32.lib bcrypt.lib user32.lib gdi32.lib advapi32.lib shcore.lib ole32.lib oleaut32.lib windowscodecs.lib
     if ($LASTEXITCODE -ne 0) { throw 'interop_host did not build.' }
 } finally { Pop-Location }
 if ($BuildOnly) { return }

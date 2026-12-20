@@ -244,7 +244,7 @@ test('FC03 private pair, probes, lost part, reordered completions, copied lease,
   expect(w.key.every(x=>!x)).toBe(true);
 });
 
-test('FC03 setup qualification precedes gathering, single attempt, no sensitive or unknown route',async()=>{
+test('FC03 setup qualification precedes gathering, no immediate retry or sensitive route',async()=>{
   for(const kind of ['sign_in','locked','uac','ordinary'] as const){
     const w=world({qualified:kind!=='ordinary'});w.begin(kind);w.offer();await flush();
     expect(w.opens()).toBe(0);
@@ -254,6 +254,8 @@ test('FC03 setup qualification precedes gathering, single attempt, no sensitive 
     await w.v.close();
   }
   const w=world({stuck:true});w.begin();w.offer();w.advance(1500);w.v.tick();
+  expect(w.pc.signalingState).not.toBe('closed');
+  w.advance(3500);w.v.tick();
   expect(w.records).toContainEqual(expect.objectContaining({op:Op.Abandon,reason:1}));
   w.offer(sdp(),3);
   expect(w.opens()).toBe(1);
@@ -274,7 +276,7 @@ for(const why of ['badPair','staleCert','no echo','duplicate channel','after gat
     if(why==='duplicate channel')w.channels();
     if(why==='after gathered')w.remote();
     if(why==='forged')w.probe.receive(signDirect({...proposed,op:Op.Probe,role:Sender.Host,token:bytes(32,7)},w.viewer.privateKey));
-    w.advance(1500);w.v.tick();
+    w.advance(5000);w.v.tick();
     expect(w.records.some(r=>r.op===Op.DirectReady)).toBe(false);
     if(why==='forged')expect(w.failures).toHaveLength(1);
     else expect(w.records.some(r=>r.op===Op.Abandon)).toBe(true);
@@ -320,6 +322,22 @@ test('FC03 stale Resume, a missed ACK, wrong stamp and lost grant never release 
   expect(z.painted).toEqual([]);expect(z.input(1,1)).toBe(false);
 });
 
+test('FC03 keeps recovery A through an in-flight picture until a causal B arrives', async()=>{
+  const w=world(); await w.direct();
+  w.send({...proposed, op:Op.Pause, role:Sender.Host, pause:1, request:0});
+  for (const b of parts(1,w.key,{pause:1})) w.pic.receive(b);
+  w.advance(100);
+  for (const b of parts(2,w.key,{pause:1})) w.pic.receive(b);
+  expect(w.painted).toEqual([1]);
+  w.advance(100);
+  for (const b of parts(3,w.key,{pause:1,echo:id(1)})) w.pic.receive(b);
+  expect(w.painted).toEqual([1,3]);
+  expect(w.records.filter(r=>r.op===Op.Ack).map(r=>r.recovery)).toEqual([0,1]);
+  expect(w.input(3,1,200,proposed)).toBe(false);
+  w.send({...proposed,op:Op.Resume,role:Sender.Host,pause:1,echo:id(1),frame:id(3)});
+  expect(w.input(3,1,200,proposed)).toBe(true);
+});
+
 test('FC03 a fence during decode, a stall with fresh fragments and a hidden direct surface',async()=>{
   const w=world({hold:true});await w.direct();
   for(const b of parts(1,w.key))w.pic.receive(b);
@@ -327,6 +345,11 @@ test('FC03 a fence during decode, a stall with fresh fragments and a hidden dire
   w.release();await flush();expect(w.sent).toEqual([]);
   w.advance(1250);w.pic.receive(parts(2,w.key,{pause:1})[0]!);
   w.advance(250);w.v.tick();
+  expect(w.records.some(r => r.op === Op.Abandon)).toBe(false);
+  expect(w.input(1,1)).toBe(false);
+  w.advance(3499);w.pic.receive(parts(3,w.key,{pause:1})[0]!);
+  expect(w.records.some(r => r.op === Op.Abandon)).toBe(false);
+  w.advance(1);w.v.tick();
   expect(w.records.at(-1)).toMatchObject({op:Op.Abandon,reason:4});
   expect(w.input(1,1)).toBe(false);
   const x=world();await x.direct();x.hide();

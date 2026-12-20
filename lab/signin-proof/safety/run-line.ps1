@@ -15,6 +15,10 @@ param(
     [int]$Seed = 61,
     [ValidateSet('frontera_console_v2','frontera_console_v3')][string]$Payload = 'frontera_console_v2',
     [string]$ProfileModule,
+    [string]$RtcDirectory, [string]$RtcInventorySha256,
+    [switch]$CleanLine, [ValidateRange(0,599999)][int]$CutAtMs = 0,
+    [ValidateRange(0,599999)][int]$RestoreAtMs = 0,
+    [ValidateRange(0,592000)][int]$StopAtMs = 0,
     [switch]$HostPipe
 )
 $ErrorActionPreference = 'Stop'
@@ -49,15 +53,28 @@ try {
         $flags += '--single'
         $label = (& $Browser '--version' | Out-String).Trim()
     } else {
-        $label = 'Chrome ' + (Get-Item -LiteralPath $Browser).VersionInfo.ProductVersion
+        $label = (Get-Item -LiteralPath $Browser).VersionInfo.ProductName + ' ' + (Get-Item -LiteralPath $Browser).VersionInfo.ProductVersion
     }
+    $rtc = @{}
+    if ($RtcDirectory -or $RtcInventorySha256) {
+        if (!$RtcDirectory -or !$RtcInventorySha256 -or $Payload -ne 'frontera_console_v3' -or $ProfileModule) {
+            throw 'Select v3 and the pinned RTC kit only. The loopback test supplies its own profile.'
+        }
+        $rtc = @{RtcDirectory=(Resolve-Path -LiteralPath $RtcDirectory).Path; RtcInventorySha256=$RtcInventorySha256}
+        $ProfileModule = Join-Path $root 'web\tests\console-udp-profile.ts'
+        $flags += @('--mode','datagram')
+    }
+    if ($CleanLine) {$flags += '--clean-line'}
+    if ($CutAtMs) {$flags += @('--cut-at',$CutAtMs)}
+    if ($RestoreAtMs) {$flags += @('--restore-at',$RestoreAtMs)}
+    if ($StopAtMs) {$flags += @('--stop-at',$StopAtMs)}
     $provider = '--define:qualifiedFronteraProfile=undefined'
     if ($Payload -eq 'frontera_console_v3' -and $ProfileModule) {
         $provider = '--inject:' + (Resolve-Path -LiteralPath $ProfileModule).Path
     }
     & (Join-Path $root 'web\node_modules\.bin\esbuild.cmd') (Join-Path $root 'web\tests\console-line-page.ts') --bundle --platform=browser --target=es2022 $provider "--outfile=$page"
     if ($LASTEXITCODE) {throw 'Build the test page with the locked web dependencies.'}
-    & (Join-Path $PSScriptRoot 'run-interop.ps1') -Out $Out -Sodium $Sodium -Page $page -Browser $Browser -BuildOnly |
+    & (Join-Path $PSScriptRoot 'run-interop.ps1') -Out $Out -Sodium $Sodium -Page $page -Browser $Browser -BuildOnly @rtc |
         ForEach-Object { [Console]::Error.WriteLine($_) }
     $env:FRONTERA_INTEROP_HOST = Join-Path $Out 'interop_host.exe'
     $env:FRONTERA_INTEROP_PAGE = $page

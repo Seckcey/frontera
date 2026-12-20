@@ -69,8 +69,11 @@ public:
             }
         } else clean_ = 0;
         // Only a saturated sample is an estimate of throughput. Idle overviews are not.
+        // RTT includes propagation, decode, presentation and the return
+        // queue. A slow ACK must not shrink the 80 ms budget below even the
+        // smallest recovery picture: without a send there is no next sample.
         if (receipt_->bytes * 2 >= target_ && trip > 0)
-            rate_ = std::clamp(static_cast<double>(receipt_->bytes) / trip, 1.0, 512.0);
+            rate_ = std::clamp(static_cast<double>(receipt_->bytes) / trip, 8192.0 / 80, 512.0);
         painted_ = now;
         changed_ = !sent_.empty() || acquired_ > receipt_->ticket.began;
         return Result::accepted;

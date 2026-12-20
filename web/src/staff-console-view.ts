@@ -130,6 +130,30 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     });
     cancelPresentation = () => { cancelAnimationFrame(id); cancelPresentation = undefined; resolve(false); };
   });
+  // The old acknowledged image still owns input while the next ordinary
+  // desktop is offscreen. Swap during rendering and check again in a task
+  // after that presentation opportunity. Never buffer a key across a swap.
+  const presentDesktop = (wanted: () => boolean) => new Promise<boolean>(resolve => {
+    const checked = (step: () => void) => () => {
+      cancelPresentation = undefined;
+      try { step(); } catch { resolve(false); }
+    };
+    const id = requestAnimationFrame(checked(() => {
+      if (!wanted()) return resolve(false);
+      swapping = true;
+      if (!present()) return resolve(false);
+      canvas.hidden = false;
+      const overlay = canvas.closest('#ft-root')?.querySelector<HTMLElement>('#ft-cover');
+      if (overlay) overlay.hidden = true;
+      const timer = setTimeout(checked(() => {
+        resolve(wanted() && !canvas.hidden && !!canvas.getClientRects().length &&
+          getComputedStyle(canvas).visibility === 'visible' && !!brush(canvas) &&
+          (!overlay || getComputedStyle(overlay).display === 'none'));
+      }), 0);
+      cancelPresentation = () => { clearTimeout(timer); cancelPresentation = undefined; resolve(false); };
+    }));
+    cancelPresentation = () => { cancelAnimationFrame(id); cancelPresentation = undefined; resolve(false); };
+  });
   let work = 0; // Goes up whenever pending decoding has become worthless.
   let shown: FrameRef | null = null; // The picture on the canvas, after its acknowledgment was sent.
   let choice: PictureQuality = 'automatic', sentChoice: PictureQuality = 'automatic';
@@ -201,8 +225,11 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     }
     const reason = pendingMove ? MOVING : typing ? undefined : PAUSED;
     options.onMovement?.(canMove && !reason, canMove ? reason : undefined);
-    pausedAt = seen === 'paused' ? pausedAt ?? now : null;
-    untold = pausedAt !== null && now - pausedAt < TELL_PAUSE_MS;
+    const ordinary = options.direct && current?.kind === 'ordinary' && !!shown;
+    pausedAt = (ordinary ? seen !== 'live' : seen === 'paused') ? pausedAt ?? now : null;
+    const explainAt = pausedAt === null ? null : ordinary && line ?
+      line.ordinaryWarningAt(pausedAt) : pausedAt + TELL_PAUSE_MS;
+    untold = explainAt !== null && now < explainAt;
     const next = stalled && !shown ? 'covered' : untold ? 'live' : seen;
     if (next !== look) {
       if (next === 'covered') counts.covered++;
@@ -214,7 +241,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     }
     // A desktop goes on by itself. On the other screens a key may be missing in a password, so they begin again.
     if (current && current.kind !== 'ordinary' && line?.silent(now)) startAgain();
-    const at = untold ? Math.min(pausedAt! + TELL_PAUSE_MS, line?.next(now) ?? Infinity) : line?.next(now) ?? null;
+    const at = untold ? Math.min(explainAt!, line?.next(now) ?? Infinity) : line?.next(now) ?? null;
     if (at !== null) lineTimer = setTimeout(followLine, Math.max(1, Math.ceil(at - now)));
   };
 
@@ -414,7 +441,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     const tiles = current.kind === 'ordinary' ? tileCount(full.width, full.height) : 0;
     const size = readJpegSize(jpeg, MAX_SCREEN_DIMENSION);
     return size !== null && fits(size, full) && withBitmap(jpeg, 'image/jpeg', size, wanted, (bitmap) => {
-      if (options.direct) swapping = true;
+      const staged = options.direct && current?.kind === 'ordinary';
+      if (staged) halfway = true; // A resize must not expose an uncommitted bitmap.
+      else if (options.direct) swapping = true;
       const offscreen = options.direct || tiles;
       const target = offscreen ? behind : canvas;
       resize(target, tiles ? full : size);
@@ -422,7 +451,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       if (!context) return false;
       context.imageSmoothingQuality = 'high';
       context.drawImage(bitmap, 0, 0, target.width, target.height);
-      if (offscreen && (!wanted() || !present())) return false;
+      if (offscreen && !staged && (!wanted() || !present())) return false;
       blurred = size.width === full.width && size.height === full.height ? null : new Set(Array(tiles).keys());
       options.onSize(full, size);
       return true;
@@ -501,7 +530,9 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     let drawn = 0;
     try {
       done = await (message.op === 'frame' ? paintWhole(message.jpeg, wanted) : paintTiles(message.tiles, wanted));
-      if (options.direct && done && wanted()) {
+      if (options.direct && done && current?.kind === 'ordinary' && message.op === 'frame') {
+        done = wanted() && await presentDesktop(wanted);
+      } else if (options.direct && done && wanted()) {
         canvas.hidden = false;
         // Expose this verified replacement before waiting for presentation.
         // Keep control frozen. Never credit a canvas underneath the cover.
@@ -653,6 +684,11 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     visible,
     refused() {
       if (closed || !current) return;
+      if (options.direct && current.kind === 'ordinary') {
+        input.release();
+        say('Some input did not arrive. Check the remote screen.');
+        return;
+      }
       note = current.kind === 'sign_in' ? TYPING_STOPPED : CONTROL_STOPPED;
       input.releaseFocus();
       refreshStatus();

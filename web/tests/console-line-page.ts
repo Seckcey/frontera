@@ -5,12 +5,11 @@ import type { DirectProfile } from '../src/staff-direct';
 
 // The same audited, build-linked provider as the viewer. No plan flag,
 // test-page field or requested payload is evidence of silent gathering.
-declare const qualifiedFronteraProfile: undefined | (() => Pick<DirectProfile,'qualified'|'allows'>);
-function lineProfile(): DirectProfile | undefined {
+declare const qualifiedFronteraProfile: undefined | (() => DirectProfile | Promise<DirectProfile>);
+async function lineProfile(): Promise<DirectProfile | undefined> {
   try {
     if (typeof qualifiedFronteraProfile !== 'function') return;
-    const p = qualifiedFronteraProfile();
-    return { qualified: () => p.qualified(), allows: (addr,local) => p.allows(addr,local) };
+    return await qualifiedFronteraProfile();
   } catch { return; }
 }
 import { createConsoleView } from '../src/staff-console-view';
@@ -67,10 +66,12 @@ async function run() {
     },
   });
   let stopping = false;
-  const submit = () => post('/result', { looks, controls, paints, keys, routes, fault, until: time(), stopping });
+  const profile = direct ? await lineProfile() : undefined;
+  const submit = () => post('/result', { looks, controls, paints, keys, routes, fault, until: time(), stopping,
+    rtc: (profile as {observed?:unknown})?.observed });
   session = prepared.start(bootstrap, {
     staffViewer: true,
-    staffConsole: { ...(direct ? { direct: view.surface, profile: lineProfile() } : {}), onMessage: message => {
+    staffConsole: { ...(direct ? { direct: view.surface, profile } : {}), onMessage: message => {
       if (!direct && message.op === 'screen') selected('WSS');
       if (message.op === 'screen' && (message.kind !== 'ordinary' || !message.control)) fault = 'expected controllable desktop';
       view.receive(message);
@@ -87,11 +88,15 @@ async function run() {
     else if (finished) clearInterval(progress);
   }, direct ? 2000 : 900);
   while (!finished && !paints.length) await sleep(20);
+  if ((profile as {observed?:unknown})?.observed) {
+    const by = time() + 3200;
+    while (!finished && time() < by && routes.at(-1)?.[1] !== 'Direct') await sleep(15);
+  }
   if (finished) return;
   canvas.focus();
-  const plan = await (await post('/ready')).json() as { start: number; duration: number };
+  const plan = await (await post('/ready')).json() as { start: number; duration: number; stopAt?:number };
   start = plan.start;
-  end = start + plan.duration;
+  end = start + (plan.stopAt || plan.duration);
   let due = start + 125;
   while (!finished && time() < end) {
     const now = time();
@@ -110,12 +115,14 @@ async function run() {
     await sleep(20);
   }
   // Keep both observers through the drain and signed Stop so delayed actions count.
-  await sleep(2000);
+  if (!plan.stopAt) await sleep(2000);
   if (!finished && active()) {
     stopping = true;
-    await submit();
+    if (!plan.stopAt) await submit();
     session.stop();
-    await post('/stop');
+    const request = post('/stop');
+    if (plan.stopAt) await submit();
+    await request;
   }
 }
 void run().catch(() => post('/say', 'failed line page'));

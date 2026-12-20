@@ -67,6 +67,9 @@ void PeerTransport::direct_open(std::uint32_t epoch, bool rtc) {
     open.screen = *screen;
     open.first = v_->next;
     v_->active = rtc;
+    if (rtc) v_->backoff = 5000;
+    else if (v_->tried_tenure == v_->tenure)
+        v_->retry_at = std::max(v_->retry_at, port_.now().monotonic + 5000);
     v_->epoch = epoch;
     v_->copy_from = 0;
     v_->pause = 0;
@@ -79,7 +82,11 @@ void PeerTransport::direct_open(std::uint32_t epoch, bool rtc) {
 }
 
 void PeerTransport::direct_close() {
-    if (v_->trial) v_->retired_trial = v_->trial->epoch;
+    if (v_->trial) {
+        v_->retired_trial = v_->trial->epoch;
+        v_->retry_at = port_.now().monotonic + v_->backoff;
+        v_->backoff = std::min(60000.0, 2 * v_->backoff);
+    }
     v_->trial.reset();
     if (v_->port && !v_->closing) {
         v_->closing = true;
@@ -145,11 +152,20 @@ void PeerTransport::direct_settle() {
 
 void PeerTransport::direct_setup() {
     if (!v_->rtc || !v_->eligible || paused() || !observer_.resumable() || !v_->tenure || frozen() || v_->active || v_->port || v_->trial ||
-        screen_.kind != staff_console::ScreenKind::ordinary || !v_->tried.insert(v_->tenure).second) return;
+        screen_.kind != staff_console::ScreenKind::ordinary || v_->credentials.size() >= 384) return;
+    // The previous port must have settled, and a fallback must be usable.
+    // The mandatory streams and the input counter continue across proposals.
+    const auto now = port_.now().monotonic;
+    if (v_->tried_tenure == v_->tenure) {
+        if (now < v_->retry_at || !v_->window.receipt() || !v_->copies.empty()) return;
+    } else {
+        v_->tried_tenure = v_->tenure;
+        v_->backoff = 5000;
+    }
     if (v_->allocated == UINT32_MAX) return fail("sequence_overflow");
     auto& t = v_->trial.emplace();
     t.epoch = ++v_->allocated;
-    t.until = port_.now().monotonic + 1500;
+    t.until = now + 5000;
     v_->port = v_->rtc.create();
     if (!v_->port || !v_->port->start(v_->rtc.profile)) direct_abandon(2);
 }
@@ -281,7 +297,9 @@ void PeerTransport::direct_tick() {
         if (now >= t.until) return direct_abandon(1);
         if (t.paired && t.ready && t.echoed && !t.other.empty() && !paused()) return direct_switch(false, true);
     }
-    if (v_->active && now - v_->window.last_paint() >= 1500 && v_->window.changed()) return direct_abandon(4);
+    // A short media gap fences input immediately below. Keep polling the
+    // established path for recovery before paying for a route change.
+    if (v_->picture_timeout(now)) return direct_abandon(4);
     if (!paused() && now - std::min(v_->window.last_paint(), peer_renewed_at_) >= 1500) pause_direct();
     if (!running()) return;
     if (v_->release_by && now >= v_->release_by) return fail("input_unsettled");
@@ -377,6 +395,8 @@ void PeerTransport::direct_ack(const Record& r) {
     if (!forwarding() || frozen()) return;
     const auto now = port_.now();
     const auto& id = read->message.frame;
+    // The socket callback can run before the next periodic tick.
+    if (v_->picture_timeout(now.monotonic)) return direct_abandon(4);
     if (!paused() && now.monotonic - std::min(v_->window.last_paint(), peer_renewed_at_) >= 1500) pause_direct();
     if (!running() || frozen()) return;
     if (v_->release_by && now.monotonic >= v_->release_by) return fail("input_unsettled");

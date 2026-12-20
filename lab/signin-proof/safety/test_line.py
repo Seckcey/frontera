@@ -91,6 +91,45 @@ class Measurements(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.reduce()
 
+    def test_udp_requires_measured_traffic_and_the_selected_pair(self):
+        plan = dict(mode="datagram", duration=4000, slots=[dict(loss=[1,0])])
+        packets = [dict(Submitted=3, Delivered=2, Dropped=1, Expired=0, WireBytes=2000, Overflow=0)
+                   for _ in range(2)]
+        ice = dict(created=1, signalled=1, channels=3, unexpected=0, pair="srflx/host", local=51001,
+                   remote=51000, selected=4, sent=200, received=300, firstSent=10, firstReceived=20)
+        self.record["Viewer"]["rtc"] = ice
+        self.record["UDP"] = dict(Packets=packets, Stun=1, Ports=[51000,51001], Wrong=0, Cut=0)
+        self.record["Host"] += ["line-pair", "line-probe", "line-probe"]
+        def accepted(n=0):
+            return line_count.check_udp(plan, self.record, dict(fallback_count=n), 4000)["accepted"]
+        self.assertTrue(accepted())
+        self.assertFalse(accepted(1))
+        for key, bad in (("local", 51002), ("unexpected", 1), ("received", 20), ("signalled", 2)):
+            with patch.dict(ice, {key: bad}):
+                self.assertFalse(accepted())
+        with patch.dict(packets[0], Submitted=0):
+            self.assertFalse(accepted())
+        with patch.dict(packets[0], Dropped=0, Delivered=3), patch.dict(packets[1], Dropped=0, Delivered=3):
+            self.assertFalse(accepted())
+        plan["cutAt"] = 1500
+        self.record["UDP"]["Cut"] = 80
+        self.assertFalse(accepted())
+        self.assertTrue(accepted(1))
+        plan["restoreAt"] = 3000
+        route = dict(fallback_count=1, selected=["WSS", "Direct", "WSS", "Direct"])
+        def restored():
+            return line_count.check_udp(plan, self.record, route, 2500)["accepted"]
+        self.assertFalse(restored())
+        ice.update(created=2, signalled=2, channels=6, legs=[
+            dict(samples=5, sent=200, received=300, closed=True),
+            dict(samples=4, sent=100, received=150, closed=False)])
+        self.record["Host"] += ["line-pair", "line-probe", "line-probe"]
+        self.assertTrue(restored())
+        with patch.dict(ice["legs"][1], received=0):
+            self.assertFalse(restored())
+        with patch.dict(ice["legs"][0], closed=False):
+            self.assertFalse(restored())
+
     def test_selected_viewer_port(self):
         plan = dict(mode="netem", payload="frontera_console_v3")
         for bad in (False, 49151, 65536, "port"):

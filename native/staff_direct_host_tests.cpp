@@ -273,7 +273,7 @@ struct Pair final : TransportPort, TransportObserver {
         signal.op = Op::direct_ready;
         send_record(signal);
         if (interrupt==6) return;
-        if (fault==4) { advance(1500); h.tick(); return; }
+        if (fault==4) { advance(5000); h.tick(); return; }
         challenge.op = Op::echo_probe;
         challenge.token = probe.token;
         event({RtcEvent::probe,sign(challenge,fault==5)});
@@ -591,20 +591,51 @@ void failures() {
         if (n>0 && n<4) CHECK(p.cleanup==1 && p.h.unsettled());
         else p.terminate();
     }
-    for (int n=0;n<5;++n) {
+    for (int n=0;n<6;++n) {
         Pair p;
         p.direct();
         auto id = p.frame(1);
-        if (n==0 || n==1) {
+        if (n==0 || n==1 || n==5) {
             if (!n) p.event({RtcEvent::failed});
-            else { p.advance(1500); p.h.tick(); }
+            else {
+                p.advance(1500); p.h.tick();
+                CHECK(p.h.paused() && !p.h.frozen());
+                p.pause = p.read(Op::pause).pause;
+                p.advance(3499); p.h.tick();
+                CHECK(p.h.paused() && !p.h.frozen());
+                if (n == 5) {
+                    id = p.frame(2);
+                    p.advance(1);
+                    p.painted(id);
+                    CHECK(p.applied.empty() && p.h.frozen());
+                } else { p.advance(1); p.h.tick(); }
+            }
             p.read(Op::abandon);
             auto b = p.read(Op::barrier);
             CHECK(crypto::same(b.highest,id));
             p.clear(b);
             p.h.tick();
             auto open = p.read(Op::open);
-            CHECK(open.epoch == 3 && open.first == 2 && open.route==d::wss);
+            CHECK(open.epoch == 3 && open.first == (n == 5 ? 3 : 2) && open.route==d::wss);
+            if (!n) {
+                p.epoch = open.epoch;
+                const auto count = trials;
+                for (int j = 0; j < 5; ++j) {
+                    p.advance(999);
+                    p.renew();
+                    const auto shown = p.frame(2+j);
+                    p.read(Op::wss_frame);
+                    p.painted(shown);
+                    p.h.tick();
+                    CHECK(trials == count);
+                }
+                p.advance(5);
+                p.h.tick();
+                CHECK(trials == count+1 && !p.h.frozen());
+                // The previous offer's ICE credentials and fingerprint are burned.
+                p.event({RtcEvent::offer,sdp(true)});
+                CHECK(!p.h.frozen() && p.media.empty());
+            }
             p.terminate();
         } else {
             if (n==2) p.h.closed(Lane::media);
@@ -633,6 +664,11 @@ void bounds() {
     forged.back()^=1;
     CHECK(w.accept(forged,0,120)==PictureWindow::Result::invalid);
     CHECK(w.accept(id,0,120)==PictureWindow::Result::accepted);
+    PictureWindow delayed;
+    delayed.reset(0);
+    delayed.issued({{1,0,129,1,{},100},id,26000,true});
+    CHECK(delayed.accept(id,0,1100)==PictureWindow::Result::accepted);
+    CHECK(delayed.budget()==6608);
     w.acquired(100);
     CHECK(w.input_until(id,120,25)==370 && !w.input_until(id,120,26));
     CHECK(w.input_until(id,1099,0)==1349 && !w.input_until(id,1100,0));

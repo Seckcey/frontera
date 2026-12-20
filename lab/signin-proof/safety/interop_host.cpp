@@ -21,6 +21,9 @@
 using namespace frontera;
 using namespace frontera::staff_peer;
 using control::Op;
+#ifdef FRONTERA_LINE_RTC
+RtcOptions line_rtc();
+#endif
 
 namespace {
 
@@ -279,9 +282,13 @@ int main(int count, char** values) {
     Agent agent;
     Helper helper;
     const bool v3 = GetEnvironmentVariableW(L"FRONTERA_TEST_V3", nullptr, 0) != 0;
+    RtcOptions rtc;
+#ifdef FRONTERA_LINE_RTC
+    if (v3 && line_run) rtc = line_rtc();
+#endif
     auto attempt = std::make_unique<ConsoleAttempt>(agent, sockets, [&](const control::Message&) {
         return std::make_unique<SharedHelper>(std::make_unique<End>(helper.wire, false), helper.memory);
-    }, windows_encoder(), v3 ? Payload::console_v3 : Payload::console);
+    }, windows_encoder(), v3 ? Payload::console_v3 : Payload::console, std::move(rtc));
 
     std::thread([] { for (std::string line; std::getline(std::cin, line);) { const std::scoped_lock held(reading); lines.push_back(line); } ExitProcess(3); }).detach();
 
@@ -356,7 +363,11 @@ int main(int count, char** values) {
                 active = true;
             }
             if (news.op == Op::screen && news.mapping) std::cout << "screen " << news.generation << ' ' << +color_of(front, 2) << ' ' << +color_of(front, 1) << ' ' << +color_of(front, 0) << std::endl;
-            if (news.op == Op::closing) { stopping = true; helper.finish(); }
+            if (news.op == Op::closing) {
+                if (line_run) std::cout << "summary " << news.summary << std::endl;
+                stopping = true;
+                helper.finish();
+            }
             if (news.op == Op::account) {
                 auto release = made(Op::release);
                 release.generation = news.generation;

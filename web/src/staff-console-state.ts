@@ -503,6 +503,11 @@ export class ViewerLine {
 
   paused(paused: boolean): void { this.#refused = paused; }
 
+  // Presentation only. look() remains the input gate at 1,500 ms.
+  ordinaryWarningAt(pausedAt: number): number {
+    return (this.#late ? Math.min(pausedAt, this.#fresh) : pausedAt) + 5_000;
+  }
+
   // FC03 Resume has already proved the causal pair under the active pause.
   resumed(): void {
     this.#refused = this.#late = false;

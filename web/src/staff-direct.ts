@@ -412,6 +412,7 @@ export class DirectViewer {
   private barrier?: Barrier;
   private debt = false;
   private generationTried = 0;
+  private retryAfter = 0;
   private iceUsed = new Set<string>();
   private maxEpoch = 0;
   private deadline = Infinity;
@@ -494,6 +495,7 @@ export class DirectViewer {
   private dropLink(hint = false) {
     this.copying = false;
     const link = this.link;
+    if (link) this.retryAfter = this.last + 5000;
     this.link = undefined;
     this.setupUntil = Infinity;
     if (link && !link.close(hint)) this.clean = false;
@@ -518,7 +520,7 @@ export class DirectViewer {
     if (!a || a.route !== Route.Wss || this.link || r.epoch <= this.maxEpoch ||
         r.generation !== a.generation || r.mapping !== a.mapping) return this.fail();
     this.maxEpoch = r.epoch;
-    const attempted = this.generationTried === a.generation;
+    const attempted = this.generationTried === a.generation && this.last < this.retryAfter;
     this.generationTried = a.generation;
     const scope = scopeOf(r);
     if (attempted || !this.eligible || this.hello !== 15 || a.screen.kind !== 'ordinary' || !this.io.profile) {
@@ -526,7 +528,7 @@ export class DirectViewer {
       this.emit({...scope, role:Sender.Viewer, op:Op.Abandon, reason:3});
       return;
     }
-    this.setupUntil = this.last + 1500;
+    this.setupUntil = this.last + 5000;
     const link: DirectLink = new DirectLink(scope, this.io.profile, this.secret, this.host, {
       live: () => {
         if (this.link !== link || !this.live()) return false;
@@ -705,6 +707,11 @@ export class DirectViewer {
   private schedule(item: Whole) {
     const n = sequence(item.picture.frame);
     if (this.active?.route === Route.Direct && n <= this.high) return;
+    // During recovery, a picture already in flight when we acknowledged A
+    // cannot be B. Replacing A on every such arrival can starve Resume even
+    // on a healthy link. Give the echo time to arrive, then try a fresh A.
+    if (this.active?.route === Route.Direct && this.fence && this.seed &&
+        this.last - this.seed.at < 500 && !equal(this.seed.frame, item.echo)) return;
     if (this.decoding) {
       if ((!this.current || n > sequence(this.current.picture.frame)) && (!this.queued || n > sequence(this.queued.picture.frame))) this.queued = item;
       return;
@@ -770,7 +777,8 @@ export class DirectViewer {
   private silence() {
     const a = this.active;
     if (!a || this.abandoned || this.asked || this.last - this.progress < 1500) return;
-    if (a.route === Route.Direct && this.source > this.progress && this.last - this.source < 1500) return this.abandon(4);
+    if (a.route === Route.Direct && this.last - this.progress >= 5000 &&
+        this.source > this.progress && this.last - this.source < 1500) return this.abandon(4);
     if (a.screen.kind === 'ordinary' && !this.paused) this.requestPause(a);
   }
 

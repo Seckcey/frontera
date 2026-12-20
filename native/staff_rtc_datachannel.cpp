@@ -1,6 +1,7 @@
 // The only translation unit that knows the upstream API.
 // https://github.com/paullouisageneau/libdatachannel/blob/v0.25.0/DOC.md
 #include "staff_rtc_peer.hpp"
+#include "staff_direct_contract.hpp"
 #include <rtc/rtc.h>
 #include <atomic>
 #include <chrono>
@@ -116,6 +117,9 @@ public:
         rtcInitLogger(RTC_LOG_NONE, nullptr);
         rtcConfiguration config{};
         config.bindAddress = profile.local.c_str();
+#if defined(FRONTERA_TEST_CERTIFICATE) && defined(FRONTERA_LINE_RTC)
+        config.bindAddress = "127.0.0.1";
+#endif
         config.disableAutoNegotiation = true;
         config.portRangeBegin = 49152;
         config.portRangeEnd = 65535;
@@ -144,6 +148,19 @@ public:
     }
     std::optional<RtcEvent> next() override {
         if (closed_) return {};
+        // A peer can send its signed Stop hint and close SCTP in the same
+        // poll. Let the owner authenticate that hint before it starts a
+        // fallback barrier. Never deliver a picture or input after failure.
+        if (paired_) {
+            const std::scoped_lock guard(lock_);
+            for (auto it = events_.begin(); it != events_.end(); ++it) {
+                if (it->kind != RtcEvent::probe || it->data.size() != direct::header_bytes + 64 ||
+                    it->data[4] != static_cast<std::uint8_t>(direct::Op::hint)) continue;
+                auto hint = std::move(*it);
+                events_.erase(it);
+                return hint;
+            }
+        }
         if (failed_ || (paired_ && !pair())) return RtcEvent{};
         if (!paired_ && pair()) {
             paired_ = true;

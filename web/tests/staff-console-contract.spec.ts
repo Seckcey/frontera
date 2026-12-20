@@ -488,6 +488,19 @@ test('tiles are one picture like every other, and a new beginning is asked for o
   expect(screen.again()).toBeNull();
 });
 
+test('ordinary presentation grace never extends input authority', () => {
+  const line = new ViewerLine(0);
+  line.painted(100, 101);
+  expect(line.look(1599)).toBe('live');
+  expect(line.look(1600)).toBe('slow');
+  expect(line.ordinaryWarningAt(1600)).toBe(5100);
+  expect(line.look(5099)).toBe('covered');
+  expect(line.ordinaryWarningAt(1600)).toBe(5100);
+  line.resumed();
+  line.paused(true);
+  expect(line.ordinaryWarningAt(6000)).toBe(11000);
+});
+
 test('a silent line takes input away after 1.5 s and the picture after 3 s', () => {
   const line = new ViewerLine(1_000);
   expect([line.look(2_499), line.next(1_000)]).toEqual(['live', 2_500]);

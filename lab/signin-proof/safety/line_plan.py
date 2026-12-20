@@ -184,11 +184,35 @@ if __name__ == "__main__":
     parser.add_argument("--viewer-udp", type=int, help="selected viewer socket in the isolated v3 netem fixture")
     parser.add_argument("--pipe", action="store_true")
     parser.add_argument("--single", action="store_true")
+    parser.add_argument("--clean-line", action="store_true")
+    parser.add_argument("--cut-at", type=int, default=0)
+    parser.add_argument("--restore-at", type=int, default=0)
+    parser.add_argument("--stop-at", type=int, default=0)
     args = vars(parser.parse_args())
     output = args.pop("output")
     payload = args.pop("payload")
     port = args.pop("viewer_udp")
+    clean, cut = args.pop("clean_line"), args.pop("cut_at")
+    restore = args.pop("restore_at")
+    stop = args.pop("stop_at")
     result = plan(**args)
+    if clean:
+        result["windows"] = []
+        result["cleanLine"] = True
+        for s in result["slots"]:
+            s.update(delay=[0,0], retry=[0,0], loss=[0,0], udpDelay=[0,0])
+    if cut:
+        if result["mode"] != "datagram" or not 0 < cut < result["duration"]:
+            parser.error("cut requires a datagram run and a time inside the run")
+        result["cutAt"] = cut
+    if restore:
+        if not 0 < cut < restore < result["duration"]:
+            parser.error("restore requires a preceding cut within the run")
+        result["restoreAt"] = restore
+    if stop:
+        if not 1000 <= stop <= result["duration"] - 8000:
+            parser.error("keep the line active through the eight-second Stop observation")
+        result["stopAt"] = stop
     if payload:
         result["payload"] = payload
     set_viewer_port(result, port)

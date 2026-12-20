@@ -39,8 +39,12 @@ struct DirectSession {
     std::optional<Barrier> barrier;
     std::optional<Tail> tail;
     PictureWindow window;
+    bool picture_timeout(double now) const {
+        return active && window.changed() && now - window.last_paint() >= 5000;
+    }
     std::optional<PictureTicket> taking;
-    std::set<std::uint64_t> tried;
+    std::uint64_t tried_tenure{};
+    double retry_at{}, backoff = 5000;
     std::set<crypto::Digest> credentials;
     std::map<std::uint64_t, Lease> leases;
     std::deque<crypto::Digest> copies;
