@@ -98,7 +98,7 @@ struct Stage {
     std::atomic<bool> signed_in{false}, signs_in{false}; // Windows has gone on to the desktop, or does that while somebody asks.
     std::atomic<int> silent{0};           // So many times nobody says what has the keyboard.
     std::atomic<bool> answered{true}, closed{false}; // The page is there to answer, and the box says that it is gone.
-    std::atomic<bool> mute{false}, muted{false}; // The next question after a character does not come back until somebody lets it. Its answer is the one of when it was asked.
+    std::atomic<bool> mute{false}, mute_first{false}, muted{false}; // The next question after a character, or before any key, does not come back until somebody lets it. Its answer is the one of when it was asked.
     std::atomic<int> questions{0};        // After a character.
     HANDLE speak = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     Desktop desktop = Desktop::winlogon;
@@ -148,7 +148,11 @@ struct PlayedDesk final : InputDesk {
 struct PlayedFocus final : FocusSource { // On a thread of its own, as in the helper.
     std::shared_ptr<Stage> it;
     explicit PlayedFocus(std::shared_ptr<Stage> on) : it(std::move(on)) {}
-    std::optional<FocusShape> read(Desktop, const LayoutIdentity&) override { const std::scoped_lock held(it->lock); return it->focus; }
+    std::optional<FocusShape> read(Desktop, const LayoutIdentity&) override {
+        if (it->mute_first.exchange(false)) { it->muted = true; WaitForSingleObject(it->speak, INFINITE); }
+        const std::scoped_lock held(it->lock);
+        return it->focus;
+    }
     FocusReading after(Desktop, const LayoutIdentity&) override {
         ++it->questions;
         FocusReading now;
@@ -1010,6 +1014,19 @@ void questions() {
         check(it.took(InputPlacement::withdrawn) && it.typed() == "+55 -55", "the character was taken, and nobody looks for it after " + what);
         if (what == "a silent line") check(it.input->ended(), "nobody goes on with a password whose last letter was lost sight of");
     }
+    for (const bool withdrawn : {true, false}) { // It does not even come back before the key.
+        World it;
+        it.stage->mute_first = true;
+        it.say(World::key("7", 55));
+        check(it.until([&] { return it.stage->muted.load(); }), "somebody asks which box has the keyboard, and no answer comes");
+        const auto began = GetTickCount64();
+        if (withdrawn) it.input->withdraw();
+        check(it.outcome() == InputOutcome::refused && it.typed().empty(), "nothing is typed into a box that nobody can name");
+        const auto took = GetTickCount64() - began;
+        check(took < (withdrawn ? 100u : 600u), "and nobody waits long for that: " + std::to_string(took) + " ms");
+        const auto account = it.settled();
+        check(account.started == 0 && account.inputs_released && !account.delivery_doubted && it.input->ended() == !withdrawn, "Windows was never asked for a key");
+    }
     { // The next digit is there already.
         World it;
         asked(it);
@@ -1116,20 +1133,35 @@ void silence() {
         it.say(World::key("c", 67));
         check(it.outcome() == InputOutcome::refused && it.input->ended(), "a letter that is lost ends the page, as always");
     }
-    { // One waits for its turn while another one is on its way.
-        for (const auto kind : {ScreenKind::sign_in, ScreenKind::ordinary}) {
+    { // The technician's own pointer can be anywhere by now. No move has come since then.
+        World it(ScreenKind::ordinary);
+        it.say(World::move(0, 0));
+        check(it.outcome() == InputOutcome::delivered, "the technician points somewhere");
+        it.input->suspend();
+        *it.now += 1;
+        it.permit();
+        check(it.settled().inputs_released && it.show(), "the line is back");
+        it.clear();
+        it.say(World::button(0, true));
+        check(it.outcome() == InputOutcome::refused && it.typed().empty(), "a click needs a new place");
+        it.say(World::move(0, 0));
+        it.say(World::button(0, true));
+        check(it.outcome() == InputOutcome::delivered && it.typed() == "m0,0 +b0", "and then it works");
+    }
+    for (const auto kind : {ScreenKind::sign_in, ScreenKind::ordinary}) // One waits for its turn while another one is on its way. Nobody misses a move, but everybody a letter.
+        for (const auto& first : {World::key("a", 65), World::move(0, 0)}) {
             World it(kind);
             std::atomic<bool> there{false}, go{false};
             it.stage->at = [&, done = false](InputStage here) mutable { if (here == InputStage::before_delivery && !std::exchange(done, true)) { there = true; while (!go) Sleep(0); } };
-            it.say(World::key("a", 65));
+            it.say(first);
             it.say(World::key("b", 66));
             check(it.until([&] { return there.load(); }), "one is about to be typed");
             it.input->suspend();
+            check(it.input->ended() == (kind == ScreenKind::sign_in), "a letter is lost, and only a password ends with that");
             go = true;
-            check(it.outcome() == InputOutcome::refused && it.results.front().outcome == InputOutcome::refused && it.typed().empty(), "neither of them is");
-            check(it.settled().inputs_released && it.input->ended() == (kind == ScreenKind::sign_in), "and only a password ends with that");
+            check(it.outcome() == InputOutcome::refused && it.results.front().outcome == InputOutcome::refused && it.typed().empty(), "neither of them arrives");
+            check(it.settled().inputs_released && it.input->ended() == (kind == ScreenKind::sign_in), "and nothing else changes");
         }
-    }
     { // Windows has the beginning of a key in its hands.
         World it(ScreenKind::ordinary);
         it.stage->hangs = true;
@@ -1155,8 +1187,10 @@ void silence() {
             *it.now += 1;
             it.permit();
             check(it.show(), "painted");
-            it.say(World::key("a", 65));
-            check(it.outcome() == InputOutcome::refused && !it.input->ended(), "nothing is typed while a key is still down from before");
+            for (const auto& late : {World::key("a", 65), shift, std::string("{\"type\":\"release\"}")}) {
+                it.say(late);
+                check(it.outcome() == InputOutcome::refused && !it.input->ended(), "nothing is typed while a key is still down from before, and its own late end does not end the screen");
+            }
             stubborn = false;
         }
         const auto account = it.settled();
