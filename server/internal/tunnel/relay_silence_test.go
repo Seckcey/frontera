@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,6 +27,7 @@ type silentLine struct {
 	closed  chan struct{}
 	closing sync.Once
 	binary  bool
+	passed  atomic.Int64 // Frames that the relay has got rid of.
 }
 
 type silentFrame struct {
@@ -89,6 +91,7 @@ func (l *silentLine) Write(ctx context.Context, typ websocket.MessageType, wire 
 		_ = l.CloseNow() // As the real one: a write that was given up leaves nothing to go on with.
 		return err
 	}
+	l.passed.Add(1)
 	l.got <- silentFrame{typ, bytes.Clone(wire)}
 	return nil
 }
@@ -120,7 +123,10 @@ type silentEnd struct {
 	ended        *EndedNotice
 	lost         string
 	confirmsStop bool
-	copies       int // Replies that came over the media lane first.
+	wrongReceipt bool // It signs for a Stop that nobody has asked for.
+	receipts     int  // How often it has confirmed the right one.
+	stops, ends  int  // How often it was told each.
+	copies       int  // Replies that came over the media lane first.
 }
 
 type silentWorld struct {
@@ -340,13 +346,21 @@ func (e *silentEnd) run() {
 				case TypeLease:
 					take(frame.wire)
 				case TypeStop:
+					e.stops++
 					e.stop = new(StopNotice)
 					_ = json.Unmarshal(body, e.stop)
 					if e.confirmsStop {
-						wire, _ := SignPayload(e.keys.signPriv, StopConfirmation{Type: TypeStopped, Digest: e.stop.Digest, Challenge: e.stop.Challenge})
+						receipt := StopConfirmation{Type: TypeStopped, Digest: e.stop.Digest, Challenge: e.stop.Challenge}
+						if e.wrongReceipt {
+							receipt.Challenge = encodeB64URL(bytes.Repeat([]byte{7}, 32))
+						} else {
+							e.receipts++
+						}
+						wire, _ := SignPayload(e.keys.signPriv, receipt)
 						e.control.sent <- wire
 					}
 				case TypeEnded:
+					e.ends++
 					e.ended = new(EndedNotice)
 					_ = json.Unmarshal(body, e.ended)
 				}
