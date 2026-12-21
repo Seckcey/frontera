@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve Frontera. The project is an early prototype. Please discuss substantial changes in an issue before investing in implementation, and keep reports free of customer data, credentials and private infrastructure details.
+Thanks for helping improve Frontera. Windows access is in a private pilot. Please discuss substantial changes in an issue before investing in implementation, and keep reports free of customer data, credentials and private infrastructure details.
 
 Useful contributions include accessibility review, focused regression tests, clearer setup instructions and reproducible reports from isolated synthetic labs. Describe the behavior, platform, steps to reproduce and expected result. Include screenshots only when they contain synthetic data.
 

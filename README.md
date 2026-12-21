@@ -6,7 +6,7 @@
 
 Frontera supports a private Windows pilot through Milepost v2. An approved technician can follow the Windows desktop, lock screen and sign-in screen on the selected computer. RustDesk remains the normal way to connect. The browser lab below uses a synthetic document.
 
-![A synthetic document in the Frontera managed-session prototype](docs/assets/synthetic-session.png)
+![A synthetic document shared in the Frontera browser lab](docs/assets/synthetic-session.png)
 
 *The screenshot shows a synthetic test document.*
 
@@ -35,8 +35,6 @@ The lab is for a trusted test computer. It does not authenticate real users or e
 The right-edge desktop tab starts with **Stop** visible. On lock and sign-in screens only the technician can stop the session. A confirmed Stop requires a matching receipt from the computer. Follow the [installation and recovery checks](native/packaging/WINDOWS-PILOT.md) before using a new candidate. Broader rollout and employee access have separate acceptance requirements.
 
 The local lab uses WebRTC. Its test invitations and synthetic document are independent of the managed pilot.
-
-- Develop employee access as a separate authorization path.
 
 If this direction interests you, **star the repository** to follow its progress. Contributions are welcome in test coverage, accessibility, documentation and platform research. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) first. Licensing and contribution terms are not yet specified. Ask before relying on rights to reuse or distribute the code.
 

@@ -837,7 +837,7 @@ test('wrong server states and stop during key preparation dispose late keys and 
   expect(posts.map((p) => p.action)).toEqual(['stop']);
 });
 
-test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup, Fit/Fill letterboxing input mapping, blur/hidden release, and confirmed Stop', async ({
+test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup, Fit/Fill input, blur/hidden release, return without a new JPEG, and confirmed Stop', async ({
   page,
 }) => {
   const posts: CapturedPost[] = [];
@@ -1140,11 +1140,10 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
   // Visibility alone does not restore input after window blur.
   await setPageHidden(true);
   await expect(page.locator('#ft-status')).toHaveText(
-    'The session stays connected while hidden. Keyboard and mouse wait for a new picture after you return.',
+    'Keyboard and mouse are paused while the viewer is hidden.',
   );
-  await setPageHidden(false);
-  await expect(page.locator('#ft-status')).toContainText('Waiting for a new picture');
   await nextJpeg(2);
+  await setPageHidden(false);
   await expect(page.locator('#ft-status')).toHaveText('Desktop. Click the screen to control it.');
   const inputsWhileBlurred = (await getHarnessSummary(page)).sentInputs;
   await page.keyboard.press('w');
@@ -1156,7 +1155,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
   });
   await expect(page.locator('#ft-status')).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
 
-  // Hiding a focused page releases its held key and blocks further input.
+  // A still desktop sends nothing after return. Refocusing must be enough to send a key.
   const inputsBeforeHidden = (await getHarnessSummary(page)).sentInputs.length;
   const heldKey = { type: 'key', key: 'w', vk: 87, down: true };
   await page.keyboard.down('w');
@@ -1164,7 +1163,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
 
   await setPageHidden(true);
   await expect(page.locator('#ft-status')).toHaveText(
-    'The session stays connected while hidden. Keyboard and mouse wait for a new picture after you return.',
+    'Keyboard and mouse are paused while the viewer is hidden.',
   );
   const inputsAfterRelease = [heldKey, { type: 'release' }];
   expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden)).toEqual(
@@ -1173,16 +1172,24 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
 
   await page.keyboard.up('w');
   await page.keyboard.press('s');
+  await page.mouse.click(centerX, centerY);
   expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden)).toEqual(
     inputsAfterRelease,
   );
 
-  await nextJpeg(3);
+  const queuedKey = await page.evaluateHandle(() => new KeyboardEvent('keydown', { key: 'b', keyCode: 66 }));
   await setPageHidden(false);
-  await expect(page.locator('#ft-status')).toContainText('Waiting for a new picture');
+  await canvas.evaluate((screen, key) => screen.dispatchEvent(key), queuedKey);
+  await queuedKey.dispose();
+  // No new JPEG while hidden or after return. Only the newly pressed key should arrive.
   await page.keyboard.press('r');
-  expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden)).toEqual(inputsAfterRelease);
-  await nextJpeg(4);
+  expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden)).toEqual([
+    ...inputsAfterRelease,
+    { type: 'key', key: 'r', vk: 82, down: true },
+    { type: 'key', key: 'r', vk: 82, down: false },
+  ]);
+  await page.mouse.click(centerX, centerY);
+  expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden).filter(i => i.type === 'button')).toEqual(centerButtons);
   await expect(page.locator('#ft-status')).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
 
   // Verify narrow width usability and zero inline styles.

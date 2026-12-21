@@ -12,7 +12,7 @@ import { hasExactKeys, isPlainRecord, parseUniqueJsonObject } from './tunnel-rec
 import { connectionIndicator } from './staff-console-health';
 import { createStage, type ViewMode } from './staff-console-layout';
 import { CONSOLE_LEASE_MS, PAYLOAD_CONSOLE } from './staff-console-records';
-import { type ConsoleCounts, type ConsoleView, controlStatus, createConsoleView, PAUSED, type PictureSize, PictureVisibility, SLOW } from './staff-console-view';
+import { type ConsoleCounts, type ConsoleView, controlStatus, createConsoleView, PAUSED, type PictureSize, SLOW } from './staff-console-view';
 import { MAX_FRAME_PIXELS, readJpegSize } from './staff-jpeg';
 import { bindStaffCanvasInput, type StaffCanvasInputBinding } from './staff-tunnel-input';
 
@@ -624,7 +624,6 @@ function bootStaffTunnelViewer(): void {
 
   let inputBinding: StaffCanvasInputBinding | null = null;
   let consoleView: ConsoleView | null = null;
-  const jpegVisibility = new PictureVisibility();
   let jpegControlSince = 0;
 
   const updateLiveStatus = (): void => {
@@ -635,7 +634,9 @@ function bootStaffTunnelViewer(): void {
       consoleView.refreshStatus();
       return;
     }
-    setStatusText(controlStatus('ordinary', inputBinding?.isInputActive() === true, jpegVisibility.waiting));
+    setStatusText(document.hidden
+      ? 'Keyboard and mouse are paused while the viewer is hidden.'
+      : controlStatus('ordinary', inputBinding?.isInputActive() === true));
   };
 
   // Only for a session that follows the Windows screen: a frame for the picture, its three sizes, what the computer's screen has, and a
@@ -782,15 +783,16 @@ function bootStaffTunnelViewer(): void {
   inputBinding = consoleView?.input ?? bindStaffCanvasInput({
     canvas,
     onlyNewKeys: true,
-    waits: () => jpegVisibility.waiting,
+    waits: () => document.hidden,
     canSendInput: (at = performance.now()): boolean => {
-      if (jpegVisibility.waiting || at < jpegControlSince || cleanedUp || !hasPaintedLiveFrame || tunnelSession === null) {
+      // The binding also checks this before releasing held input as the tab hides.
+      if (at < jpegControlSince || cleanedUp || !hasPaintedLiveFrame || tunnelSession === null) {
         return false;
       }
       return tunnelSession.getSnapshot().canSendInput === true;
     },
     sendInput: (input, at = performance.now()): boolean => {
-      if (input.type !== 'release' && (jpegVisibility.waiting || at < jpegControlSince)) return false;
+      if (input.type !== 'release' && (document.hidden || at < jpegControlSince)) return false;
       if (cleanedUp || !hasPaintedLiveFrame || tunnelSession === null) {
         return false;
       }
@@ -806,10 +808,10 @@ function bootStaffTunnelViewer(): void {
     signal: inputAbort.signal,
   });
 
-  // Bind after the held-input release handler. Console sessions handle their own receipts.
+  // A still desktop sends no more JPEGs. Allow fresh input on return, never queued events from before it.
+  // The input binding releases held keys and refreshes the status on visibility changes.
   if (!consoleView) document.addEventListener('visibilitychange', () => {
-    jpegVisibility.changed();
-    updateLiveStatus();
+    if (!document.hidden) jpegControlSince = performance.now();
   }, { signal: inputAbort.signal });
 
   const sendKeepaliveStopOnce = (): void => {
@@ -1037,7 +1039,6 @@ function bootStaffTunnelViewer(): void {
     if (cleanedUp || !frame.canPaint()) {
       return;
     }
-    const arrival = jpegVisibility.arrival();
     const headerDims = readJpegSize(frame.jpeg, MAX_FRAME_DIMENSION);
     if (!headerDims) {
       return;
@@ -1093,10 +1094,10 @@ function bootStaffTunnelViewer(): void {
       if (canvas.hidden) {
         canvas.hidden = false;
       }
-      const resumed = jpegVisibility.resume(arrival);
-      if (resumed) jpegControlSince = performance.now();
-      if (firstPaint) markLive();
-      if (firstPaint || resumed) updateLiveStatus();
+      if (firstPaint) {
+        markLive();
+        updateLiveStatus();
+      }
     } catch {
       // Corrupt frame bytes are dropped safely; bitmap is closed in finally.
     } finally {

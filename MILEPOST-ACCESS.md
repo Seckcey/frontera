@@ -10,7 +10,11 @@ A technician can follow the Windows desktop through lock and sign-in. The compac
 
 In Westy, **Pause new Frontera sessions** keeps new requests out while the current connection continues. Choose **Allow Frontera sessions again** to resume. **Stop Westy computer control** applies to Westy separately.
 
-Hiding or minimizing the viewer leaves it connected. Input waits for a picture received after returning. After 1.5 seconds without a fresh desktop, input pauses. The viewer covers a stale desktop at five seconds and a stale protected screen at three. Stop, a screen change or loss of permission clears it immediately. Check what reached the computer before repeating a recent action.
+Hiding or minimizing the viewer pauses keyboard and mouse input. In a test that simulated 12.6 seconds with the tab hidden, the Windows pilot viewer kept acknowledging pictures. Longer periods are unverified. The session still needs to renew.
+
+Outside the Windows pilot, return to the viewer and click the desktop if needed. Control can resume even if the picture has not changed. In the pilot, control waits for the viewer to display a picture received after you return.
+
+In the pilot, input pauses after 1.5 seconds without a fresh desktop. The viewer covers a stale desktop at five seconds and a stale protected screen at three. Stop, a screen change or loss of permission clears it immediately. Check what reached the computer before repeating a recent action.
 
 If Stop is unconfirmed, the computer may still be connected. Choose **Refresh status**. Allow about a minute for cleanup and report a persistent problem. Reconnect when Ready. Viewing can resume while control waits for verified release of held input.
 
