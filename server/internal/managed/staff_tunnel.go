@@ -52,6 +52,7 @@ type staffTunnelOnline struct {
 	expiresAt    time.Time
 	superseded   bool
 	awaitingPoll bool
+	idleReport   bool                     // This report did not schedule a prompt launch poll.
 	demandUntil  time.Time                // A status request lives only on this fleet lease.
 	report       staffTunnelConsoleReport // Only of a console registration.
 }
@@ -745,8 +746,10 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 // the original exact field set, even on a fleet registration.
 func (h *StaffTunnelHandler) registeredLocked(req staffTunnelRequest, now time.Time) staffTunnelResponse {
 	resp := staffTunnelResponse{State: "registered"}
+	h.online.idleReport = false
 	if h.online.fleet && req.wakeHint {
 		pending := h.attempt == nil && now.Before(h.online.demandUntil)
+		h.online.idleReport = !pending
 		resp.WakePending = &pending
 	}
 	h.online.demandUntil = time.Time{}
@@ -784,6 +787,11 @@ func (h *StaffTunnelHandler) applyStatus(req staffTunnelRequest) staffTunnelResp
 	}
 	if h.online.payload.Console() {
 		resp := h.consoleStatusLocked(now)
+		// Even a fresh idle report may be the last one for a minute. A status
+		// request has asked for fast polls. Wait for the PC to answer it.
+		if h.online.idleReport && resp.State == "ready" {
+			resp.State, resp.ConsoleState, resp.Binding = "waiting", staffTunnelConsoleChecking, ""
+		}
 		h.mu.Unlock()
 		h.runRetireWork(work)
 		return resp
