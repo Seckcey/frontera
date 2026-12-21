@@ -23,13 +23,13 @@ $fronteraShared = 'secure_console_helper', 'secure_console_input', 'secure_conso
 $fronteraWindows = 'bcrypt.lib', 'user32.lib', 'gdi32.lib', 'advapi32.lib', 'shcore.lib', 'ole32.lib', 'oleaut32.lib'
 $fronteraConsolePrograms = @(
     @{
-        Name = 'Frontera.Console.exe'; Subsystem = 'WINDOWS'; Sodium = $true # Only to check what the technician's browser has signed.
+        Name = 'Frontera.Console.exe'; Subsystem = 'WINDOWS' # Only to check what the technician's browser has signed.
         Sources = @('secure_console_helper_main', 'secure_console_panel', 'secure_console_input_windows', 'secure_console_signature') + $fronteraShared
         Resources = @('secure_console_helper') # Names of .rc files, without the ending.
         Libraries = $fronteraWindows
     }
     @{
-        Name = 'Frontera.Peer.exe'; Subsystem = 'CONSOLE'; Sodium = $true
+        Name = 'Frontera.Peer.exe'; Subsystem = 'CONSOLE'
         Sources = @('staff_peer_main', 'staff_peer_crypto', 'staff_console_attempt', 'staff_console_attempt_run', 'staff_console_encoder',
                     'staff_peer_control', 'staff_peer_control_pipe', 'staff_peer_records', 'staff_peer_sockets', 'staff_peer_transport',
                     'staff_shared_helper') + $fronteraShared
@@ -91,10 +91,8 @@ function New-FronteraConsolePrograms([string] $SodiumDirectory, [string[]] $Flag
             $sources = @($program.Sources | ForEach-Object { Join-Path $PSScriptRoot "$_.cpp" })
             $compile = @($Flags) + '/permissive-' + "/d1trimfile:$PSScriptRoot"
             $link = @($program.Libraries)
-            if ($program.Sodium) {
-                $compile += '/DSODIUM_STATIC', "/I$(Join-Path $SodiumDirectory 'include')"
-                $link += $library
-            }
+            $compile += '/DSODIUM_STATIC', "/I$(Join-Path $SodiumDirectory 'include')"
+            $link += $library
             foreach ($resource in $program.Resources) {
                 & rc.exe /nologo /fo "$resource.res" (Join-Path $PSScriptRoot "$resource.rc") | Out-Host
                 if ($LASTEXITCODE -ne 0) { throw "$resource.rc did not compile." }

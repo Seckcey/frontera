@@ -161,7 +161,7 @@ test('quality waits for a painted desktop, survives a switch and never counts as
   await expect.poll(async () => (await look(page)).sent.slice(-2)).toEqual(['ack 2.2 #2', 'quality 2.2 #2']);
   await say(page, 'switch', 3);
   await say(page, 'screen', 3, 3, 'ordinary', 'local');
-  await picture(page, 3, 3, 3, 'red', 400, 250, true); // 1.33.10, no offer.
+  await picture(page, 3, 3, 3, 'red', 400, 250, true); // No quality offer.
   await page.evaluate(() => window.h.view.quality('text'));
   await picture(page, 3, 3, 4, 'blue', 400, 250, true, true); // A later comment cannot negotiate.
   expect((await look(page)).sent.slice(-2)).toEqual(['ack 3.3 #3', 'ack 3.3 #4']);
@@ -743,6 +743,9 @@ test('a five-second input-only pause explains itself without covering a fresh pi
 test('while the host says that it does not listen, nothing is sent or kept', async ({ page }) => {
   await controlStill(page);
   const active = (await look(page)).status;
+  await page.clock.runFor(850);
+  await next(page, 3);
+  await page.clock.runFor(700); // Even the click to focus is outside the warning window.
   await hostPauses(page, true);
   await page.clock.runFor(300);
   await hostPauses(page, false);
@@ -753,6 +756,7 @@ test('while the host says that it does not listen, nothing is sent or kept', asy
   await page.mouse.down();
   await page.evaluate(() => { window.h.sent.length = 0; });
   await hostPauses(page, true);
+  expect((await look(page)).status).toBe('Some input did not arrive. Check the remote screen.');
   const during = await clock(page);
   await page.keyboard.up('a');
   await page.mouse.up();
@@ -763,7 +767,7 @@ test('while the host says that it does not listen, nothing is sent or kept', asy
   await hostPauses(page, false, 2);
   expect(await looks(page), 'that was about another screen').toEqual([]);
   await hostPauses(page, false);
-  expect([await looks(page), (await look(page)).status, await inputs(page)]).toEqual([[], active, []]);
+  expect([await looks(page), (await look(page)).status, await inputs(page)]).toEqual([[], 'Some input did not arrive. Check the remote screen.', []]);
   await page.clock.runFor(5);
   await page.keyboard.down('c');
   await page.keyboard.up('c');
@@ -1188,25 +1192,73 @@ test('an ordinary replacement waits for rendering with the old input mapping int
   expect((await look(page)).sent.slice(-3)).toEqual(['ack 1.1 #3', 'input 1.1 #3 7 key', 'input 1.1 #3 8 key']);
 });
 
-test('a hidden desktop holds a replacement without a receipt or key and cancels it on switch or Stop', async ({ page }) => {
-  const hidden = (value: boolean) => page.evaluate(value => {
-    Object.defineProperty(document, 'hidden', { configurable: true, value });
-    document.dispatchEvent(new Event('visibilitychange'));
-  }, value);
-  for (const end of ['resume', 'switch', 'stop']) {
-    await control(page);
-    await hidden(true);
-    await picture(page, 1, 1, 2, '#00f');
-    await expect.poll(() => page.evaluate(() => window.h.bitmaps.closed)).toBe(2);
+test('a visible desktop can swap and acknowledge a complete picture between display ticks', async ({ page }) => {
+  await control(page);
+  await page.evaluate(() => { window.requestAnimationFrame = () => 1; });
+  await picture(page, 1, 1, 2, '#00f');
+  await expect.poll(async () => (await look(page)).sent).toEqual(['ack 1.1 #2']);
+  expect((await look(page)).color).toEqual(blue);
+});
+
+const hidden = (page: Page, value: boolean) => page.evaluate(value => {
+  Object.defineProperty(document, 'hidden', { configurable: true, value });
+  document.dispatchEvent(new Event('visibilitychange'));
+}, value);
+
+test('a hidden desktop keeps acknowledging beyond 12 seconds, then waits for a new arrival', async ({ page }) => {
+  await controlStill(page);
+  await hidden(page, true);
+  for (let sequence = 3; sequence <= 16; ++sequence) {
+    await page.clock.runFor(900);
+    await next(page, sequence);
     await page.keyboard.press('a');
-    expect([(await look(page)).color, (await look(page)).sent]).toEqual([red, []]);
+  }
+  expect((await look(page)).sent).toHaveLength(14);
+  expect(await inputs(page)).toEqual([]);
+  await hidden(page, false);
+  await page.keyboard.press('b');
+  expect(await inputs(page)).toEqual([]);
+  expect((await look(page)).status).toContain('Waiting for a new picture');
+  await next(page, 17);
+  await page.clock.runFor(5);
+  await page.keyboard.press('c');
+  expect(await inputs(page)).toEqual(['key', 'key']);
+});
+
+test('returning during decode cannot restore typing from a picture received before or during a short hide', async ({ page }) => {
+  for (const alreadyHidden of [false, true]) {
+    await control(page);
+    await page.evaluate(() => { window.h.holdDecode = true; });
+    if (alreadyHidden) await hidden(page, true);
+    await picture(page, 1, 1, 2, '#00f');
+    await expect.poll(() => page.evaluate(() => window.h.bitmaps.made)).toBe(2);
+    if (!alreadyHidden) await hidden(page, true);
+    await hidden(page, false);
+    await page.evaluate(() => { window.h.holdDecode = false; window.h.releaseDecode(); });
+    await expect.poll(async () => (await look(page)).sent).toEqual(['ack 1.1 #2']);
+    await page.keyboard.press('a');
+    expect(await inputs(page)).toEqual([]);
+    await picture(page, 1, 1, 3, '#f00', 400, 250, true);
+    await page.keyboard.press('b');
+    expect(await inputs(page)).toEqual(['key', 'key']);
+  }
+});
+
+test('switch and Stop cancel hidden pictures still being decoded', async ({ page }) => {
+  for (const end of ['switch', 'stop']) {
+    await control(page);
+    await hidden(page, true);
+    await page.evaluate(() => { window.h.holdDecode = true; });
+    await picture(page, 1, 1, 2, '#00f');
+    await expect.poll(() => page.evaluate(() => window.h.bitmaps.made)).toBe(2);
     if (end === 'switch') await say(page, 'switch', 2);
     if (end === 'stop') await page.evaluate(() => window.h.view.close());
-    await hidden(false);
-    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await hidden(page, false);
+    await page.evaluate(() => { window.h.holdDecode = false; window.h.releaseDecode(); });
+    await expect.poll(() => page.evaluate(() => window.h.bitmaps.closed)).toBe(2);
     const after = await look(page);
-    expect(after.color).toEqual(end === 'resume' ? blue : null);
-    expect(after.sent).toEqual(end === 'resume' ? ['ack 1.1 #2'] : end === 'switch' ? ['cleared 1.1 #2'] : []);
+    expect(after.color).toBeNull();
+    expect(after.sent).toEqual(end === 'switch' ? ['cleared 1.1 #2'] : []);
   }
 });
 
@@ -1216,7 +1268,19 @@ test('a hidden tab says that control is paused', async ({ page }) => {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  expect((await look(page)).status).toBe('Control is paused while this tab is hidden.');
+  expect((await look(page)).status).toBe('The session stays connected while hidden. Keyboard and mouse wait for a new picture after you return.');
+});
+
+test('the focused canvas keeps Alt+Left and Right local and sends no steps without a desktop move offer', async ({ page }) => {
+  for (const kind of ['locked', 'sign_in', 'ordinary']) {
+    await control(page, kind);
+    const cancelled = await page.locator('canvas').evaluate(canvas => ['ArrowLeft', 'ArrowRight'].map(key =>
+      !canvas.dispatchEvent(new KeyboardEvent('keydown', { key, altKey: true, cancelable: true, bubbles: true }))));
+    expect(cancelled).toEqual([true, true]);
+    await page.keyboard.press('Alt+ArrowUp');
+    await page.keyboard.press('Alt+ArrowDown');
+    expect((await look(page)).sent).toEqual([]);
+  }
 });
 
 test('a device with only a touch screen says that a password needs a keyboard, until there is one', async ({ browser, page }) => {

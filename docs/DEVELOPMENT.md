@@ -1,26 +1,26 @@
 <!-- Local historical reference from 4caca62. Verify current source and test results for the revision in use. -->
 
-# Frontera attended proof
+# Attended WebRTC laboratory
 
-Frontera is an early local lab proof of an attended remote session. It is not ready for production or customer use. The browser lab shares only a synthetic document. [LAB.md](../LAB.md) explains how to try the prebuilt local package.
+This guide covers the attended WebRTC lab. For the private Windows desktop, lock and sign-in pilot, use [Milepost access](../MILEPOST-ACCESS.md). The browser lab shares only a synthetic document. [LAB.md](../LAB.md) explains how to try the prebuilt local package.
 
 [VM-LAB.md](../VM-LAB.md) explains the private Ubuntu VM lab.
 
 [PAIRED-LAB.md](../PAIRED-LAB.md) explains the private two-computer attended lab.
 
-[MILEPOST-ACCESS.md](../MILEPOST-ACCESS.md) records the managed endpoint access direction.
+[MILEPOST-ACCESS.md](../MILEPOST-ACCESS.md) describes the current managed Windows pilot.
 
 [STAFF-GATEWAY.md](STAFF-GATEWAY.md) describes the disabled staff gateway review candidate and its release gates.
 
-## What is here
+## What the lab contains
 
-The Go service serves the TypeScript web app and provides WebSocket signaling. The two browser peers use WebRTC for video and input. The default local lab supports a direct peer connection and a loopback Pion TURN fixture. The separate paired lab uses a private session-isolated Pion TURN relay on the VM Tailscale interface. See the paired guide for its scope and setup.
+The lab’s Go service serves the TypeScript web app and provides WebSocket signaling. The two browser peers use WebRTC for video and input. The default local lab supports a direct peer connection and a loopback Pion TURN fixture. The separate paired lab uses a private session-isolated Pion TURN relay on the VM Tailscale interface. See the paired guide for its scope and setup.
 
 A separate, unprivileged Windows helper, `Frontera.exe`, uses WebView2 and DXGI for an attended primary-display experiment. It is separate from the browser-only lab package. A cross-network Windows session was reported successful using the preceding `70cb7db` lab. Native Stop and full hardware acceptance remain unverified. Use it only in a controlled attended lab. It is not an unattended agent.
 
-The service creates one-use host and technician invitations for a local test session. The displayed technician, business and device are fixed synthetic labels. Real identities are not verified yet. The service associates a session ID and WebRTC peer fingerprints with a short lease. The current lease is at most 60 seconds, with renewal every 20 seconds while active. This test mechanism does not provide production account, business, device or Windows-session authorization. A confirmed stop depends on a host receipt. If a receipt is unavailable, the result is unconfirmed.
+The lab service creates one-use host and technician invitations for a local test session. The displayed technician, business and device are fixed synthetic labels. Real identities are not verified yet. The service associates a session ID and WebRTC peer fingerprints with a short lease. The current lease is at most 60 seconds, with renewal every 20 seconds while active. This test mechanism does not provide production account, business, device or Windows-session authorization. A confirmed stop depends on a host receipt. If a receipt is unavailable, the result is unconfirmed.
 
-The browser lab and its local service assume a trusted test machine. They do not authenticate real users or establish tenant isolation. Do not expose the lab to the internet or use actual customer data. For a separate lab-only direct connection on a trusted private LAN, configure `-listen`, `-origin`, `-tls-cert` and `-tls-key`, and disable the local test TURN fixture with `-test-turn=false`. No production suite integration, Cloudflare connection, unattended access or work-from-home feature is present.
+The browser lab and its local service assume a trusted test machine. They do not authenticate real users or establish tenant isolation. Do not expose the lab to the internet or use actual customer data. For a separate lab-only direct connection on a trusted private LAN, configure `-listen`, `-origin`, `-tls-cert` and `-tls-key`, and disable the local test TURN fixture with `-test-turn=false`. This lab has no managed device access.
 
 ## Build and test on Windows
 

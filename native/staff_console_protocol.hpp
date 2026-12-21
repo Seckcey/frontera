@@ -86,9 +86,9 @@ inline constexpr int first_picture_ms = 12'000; // and a screen without any, fro
 inline constexpr int viewer_settle_ms = 12'000; // After a screen has ended, for the viewer's `cleared`.
 inline constexpr int local_settle_ms = 2'500;   // And for input, helper and peer, which do not need the line.
 inline constexpr int slow_ms = 1'500;           // Input is suspended.
-inline constexpr int covered_ms = 3'000;        // The viewer covers the old picture.
+inline constexpr int covered_ms = 3'000;        // Protected screens. The ordinary desktop cover is at five seconds.
 inline constexpr int recovery_ms = 1'000;       // See above.
-inline constexpr int refresh_ms = 1'000;        // A desktop at rest still gets a new picture this often.
+inline constexpr int refresh_ms = 1'000;        // Baseline and protected screens. The ordinary desktop targets 500 ms at rest.
 
 } // namespace timing
 

@@ -3,7 +3,7 @@
 // picture on the canvas. A picture of a screen that is gone is never painted, and no key ever belongs to one.
 
 import type { RemoteInput } from './input';
-import { type ConsoleMessage, MAX_SCREEN_DIMENSION, offersQuality, offersTabMove, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
+import { CONSOLE_SLOW_MS, type ConsoleMessage, MAX_SCREEN_DIMENSION, offersQuality, offersTabMove, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
 import { type FrameRef, type LineLook, ViewerLine, ViewerScreen } from './staff-console-state';
 import { tilePictureFits } from './staff-console-tiles';
 import { readJpegSize } from './staff-jpeg';
@@ -23,8 +23,7 @@ const EXPLAIN_MS = 3_000;
 const INPUT_BURST = 24;
 const INPUT_PER_SECOND = { all: 120, key: 60, button: 30, wheel: 30 } as const;
 
-// The browser needs a moment to hand over a key or a click. What was done just before a new picture appeared still belongs to the
-// picture before it, so the host hears about the new one only after this. Otherwise such a key would be lost.
+// On protected screens allow a moment for input that belongs to the preceding picture.
 const EVENTS_ARRIVE_MS = 8;
 
 // Names that stand for no key and no character. The host would have to guess what was typed.
@@ -47,6 +46,8 @@ export const PAUSED = 'Keyboard and mouse are paused until the connection recove
 const MOVING = 'Stop tab move requested. Keyboard and mouse paused.';
 const MISSED = 'Input paused. That action was not sent.';
 const REFUSED = 'Some input did not arrive. Check the remote screen.';
+const HIDDEN = 'The session stays connected while hidden. Keyboard and mouse wait for a new picture after you return.';
+const RETURNING = 'Waiting for a new picture before keyboard and mouse control resumes.';
 
 // A pause that is over by then is not worth a word. The host needs this long at least to say that it listens again.
 const TELL_PAUSE_MS = 400;
@@ -95,8 +96,29 @@ const NAMES: Readonly<Record<ScreenKind, string>> = {
 const APPROVAL = 'Windows is showing an administrator prompt. It cannot be answered from here. Somebody at the computer must answer it.';
 const VIEWING_ONLY = 'Viewing only. Release the keyboard and mouse buttons to restore control.';
 
-export function controlStatus(kind: ScreenKind, active: boolean): string {
-  if (document.hidden) return 'Control is paused while this tab is hidden.';
+// A picture received before a hide or while hidden may still be acknowledged.
+// Only a picture received and displayed in the current visible interval restores input.
+export class PictureVisibility {
+  #interval = 0;
+  waiting = document.hidden;
+
+  changed(): void {
+    this.#interval++;
+    this.waiting = true;
+  }
+
+  arrival(): number { return document.hidden ? -1 : this.#interval; }
+
+  resume(arrival: number): boolean {
+    if (!this.waiting || document.hidden || arrival !== this.#interval) return false;
+    this.waiting = false;
+    return true;
+  }
+}
+
+export function controlStatus(kind: ScreenKind, active: boolean, waiting = false): string {
+  if (document.hidden) return HIDDEN;
+  if (waiting) return RETURNING;
   if (!active) return `${NAMES[kind]}. Click the screen to control it.`;
   if (kind === 'locked') return 'Lock screen. Press Enter or click to open the sign-in page. Esc releases your keyboard and mouse.';
   return `${NAMES[kind]}. Your keyboard and mouse now go to this computer. Esc releases them.`;
@@ -118,6 +140,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   const screen = new ViewerScreen();
   let closed = false;
   let work = 0; // Goes up whenever pending decoding has become worthless.
+  const visibility = new PictureVisibility();
+  let lastPress = -Infinity;
   let shown: FrameRef | null = null; // The picture on the canvas, after its acknowledgment was sent.
   let choice: PictureQuality = 'automatic', sentChoice: PictureQuality = 'automatic';
   let canChoose = false;
@@ -191,7 +215,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
         lettingGo = false;
       }
     }
-    const reason = pendingMove ? MOVING : typing ? undefined : PAUSED;
+    const reason = visibility.waiting ? RETURNING : pendingMove ? MOVING : typing ? undefined : PAUSED;
     options.onMovement?.(canMove && !reason, canMove ? reason : undefined);
     const ordinary = current?.kind === 'ordinary' && !!shown;
     pausedAt = (ordinary ? seen !== 'live' : seen === 'paused') ? pausedAt ?? now : null;
@@ -222,9 +246,12 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
 
   const refreshStatus = (): void => {
     if (closed) return;
+    if (document.hidden) return options.onStatus(HIDDEN);
+    if (visibility.waiting && current && shown) return options.onStatus(RETURNING);
     if (look !== 'live') return options.onStatus(look === 'paused' ? PAUSED : SLOW);
     if (untold) {
       if (attempted) options.onStatus(MISSED);
+      else if (note === REFUSED) options.onStatus(REFUSED);
       return;
     }
     if (!current) return options.onStatus(waitedLong ? explain(before) : before === null && !switched ? 'Waiting for remote screen…' : 'Switching screens…');
@@ -250,6 +277,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   // them where they were pressed. The technician has to select the screen again before typing.
   const drop = (): void => {
     work++;
+    lastPress = -Infinity;
     cancelPresentation?.();
     attempted = false;
     pausedAt = null;
@@ -280,7 +308,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   // Something done before this screen could be seen was meant for another one, also when the browser hands it over only now. The same
   // goes for what was done while the line was silent.
   const mayControl = (at = performance.now()): boolean =>
-    !closed && !pendingMove && shown !== null && current !== null && takesInput(current.kind, current.control) && at >= controlSince &&
+    !closed && !visibility.waiting && !pendingMove && shown !== null && current !== null && takesInput(current.kind, current.control) && at >= controlSince &&
     (lettingGo || line?.look(performance.now()) === 'live') && live();
 
   const say = (text: string | null): void => {
@@ -343,6 +371,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       sequence++;
       elapsed = elapsedMs;
       if (press) {
+        lastPress = now;
         pressed = true;
         if (event.type === 'key') typed = true;
         if (note) say(null);
@@ -351,7 +380,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     },
     fillsStage: options.fillsStage,
     onlyNewKeys: true,
-    waits: () => shown !== null && (pendingMove > 0 || line?.look(performance.now()) !== 'live'),
+    waits: () => shown !== null && (visibility.waiting || pendingMove > 0 || line?.look(performance.now()) !== 'live'),
     onPausedInput: () => {
       if (current?.kind !== 'ordinary' || pendingMove) return;
       followLine(); // A key may beat the browser's timer.
@@ -369,6 +398,15 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     onInteractionStateChange: refreshStatus,
     signal: options.signal,
   });
+
+  // The input binding releases held keys first. A frame already decoding when
+  // visibility changes may still be acknowledged, but cannot restore input.
+  const visibilityChanged = (): void => {
+    visibility.changed();
+    followLine();
+    refreshStatus();
+  };
+  document.addEventListener('visibilitychange', visibilityChanged, { signal: options.signal });
 
   const fits = ({ width, height }: PictureSize, of: PictureSize): boolean => {
     const [wide, high] = of.height > of.width ? [LEAST.short, LEAST.long] : [LEAST.long, LEAST.short];
@@ -460,28 +498,25 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (shown && behind.width && !halfway) present(); // The parts that are still missing bring it with them.
   };
 
-  // Keep the acknowledged picture and its input mapping together until rendering.
-  // Draw the entire replacement and send the receipt in the same turn. A hidden
-  // tab waits without acknowledging anything. Switch and Stop cancel the wait.
+  // Yield once for input already queued against the old canvas. Waiting for
+  // the next display refresh here ages every scrolling picture. Swap the
+  // whole canvas and acknowledge in one turn. Hidden tabs keep up with
+  // receipts even when the browser stops scheduling display refreshes.
   const presentDesktop = (wanted: () => boolean) => new Promise<boolean>((resolve) => {
-    let frame: number | undefined;
+    let timer: number | undefined;
     const finish = (ok: boolean) => {
-      if (frame !== undefined) cancelAnimationFrame(frame);
-      document.removeEventListener('visibilitychange', schedule);
+      if (timer !== undefined) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', swap);
       cancelPresentation = undefined;
       resolve(ok);
     };
-    const schedule = () => {
-      if (document.hidden || frame !== undefined) return;
-      frame = requestAnimationFrame(() => {
-        frame = undefined;
-        if (document.hidden) return;
-        try { finish(wanted() && present()); } catch { finish(false); }
-      });
+    const swap = () => {
+      try { finish(wanted() && present()); } catch { finish(false); }
     };
     cancelPresentation = () => finish(false);
-    document.addEventListener('visibilitychange', schedule);
-    schedule();
+    if (document.hidden) return swap();
+    document.addEventListener('visibilitychange', swap);
+    timer = window.setTimeout(swap, 0);
   });
 
   const moveTab = (down: boolean): void => {
@@ -505,13 +540,15 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
 
   const show = async (ref: FrameRef, message: Extract<ConsoleMessage, { op: 'frame' | 'tiles' }>): Promise<void> => {
     const own = work;
+    const visibleAtArrival = visibility.arrival();
     const offer = !shown && current?.kind === 'ordinary' && message.op === 'frame' && offersQuality(message.jpeg);
     const wanted = (): boolean => !closed && own === work && screen.mayPaint(ref) && live();
     let done = false;
-    let drawn = 0;
+    let ready = 0, drawn = 0;
     try {
       done = await (message.op === 'frame' ? paintWhole(message.jpeg, wanted) : paintTiles(message.tiles, wanted));
       const desktop = current?.kind === 'ordinary';
+      ready = performance.now();
       if (desktop && done) done = wanted() && await presentDesktop(wanted);
       drawn = performance.now();
       if (!desktop && done && input.isInputActive()) await new Promise((resolve) => setTimeout(resolve, EVENTS_ARRIVE_MS));
@@ -522,10 +559,11 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     const answer = screen.painted(ref, done);
     if (!answer || !send(answer, drawn)) return lose();
     const answered = performance.now();
-    line.painted(drawn, answered);
+    line.painted(ready, answered);
+    if (visibility.resume(visibleAtArrival)) controlSince = drawn;
     if (pendingMove && --pendingMove === 0) {
       controlSince = answered;
-      note = 'Stop tab did not move. Click the desktop to resume control. Point well away from the tab and press Alt+Up or Alt+Down.';
+      note = 'The Stop tab did not move — click the desktop to resume control, move the pointer away from the right edge, then press Alt+Up or Alt+Down.';
     }
     if (!shown) {
       controlSince = drawn;
@@ -575,7 +613,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       pressed = typed = interrupted = false;
       note = null;
       current = { kind: message.kind, coverage: message.coverage, width: message.width, height: message.height, control: message.control };
-      line = new ViewerLine(performance.now(), renewedAt);
+      line = new ViewerLine(performance.now(), renewedAt, message.kind === 'ordinary');
       hostPaused = false;
       options.onSize(current, null);
       clearTimeout(explainTimer);
@@ -587,6 +625,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (message.op === 'paused' && screen.shows(message)) {
       hostPaused = message.paused;
       line?.paused(hostPaused);
+      if (hostPaused && current?.kind === 'ordinary' && performance.now() - lastPress <= CONSOLE_SLOW_MS) say(REFUSED);
       followLine();
       refreshStatus();
     }
@@ -612,6 +651,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
 
   const close = (): void => {
     if (closed) return;
+    document.removeEventListener('visibilitychange', visibilityChanged);
     clearTimeout(explainTimer);
     clearTimeout(lineTimer);
     options.onMovement?.(false);

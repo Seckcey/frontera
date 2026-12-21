@@ -10,6 +10,7 @@
 #include "line_desktop.hpp"
 #include "line_sockets.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <iostream>
@@ -21,6 +22,35 @@
 using namespace frontera;
 using namespace frontera::staff_peer;
 using control::Op;
+
+// Test-only observations, on the attempt thread. No picture content, keys or
+// identifiers leave the host. A sharpening tile changes the sharpness map,
+// whereas a resting tile refreshes an unchanged picture at unchanged detail.
+namespace frontera::staff_peer {
+struct LinePictures {
+    staff_console::FrameId last{};
+    std::uint32_t tiles = 0, count = 0;
+    bool outstanding = false;
+
+    void observe(const ConsoleAttempt& peer) {
+        if (outstanding && peer.shown_.id == last) {
+            std::cout << "receipt " << count << ' ' << line_desktop::now() << std::endl;
+            outstanding = false;
+        }
+        if (!peer.pending_ || peer.pending_->frame.id == last) return;
+        const auto& before = peer.shown_.shown;
+        const auto& after = peer.pending_->after;
+        const auto sent = peer.counts_.tiles - tiles;
+        const bool resting = sent == 1 && before && after && before->digests == after->digests && before->sharp == after->sharp;
+        last = peer.pending_->frame.id;
+        tiles = peer.counts_.tiles;
+        outstanding = true;
+        // Preserve the size-rule column for comparison with the earlier line logs. Only recovery limits remain.
+        std::cout << "sample " << ++count << ' ' << line_desktop::now() << ' ' << peer.encoding_room_ << ' ' << peer.counts_.last_bytes
+                  << " 0 " << peer.line_.recovering() << ' ' << resting << ' ' << sent << std::endl;
+    }
+};
+}
 
 namespace {
 
@@ -288,7 +318,8 @@ int main(int count, char** values) {
     agent.say(open);
 
     std::uint64_t version = 0;
-    double last_permit = -1e9;
+    LinePictures pictures;
+    double last_permit = -1e9, last_gap = 0, longest_gap = 0;
     bool active = false, stopping = false, suspended = false;
     bool accounted = false, ended = false;
     crypto::Key authority{};
@@ -299,6 +330,10 @@ int main(int count, char** values) {
         while (win && attempt->transport() && win->deliver(*attempt->transport())) {}
         const auto now = sockets.now().monotonic;
         if (active && !stopping && now - last_permit >= 80) {
+            if (last_permit >= 0) {
+                last_gap = now - last_permit;
+                longest_gap = std::max(longest_gap, last_gap);
+            }
             auto permit = made(Op::permit);
             permit.permit = {++version, static_cast<std::uint64_t>(now * 1'000), static_cast<std::uint64_t>((now + 400) * 1'000), true, true,
                              {true, 2, staff_console::Lock::locked, 1, false, staff_console::Desktop::winlogon, false, front, 5, 3, width, height, staff_console::Coverage::milepost_only}};
@@ -313,6 +348,7 @@ int main(int count, char** values) {
             else helper.input.withdraw(shared_now());
         }
         attempt->step();
+        if (line_run) pictures.observe(*attempt);
         helper.step();
         if (line_run && suspended != attempt->suspended()) {
             suspended = attempt->suspended();
@@ -352,7 +388,18 @@ int main(int count, char** values) {
                 active = true;
             }
             if (news.op == Op::screen && news.mapping) std::cout << "screen " << news.generation << ' ' << +color_of(front, 2) << ' ' << +color_of(front, 1) << ' ' << +color_of(front, 0) << std::endl;
-            if (news.op == Op::closing) { stopping = true; helper.finish(); }
+            if (news.op == Op::closing) {
+                stopping = true;
+                helper.finish();
+                // A signed Stop says how cleanup ended. Preserve what started it
+                // independently, including scheduling gaps in this synthetic Agent.
+                if (line_run) {
+                    const auto age = last_permit < 0 ? 0.0 : static_cast<double>(news.until) / 1'000 - last_permit;
+                    // The previous permit is checked before the next one is accepted.
+                    std::cout << "closing " << news.trigger << ' ' << static_cast<std::int64_t>(std::max(last_gap, age))
+                              << ' ' << static_cast<std::int64_t>(std::max(longest_gap, age)) << std::endl;
+                }
+            }
             if (news.op == Op::account) {
                 auto release = made(Op::release);
                 release.generation = news.generation;

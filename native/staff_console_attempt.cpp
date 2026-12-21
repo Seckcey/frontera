@@ -335,6 +335,7 @@ void ConsoleAttempt::settle() {
 }
 
 void ConsoleAttempt::produce() {
+    if (wait_for_drain_ && !sockets_.buffered(Lane::media)) wait_for_drain_ = false;
     if (capturing_ && helper_)
         if (auto answer = helper_->finished()) {
             const bool right = answer->ask == *capturing_;
@@ -349,11 +350,18 @@ void ConsoleAttempt::produce() {
                 encode(*answer, judged);
             }
         }
-    if (encoding_)
+    if (encoding_) {
+        // A renewal can also be leaving when the result is ready. Keep it in
+        // the encoder for at most the remainder of this capture interval.
+        // Nothing waits on the socket here. Switch, expiry and Stop still win.
+        const auto at = sockets_.now().monotonic;
+        if (kind_ == staff_console::ScreenKind::ordinary && state_->showing() && allowed(at) &&
+            at < picture_until_ && at < begun_ + pace_ms && sockets_.buffered(Lane::media)) return;
         if (auto made = encoder_.finished()) {
             encoding_ = false;
             publish(*made);
         }
+    }
     if (stopping_ || capturing_ || encoding_ || !allowed(sockets_.now().monotonic) || !helper_ || helper_id_ != permit_->seen.helper) return;
     if (!state_->showing() || sockets_.now().monotonic - begun_ < pace_ms || ((pending_ || !transport_->record_room()) && !state_->needs_capture())) return;
     const auto number = state_->begin_capture(now(), state_->stamp());
@@ -372,14 +380,16 @@ void ConsoleAttempt::produce() {
 void ConsoleAttempt::encode(CaptureAnswer& answer, double judged) {
     // The next picture is never one from before the last acknowledgment came. The viewer relies on that after a silence.
     const bool later = capture_ != capture_at_receipt_ && static_cast<Time>(std::floor(begun_)) >= line_.heard();
-    auto room = stopping_ || pending_ || !later ? 0 : transport_->record_room();
     const bool ordinary = permit_ && staff_console::classify(permit_->seen) == staff_console::ScreenKind::ordinary;
-    const bool compact = line_.recovering() || (ordinary && line_.trim_desktop());
+    // A renewal can start after the capture request and finish during encoding.
+    // Keep the capture. The transport still requires an empty queue at publication.
+    auto room = stopping_ || pending_ || !later ? 0 : (ordinary && !wait_for_drain_ ? transport_->encoding_room() : transport_->record_room());
+    const bool compact = line_.recovering();
     if (compact) room = std::min(room, line_.failed() ? small_recovery_room : recovery_room);
     // Choose the capture closest to the half-second mark on a resting desktop.
     // A slow capture still counts as part of the interval.
     const auto interval = std::max(pace_ms, judged - begun_);
-    const bool late = ordinary ? judged + interval / 2 >= published_at_ + 500 :
+    const bool late = ordinary ? judged + interval / 2 >= published_at_ + desktop_refresh_ms :
                                  judged + interval >= published_at_ + staff_console::timing::refresh_ms;
     const auto left = picture_until_ - sockets_.now().monotonic; // Leave can end sooner. Then its screen ends as well, and the encoder hears that.
     EncodeTask task;
@@ -453,6 +463,7 @@ void ConsoleAttempt::publish(EncodedPicture& made) {
             counts_.last_bytes = bytes;
             return;
         }
+        if (kind_ == staff_console::ScreenKind::ordinary && sockets_.buffered(Lane::media)) wait_for_drain_ = true;
         ++counts_.unsent;
     }
     if (!stopping_) state_->return_capture(now(), scope_, made.ref.number);

@@ -535,7 +535,8 @@ struct World {
     }
     void work(DWORD pause = 0) { // Every look at the attempt reads the clock. With a pause, waiting for the encoder hardly does.
         attempt->step();
-        for (const auto until = GetTickCount64() + 5'000; attempt->encoding() && GetTickCount64() < until;) { Sleep(pause); attempt->step(); }
+        // Only a turn advances the simulated socket and clock.
+        for (const auto until = GetTickCount64() + 5'000; attempt->encoding() && !port.waiting && GetTickCount64() < until;) { Sleep(pause); attempt->step(); }
     }
     void run(double ms) { for (double at = 0; at < ms; at += 10) turn(); }
     // The viewer follows the rules of web/src/staff-console-view.ts, and checks what it is shown. With `minds` it also watches the line by
@@ -1606,8 +1607,86 @@ void bursts() {
         }
 }
 
+void desktop_permit_gaps() {
+    for (const bool second : {false, true}) {
+        Desk it;
+        it.valid = 400;
+        const auto first = it.viewer_generation;
+        if (second) {
+            it.talking = false;
+            it.permit();
+            it.run(280);
+            check(it.active() && !it.viewer_mapping, "a stale desktop observation clears the screen before the permit expires");
+            it.talking = true;
+            check(it.until([&] { return it.viewer_generation == first + 1 && it.goes_on(); }), "a fresh permit opens a second screen");
+            it.run(5'000);
+            check(it.active() && it.goes_on() && it.viewer_generation == first + 1, "a second announcement does not stop the session");
+        }
+        check(it.until([&] { return it.attempt->transport()->record_room() && it.goes_on(); }), "the last receipt arrived");
+        it.talking = false;
+        it.permit();
+        it.work();
+        it.port.pass(460);
+        it.permit(); // A new permit cannot bridge the one that expired while the Agent was delayed.
+        it.work();
+        check(!it.active() && it.ending() == "authority_expired", "a lapsed permit ends either screen for the same reason");
+        check(it.relay_stops() && it.agent.last(Op::ended)->why == "stop_confirmed" && it.ending() == "authority_expired",
+              "confirmation of cleanup does not replace the original reason");
+    }
+}
+
 // A picture is given to the network only when nothing else waits for it. So a lease never waits behind two pictures.
 void one_picture_in_the_queue() {
+    {
+        Desk desktop;
+        desktop.change(0);
+        const int asked = desktop.stage.asked, encoded = desktop.script->asked;
+        check(desktop.until([&] { return desktop.stage.asked > asked; }), "a fresh desktop capture is in progress");
+        desktop.port.pass(desktop.stage.takes_ms);
+        desktop.port.waiting = 1; // A renewal began after the capture request.
+        desktop.attempt->step();
+        check(desktop.attempt->encoding(), "an intervening renewal does not discard the capture");
+        const auto sent = desktop.port.media.size();
+        desktop.port.pass(10);
+        desktop.work();
+        check(desktop.attempt->encoding() && desktop.port.media.size() == sent, "a ready picture never queues behind the renewal");
+        desktop.port.waiting = 0;
+        desktop.work();
+        const auto pictures = desktop.pictures;
+        check(desktop.until([&] { return desktop.pictures > pictures; }, 60) && desktop.script->asked == encoded + 1 &&
+              desktop.stage.asked == asked + 1, "the same capture reaches the viewer before the next capture is due");
+    }
+    for (const double takes : {20.0, 110.0}) {
+        Desk blocked;
+        blocked.stage.takes_ms = takes;
+        const int asked = blocked.stage.asked, encoded = blocked.script->asked;
+        blocked.change(0);
+        check(blocked.until([&] { return blocked.stage.asked > asked; }), "a desktop capture before a long write");
+        blocked.port.pass(blocked.stage.takes_ms);
+        blocked.port.waiting = 1;
+        blocked.work();
+        const auto sent = blocked.port.media.size();
+        blocked.port.pass(ConsoleAttempt::pace_ms);
+        check(blocked.wait_for([&] { return !blocked.attempt->encoding(); }) && blocked.port.media.size() == sent,
+              "a blocked socket does not keep a result past the next capture interval");
+        blocked.reading = false; // Keep the write in flight through a mandatory liveness capture.
+        blocked.run(1'250);
+        check(blocked.active() && blocked.port.waiting && blocked.stage.asked >= asked + 2 && blocked.script->asked == encoded + 1,
+              "a busy lane wastes at most one encode even when a capture takes a full interval");
+        blocked.port.waiting = 0;
+        blocked.reading = true;
+        check(blocked.until([&] { return blocked.pictures > 2 && blocked.goes_on() && blocked.script->asked > encoded + 1; }),
+              "draining the lane permits a new encode and delivery");
+    }
+    {
+        Desk resting;
+        check(resting.until([&] { return resting.picture_travels() && resting.script->last_due && resting.script->last_sharp; }),
+              "a resting tile is on the way");
+        const auto tiles = resting.tiles;
+        resting.change(0, 2);
+        check(resting.until([&] { return resting.tiles == tiles + 1; }), "the resting tile arrives first");
+        check(resting.until([&] { return resting.tiles == tiles + 3; }, 250), "the changed tiles follow without waiting for another resting interval");
+    }
     Desk it;
     it.tight = true;
     it.lines.hush(host_side, true, false, true);
@@ -2532,7 +2611,8 @@ void only_the_viewer_waits() {
         const auto pictures = it.pictures;
         for (int at = 0; at < 6'000; ++at) { if (at % 50 == 0) it.lines.delay[viewer_side] = 10 + at / 50 % 4 * 5; it.turn(); }
         const auto count = it.pictures - pictures;
-        check(count >= 60'000 / (500 + takes / 2) && count <= 60'000 / (500 - takes / 2) && it.goes_on(),
+        check(count >= 60'000 / (ConsoleAttempt::desktop_refresh_ms + takes / 2) &&
+              count <= 60'000 / (ConsoleAttempt::desktop_refresh_ms - takes / 2) && it.goes_on(),
               "a minute of rest: " + std::to_string(count) + " pictures, each taken in " + std::to_string(takes) + " ms");
     }
     for (const bool scrolls : {true, false}) for (const double offset : {0.0, 150.0, 300.0, 450.0, 600.0, 750.0, 900.0}) {
@@ -2594,9 +2674,7 @@ void slow_lines() {
         std::cout << "At " << line.kbit << " kbit/s the technician goes on " << took << " ms after the line is back\n";
         if (line.kbit < 200) continue; // Below what this is made for, it only has to come back.
         it.run(3'000);
-        check(rooms.back() <= 16 * 1'024 && it.goes_on(), "at 240 kbit/s even 16 KiB still takes over 400 ms");
-        it.lines.rate[viewer_side] = 10'000;
-        check(it.until([&] { return rooms.back() >= 32 * 1'024; }, 2'000) && it.goes_on(), "quality returns on the faster line");
+        check(*std::max_element(rooms.end() - 3, rooms.end()) >= 32 * 1'024 && it.goes_on(), "and then they are as large as before");
     }
     { // Nothing is made sharper until typing is back, and nothing is taken for sharp that is not.
         Desk it;
@@ -2631,7 +2709,7 @@ void real_pictures() {
 int main(int count, char** values) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || !crypto::ready()) return 1;
     const std::vector<std::pair<std::string, void (*)()>> groups{{"quality_choices", quality_choices}, {"whole", whole}, {"permissions", permissions}, {"helpers", helpers}, {"stops", stops}, {"typing", typing}, {"chaos", chaos}, {"real_pictures", real_pictures}, {"silences", silences},
-        {"slow_recovery", slow_recovery}, {"bursts", bursts}, {"one_picture_in_the_queue", one_picture_in_the_queue}, {"stops_in_silence", stops_in_silence}, {"late_receipts", late_receipts}, {"new_beginnings", new_beginnings},
+        {"slow_recovery", slow_recovery}, {"bursts", bursts}, {"desktop_permit_gaps", desktop_permit_gaps}, {"one_picture_in_the_queue", one_picture_in_the_queue}, {"stops_in_silence", stops_in_silence}, {"late_receipts", late_receipts}, {"new_beginnings", new_beginnings},
         {"control_comes_later", control_comes_later}, {"placements", placements}, {"outcomes", outcomes}, {"reasons", reasons}, {"departures", departures}, {"first_failures", first_failures}, {"pauses", pauses}, {"only_the_viewer_waits", only_the_viewer_waits}, {"slow_lines", slow_lines}, {"long_day", long_day}, {"storms", storms}};
     const std::set<std::string> wanted(values + 1, values + count);
     try {

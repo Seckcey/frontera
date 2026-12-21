@@ -42,14 +42,18 @@ async function run() {
   const prepared = await prepareTunnel('viewer');
   const bootstrap = await (await post('/register', { kx: prepared.kx, sign: prepared.sign })).json() as TunnelBootstrap;
   let stopping = false;
-  const submit = () => post('/result', { looks, controls, paints, keys, fault, until: time(), stopping });
+  let trigger: string | undefined;
+  const submit = () => post('/result', { looks, controls, paints, keys, fault, until: time(), stopping, trigger });
   session = prepared.start(bootstrap, {
     staffViewer: true,
     staffConsole: { onMessage: message => {
       if (message.op === 'screen' && (message.kind !== 'ordinary' || !message.control)) fault = 'expected controllable desktop';
       view.receive(message);
     }, onRenewed: view.renewed },
-    onCleanup: () => view.close(),
+    onCleanup: reason => {
+      trigger = reason;
+      view.close();
+    },
     onEnd: status => {
       finished = true;
       if (!stopping) void submit();

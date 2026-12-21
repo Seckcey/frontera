@@ -42,6 +42,22 @@ class Measurements(unittest.TestCase):
         self.assertFalse(row["input_ok"] or row["stop_confirmed"])
         self.assertIsNone(row["per_600s"])
 
+    def test_signed_stop_preserves_first_trigger_and_screen_count(self):
+        self.assertIsNone(self.reduce()["host_trigger"])  # Older records did not log this.
+        self.record["Host"][:0] = ["screen 1 1 2 3", "screen 2 1 2 3", "closing authority_expired 460 480"]
+        self.record["Viewer"].update(stopping=False, until=13000, trigger="lane_dropped")
+        row = self.reduce()
+        self.assertTrue(row["stop_confirmed"])
+        self.assertEqual((row["screens"], row["raw"]["session_ends"]), (2, 1))
+        self.assertEqual((row["host_trigger"], row["viewer_trigger"]), ("authority_expired", "lane_dropped"))
+        self.assertEqual((row["last_permit_gap_ms"], row["longest_permit_gap_ms"]), (460, 480))
+
+    def test_picture_observations_keep_recovery_and_rest_separate(self):
+        self.record["Host"][:0] = ["sample 1 10100 16384 10000 1 0 0 9", "receipt 1 10600",
+                                  "sample 2 10800 8192 412 0 1 1 1"]
+        self.assertEqual(self.reduce()["picture_log"], [[1, 100, 16384, 10000, 1, 0, 0, 9, 600],
+                                                       [2, 800, 8192, 412, 0, 1, 1, 1, None]])
+
     def test_motion_uses_source_not_ack(self):
         self.assertEqual(line_count.motion_times([[500,0],[1000,0]],[],0,3000,1500),(1500,1500))
         self.assertEqual(line_count.motion_times([[20,0],[220,200]],[[100,200]],0,500,500),(500,120))

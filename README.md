@@ -4,7 +4,7 @@
 
 **A remote access project built around clear sessions and visible control.**
 
-Frontera is an early prototype for connecting people to computers. Today you can try a local browser lab with live video and input on a synthetic document. The project is exploring a managed support flow alongside an attended experience.
+Frontera supports a private Windows pilot through Milepost v2. An approved technician can follow the Windows desktop, lock screen and sign-in screen on the selected computer. RustDesk remains the normal way to connect. The browser lab below uses a synthetic document.
 
 ![A synthetic document in the Frontera managed-session prototype](docs/assets/synthetic-session.png)
 
@@ -28,24 +28,14 @@ Open the local address printed by the program. Create a session, open the test h
 
 The lab is for a trusted test computer. It does not authenticate real users or establish tenant isolation. Keep it local and use synthetic data.
 
-## What works today
+## Private Windows pilot
 
-- The browser lab uses WebRTC for video and input, with direct and local relay test routes.
-- Participants can see session state and stop a session. A confirmed stop requires a host receipt. Without it, the result is unconfirmed.
-- A separate managed prototype exercises device proof, short-lived authorization and live browser video and input against a synthetic document in an isolated fixture.
-- A separate attended Windows helper has been explored in controlled testing. Native stop, full hardware acceptance and managed Windows desktop control remain unverified.
+[Managed access](MILEPOST-ACCESS.md) requires an existing enrollment, current staff access, standing approval and the specific computer and installed components approved for Windows screen access. The Windows Agent, helper and media peer work with the staff viewer through the private relay. The 1.40.0 viewer and 1.35.0 PC support either upgrade order.
 
-Frontera is not ready for production or customer use. Private source includes a relay viewer and a Windows foreground status peer with an accessible Stop control. That status-only mode does not share a screen. The managed Windows path remains incomplete and has not been released. There is no employee work-from-home release or production managed pilot.
+The right-edge desktop tab starts with **Stop** visible. On lock and sign-in screens only the technician can stop the session. A confirmed Stop requires a matching receipt from the computer. Follow the [installation and recovery checks](native/packaging/WINDOWS-PILOT.md) before using a new candidate. Broader rollout and employee access have separate acceptance requirements.
 
-## How it fits together
+The local lab uses WebRTC. Its test invitations and synthetic document are independent of the managed pilot.
 
-The Go service handles session signaling and short-lived session state. Browser peers exchange media and input over WebRTC. The managed prototype adds a private broker, current authorization checks and signed device challenges. The test host displays a synthetic document. The attended Windows helper is a separate experiment.
-
-## Where we are headed
-
-- Complete and validate the visible Windows host, including stop and recovery behavior.
-- Connect managed authorization to a real device lifecycle and verify it across independent test machines.
-- Qualify private relay, deployment, updates and rollback before any pilot.
 - Develop employee access as a separate authorization path.
 
 If this direction interests you, **star the repository** to follow its progress. Contributions are welcome in test coverage, accessibility, documentation and platform research. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) first. Licensing and contribution terms are not yet specified. Ask before relying on rights to reuse or distribute the code.

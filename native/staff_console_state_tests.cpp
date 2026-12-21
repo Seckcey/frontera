@@ -242,25 +242,6 @@ void what_was_not_paid() {
 constexpr Time slow = timing::slow_ms, recovery = timing::recovery_ms;
 
 void silent_lines() {
-    {
-        LineWatch line;
-        Time at = 0;
-        line.announced(at);
-        const auto receipt = [&](Time trip) {
-            at += 450; // At rest the space between good receipts regularly exceeds 400 ms.
-            line.published(at, at - 10);
-            at += trip;
-            line.renewed(at);
-            line.acknowledged(at, true);
-            return line.trim_desktop();
-        };
-        check(!receipt(401) && !receipt(400) && !receipt(401) && receipt(401), "two consecutive trips over 400 ms");
-        check(receipt(200) && receipt(400) && receipt(401) && receipt(200) && receipt(200) && !receipt(400),
-              "three consecutive good trips restore quality");
-        check(!line.suspended() && !receipt(401) && receipt(401), "trimming alone does not suspend control");
-        line.announced(at);
-        check(!line.trim_desktop() && !receipt(500), "another desktop has its own count");
-    }
     { // A resting desktop on a good line.
         LineWatch line;
         line.renewed(100);

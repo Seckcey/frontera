@@ -3,6 +3,7 @@ package managed
 import (
 	"encoding/json"
 	"maps"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -10,59 +11,52 @@ import (
 	"github.com/Seckcey/frontera/server/internal/tunnel"
 )
 
-// forEachConsole runs a test for both payloads that follow the Windows screen. Until a session runs they differ only in their name.
-func forEachConsole(t *testing.T, test func(t *testing.T, kind tunnel.Payload)) {
-	for _, kind := range []tunnel.Payload{tunnel.PayloadConsoleV1, tunnel.PayloadConsoleV2} {
-		t.Run(string(kind), func(t *testing.T) { test(t, kind) })
-	}
-}
-
-// What the PC's parts speak is settled when they register. A request of the other payload is refused at every step and changes
-// nothing, whichever of the two the PC has.
+// A rejected payload at any operation must leave the registered FC02 session usable.
 func TestConsolePayloadsNeverMix(t *testing.T) {
-	forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
-		other := map[tunnel.Payload]tunnel.Payload{tunnel.PayloadConsoleV1: tunnel.PayloadConsoleV2, tunnel.PayloadConsoleV2: tunnel.PayloadConsoleV1}[kind]
-		w := newConsoleWorldOf(t, kind).open()
-		ask := func(payload map[string]any) staffTunnelResponse { // The same request of the other payload comes first.
-			t.Helper()
+	const kind = tunnel.PayloadConsoleV2
+	w := newConsoleWorld(t).open()
+	ask := func(payload map[string]any) staffTunnelResponse { // Try the rejected forms before the valid request.
+		t.Helper()
+		for _, other := range []string{"frontera_console_v1", "frontera_console_v3", "frontera_console_v1,frontera_console_v2"} {
 			wrong := maps.Clone(payload)
 			wrong["payload"] = other
-			if got, _ := w.post(wrong); got.State != staffTunnelUnavailableState {
-				t.Fatalf("%s as %s = %+v", payload["op"], other, got)
+			status, got, _ := postStaffTunnelContext(t, t.Context(), w.h, testStaffTunnelSecret, wrong)
+			if status != http.StatusBadRequest || got.State != staffTunnelUnavailableState {
+				t.Fatalf("%s as %s = HTTP %d %+v", payload["op"], other, status, got)
 			}
-			got, _ := w.post(payload)
-			if got.State == staffTunnelUnavailableState {
-				t.Fatalf("%s as %s is refused", payload["op"], kind)
-			}
-			return got
 		}
-		poll := func(state string) staffTunnelResponse {
-			t.Helper()
-			w.seq++
-			return ask(w.pollPayload(state, 5, w.seq))
+		got, _ := w.post(payload)
+		if got.State == staffTunnelUnavailableState {
+			t.Fatalf("%s as %s is refused", payload["op"], kind)
 		}
-		again := ask(w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate}))
-		if again.Lease != w.lease || again.Payload != kind {
-			t.Fatalf("the same registration again = %+v", again)
-		}
-		poll("locked") // The first one makes it known.
-		poll("locked")
-		w.status("ready", "locked")
-		attempt := ask(w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5})).Attempt
-		w.working = attempt
-		launch := poll("starting")
-		proved := ask(w.payload("prove", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "signature": w.dev.signHexChallenge(t, launch.Challenge)}))
-		host, viewer := newTestEndpointKeys(t), newTestEndpointKeys(t)
-		ask(w.payload("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "kx": host.kxB64, "sign": host.signB64,
-			"signature": w.dev.signHostRegistration(t, proved.Registration, host.kx, host.sign)}))
-		ask(w.payload("progress", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt}))
-		ask(w.payload("viewer", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt, "kx": viewer.kxB64, "sign": viewer.signB64}))
-		challenge := ask(w.payload("challenge_media", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session}))
-		ask(w.payload("renew_media", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "signature": w.dev.signHexChallenge(t, challenge.Challenge)}))
-		if w.h.attempt == nil || w.h.attempt.payload != kind || w.h.attempt.scope.payload != kind {
-			t.Fatal("the session has lost its payload")
-		}
-	})
+		return got
+	}
+	poll := func(state string) staffTunnelResponse {
+		t.Helper()
+		w.seq++
+		return ask(w.pollPayload(state, 5, w.seq))
+	}
+	again := ask(w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate}))
+	if again.Lease != w.lease || again.Payload != kind {
+		t.Fatalf("the same registration again = %+v", again)
+	}
+	poll("locked") // The first one makes it known.
+	poll("locked")
+	w.status("ready", "locked")
+	attempt := ask(w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5})).Attempt
+	w.working = attempt
+	launch := poll("starting")
+	proved := ask(w.payload("prove", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "signature": w.dev.signHexChallenge(t, launch.Challenge)}))
+	host, viewer := newTestEndpointKeys(t), newTestEndpointKeys(t)
+	ask(w.payload("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "kx": host.kxB64, "sign": host.signB64,
+		"signature": w.dev.signHostRegistration(t, proved.Registration, host.kx, host.sign)}))
+	ask(w.payload("progress", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt}))
+	ask(w.payload("viewer", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt, "kx": viewer.kxB64, "sign": viewer.signB64}))
+	challenge := ask(w.payload("challenge_media", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session}))
+	ask(w.payload("renew_media", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "signature": w.dev.signHexChallenge(t, challenge.Challenge)}))
+	if w.h.attempt == nil || w.h.attempt.payload != kind || w.h.attempt.scope.payload != kind {
+		t.Fatal("the session has lost its payload")
+	}
 }
 
 // An answer with another payload than its request never leaves the gateway.
@@ -70,40 +64,39 @@ func TestConsoleAnswersAreCheckedForTheirPayload(t *testing.T) {
 	asked := func(op string, kind tunnel.Payload) staffTunnelRequest {
 		return staffTunnelRequest{milepostRequest: milepostRequest{op: op}, payload: kind, admissionRevision: 5, reportSeq: 6}
 	}
-	forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
-		for _, said := range []tunnel.Payload{tunnel.PayloadNone, tunnel.PayloadConsoleV1, tunnel.PayloadConsoleV2, "frontera_console_v3"} {
-			for op, resp := range map[string]staffTunnelResponse{
-				"poll":          {State: "registered", Payload: said, AdmissionRevision: 5, ReportSeq: 6},
-				"prove":         {State: "register_required", Registration: &staffTunnelRegistrationResponse{Payload: said, AdmissionRevision: 5}},
-				"register_host": {State: "connected", Bootstrap: &staffTunnelBootstrap{Payload: said}},
-				"viewer":        {State: "connected", Bootstrap: &staffTunnelBootstrap{Payload: said}},
-			} {
-				if _, ok := takeConsoleFields(asked(op, kind), &resp); ok != (said == kind) {
-					t.Errorf("%s with %q: %v", op, said, ok)
-				}
-			}
-			resp := staffTunnelResponse{State: "waiting", Payload: said, ConsoleState: "paused", AdmissionRevision: 5}
-			if _, ok := takeConsoleFields(asked("status", tunnel.PayloadNone), &resp); ok != said.Console() {
-				t.Errorf("status with %q: %v", said, ok)
+	const kind = tunnel.PayloadConsoleV2
+	for _, said := range []tunnel.Payload{tunnel.PayloadNone, "frontera_console_v1", tunnel.PayloadConsoleV2, "frontera_console_v3"} {
+		for op, resp := range map[string]staffTunnelResponse{
+			"poll":          {State: "registered", Payload: said, AdmissionRevision: 5, ReportSeq: 6},
+			"prove":         {State: "register_required", Registration: &staffTunnelRegistrationResponse{Payload: said, AdmissionRevision: 5}},
+			"register_host": {State: "connected", Bootstrap: &staffTunnelBootstrap{Payload: said}},
+			"viewer":        {State: "connected", Bootstrap: &staffTunnelBootstrap{Payload: said}},
+		} {
+			if _, ok := takeConsoleFields(asked(op, kind), &resp); ok != (said == kind) {
+				t.Errorf("%s with %q: %v", op, said, ok)
 			}
 		}
-	})
+		resp := staffTunnelResponse{State: "waiting", Payload: said, ConsoleState: "paused", AdmissionRevision: 5}
+		if _, ok := takeConsoleFields(asked("status", tunnel.PayloadNone), &resp); ok != said.Console() {
+			t.Errorf("status with %q: %v", said, ok)
+		}
+	}
 }
 
 // The whole gateway at its real pace: the PC reports every second and asks for its next grant every 15 s, the browser speaks every
 // two. Both ends get their full lease for each question, also right before a grant and when the PC's request takes 12 s.
 func TestConsoleLeasesHoldBetweenTwoGrants(t *testing.T) {
 	for _, late := range []time.Duration{0, 12 * time.Second} {
-		forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
+		t.Run(late.String(), func(t *testing.T) {
 			t.Parallel()
-			consoleLeasesHold(t, kind, late)
+			consoleLeasesHold(t, late)
 		})
 	}
 }
 
-func consoleLeasesHold(t *testing.T, kind tunnel.Payload, late time.Duration) {
-	full := map[tunnel.Payload]int64{tunnel.PayloadConsoleV1: 3_000, tunnel.PayloadConsoleV2: 10_000}[kind]
-	w := newConsoleWorldOf(t, kind).open()
+func consoleLeasesHold(t *testing.T, late time.Duration) {
+	const full int64 = 10_000
+	w := newConsoleWorld(t).open()
 	w.report("locked", 5)
 	attempt := w.connect(5).Attempt
 	w.working = attempt

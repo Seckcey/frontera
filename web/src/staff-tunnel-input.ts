@@ -345,6 +345,10 @@ export function bindStaffCanvasInput(options: StaffCanvasInputOptions): StaffCan
       }
       const vk = event.keyCode;
       const key = event.key;
+      if (event.altKey && (key === 'ArrowLeft' || key === 'ArrowRight')) {
+        event.preventDefault(); // Keep browser history shortcuts from leaving the focused canvas, even during a pause.
+        return;
+      }
       if (!isInputActive()) {
         if (waits?.() && typingKey(vk) && !event.altKey && !event.ctrlKey && !event.metaKey) {
           options.onPausedInput?.();

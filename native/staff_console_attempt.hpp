@@ -74,6 +74,7 @@ public:
     static constexpr double fresh_ms = 250;  // Older facts about Windows allow nothing.
     static constexpr double picture_ms = 500; // How old a picture may get. It also needs leave all the while: a gap ends its screen.
     static constexpr double pace_ms = 100;   // Between two pictures.
+    static constexpr double desktop_refresh_ms = 500;
     static constexpr double better_ms = 200; // Between two whole pictures of the same screen, when the second one can only be sharper.
     static constexpr double poll_ms = 5;     // While a helper or the encoder is busy.
     // Events that wait here, and those that the helper has. After a short silence all come at once that were made in it, and the viewer
@@ -98,6 +99,9 @@ public:
     bool suspended() const { return line_.suspended(); } // Nothing is typed, because the line is silent.
 
 private:
+#ifdef FRONTERA_TEST_CERTIFICATE
+    friend struct LinePictures; // The synthetic line test reads the published picture, on this thread.
+#endif
     using Time = staff_console::Time;
 
     Time now();
@@ -156,6 +160,7 @@ private:
     std::uint32_t told_ = 0; // The generation that the viewer and the Agent know.
     std::optional<CaptureAsk> capturing_;
     bool encoding_ = false;
+    bool wait_for_drain_ = false; // One encoded picture already missed its turn on this busy lane.
     std::uint32_t capture_ = 0; // The state's number for what is being taken or encoded.
     std::uint32_t capture_at_receipt_ = 0;
     double begun_ = -1e9;

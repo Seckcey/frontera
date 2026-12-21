@@ -2,7 +2,9 @@
 
 This is a draft for the release owner and privileged operators. It is not an installation script or evidence of deployment. Review it alongside [STAFF-GATEWAY.md](STAFF-GATEWAY.md) and [staff-v2-first-install.md](staff-v2-first-install.md), then produce a target-specific installation and rollback record. The owner must identify the operators, approved artifacts, target addresses, port assignments, ingress and TLS details, acceptance evidence, maintenance window and recovery contacts before cutover. Keep secrets and private keys out of the record, source control and logs.
 
-## Current evidence and boundaries
+## December 2026 panel-only rollout history
+
+The evidence and operator steps below describe the December 15 panel-only gateway rollout. The [current Windows pilot](../native/packaging/WINDOWS-PILOT.md) also supports lock and sign-in. Its viewer and PC can upgrade from 1.35.0 in either order.
 
 On December 15, 2026, private source review reached service revisions `803179d1ac924a4c9a641146a3e1ecb1192f95ff` (bounded host proof and acknowledged-frame parsing) and `1203ce30de8be64cdc15fa6bc991461d85573012` (Stop-envelope forwarding and attended input after acknowledged paint), and Windows native revision `f4697c04f2c4d5791fd98e0cfadb75ca28e5c3ee` (pinned Ed25519 Stop-proof provider). These are review milestones, not deployed release identities. The older reviewed package described below remains separate from these later revisions.
 

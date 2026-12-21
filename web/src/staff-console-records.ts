@@ -19,8 +19,8 @@ export type TileFormat = 'jpeg' | 'png';
 const QUALITIES = ['automatic', 'text', 'faster'] as const;
 export type PictureQuality = typeof QUALITIES[number];
 
-// The 1.34 peer marks the first ordinary JPEG with a single FC02-Q=1 comment. Older peers reject
-// op 10. Never infer support from the relay, a previous screen, or bytes inside compressed pixels.
+// A quality offer marks the first ordinary JPEG with FC02-Q=1. Send op 10 only with this offer.
+// Never infer support from the relay, a previous screen, or bytes inside compressed pixels.
 const QUALITY_OFFER = [0xff, 0xfe, 0, 10, 70, 67, 48, 50, 45, 81, 61, 49];
 const MOVE_OFFER = [0xff, 0xfe, 0, 10, 70, 67, 48, 50, 45, 77, 61, 49]; // FC02-M=1, after the quality comment.
 function offers(jpeg: Uint8Array, movement: boolean): boolean {
@@ -99,9 +99,10 @@ export const CONSOLE_FIRST_PICTURE_MS = 12_000; // and a screen without any, fro
 export const CONSOLE_VIEWER_SETTLE_MS = 12_000; // After a screen has ended, for the viewer's `cleared`.
 export const CONSOLE_LOCAL_SETTLE_MS = 2_500; // And for input, helper and peer, which do not need the line.
 export const CONSOLE_SLOW_MS = 1_500; // Input is suspended.
-export const CONSOLE_COVERED_MS = 3_000; // The viewer covers the old picture.
+export const CONSOLE_COVERED_MS = 3_000; // Lock, sign-in and approval screens.
+export const DESKTOP_COVERED_MS = 5_000; // Cover an old ordinary desktop, or explain a continuing input-only pause.
 export const CONSOLE_RECOVERY_MS = 1_000; // See above.
-export const CONSOLE_REFRESH_MS = 1_000; // A desktop at rest still gets a new picture this often.
+export const CONSOLE_REFRESH_MS = 1_000; // Baseline and protected screens. The ordinary desktop targets 500 ms at rest.
 
 // Stop may be Milepost-only on the lock and sign-in screens. The desktop and a UAC prompt need the local one.
 export function coverageAllows(kind: ScreenKind, coverage: StopCoverage): boolean {

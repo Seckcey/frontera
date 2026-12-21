@@ -1130,12 +1130,21 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
       document.dispatchEvent(new Event('visibilitychange'));
     }, hidden);
 
+  const nextJpeg = (sequence: number): Promise<void> => page.evaluate(async ({ jpeg, sequence }) => {
+    const h = (globalThis as unknown as {
+      __ftFakeTransport: { pushFrameBytes: (bytes: number[], opts: Record<string, unknown>) => Promise<void> };
+    }).__ftFakeTransport;
+    await h.pushFrameBytes(jpeg, { frameId: `live-frame-${sequence}`, sequence });
+  }, { jpeg: validJpegBytes, sequence });
+
   // Visibility alone does not restore input after window blur.
   await setPageHidden(true);
   await expect(page.locator('#ft-status')).toHaveText(
-    'Control is paused while this tab is hidden.',
+    'The session stays connected while hidden. Keyboard and mouse wait for a new picture after you return.',
   );
   await setPageHidden(false);
+  await expect(page.locator('#ft-status')).toContainText('Waiting for a new picture');
+  await nextJpeg(2);
   await expect(page.locator('#ft-status')).toHaveText('Desktop. Click the screen to control it.');
   const inputsWhileBlurred = (await getHarnessSummary(page)).sentInputs;
   await page.keyboard.press('w');
@@ -1155,7 +1164,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
 
   await setPageHidden(true);
   await expect(page.locator('#ft-status')).toHaveText(
-    'Control is paused while this tab is hidden.',
+    'The session stays connected while hidden. Keyboard and mouse wait for a new picture after you return.',
   );
   const inputsAfterRelease = [heldKey, { type: 'release' }];
   expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden)).toEqual(
@@ -1168,7 +1177,12 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
     inputsAfterRelease,
   );
 
+  await nextJpeg(3);
   await setPageHidden(false);
+  await expect(page.locator('#ft-status')).toContainText('Waiting for a new picture');
+  await page.keyboard.press('r');
+  expect((await getHarnessSummary(page)).sentInputs.slice(inputsBeforeHidden)).toEqual(inputsAfterRelease);
+  await nextJpeg(4);
   await expect(page.locator('#ft-status')).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
 
   // Verify narrow width usability and zero inline styles.
@@ -1214,7 +1228,7 @@ test('non-overlapping 2s progress polling, bounded JPEG painting, bitmap cleanup
         };
       }
     ).__ftFakeTransport;
-    await h.pushFrameBytes(jpeg, { frameId: 'late-frame-after-stop', sequence: 2 });
+    await h.pushFrameBytes(jpeg, { frameId: 'late-frame-after-stop', sequence: 5 });
     document.dispatchEvent(new Event('resume'));
     window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
   }, validJpegBytes);
@@ -2255,7 +2269,7 @@ test('a page scroll realigns the picture when the stage moves by part of a pixel
   expect(offset).toBeLessThan(0.05);
 });
 
-test('a 1.33.10 desktop receives painted and cleared receipts but no quality preference across switches', async ({ page }) => {
+test('a desktop without a quality offer receives painted and cleared receipts but no preference across switches', async ({ page }) => {
   await consolePage(page);
   await showLines(page, 800, 600, 1, false);
   const quality = page.getByRole('combobox', { name: 'Picture quality' });
@@ -2355,8 +2369,7 @@ test('held Enter cannot repeat a tab step after a refusal, silence or a switch',
   await expect(status).toContainText('move requested');
   expect(await picture(4)).toBe('ack');
   await expect(up).toBeEnabled();
-  await expect(status).toContainText('Stop tab did not move');
-  await expect(status).toContainText('Point well away from the tab and press Alt+Up or Alt+Down.');
+  await expect(status).toContainText('The Stop tab did not move — click the desktop to resume control, move the pointer away from the right edge, then press Alt+Up or Alt+Down.');
   await page.keyboard.down('Enter');
   expect(await count()).toBe(1);
   await page.keyboard.up('Enter');
@@ -2550,6 +2563,8 @@ test('a short host pause gives feedback only in the status bar and moves nothing
   const before = await boxes(page);
   const pause = (paused: boolean) => page.evaluate((paused) => (globalThis as unknown as { __ftFakeTransport: ConsoleHarness }).__ftFakeTransport.console({ op: 'paused', generation: 1, mapping: 1, paused }), paused);
   await pause(true);
+  const refused = 'Some input did not arrive. Check the remote screen.';
+  await expect(page.locator('#ft-status')).toHaveText(refused); // The preceding click may have reached a paused host.
   const cover = page.locator('#ft-cover');
   await page.waitForTimeout(450);
   await page.keyboard.press('a');
@@ -2557,6 +2572,8 @@ test('a short host pause gives feedback only in the status bar and moves nothing
   await expect(cover).toBeHidden();
   expect(await boxes(page)).toEqual(before);
   await pause(false);
+  await expect(page.locator('#ft-status')).toHaveText(refused);
+  await page.keyboard.press('b'); // A new press replaces the warning. The refused one is never replayed.
   await expect(page.locator('#ft-status')).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
   await expect(page.locator('#ft-root')).not.toHaveAttribute('data-line', /./);
   // The line is silent now, as nothing comes here. Then the words are the other ones again.

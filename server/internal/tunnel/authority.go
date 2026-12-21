@@ -43,12 +43,11 @@ type Payload string
 
 const (
 	PayloadNone      Payload = ""                    // Plain pictures. Such a session names no payload.
-	PayloadConsoleV1 Payload = "frontera_console_v1" // Follows the Windows screen. Its records are FC01.
-	PayloadConsoleV2 Payload = "frontera_console_v2" // The same with FC02 records, over a line that may fall silent for some seconds.
+	PayloadConsoleV2 Payload = "frontera_console_v2" // Windows screens with FC02 records.
 )
 
 // Console says whether the session follows the Windows screen.
-func (p Payload) Console() bool { return p == PayloadConsoleV1 || p == PayloadConsoleV2 }
+func (p Payload) Console() bool { return p == PayloadConsoleV2 }
 
 // Valid says whether this relay knows the payload.
 func (p Payload) Valid() bool { return p == PayloadNone || p.Console() }

@@ -1,4 +1,6 @@
-# Windows console status for staff connections
+# Lock reporting outside the Windows console pilot
+
+This status path applies to ordinary staff support that requires an unlocked desktop. For the selected PC with approved Windows screen access, [Milepost v2](../MILEPOST-ACCESS.md) can follow lock and sign-in directly.
 
 The service receives a short-lived lock report through the existing private Milepost bridge. It does not acquire a viewer, grant control, change the registration lease or confirm Stop. An authorized technician sees that Windows is locked, including while an older registration is still valid.
 

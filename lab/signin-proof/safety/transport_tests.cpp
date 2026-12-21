@@ -1072,9 +1072,18 @@ void console_queue() {
     it.port.waiting = 1;
     const auto sent = it.port.media.size();
     int asked = 0;
-    check(!it.host.record_room() && !it.host.picture_room() && !it.host.send_console_picture(it.stamp, Bytes(100, 7), it.relay.nonce_of_picture(), it.port.time.monotonic + 400, [&](const auto&) { ++asked; return true; }), "nothing is made or sent while something waits");
+    check(it.host.encoding_room() == it.host.budget() && it.host.encoding_room() > 0, "a renewal in flight need not waste a desktop capture");
+    check(!it.host.record_room() && !it.host.picture_room() && !it.host.send_console_picture(it.stamp, Bytes(100, 7), it.relay.nonce_of_picture(), it.port.time.monotonic + 400, [&](const auto&) { ++asked; return true; }), "nothing is admitted or sent while something waits");
     check(!asked && it.port.media.size() == sent && it.host.phase() == TransportPhase::active, "and that is no fault");
     it.port.waiting = 0;
+    {
+        Screen busy;
+        busy.shown();
+        const auto frame = busy.relay.show(busy.stamp, Bytes(100, 7));
+        check(frame && !busy.host.encoding_room() && !busy.host.record_room(), "a picture still needs its own receipt before another is encoded");
+        busy.answer(frontera::staff_console::Op::ack, *frame);
+        check(busy.host.encoding_room() == busy.host.record_room() && busy.host.record_room(), "the normal size returns after that receipt");
+    }
     check(!it.host.send_console_picture(it.stamp, Bytes(100, 7), it.relay.nonce_of_picture(), it.port.time.monotonic + 400, [&](const auto&) { it.port.waiting = 1; return true; }) && it.host.phase() == TransportPhase::stopping, "the last look at the queue comes after everything else");
 
     // Nothing that comes after the last look can refuse it, and the last look counts.

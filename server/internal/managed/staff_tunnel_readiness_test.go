@@ -27,17 +27,12 @@ type consoleWorld struct {
 	lease     string
 	seq       int64
 	working   string // What the PC names while it is busy.
-	kind      tunnel.Payload
 }
 
 func newConsoleWorld(t *testing.T) *consoleWorld {
-	return newConsoleWorldOf(t, staffTunnelConsolePayload)
-}
-
-func newConsoleWorldOf(t *testing.T, kind tunnel.Payload) *consoleWorld {
 	t.Helper()
 	cfg, relay := defaultTestConfig(t)
-	w := &consoleWorld{t: t, cfg: cfg, relay: relay, clock: newTestTunnelClock(), dev: newTestDeviceIdentity(t), gen: 77, candidate: strings.Repeat("ab", 32), working: strings.Repeat("77", milepostAttemptBytes), kind: kind}
+	w := &consoleWorld{t: t, cfg: cfg, relay: relay, clock: newTestTunnelClock(), dev: newTestDeviceIdentity(t), gen: 77, candidate: strings.Repeat("ab", 32), working: strings.Repeat("77", milepostAttemptBytes)}
 	h, err := newStaffTunnelHandler(cfg, w.clock.Now, w.clock.Mono)
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +45,7 @@ func newConsoleWorldOf(t *testing.T, kind tunnel.Payload) *consoleWorld {
 func (w *consoleWorld) payload(op string, extra map[string]any) map[string]any {
 	made := baseOpPayload(w.cfg.Scope, w.gen, op, RoleTech)
 	if op != "status" && op != "stop" && op != "registration_status" {
-		made["payload"] = w.kind
+		made["payload"] = staffTunnelConsolePayload
 	}
 	maps.Copy(made, extra)
 	return made
@@ -64,7 +59,7 @@ func (w *consoleWorld) post(payload map[string]any) (staffTunnelResponse, map[st
 func (w *consoleWorld) open() *consoleWorld {
 	w.t.Helper()
 	resp, raw := w.post(w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate}))
-	if resp.State != "opened" || resp.Payload != w.kind || resp.CandidateSHA256 != w.candidate {
+	if resp.State != "opened" || resp.Payload != staffTunnelConsolePayload || resp.CandidateSHA256 != w.candidate {
 		w.t.Fatalf("registration_open = %+v", resp)
 	}
 	assertExactJSONKeys(w.t, raw, "protocol", "state", "nonce", "generation", "binding", "lease", "payload", "candidate_sha256")
@@ -85,7 +80,7 @@ func (w *consoleWorld) report(state string, revision int64) (staffTunnelResponse
 	w.t.Helper()
 	w.seq++
 	resp, raw := w.post(w.pollPayload(state, revision, w.seq))
-	if resp.Payload != w.kind || resp.AdmissionRevision != uint64(revision) || resp.ReportSeq != uint64(w.seq) {
+	if resp.Payload != staffTunnelConsolePayload || resp.AdmissionRevision != uint64(revision) || resp.ReportSeq != uint64(w.seq) {
 		w.t.Fatalf("report %s %d = %+v", state, revision, resp)
 	}
 	return resp, raw
@@ -94,7 +89,7 @@ func (w *consoleWorld) report(state string, revision int64) (staffTunnelResponse
 func (w *consoleWorld) status(state, console string) staffTunnelResponse {
 	w.t.Helper()
 	resp, raw := w.post(w.payload("status", nil))
-	if resp.State != state || resp.ConsoleState != console || resp.Payload != w.kind {
+	if resp.State != state || resp.ConsoleState != console || resp.Payload != staffTunnelConsolePayload {
 		w.t.Fatalf("status = %+v, want %s %s", resp, state, console)
 	}
 	if state == "ready" {
@@ -115,163 +110,157 @@ func (w *consoleWorld) connect(revision int64) staffTunnelResponse {
 }
 
 func TestConsoleReadinessIsWhatThePCSays(t *testing.T) {
-	forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
-		w := newConsoleWorldOf(t, kind).open()
-		for _, state := range []string{"checking", "paused", "ordinary", "unverified", "remote", "multiple", "unsupported", "unavailable", "starting", "active", "cleanup"} {
-			resp, raw := w.report(state, 5)
-			assertExactJSONKeys(t, raw, "protocol", "state", "payload", "admission_revision", "report_seq")
-			if resp.State != "registered" {
-				t.Fatalf("poll = %+v", resp)
-			}
-			w.status("waiting", state)
-			if got := w.connect(5); got.State != staffTunnelUnavailableState {
-				t.Fatalf("connect while %s = %+v", state, got)
-			}
+	w := newConsoleWorld(t).open()
+	for _, state := range []string{"checking", "paused", "ordinary", "unverified", "remote", "multiple", "unsupported", "unavailable", "starting", "active", "cleanup"} {
+		resp, raw := w.report(state, 5)
+		assertExactJSONKeys(t, raw, "protocol", "state", "payload", "admission_revision", "report_seq")
+		if resp.State != "registered" {
+			t.Fatalf("poll = %+v", resp)
 		}
-		for _, state := range []string{"prelogon", "locked", "desktop"} {
-			w.report(state, 6)
-			if got := w.status("ready", state); got.Binding != w.dev.bindingHex || got.AdmissionRevision != 6 {
-				t.Fatalf("ready = %+v", got)
-			}
+		w.status("waiting", state)
+		if got := w.connect(5); got.State != staffTunnelUnavailableState {
+			t.Fatalf("connect while %s = %+v", state, got)
 		}
+	}
+	for _, state := range []string{"prelogon", "locked", "desktop"} {
+		w.report(state, 6)
+		if got := w.status("ready", state); got.Binding != w.dev.bindingHex || got.AdmissionRevision != 6 {
+			t.Fatalf("ready = %+v", got)
+		}
+	}
 
-		// It has to say so again and again. Then it counts again at once.
-		w.report("locked", 6)
-		w.clock.Advance(staffTunnelConsoleFreshness - time.Millisecond)
-		w.status("ready", "locked")
-		w.clock.Advance(time.Millisecond)
-		w.status("waiting", "checking")
-		if got := w.connect(6); got.State != staffTunnelUnavailableState {
-			t.Fatalf("connect on an old report = %+v", got)
-		}
-		w.report("locked", 6)
-		w.status("ready", "locked")
+	// It has to say so again and again. Then it counts again at once.
+	w.report("locked", 6)
+	w.clock.Advance(staffTunnelConsoleFreshness - time.Millisecond)
+	w.status("ready", "locked")
+	w.clock.Advance(time.Millisecond)
+	w.status("waiting", "checking")
+	if got := w.connect(6); got.State != staffTunnelUnavailableState {
+		t.Fatalf("connect on an old report = %+v", got)
+	}
+	w.report("locked", 6)
+	w.status("ready", "locked")
 
-		// An old or repeated report says nothing, and it does not keep the registration alive either.
-		expires := w.h.online.expiresAt
-		w.clock.Advance(time.Second)
-		for _, stale := range []map[string]any{w.pollPayload("paused", 6, w.seq), w.pollPayload("paused", 6, w.seq-1), w.pollPayload("paused", 5, w.seq+1)} {
-			if got, _ := w.post(stale); got.State != staffTunnelUnavailableState {
-				t.Fatalf("stale report = %+v", got)
-			}
+	// An old or repeated report says nothing, and it does not keep the registration alive either.
+	expires := w.h.online.expiresAt
+	w.clock.Advance(time.Second)
+	for _, stale := range []map[string]any{w.pollPayload("paused", 6, w.seq), w.pollPayload("paused", 6, w.seq-1), w.pollPayload("paused", 5, w.seq+1)} {
+		if got, _ := w.post(stale); got.State != staffTunnelUnavailableState {
+			t.Fatalf("stale report = %+v", got)
 		}
-		if !w.h.online.expiresAt.Equal(expires) {
-			t.Fatal("a stale report has renewed the registration")
-		}
-		w.status("ready", "locked")
+	}
+	if !w.h.online.expiresAt.Equal(expires) {
+		t.Fatal("a stale report has renewed the registration")
+	}
+	w.status("ready", "locked")
 
-		// A lock report of the older kind neither holds it up nor helps it.
-		legacy := baseOpPayload(w.cfg.Scope, w.gen, "console_locked", "")
-		if got, _ := w.post(legacy); got.State != "locked" {
-			t.Fatalf("console_locked = %+v", got)
-		}
-		w.status("ready", "locked")
-		w.report("paused", 7)
-		w.post(legacy)
-		w.status("waiting", "paused")
-	})
+	// A lock report of the older kind neither holds it up nor helps it.
+	legacy := baseOpPayload(w.cfg.Scope, w.gen, "console_locked", "")
+	if got, _ := w.post(legacy); got.State != "locked" {
+		t.Fatalf("console_locked = %+v", got)
+	}
+	w.status("ready", "locked")
+	w.report("paused", 7)
+	w.post(legacy)
+	w.status("waiting", "paused")
 }
 
 func TestConsoleAndOlderRegistrationsNeverServeEachOther(t *testing.T) {
-	forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
-		// A console registration, and requests of the older kind.
-		w := newConsoleWorldOf(t, kind).open()
-		w.report("locked", 3)
-		without := func(payload map[string]any, names ...string) map[string]any {
-			for _, name := range names {
-				delete(payload, name)
-			}
-			return payload
+	// A console registration, and requests of the older kind.
+	w := newConsoleWorld(t).open()
+	w.report("locked", 3)
+	without := func(payload map[string]any, names ...string) map[string]any {
+		for _, name := range names {
+			delete(payload, name)
 		}
-		for name, payload := range map[string]map[string]any{
-			"poll":    without(w.pollPayload("locked", 3, w.seq+1), "payload", "console_state", "admission_revision", "report_seq"),
-			"connect": without(w.payload("connect", map[string]any{"binding": w.dev.bindingHex}), "payload"),
-		} {
-			if got, _ := w.post(payload); got.State != staffTunnelUnavailableState {
-				t.Fatalf("older %s = %+v", name, got)
-			}
+		return payload
+	}
+	for name, payload := range map[string]map[string]any{
+		"poll":    without(w.pollPayload("locked", 3, w.seq+1), "payload", "console_state", "admission_revision", "report_seq"),
+		"connect": without(w.payload("connect", map[string]any{"binding": w.dev.bindingHex}), "payload"),
+	} {
+		if got, _ := w.post(payload); got.State != staffTunnelUnavailableState {
+			t.Fatalf("older %s = %+v", name, got)
 		}
-		w.status("ready", "locked")
+	}
+	w.status("ready", "locked")
 
-		// The same lease with other parts, or of the other kind.
-		for _, payload := range []map[string]any{
-			w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": strings.Repeat("cd", 32)}),
-			without(w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32)}), "payload"),
-		} {
-			if got, _ := w.post(payload); got.State != staffTunnelUnavailableState {
-				t.Fatalf("another registration under the same nonce = %+v", got)
-			}
+	// The same lease with other parts, or of the other kind.
+	for _, payload := range []map[string]any{
+		w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": strings.Repeat("cd", 32)}),
+		without(w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32)}), "payload"),
+	} {
+		if got, _ := w.post(payload); got.State != staffTunnelUnavailableState {
+			t.Fatalf("another registration under the same nonce = %+v", got)
 		}
+	}
 
-		// An older registration, and requests of the new kind.
-		old := newConsoleWorldOf(t, kind)
-		poll := testStaffTunnelPoll(t, old.h, old.cfg.Scope, old.gen, old.dev)
-		old.lease = poll["lease"].(string)
-		if got, _ := old.post(old.pollPayload("locked", 3, 1)); got.State != staffTunnelUnavailableState {
-			t.Fatalf("console poll on an older lease = %+v", got)
-		}
-		if got, _ := old.post(poll); got.State != "registered" || got.Payload != "" {
-			t.Fatalf("older poll = %+v", got)
-		}
-		if got, _ := old.post(old.pollPayload("locked", 3, 1)); got.State != staffTunnelUnavailableState {
-			t.Fatalf("console poll on an older registration = %+v", got)
-		}
-		if got := old.connect(3); got.State != staffTunnelUnavailableState {
-			t.Fatalf("console connect on an older registration = %+v", got)
-		}
-		got, raw := old.post(old.payload("status", nil))
-		assertExactJSONKeys(t, raw, "protocol", "state", "binding")
-		if got.State != "ready" {
-			t.Fatalf("older status = %+v", got)
-		}
-	})
+	// An older registration, and requests of the new kind.
+	old := newConsoleWorld(t)
+	poll := testStaffTunnelPoll(t, old.h, old.cfg.Scope, old.gen, old.dev)
+	old.lease = poll["lease"].(string)
+	if got, _ := old.post(old.pollPayload("locked", 3, 1)); got.State != staffTunnelUnavailableState {
+		t.Fatalf("console poll on an older lease = %+v", got)
+	}
+	if got, _ := old.post(poll); got.State != "registered" || got.Payload != "" {
+		t.Fatalf("older poll = %+v", got)
+	}
+	if got, _ := old.post(old.pollPayload("locked", 3, 1)); got.State != staffTunnelUnavailableState {
+		t.Fatalf("console poll on an older registration = %+v", got)
+	}
+	if got := old.connect(3); got.State != staffTunnelUnavailableState {
+		t.Fatalf("console connect on an older registration = %+v", got)
+	}
+	got, raw := old.post(old.payload("status", nil))
+	assertExactJSONKeys(t, raw, "protocol", "state", "binding")
+	if got.State != "ready" {
+		t.Fatalf("older status = %+v", got)
+	}
 }
 
 func TestConsoleRequestFieldsAreExact(t *testing.T) {
-	forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
-		w := newConsoleWorldOf(t, kind).open()
-		valid := map[string]map[string]any{
-			"registration_open": w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate}),
-			"poll":              w.pollPayload("locked", 3, 4),
-			"connect":           w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 3}),
-			"progress":          w.payload("progress", map[string]any{"binding": w.dev.bindingHex, "attempt": strings.Repeat("22", 16)}),
+	w := newConsoleWorld(t).open()
+	valid := map[string]map[string]any{
+		"registration_open": w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex, "nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate}),
+		"poll":              w.pollPayload("locked", 3, 4),
+		"connect":           w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 3}),
+		"progress":          w.payload("progress", map[string]any{"binding": w.dev.bindingHex, "attempt": strings.Repeat("22", 16)}),
+	}
+	parses := func(payload map[string]any) bool {
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
 		}
-		parses := func(payload map[string]any) bool {
-			body, err := json.Marshal(payload)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, ok := parseStaffTunnelRequest(body)
-			return ok
+		_, ok := parseStaffTunnelRequest(body)
+		return ok
+	}
+	for op, payload := range valid {
+		if !parses(payload) {
+			t.Fatalf("%s is refused", op)
 		}
-		for op, payload := range valid {
-			if !parses(payload) {
-				t.Fatalf("%s is refused", op)
-			}
-			for name := range payload {
-				less := maps.Clone(payload)
-				delete(less, name)
-				if parses(less) && (op != "progress" || name != "payload") { // That one is a request of the older kind.
-					t.Errorf("%s without %s is accepted", op, name)
-				}
-			}
-			for name, value := range map[string]any{"extra": 1, "payload": "frontera_console_v3", "candidate_sha256": strings.Repeat("0", 64), "console_state": "open", "admission_revision": 0, "report_seq": -1} {
-				more := maps.Clone(payload)
-				more[name] = value
-				if parses(more) {
-					t.Errorf("%s with %s = %v is accepted", op, name, value)
-				}
+		for name := range payload {
+			less := maps.Clone(payload)
+			delete(less, name)
+			if parses(less) && (op != "progress" || name != "payload") { // That one is a request of the older kind.
+				t.Errorf("%s without %s is accepted", op, name)
 			}
 		}
-		// What cleans up and what asks in general is the same for both kinds.
-		for _, op := range []string{"status", "stop", "registration_status", "console_locked"} {
-			payload := baseOpPayload(w.cfg.Scope, w.gen, op, RoleTech)
-			payload["payload"] = kind
-			if parses(payload) {
-				t.Errorf("%s takes a payload", op)
+		for name, value := range map[string]any{"extra": 1, "payload": "frontera_console_v3", "candidate_sha256": strings.Repeat("0", 64), "console_state": "open", "admission_revision": 0, "report_seq": -1} {
+			more := maps.Clone(payload)
+			more[name] = value
+			if parses(more) {
+				t.Errorf("%s with %s = %v is accepted", op, name, value)
 			}
 		}
-	})
+	}
+	// What cleans up and what asks in general is the same for both kinds.
+	for _, op := range []string{"status", "stop", "registration_status", "console_locked"} {
+		payload := baseOpPayload(w.cfg.Scope, w.gen, op, RoleTech)
+		payload["payload"] = staffTunnelConsolePayload
+		if parses(payload) {
+			t.Errorf("%s takes a payload", op)
+		}
+	}
 }
 
 func TestConsoleReservationEndsWithItsNumber(t *testing.T) {
@@ -326,82 +315,79 @@ func TestConsoleReservationEndsWithItsNumber(t *testing.T) {
 }
 
 func TestConsoleSessionCarriesItsPayloadToTheEnd(t *testing.T) {
-	forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
-		w := newConsoleWorldOf(t, kind).open()
-		w.report("prelogon", 9)
-		attempt := w.connect(9).Attempt
-		w.working = attempt
-		launch, _ := w.report("starting", 9)
-		if launch.State != "launch" {
-			t.Fatalf("poll = %+v", launch)
+	w := newConsoleWorld(t).open()
+	w.report("prelogon", 9)
+	attempt := w.connect(9).Attempt
+	w.working = attempt
+	launch, _ := w.report("starting", 9)
+	if launch.State != "launch" {
+		t.Fatalf("poll = %+v", launch)
+	}
+	both := func(op string, extra map[string]any) (staffTunnelResponse, map[string]any) {
+		t.Helper()
+		payload := w.payload(op, extra)
+		older := maps.Clone(payload)
+		delete(older, "payload")
+		if got, _ := w.post(older); got.State != staffTunnelUnavailableState {
+			t.Fatalf("%s without the payload = %+v", op, got)
 		}
-		both := func(op string, extra map[string]any) (staffTunnelResponse, map[string]any) {
-			t.Helper()
-			payload := w.payload(op, extra)
-			older := maps.Clone(payload)
-			delete(older, "payload")
-			if got, _ := w.post(older); got.State != staffTunnelUnavailableState {
-				t.Fatalf("%s without the payload = %+v", op, got)
-			}
-			return w.post(payload)
-		}
-		proved, _ := both("prove", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "signature": w.dev.signHexChallenge(t, launch.Challenge)})
-		if proved.State != "register_required" || proved.Registration.Payload != kind || proved.Registration.AdmissionRevision != 9 {
-			t.Fatalf("prove = %+v %+v", proved, proved.Registration)
-		}
-		host := newTestEndpointKeys(t)
-		registered, _ := both("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "kx": host.kxB64, "sign": host.signB64,
-			"signature": w.dev.signHostRegistration(t, proved.Registration, host.kx, host.sign)})
-		if registered.State != "connected" || registered.Bootstrap.Payload != kind {
-			t.Fatalf("register_host = %+v", registered)
-		}
-		same := map[string]any{"binding": w.dev.bindingHex, "attempt": attempt}
-		if got, _ := both("progress", same); got.State != "authorized" {
-			t.Fatalf("progress = %+v", got)
-		}
+		return w.post(payload)
+	}
+	proved, _ := both("prove", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "signature": w.dev.signHexChallenge(t, launch.Challenge)})
+	if proved.State != "register_required" || proved.Registration.Payload != staffTunnelConsolePayload || proved.Registration.AdmissionRevision != 9 {
+		t.Fatalf("prove = %+v %+v", proved, proved.Registration)
+	}
+	host := newTestEndpointKeys(t)
+	registered, _ := both("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "kx": host.kxB64, "sign": host.signB64,
+		"signature": w.dev.signHostRegistration(t, proved.Registration, host.kx, host.sign)})
+	if registered.State != "connected" || registered.Bootstrap.Payload != staffTunnelConsolePayload {
+		t.Fatalf("register_host = %+v", registered)
+	}
+	same := map[string]any{"binding": w.dev.bindingHex, "attempt": attempt}
+	if got, _ := both("progress", same); got.State != "authorized" {
+		t.Fatalf("progress = %+v", got)
+	}
 
-		// Its keys are known, but it runs only when the PC says so.
-		w.status("waiting", "starting")
-		if launch, _ = w.report("starting", 9); launch.State != "registered" || w.h.attempt == nil {
-			t.Fatalf("poll = %+v", launch)
-		}
-		w.status("waiting", "starting")
-		// From here on the PC itself decides what may be seen. Another number, a pause or an open desktop ends nothing.
-		for _, state := range []string{"active", "ordinary", "paused", "active"} {
-			w.report(state, 12)
-			w.status("waiting", "active")
-		}
-		viewer := newTestEndpointKeys(t)
-		claim := map[string]any{"kx": viewer.kxB64, "sign": viewer.signB64}
-		maps.Copy(claim, same)
-		connected, _ := both("viewer", claim)
-		if connected.State != "connected" || connected.Bootstrap.Payload != kind || connected.Bootstrap.Binding != registered.Bootstrap.Binding {
-			t.Fatalf("viewer = %+v", connected)
-		}
-		challenge, _ := both("challenge_media", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session})
-		if challenge.State != "renewal" {
-			t.Fatalf("challenge_media = %+v", challenge)
-		}
-		if got, _ := both("renew_media", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "signature": w.dev.signHexChallenge(t, challenge.Challenge)}); got.State != "renewed" {
-			t.Fatalf("renew_media = %+v", got)
-		}
-		w.report("ordinary", 13)
-		if got := w.connect(13); got.State != staffTunnelUnavailableState {
-			t.Fatalf("a second session = %+v", got)
-		}
-	})
+	// Its keys are known, but it runs only when the PC says so.
+	w.status("waiting", "starting")
+	if launch, _ = w.report("starting", 9); launch.State != "registered" || w.h.attempt == nil {
+		t.Fatalf("poll = %+v", launch)
+	}
+	w.status("waiting", "starting")
+	// From here on the PC itself decides what may be seen. Another number, a pause or an open desktop ends nothing.
+	for _, state := range []string{"active", "ordinary", "paused", "active"} {
+		w.report(state, 12)
+		w.status("waiting", "active")
+	}
+	viewer := newTestEndpointKeys(t)
+	claim := map[string]any{"kx": viewer.kxB64, "sign": viewer.signB64}
+	maps.Copy(claim, same)
+	connected, _ := both("viewer", claim)
+	if connected.State != "connected" || connected.Bootstrap.Payload != staffTunnelConsolePayload || connected.Bootstrap.Binding != registered.Bootstrap.Binding {
+		t.Fatalf("viewer = %+v", connected)
+	}
+	challenge, _ := both("challenge_media", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session})
+	if challenge.State != "renewal" {
+		t.Fatalf("challenge_media = %+v", challenge)
+	}
+	if got, _ := both("renew_media", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session, "signature": w.dev.signHexChallenge(t, challenge.Challenge)}); got.State != "renewed" {
+		t.Fatalf("renew_media = %+v", got)
+	}
+	w.report("ordinary", 13)
+	if got := w.connect(13); got.State != staffTunnelUnavailableState {
+		t.Fatalf("a second session = %+v", got)
+	}
 }
 
-// The Agent computes the same ones, so they may never move.
+// Fixed plain and FC02 bindings, including separate changes to the revision and installed parts.
 var consoleScopeDigests = map[string]string{
 	"older":          "2bb7c92267d6db2e69faac31ad8d7c98fb6b0f5ce142e816e163b1967a7be0f1",
-	"console":        "00a0e6a62a813da374c46635a4d517f524452eff1cee6f5c4693c02f28b94991",
-	"another number": "95a2a3506cd35a44230fdd8251878ab50c7410a7c239889d2b22c92fe9ebdc8a",
-	"other parts":    "09359cae37128660f2c05ff7a59adfc4a8863d3e1f0b47a64e5612b85bb6a603",
-	"second payload": "4705dc18f5469142e2c945c9a27579e6062e4f1005efd729e4ce8e5cca034c5b",
+	"console":        "4705dc18f5469142e2c945c9a27579e6062e4f1005efd729e4ce8e5cca034c5b",
+	"another number": "6bd8a9df22ed2ccc85bc7fc476f0f957876237187eb32e6afda0b153030420a8",
+	"other parts":    "61162c516dcbf94cd05dc9c7cde0dfb31b8731b57a012f98c6d989539b26f2c3",
 }
 
-// The number and the parts are in the digest that both ends and the relay sign, and the older digest is what it always was.
+// The number and the parts are in the digest that both ends and the relay sign, and the plain digest is unchanged.
 func TestConsoleScopeHasItsOwnDigest(t *testing.T) {
 	scope := staffTunnelScope{staffID: 1, enrollment: Enrollment{Destination: Destination{TenantID: 2, ClientID: 3, AgentID: 4}, Generation: 5, DeviceKeyHash: [32]byte{6}}, sessionID: [16]byte{7}, hardDeadlineMs: 1_800_000_000_000,
 		role: RoleTech, attempt: [16]byte{8}, launchNonce: [32]byte{9}, authorityKey: [32]byte{10}, viewerOrigin: "https://viewer.example.com", hostOrigin: staffTunnelHostOrigin, hostSocketTarget: "wss://relay.example.net"}
@@ -411,10 +397,9 @@ func TestConsoleScopeHasItsOwnDigest(t *testing.T) {
 	seen := map[[32]byte]string{{}: "nothing"}
 	for name, made := range map[string]staffTunnelScope{
 		"older":          scope,
-		"console":        scope.withConsole(tunnel.PayloadConsoleV1, [32]byte{1}, 1),
-		"another number": scope.withConsole(tunnel.PayloadConsoleV1, [32]byte{1}, 2),
-		"other parts":    scope.withConsole(tunnel.PayloadConsoleV1, [32]byte{2}, 1),
-		"second payload": scope.withConsole(tunnel.PayloadConsoleV2, [32]byte{1}, 1),
+		"console":        scope.withConsole(tunnel.PayloadConsoleV2, [32]byte{1}, 1),
+		"another number": scope.withConsole(tunnel.PayloadConsoleV2, [32]byte{1}, 2),
+		"other parts":    scope.withConsole(tunnel.PayloadConsoleV2, [32]byte{2}, 1),
 	} {
 		digest := made.bindingBytes()
 		if other, taken := seen[digest]; taken {
@@ -426,7 +411,8 @@ func TestConsoleScopeHasItsOwnDigest(t *testing.T) {
 		}
 	}
 	for name, made := range map[string]staffTunnelScope{
-		"no parts": scope.withConsole(tunnel.PayloadConsoleV2, [32]byte{}, 1), "no number": scope.withConsole(tunnel.PayloadConsoleV2, [32]byte{1}, 0),
+		"retired payload": scope.withConsole("frontera_console_v1", [32]byte{1}, 1),
+		"no parts":        scope.withConsole(tunnel.PayloadConsoleV2, [32]byte{}, 1), "no number": scope.withConsole(tunnel.PayloadConsoleV2, [32]byte{1}, 0),
 		"no payload": scope.withConsole(tunnel.PayloadNone, [32]byte{1}, 1), "an unknown payload": scope.withConsole("frontera_console_v3", [32]byte{1}, 1),
 	} {
 		if made.valid() || made.bindingBytes() != ([32]byte{}) {
@@ -467,76 +453,72 @@ func (w *consoleWorld) prepare(revision int64) string {
 
 // The keys of a session are registered before it begins. Until the PC says that it runs, whatever changes there still ends it.
 func TestConsoleSessionCanBeTakenBackUntilItRuns(t *testing.T) {
-	forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
-		other := strings.Repeat("66", milepostAttemptBytes)
-		for name, test := range map[string]struct {
-			state    string
-			revision int64
-			working  string
-			lives    bool
-		}{
-			"still starting": {"starting", 5, "", true},
-			"it runs":        {"active", 5, "", true},
-			"it runs, and Windows was unlocked since": {"active", 6, "", true},
-			"unlocked, and it may be shown":           {"desktop", 6, "", false},
-			"unlocked":                                {"ordinary", 6, "", false},
-			"paused":                                  {"paused", 6, "", false},
-			"under another number":                    {"starting", 6, "", false},
-			"another one starts":                      {"starting", 5, other, false},
-			"another one runs":                        {"active", 5, other, false},
-			"it was given up":                         {"locked", 5, "", false},
-			"it is being cleaned":                     {"cleanup", 5, "", false},
-		} {
-			t.Run(name, func(t *testing.T) {
-				w := newConsoleWorldOf(t, kind).open()
-				w.t = t
-				w.prepare(5)
-				if test.working != "" {
-					w.working = test.working
-				}
-				w.report(test.state, test.revision)
-				if (w.h.attempt != nil) != test.lives {
-					t.Fatalf("the session lives: %v", w.h.attempt != nil)
-				}
-				if test.lives {
-					w.status("waiting", test.state)
-				}
-			})
-		}
-	})
+	other := strings.Repeat("66", milepostAttemptBytes)
+	for name, test := range map[string]struct {
+		state    string
+		revision int64
+		working  string
+		lives    bool
+	}{
+		"still starting": {"starting", 5, "", true},
+		"it runs":        {"active", 5, "", true},
+		"it runs, and Windows was unlocked since": {"active", 6, "", true},
+		"unlocked, and it may be shown":           {"desktop", 6, "", false},
+		"unlocked":                                {"ordinary", 6, "", false},
+		"paused":                                  {"paused", 6, "", false},
+		"under another number":                    {"starting", 6, "", false},
+		"another one starts":                      {"starting", 5, other, false},
+		"another one runs":                        {"active", 5, other, false},
+		"it was given up":                         {"locked", 5, "", false},
+		"it is being cleaned":                     {"cleanup", 5, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newConsoleWorld(t).open()
+			w.t = t
+			w.prepare(5)
+			if test.working != "" {
+				w.working = test.working
+			}
+			w.report(test.state, test.revision)
+			if (w.h.attempt != nil) != test.lives {
+				t.Fatalf("the session lives: %v", w.h.attempt != nil)
+			}
+			if test.lives {
+				w.status("waiting", test.state)
+			}
+		})
+	}
 }
 
 // What the PC said before a session ended does not let the next one in, and a late word about the last one never counts for the next.
 func TestConsoleNeedsANewReportAfterEachSession(t *testing.T) {
-	forEachConsole(t, func(t *testing.T, kind tunnel.Payload) {
-		w := newConsoleWorldOf(t, kind).open()
-		w.report("locked", 5)
-		first := w.connect(5).Attempt
-		if launch, _ := w.report("locked", 5); launch.Attempt != first {
-			t.Fatalf("poll = %+v", launch)
-		}
-		if got, _ := w.post(w.payload("stop", map[string]any{"binding": w.dev.bindingHex, "attempt": first})); got.State != "stopped" {
-			t.Fatalf("stop = %+v", got)
-		}
-		w.status("waiting", "checking")
-		if got := w.connect(5); got.State != staffTunnelUnavailableState {
-			t.Fatalf("connect on the old report = %+v", got)
-		}
-		if got, _ := w.post(w.pollPayload("locked", 5, w.seq)); got.State != staffTunnelUnavailableState {
-			t.Fatalf("the old report again = %+v", got)
-		}
-		w.working = first
-		w.report("starting", 5)
-		w.status("waiting", "starting")
-		w.report("locked", 5)
-		second := w.connect(5).Attempt
-		if second == "" || second == first {
-			t.Fatalf("the next one = %q", second)
-		}
-		if late, _ := w.report("starting", 5); late.State != "registered" || late.Attempt != "" {
-			t.Fatalf("a late word about the first one got %+v", late)
-		}
-	})
+	w := newConsoleWorld(t).open()
+	w.report("locked", 5)
+	first := w.connect(5).Attempt
+	if launch, _ := w.report("locked", 5); launch.Attempt != first {
+		t.Fatalf("poll = %+v", launch)
+	}
+	if got, _ := w.post(w.payload("stop", map[string]any{"binding": w.dev.bindingHex, "attempt": first})); got.State != "stopped" {
+		t.Fatalf("stop = %+v", got)
+	}
+	w.status("waiting", "checking")
+	if got := w.connect(5); got.State != staffTunnelUnavailableState {
+		t.Fatalf("connect on the old report = %+v", got)
+	}
+	if got, _ := w.post(w.pollPayload("locked", 5, w.seq)); got.State != staffTunnelUnavailableState {
+		t.Fatalf("the old report again = %+v", got)
+	}
+	w.working = first
+	w.report("starting", 5)
+	w.status("waiting", "starting")
+	w.report("locked", 5)
+	second := w.connect(5).Attempt
+	if second == "" || second == first {
+		t.Fatalf("the next one = %q", second)
+	}
+	if late, _ := w.report("starting", 5); late.State != "registered" || late.Attempt != "" {
+		t.Fatalf("a late word about the first one got %+v", late)
+	}
 }
 
 // Once the PC has named a session, it has taken it. When it then says that it is free again, that session is over and is not offered again.

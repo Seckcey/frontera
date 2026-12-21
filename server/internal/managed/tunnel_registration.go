@@ -591,11 +591,6 @@ func validStaffTunnelOrigins(viewerOrigin, hostOrigin, hostSocketTarget string) 
 	return true
 }
 
-func validStaffTunnelViewerOrigin(origin string) bool {
-	_, host, _, _, ok := parseCanonicalAuthorityEndpoint(origin, "https")
-	return ok && !isInvalidReservedDomain(host)
-}
-
 func validStaffTunnelHostOrigin(origin string) bool {
 	return origin == staffTunnelHostOrigin
 }

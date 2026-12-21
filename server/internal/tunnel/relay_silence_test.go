@@ -537,32 +537,29 @@ func TestConsoleV2EndsWhenTheSilenceIsTooLong(t *testing.T) {
 	}
 }
 
-// The first console payload and plain sessions keep the limits that they have always had.
-func TestOlderSessionsStillEndAfterThreeSeconds(t *testing.T) {
-	for _, payload := range []Payload{PayloadNone, PayloadConsoleV1} {
-		for index, silent := range silences {
-			if silent.name != "viewer, both lanes" && silent.name != "host, both lanes" && silent.name != "everything" {
-				continue
-			}
-			t.Run(string(payload)+"/"+silent.name, func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					w := newSilentWorld(t, payload)
-					for _, end := range []*silentEnd{w.viewer, w.host} {
-						if last := end.leases[len(end.leases)-1]; last.TTLMs < 2_999 || last.TTLMs > 3_000 {
-							t.Fatalf("the last lease of the %s has %d ms", end.role, last.TTLMs)
-						}
-					}
-					w.silence(index, 2500*time.Millisecond)
-					w.wait(4 * time.Second)
-					w.alive("after two and a half seconds")
-					w.silence(index, 3500*time.Millisecond)
-					w.wait(3200 * time.Millisecond)
-					if status := w.sess.Status(time.Now().UTC()); status.State == StateActive {
-						t.Fatalf("after 3.2 s: %+v", status)
-					}
-				})
-			})
+func TestPlainSessionsStillEndAfterThreeSeconds(t *testing.T) {
+	for index, silent := range silences {
+		if silent.name != "viewer, both lanes" && silent.name != "host, both lanes" && silent.name != "everything" {
+			continue
 		}
+		t.Run(silent.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newSilentWorld(t, PayloadNone)
+				for _, end := range []*silentEnd{w.viewer, w.host} {
+					if last := end.leases[len(end.leases)-1]; last.TTLMs < 2_999 || last.TTLMs > 3_000 {
+						t.Fatalf("the last lease of the %s has %d ms", end.role, last.TTLMs)
+					}
+				}
+				w.silence(index, 2500*time.Millisecond)
+				w.wait(4 * time.Second)
+				w.alive("after two and a half seconds")
+				w.silence(index, 3500*time.Millisecond)
+				w.wait(3200 * time.Millisecond)
+				if status := w.sess.Status(time.Now().UTC()); status.State == StateActive {
+					t.Fatalf("after 3.2 s: %+v", status)
+				}
+			})
+		})
 	}
 }
 
@@ -650,53 +647,51 @@ func TestControlLaneTakesWhatHasWaited(t *testing.T) {
 
 // While an ordinary frame waits on a silent line, Stop keeps its three seconds, and the lane is free again when they are over.
 func TestStopIsNotHeldUpByAWaitingWrite(t *testing.T) {
-	for _, payload := range []Payload{PayloadConsoleV1, PayloadConsoleV2} {
-		for _, back := range []bool{false, true} {
-			name := string(payload) + " silent to the end"
-			if back {
-				name = string(payload) + " back in time"
-			}
-			t.Run(name, func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					w := newSilentWorld(t, payload)
-					silent := 9 * time.Second
-					if back {
-						silent = 2500 * time.Millisecond
-					}
-					w.host.control.quiet(0, silent)
-					w.wait(time.Second) // The reply to the next question waits now.
-					w.relay.mu.Lock()
-					writer := w.relay.hubs[w.sess.ID()].lanes[1][0].writerDone
-					w.relay.mu.Unlock()
-					w.viewer.control.sent <- []byte(`{"type":"stop"}`)
-					w.wait(10 * time.Millisecond)
-					if w.viewer.stop == nil || w.sess.CanForward(time.Now().UTC()) {
-						t.Fatal("the viewer does not know that it stops")
-					}
-					w.wait(3*time.Second - 20*time.Millisecond)
-					status := w.sess.Status(time.Now().UTC())
-					if back {
-						if status.State != StateStopped || !status.StopConfirmed || w.viewer.ended == nil || !w.viewer.ended.Confirmed {
-							t.Fatalf("the PC has confirmed it: %+v", status)
-						}
-						return
-					}
-					// The first payload may give up sooner, because its write had three seconds from its own beginning.
-					if status.State != StateStopping && (payload == PayloadConsoleV2 || status.State != StateStopped || status.StopConfirmed) {
-						t.Fatalf("before the time is over: %+v", status)
-					}
-					w.wait(200 * time.Millisecond)
-					if status = w.sess.Status(time.Now().UTC()); status.State != StateStopped || status.StopConfirmed || w.viewer.ended == nil || w.viewer.ended.Confirmed {
-						t.Fatalf("after the time is over: %+v", status)
-					}
-					select {
-					case <-writer:
-					default:
-						t.Fatal("the lane still waits")
-					}
-				})
-			})
+	for _, back := range []bool{false, true} {
+		name := "silent to the end"
+		if back {
+			name = "back in time"
 		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newSilentWorld(t, PayloadConsoleV2)
+				silent := 9 * time.Second
+				if back {
+					silent = 2500 * time.Millisecond
+				}
+				w.host.control.quiet(0, silent)
+				w.wait(time.Second) // The reply to the next question waits now.
+				w.relay.mu.Lock()
+				writer := w.relay.hubs[w.sess.ID()].lanes[1][0].writerDone
+				w.relay.mu.Unlock()
+				w.viewer.control.sent <- []byte(`{"type":"stop"}`)
+				w.wait(10 * time.Millisecond)
+				if w.viewer.stop == nil || w.sess.CanForward(time.Now().UTC()) {
+					t.Fatal("the viewer does not know that it stops")
+				}
+				w.wait(3*time.Second - 20*time.Millisecond)
+				status := w.sess.Status(time.Now().UTC())
+				if back {
+					if status.State != StateStopped || !status.StopConfirmed || w.viewer.ended == nil || !w.viewer.ended.Confirmed {
+						t.Fatalf("the PC has confirmed it: %+v", status)
+					}
+					return
+				}
+
+				if status.State != StateStopping {
+					t.Fatalf("before the time is over: %+v", status)
+				}
+				w.wait(200 * time.Millisecond)
+				if status = w.sess.Status(time.Now().UTC()); status.State != StateStopped || status.StopConfirmed || w.viewer.ended == nil || w.viewer.ended.Confirmed {
+					t.Fatalf("after the time is over: %+v", status)
+				}
+				select {
+				case <-writer:
+				default:
+					t.Fatal("the lane still waits")
+				}
+			})
+		})
 	}
 }
 
@@ -705,7 +700,7 @@ func TestQueuesKeepTheirLimits(t *testing.T) {
 	for _, test := range []struct {
 		payload       Payload
 		queued, burst int
-	}{{PayloadNone, 64, 240}, {PayloadConsoleV1, 64, 240}, {PayloadConsoleV2, 512, 512}} {
+	}{{PayloadNone, 64, 240}, {PayloadConsoleV2, 512, 512}} {
 		for _, role := range []Role{RoleViewer, RoleHost} {
 			lane := newLaneConn(newSilentLine(LaneMedia), role, LaneMedia, test.payload.limits())
 			frames, _, _, _ := laneRateLimits(lane)

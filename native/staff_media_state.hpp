@@ -18,7 +18,6 @@
 namespace frontera::staff_media {
 
 inline constexpr std::size_t max_frame_metadata = 32;
-inline constexpr std::size_t max_early_frames = 1;
 inline constexpr Time max_drain_ms = tunnel_web::drain_ms;
 
 // Aligned with frontera::staff_web::Action for later STA surface integration.
@@ -363,9 +362,6 @@ public:
     std::optional<std::uint64_t> active_post_token() const {
         return active_post_ ? std::optional<std::uint64_t>{active_post_->token} : std::nullopt;
     }
-    std::optional<std::string_view> active_post_wire() const {
-        return active_post_ ? std::optional<std::string_view>{active_post_->wire} : std::nullopt;
-    }
     std::optional<ActivePostInfo> active_post_info() const {
         if (!active_post_) return std::nullopt;
         return ActivePostInfo{
@@ -434,8 +430,6 @@ public:
 
     bool has_deferred_begin_grant() const { return deferred_begin_grant_.has_value(); }
     bool has_deferred_begin_frame() const { return deferred_begin_frame_.has_value(); }
-    bool has_ready_deferred_grant() const { return ready_deferred_grant_.has_value(); }
-    const std::optional<GrantMessage>& ready_deferred_grant() const { return ready_deferred_grant_; }
     std::optional<GrantMessage> take_deferred_grant() {
         return std::exchange(ready_deferred_grant_, std::nullopt);
     }
@@ -503,7 +497,6 @@ public:
     const std::bitset<3>& held_buttons() const { return held_buttons_; }
     bool has_held_input() const { return held_keys_.any() || held_buttons_.any(); }
     std::size_t in_flight_injection_count() const { return in_flight_injections_.size(); }
-    std::size_t pending_work_count() const { return pending_work_tokens_.size(); }
     const StopFacts& stop_facts() const { return facts_; }
 
     bool needs_stop_post() const {

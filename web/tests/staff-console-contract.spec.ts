@@ -487,7 +487,17 @@ test('tiles are one picture like every other, and a new beginning is asked for o
   expect(screen.again()).toBeNull();
 });
 
-test('a silent line takes input away after 1.5 s and the picture after 3 s', () => {
+test('the ordinary desktop uses the same five seconds for the health label and the cover', () => {
+  const line = new ViewerLine(0, null, true);
+  line.painted(100, 1_400);
+  expect(line.look(1_599)).toBe('live');
+  expect(line.look(1_600)).toBe('slow'); // The wait for presentation did not renew the picture.
+  expect(line.next(1_600)).toBe(5_100);
+  expect(line.ordinaryWarningAt(1_600)).toBe(5_100);
+  expect([line.look(5_099), line.look(5_100)]).toEqual(['slow', 'covered']);
+});
+
+test('a silent line takes input away after 1.5 s and a protected picture after 3 s', () => {
   const line = new ViewerLine(1_000);
   expect([line.look(2_499), line.next(1_000)]).toEqual(['live', 2_500]);
   line.painted(2_400, 2_401);

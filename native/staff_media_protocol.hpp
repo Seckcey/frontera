@@ -255,10 +255,6 @@ inline bool valid_scope(const Scope& scope) {
         && scope.attempt != scope.run && scope.attempt != scope.begin_nonce && scope.run != scope.begin_nonce;
 }
 
-inline bool valid_pending_scope(const PendingScope& scope) {
-    return valid_id(scope.attempt) && valid_id(scope.run) && scope.attempt != scope.run;
-}
-
 inline std::optional<Time> parse_wire_integer(std::string_view token, bool allow_zero = false) {
     if (token.empty() || token.size() > 16) return std::nullopt;
     if (token == "0") return allow_zero ? std::optional<Time>{0} : std::nullopt;

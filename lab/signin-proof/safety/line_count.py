@@ -59,6 +59,17 @@ def motion_times(paints, covers, start, end, cycle):
     return length(moving), length(gaps)
 
 
+def picture_log(host, start):
+    """Test observations only. Keep missed receipts distinct from a zero round trip."""
+    receipts = {int(w[1]): int(w[2]) - start for w in map(str.split, host) if w and w[0] == "receipt"}
+    samples = []
+    for line in host:
+        if line.startswith("sample "):
+            number, sent, budget, size, trimmed, recovery, resting, tiles = map(int, line.split()[1:])
+            samples.append([number, sent - start, budget, size, trimmed, recovery, resting, tiles, receipts.get(number)])
+    return samples
+
+
 def count(plan, record, version, revision, browser):
     start = record["Start"]
     view = record["Viewer"]
@@ -72,6 +83,7 @@ def count(plan, record, version, revision, browser):
     if end <= 0:
         raise ValueError("ended before the first observation")
     clean = record["End"] == SIGNED and SIGNED in host and "account complete" in host
+    closing = next((s.split() for s in host if s.startswith("closing ")), None)
     completed = stop and end == plan["duration"]
     keys = view["keys"]
     delivered = set()
@@ -145,6 +157,8 @@ def count(plan, record, version, revision, browser):
                 bursts=sum(a < end for a, _ in plan["windows"]),
                 retry_slots=[sum(s["retry"][i] > 0 for s in slots) for i in (0,1)] if plan["mode"]=="ordered" else None,
                 raw=raw,
+                picture_fields="sequence publish_ms budget_bytes record_bytes trim recovery resting_tile tile_count receipt_ms",
+                picture_log=picture_log(host, start),
                 per_600s=rates, scaled=comparable and end!=600000,
                 rate_omitted=None if comparable else omitted,
                 attempted=len(keys), keyboard_deliveries=len(delivered),
@@ -156,6 +170,9 @@ def count(plan, record, version, revision, browser):
                 host_suspended_ms=length(suspended), interruption_p95_ms=percentile([b-a for a,b in interrupted]),
                 after_burst_p95_ms=percentile(post), stop_confirmed=clean,
                 viewer_end=record["End"], host_end=next(w for w in host if w.startswith("ended ")),
+                screens=sum(w.startswith("screen ") for w in host),
+                viewer_trigger=view.get("trigger"), host_trigger=closing[1] if closing else None,
+                last_permit_gap_ms=int(closing[2]) if closing else None, longest_permit_gap_ms=int(closing[3]) if closing else None,
                 input_ok=not (stale or repeated))
 
 

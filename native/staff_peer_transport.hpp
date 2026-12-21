@@ -153,6 +153,7 @@ public:
 
     std::size_t picture_room(); // The largest picture that may be sent now, or zero.
     std::size_t record_room();  // Console: the same for the whole encrypted record.
+    std::size_t encoding_room(); // A desktop capture can be encoded while a renewal leaves. This is never permission to send.
     std::optional<std::int64_t> send_picture(View picture);
 
     // Console: a switch ends the screen before and its pictures. A screen announces the next one. Then one picture at a time.

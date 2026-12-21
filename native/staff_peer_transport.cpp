@@ -571,13 +571,18 @@ std::optional<staff_console::FrameRef> PeerTransport::offer(staff_console::Messa
 }
 
 bool PeerTransport::upload_busy() {
-    if (payload_ == Payload::console) return !pictures_.empty() || port_.buffered(Lane::media); // One at a time. Neither a switch nor a lease ever waits behind a second one.
     if (pictures_.size() >= 2 || port_.buffered(Lane::media) > max_host_media_bytes) return true;
     return !pictures_.empty() && pictures_.begin()->second.bytes > 8 * 1024;
 }
 
+std::size_t PeerTransport::encoding_room() {
+    return payload_ == Payload::console && forwarding() && sender_ && pictures_.empty() ? budget() : 0;
+}
+
 std::size_t PeerTransport::record_room() {
-    return payload_ == Payload::console && forwarding() && sender_ && !upload_busy() ? console_budget_.limit(port_.now().monotonic) : 0;
+    // One at a time. Neither a switch nor a lease ever waits behind a second picture.
+    const auto room = encoding_room();
+    return room && !port_.buffered(Lane::media) ? room : 0;
 }
 
 std::size_t PeerTransport::picture_room() {

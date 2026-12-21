@@ -1313,7 +1313,6 @@ struct StaffPanelLink::Core {
                 const LinkClosedEvent closed_ev{
                     config_.generation,
                     final_reason,
-                    at,
                     cleanup_overflow_,
                     reason,
                 };

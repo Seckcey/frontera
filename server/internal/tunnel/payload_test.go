@@ -47,14 +47,13 @@ var payloadTimes = []struct {
 	lease, progress, write time.Duration
 }{
 	{PayloadNone, 3 * time.Second, 8 * time.Second, 3 * time.Second},
-	{PayloadConsoleV1, 3 * time.Second, 8 * time.Second, 3 * time.Second},
 	{PayloadConsoleV2, 10 * time.Second, 15 * time.Second, 12 * time.Second},
 }
 
-func TestPayloadIsOneOfThreeAndSignedExactly(t *testing.T) {
+func TestOnlyPlainAndFC02AreAcceptedAndSignedExactly(t *testing.T) {
 	now := testBaseTime()
 	auth, _ := newTestAuthority(t, now)
-	for _, wrong := range []Payload{"frontera_console_v3", "frontera_console", "FRONTERA_CONSOLE_V2", " frontera_console_v2", "frontera_console_v1,frontera_console_v2", "none"} {
+	for _, wrong := range []Payload{"frontera_console_v1", "frontera_console_v3", "frontera_console", "FRONTERA_CONSOLE_V2", " frontera_console_v2", "frontera_console_v1,frontera_console_v2", "none"} {
 		cfg := validConfig(now)
 		cfg.Payload = wrong
 		if _, err := auth.NewSession(cfg, now); !errors.Is(err, ErrInvalidScope) || wrong.Valid() || wrong.Console() {

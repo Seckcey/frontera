@@ -4,7 +4,7 @@
 // Kept in step with native/staff_console_state.hpp by the shared cases.
 
 import {
-  CONSOLE_COVERED_MS, CONSOLE_FIRST_PICTURE_MS, CONSOLE_LOCAL_SETTLE_MS, CONSOLE_OUTSTANDING_MS, CONSOLE_RECOVERY_MS, CONSOLE_REFRESH_MS,
+  CONSOLE_COVERED_MS, DESKTOP_COVERED_MS, CONSOLE_FIRST_PICTURE_MS, CONSOLE_LOCAL_SETTLE_MS, CONSOLE_OUTSTANDING_MS, CONSOLE_RECOVERY_MS, CONSOLE_REFRESH_MS,
   CONSOLE_SLOW_MS, CONSOLE_VIEWER_SETTLE_MS, CONSOLE_VISIBLE_MS, coverageAllows, validScreen, type ConsoleMessage, type ScreenKind, type ScreenStamp,
   type StopCoverage,
 } from './staff-console-records';
@@ -490,9 +490,12 @@ export class ViewerLine {
   #refused = false; // The host has said that it does not listen.
   #typedOn = false; // Somebody could type on this screen.
 
-  constructor(now: number, renewed: number | null = null) {
+  readonly #coverMs: number;
+
+  constructor(now: number, renewed: number | null = null, ordinary = false) {
     this.#fresh = this.#last = now;
     this.#renewed = renewed;
+    this.#coverMs = ordinary ? DESKTOP_COVERED_MS : CONSOLE_COVERED_MS;
   }
 
   // Also after a silence that nobody has looked at meanwhile.
@@ -506,16 +509,16 @@ export class ViewerLine {
   // Presentation only. A late picture does not buy more time, and a pause in
   // renewals alone must not cover pictures which are still fresh.
   ordinaryWarningAt(pausedAt: number): number {
-    return (this.#late ? this.#fresh : pausedAt) + 5_000;
+    return (this.#late ? this.#fresh : pausedAt) + this.#coverMs;
   }
 
   look(now: number): LineLook {
     this.#check(now);
-    if (this.#late) return now - this.#fresh < CONSOLE_COVERED_MS ? 'slow' : 'covered';
+    if (this.#late) return now - this.#fresh < this.#coverMs ? 'slow' : 'covered';
     return this.#heldAt !== null || this.#refused ? 'paused' : 'live';
   }
 
-  // A picture was painted at `at`, and its receipt was sent at `answered`. After a silence the first one is late. The host begins the
+  // A picture was ready at `at`, and its receipt was sent at `answered`. After a silence the first one is late. The host begins the
   // next one only when it has that receipt, so if this one is here soon enough, it is new. After a silence of the renewals it goes the
   // same way, as soon as they are back.
   painted(at: number, answered: number): void {
@@ -539,7 +542,7 @@ export class ViewerLine {
 
   // When one of the answers above changes by itself. Nothing when none of them will.
   next(now: number): number | null {
-    const times = [this.#fresh + CONSOLE_SLOW_MS, this.#fresh + CONSOLE_COVERED_MS, this.#last + CONSOLE_SLOW_MS, (this.#renewed ?? -Infinity) + CONSOLE_SLOW_MS]
+    const times = [this.#fresh + CONSOLE_SLOW_MS, this.#fresh + this.#coverMs, this.#last + CONSOLE_SLOW_MS, (this.#renewed ?? -Infinity) + CONSOLE_SLOW_MS]
       .filter((time) => time > now);
     return times.length ? Math.min(...times) : null;
   }
