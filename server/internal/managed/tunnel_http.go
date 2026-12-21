@@ -26,6 +26,7 @@ const (
 
 type staffTunnelRequest struct {
 	fleet    bool // private registration_open only
+	prepare  bool // private status from Check or Open
 	wakeHint bool // private bridge opts into the extended poll response
 	milepostRequest
 	kx                [staffTunnelKeyBytes]byte
@@ -388,6 +389,13 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 			fieldCount += 2
 		}
 	case "status":
+		if flag, ok := fields["prepare"]; ok {
+			if string(flag) != "true" {
+				return staffTunnelRequest{}, false
+			}
+			request.prepare = true
+			fieldCount++
+		}
 	case "connect":
 		if !unmarshalStaffTunnelHexNonzero(fields["binding"], request.enrollment.DeviceKeyHash[:]) {
 			return staffTunnelRequest{}, false

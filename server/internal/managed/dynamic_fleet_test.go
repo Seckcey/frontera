@@ -475,7 +475,7 @@ func TestWakeReadDeadline(t *testing.T) {
 }
 
 func TestConnectWithWakeBlocked(t *testing.T) {
-	for _, mode := range []string{"pilot", "legacy-bridge", "hint", "expired", "click", "early-click", "slow-open", "late-viewer", "fast-echo", "abandoned", "bridge-downgrade"} {
+	for _, mode := range []string{"pilot", "legacy-bridge", "hint", "expired", "click", "early-click", "slow-open", "late-viewer", "fast-echo", "page", "abandoned", "bridge-downgrade"} {
 		t.Run(mode, func(t *testing.T) {
 			w := newConsoleWorld(t)
 			f, err := newDynamicFleet(w.cfg, w.clock.Now, w.clock.Mono)
@@ -523,13 +523,31 @@ func TestConnectWithWakeBlocked(t *testing.T) {
 				if post(poll, "registered")["wake_pending"] != true {
 					t.Fatal("no fast follow-up")
 				}
+			} else if mode == "page" {
+				poll["wake_hint"] = true
+				if post(poll, "registered")["wake_pending"] != true {
+					t.Fatal("missing initial wake")
+				}
+				post(w.payload("status", nil), "ready")
+				fastThrough := 3
+				for second := 1; second <= fastThrough && second <= 68; second++ {
+					w.clock.Advance(time.Second)
+					poll["report_seq"] = second + 2
+					if post(poll, "registered")["wake_pending"] == true {
+						fastThrough = second + 3
+					}
+				}
+				if fastThrough != 4 {
+					t.Fatalf("page alone caused %d fast polls, want 4", fastThrough)
+				}
+				return
 			} else if mode == "fast-echo" || mode == "abandoned" {
 				poll["wake_hint"] = true
 				if post(poll, "registered")["wake_pending"] != true {
 					t.Fatal("missing demand")
 				}
 				if mode == "abandoned" {
-					post(w.payload("status", nil), "ready")
+					post(w.payload("status", map[string]any{"prepare": true}), "ready")
 					w.clock.Advance(65 * time.Second)
 				} else {
 					w.clock.Advance(time.Second)
@@ -573,7 +591,11 @@ func TestConnectWithWakeBlocked(t *testing.T) {
 				}
 				seq++
 			}
-			post(w.payload("status", nil), "ready")
+			var checkFields map[string]any
+			if click {
+				checkFields = map[string]any{"prepare": true}
+			}
+			post(w.payload("status", checkFields), "ready")
 			if click {
 				// Blocked socket. Simulate the Agent's three-second timer from
 				// each positive reply. Only Open and viewer Connect recheck status.
@@ -602,7 +624,8 @@ func TestConnectWithWakeBlocked(t *testing.T) {
 					}
 					w.clock.Advance(at - elapsed)
 					elapsed = at
-					post(w.payload("status", nil), "ready")
+					post(w.payload("status", checkFields), "ready")
+					checkFields = nil // Viewer Connect rechecks without preparing.
 				}
 			}
 			connect := w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5})

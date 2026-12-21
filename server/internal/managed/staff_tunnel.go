@@ -796,9 +796,8 @@ func (h *StaffTunnelHandler) applyStatus(req staffTunnelRequest) staffTunnelResp
 		if h.online.hinted && resp.State == "ready" {
 			if !now.Before(h.online.fastUntil) {
 				resp.State, resp.ConsoleState, resp.Binding = "waiting", staffTunnelConsoleChecking, ""
-			} else {
-				// Cover the portal's 60 s prepared record plus request transit.
-				// Only status renews this window, never the PC's own polls.
+			} else if req.prepare {
+				// Check and Open cover the 60 s prepared record plus transit.
 				h.online.prepareUntil = now.Add(65 * time.Second)
 			}
 		}
