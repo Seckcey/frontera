@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -88,9 +89,24 @@ class SyntheticFiles:
         self.confirmed = True
 
 
+def check_cli_flags(isolated, no_bytecode):
+    if not isolated or not no_bytecode:
+        raise RuntimeError("The installed identity checker requires isolated Python without bytecode. "
+                           "Run python3 -IB -m unittest discover -s deploy/links on Linux with cryptography.")
+
+
+class IdentityEnvironmentTests(unittest.TestCase):
+    def test_cli_flags_are_explained(self):
+        for isolated, no_bytecode in ((False, True), (True, False), (False, False)):
+            with self.subTest(isolated=isolated, no_bytecode=no_bytecode):
+                with self.assertRaisesRegex(RuntimeError, "python3 -IB"):
+                    check_cli_flags(isolated, no_bytecode)
+
+
 class IdentityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        check_cli_flags(sys.flags.isolated, sys.dont_write_bytecode)
         cls.a = {kind: make_batch(kind, START) for kind in ("client", "server")}
         cls.b = {kind: make_batch(kind, START + timedelta(days=20)) for kind in ("client", "server")}
 

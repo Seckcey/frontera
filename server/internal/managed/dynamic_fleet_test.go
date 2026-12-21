@@ -64,9 +64,26 @@ func TestDynamicFleet(t *testing.T) {
 		t.Fatal("no wake")
 	}
 	defer release()
-	if again, _ := f.subscribe(dest.AgentID, key[:]); again != nil {
-		t.Fatal("duplicate waiter")
+	if bad, _ := f.subscribe(dest.AgentID, []byte("bad")); bad != nil {
+		t.Fatal("invalid key replaced the authenticated waiter")
 	}
+	select {
+	case <-wake.cancel:
+		t.Fatal("invalid key cancelled the existing socket")
+	default:
+	}
+	next, releaseNext := f.subscribe(dest.AgentID, key[:])
+	if next == nil || next == wake {
+		t.Fatal("stale socket blocked authenticated replacement")
+	}
+	defer releaseNext()
+	select {
+	case <-wake.cancel:
+	default:
+		t.Fatal("two linked waiters")
+	}
+	release() // Late cleanup of the old connection must not remove its successor.
+	wake = next
 	w.clock.Advance(65 * time.Second)
 	raw, _ := json.Marshal(w.payload("status", nil))
 	req, ok := parseStaffTunnelRequest(raw)
@@ -299,6 +316,11 @@ func TestIdleFallbackAndPilotIsolation(t *testing.T) {
 }
 
 func TestFleetCapacityAndRecovery(t *testing.T) {
+	t.Run("pilot", func(t *testing.T) { testFleetCapacity(t, false) })
+	t.Run("fleet", func(t *testing.T) { testFleetCapacity(t, true) })
+}
+
+func testFleetCapacity(t *testing.T, fleet bool) {
 	cfg, _ := defaultTestConfig(t)
 	clock := newTestTunnelClock()
 	f, err := newDynamicFleet(cfg, clock.Now, clock.Mono)
@@ -310,8 +332,13 @@ func TestFleetCapacityAndRecovery(t *testing.T) {
 	for i := 0; i <= fleetDevices; i++ {
 		scope := cfg.Scope
 		scope.Destination.AgentID += int64(i)
-		scope.StaffID += StaffID(i)
+		if fleet {
+			scope.StaffID += StaffID(i)
+		}
 		open := baseOpPayload(scope, 1, "registration_open", "")
+		if fleet {
+			open["fleet"], open["candidate_sha256"], open["payload"] = true, dev.bindingHex, tunnel.PayloadConsoleV2
+		}
 		open["nonce"], open["public_key"] = dev.bindingHex, dev.pubHex
 		got, _ := postStaffTunnel(t, f, open)
 		if i == fleetDevices {
@@ -325,12 +352,18 @@ func TestFleetCapacityAndRecovery(t *testing.T) {
 		}
 		poll := baseOpPayload(scope, 1, "poll", "")
 		poll["lease"], poll["public_key"] = got.Lease, dev.pubHex
+		if fleet {
+			poll["payload"], poll["console_state"], poll["admission_revision"], poll["report_seq"] = open["payload"], "desktop", 1, 1
+		}
 		if got, _ := postStaffTunnel(t, f, poll); got.State != "registered" {
 			t.Fatal("poll", i)
 		}
 		if i <= fleetSessions {
 			connect := baseOpPayload(scope, 1, "connect", RoleAdmin)
 			connect["binding"] = dev.bindingHex
+			if fleet {
+				connect["payload"], connect["admission_revision"] = open["payload"], 1
+			}
 			expected := "pending"
 			if i == fleetSessions {
 				expected = "unavailable"
@@ -340,11 +373,157 @@ func TestFleetCapacityAndRecovery(t *testing.T) {
 			}
 		}
 	}
-	clock.Advance(2 * time.Minute)
+	if fleet {
+		clock.Advance(fleetOnlineLifetime)
+	} else {
+		clock.Advance(2 * time.Minute)
+	}
 	f.sweepOnce(true)
 	f.sweepOnce(true)
 	if !f.Ready() || fleetDeviceCount(f) != 0 || len(f.cfg.slots) != 0 {
 		t.Fatal("expired fleet never reclaimed")
+	}
+}
+
+func TestWakeMissingSourceUsesGlobalLimit(t *testing.T) {
+	f := &DynamicFleet{handshakes: make(map[netip.Addr]int)}
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	ip, ok := wakeSource(req)
+	if !ok {
+		t.Fatal("missing optional source")
+	}
+	for i := range fleetHandshakes {
+		if !f.reserveWake(ip) {
+			t.Fatalf("missing source capped at %d", i)
+		}
+	}
+	if f.reserveWake(ip) || len(f.handshakes) != 0 {
+		t.Fatal("incorrect global accounting")
+	}
+	for range fleetHandshakes {
+		f.releaseWake(ip)
+	}
+	if f.pending != 0 || len(f.handshakes) != 0 {
+		t.Fatal("capacity leak")
+	}
+	req.RemoteAddr = "192.0.2.1:1234"
+	if _, ok := wakeSource(req); ok {
+		t.Fatal("non-proxy accepted")
+	}
+}
+
+func TestWakeReadDeadline(t *testing.T) {
+	w := newConsoleWorld(t)
+	f, err := newDynamicFleet(w.cfg, w.clock.Now, w.clock.Mono)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Shutdown(context.Background())
+	srv := httptest.NewUnstartedServer(nil)
+	host := srv.Listener.Addr().String()
+	done := make(chan struct{})
+	handler := f.HostHandler(http.NotFoundHandler(), host)
+	srv.Config.Handler = http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		handler.ServeHTTP(rw, r)
+	})
+	srv.Start()
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws://"+host+tunnel.PathWake, &websocket.DialOptions{
+		HTTPClient: srv.Client(), HTTPHeader: http.Header{"Origin": {w.cfg.HostOrigin}}, CompressionMode: websocket.CompressionDisabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if _, _, err = c.Read(ctx); err == nil || ctx.Err() != nil {
+		t.Fatal("silent handshake held past one-second read budget")
+	}
+	// The client can see EOF before the server runs its deferred release.
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("handler did not finish within deadline")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pending != 0 {
+		t.Fatal("handshake slot not released")
+	}
+}
+
+func TestConnectWithWakeBlocked(t *testing.T) {
+	for _, mode := range []string{"pilot", "legacy-bridge", "hint", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			w := newConsoleWorld(t)
+			f, err := newDynamicFleet(w.cfg, w.clock.Now, w.clock.Mono)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Shutdown(context.Background())
+			post := func(p map[string]any, want string) map[string]any {
+				t.Helper()
+				r, raw := postStaffTunnel(t, f, p)
+				if r.State != want {
+					t.Fatalf("%s = %s, want %s", p["op"], r.State, want)
+				}
+				return raw
+			}
+			open := w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex,
+				"nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate})
+			if mode != "pilot" {
+				open["fleet"] = true
+			}
+			w.lease = post(open, "opened")["lease"].(string)
+			post(w.pollPayload("desktop", 5, 1), "registered")
+			w.clock.Advance(4 * time.Second)
+			post(w.payload("status", nil), "waiting")
+			poll := w.pollPayload("desktop", 5, 2)
+			if mode == "hint" || mode == "expired" {
+				poll["wake_hint"] = true
+				w.clock.Advance(51 * time.Second)
+				if mode == "expired" {
+					w.clock.Advance(9 * time.Second)
+				}
+				post(w.pollPayload("desktop", 5, 1), "unavailable")
+				if post(poll, "registered")["wake_pending"] != (mode == "hint") {
+					t.Fatal("missing or expired demand")
+				}
+			} else {
+				if mode != "pilot" {
+					w.clock.Advance(51 * time.Second)
+				}
+				if len(post(poll, "registered")) != 5 {
+					t.Fatal("legacy reply changed")
+				}
+			}
+			post(w.payload("status", nil), "ready")
+			connect := w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5})
+			if mode == "pilot" {
+				other := maps.Clone(connect)
+				other["user_id"] = w.cfg.Scope.StaffID + 1
+				post(other, "unavailable")
+			}
+			attempt := post(connect, "pending")["attempt"]
+			w.clock.Advance(time.Second)
+			launch := post(w.pollPayload("desktop", 5, 3), "launch")
+			if launch["attempt"] != attempt {
+				t.Fatal("lost launch")
+			}
+			prove := w.payload("prove", map[string]any{"attempt": attempt, "public_key": w.dev.pubHex, "signature": w.dev.signHexChallenge(t, launch["challenge"].(string))})
+			proved, _ := postStaffTunnel(t, f, prove)
+			if proved.State != "register_required" || proved.Registration == nil {
+				t.Fatal("missing host registration")
+			}
+			host := newTestEndpointKeys(t)
+			post(w.payload("register_host", map[string]any{"public_key": w.dev.pubHex, "attempt": attempt, "session": proved.Session,
+				"kx": host.kxB64, "sign": host.signB64, "signature": w.dev.signHostRegistration(t, proved.Registration, host.kx, host.sign)}), "connected")
+			viewer := newTestEndpointKeys(t)
+			post(w.payload("viewer", map[string]any{"binding": w.dev.bindingHex, "attempt": attempt,
+				"kx": viewer.kxB64, "sign": viewer.signB64}), "connected")
+		})
 	}
 }
 

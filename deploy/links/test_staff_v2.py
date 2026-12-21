@@ -70,6 +70,56 @@ class StaffV2RendererTests(unittest.TestCase):
         self.links = make_links()
         self.config = make_config()
 
+    def test_fleet_build_checks_msi_wake_target(self):
+        check = runpy.run_path(str(RENDERER.with_name("check_fleet_build.py")))["check_build"]
+        config = self.config | {"dynamic_fleet": True}
+        expected = config["host_socket_target"]
+        def verify(targets, raw=json.dumps(config).encode()):
+            check(raw, targets)
+
+        verify([expected])
+        for targets in ([], [expected, expected], [expected + ":8443"], ["wss://other.relay.test"],
+                        [expected + "/"], [expected.upper()], ["[WAKE]"]):
+            with self.subTest(targets=targets), self.assertRaises(ValueError):
+                verify(targets)
+        with self.assertRaises(ValueError):
+            verify([expected], json.dumps(self.config).encode())
+        with self.assertRaises(ValueError):
+            verify([expected], b'{"host_socket_target":"wss://wrong.test",' + json.dumps(config).encode()[1:])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows MSI database")
+    def test_fleet_build_reads_finished_database(self):
+        import ctypes
+
+        # Only a synthetic Registry table. No product, actions or installation.
+        package = self.root / "fixture.msi"
+        msi = ctypes.WinDLL("msi.dll")
+        db = ctypes.c_uint()
+        self.assertEqual(msi.MsiOpenDatabaseW(str(package), ctypes.c_void_p(3), ctypes.byref(db)), 0)
+        try:
+            for sql in (
+                "CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, "
+                "`Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Value` CHAR(255) PRIMARY KEY `Registry`)",
+                "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`) VALUES "
+                "('regWakeTarget', 2, 'SOFTWARE\\8WestIT\\Agent', 'FronteraWakeTarget', 'wss://host.relay.test')",
+            ):
+                view = ctypes.c_uint()
+                self.assertEqual(msi.MsiDatabaseOpenViewW(db, sql, ctypes.byref(view)), 0)
+                try:
+                    self.assertEqual(msi.MsiViewExecute(view, 0), 0)
+                finally:
+                    msi.MsiCloseHandle(view)
+            self.assertEqual(msi.MsiDatabaseCommit(db), 0)
+        finally:
+            msi.MsiCloseHandle(db)
+        script = RENDERER.with_name("check_fleet_build.py")
+        for host, status in (("host", 0), ("other", 1)):
+            config = self.config | {"dynamic_fleet": True, "host_socket_target": f"wss://{host}.relay.test"}
+            plan = self.json_file(host + ".json", config)
+            result = subprocess.run([sys.executable, "-IB", script, plan, package], capture_output=True)
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertNotIn(b".relay.test", result.stdout + result.stderr)
+
     def json_file(self, name, value, mode=0o600):
         path = self.root / name
         path.write_text(json.dumps(value), encoding="ascii")

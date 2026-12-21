@@ -523,11 +523,35 @@ class StagedLinkFiles:
         assert os.path.samestat(os.fstat(self.base), self.base_info)
 
 
+def check_test_checkout(tool):
+    # Run the actual trust checks before creating batches or changing the umask.
+    try:
+        with ExitStack() as stack:
+            tool.trusted_siblings(stack).confirm()
+    except (tool.PrepareError, OSError) as exc:
+        raise RuntimeError(
+            "Run python3 -IB from a trusted checkout. Tools and ancestors must be owned by root or "
+            "the test user. Tools and non-sticky directories must not be group- or world-writable. "
+            "Use a private checkout under sticky /tmp. Trust check failed: " + str(exc)
+        ) from exc
+
+
+class PrepareEnvironmentTests(unittest.TestCase):
+    def test_unsafe_checkout_explains_ancestry(self):
+        tool = load_prepare_links_module()
+        with mock.patch.object(tool, "trusted_siblings", side_effect=tool.PrepareError("unsafe or changed directory ancestry")):
+            with self.assertRaisesRegex(RuntimeError, "non-sticky.*group.*writable"):
+                check_test_checkout(tool)
+
+
 class PrepareLinksTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if sys.platform != "linux" or sys.version_info < (3, 12) or os.geteuid() == 0:
             raise unittest.SkipTest("requires non-root Linux Python 3.12+")
+        tool = load_prepare_links_module()
+        tool.check_environment()
+        check_test_checkout(tool)
         cls._old_umask = os.umask(0o077)
         cls._scratch_obj = tempfile.TemporaryDirectory(prefix="frontera-prepare-links-", dir="/tmp")
         cls.scratch = Path(cls._scratch_obj.name)

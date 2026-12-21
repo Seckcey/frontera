@@ -25,7 +25,8 @@ const (
 )
 
 type staffTunnelRequest struct {
-	fleet bool // private registration_open only
+	fleet    bool // private registration_open only
+	wakeHint bool // private bridge opts into the extended poll response
 	milepostRequest
 	kx                [staffTunnelKeyBytes]byte
 	sign              [staffTunnelKeyBytes]byte
@@ -59,6 +60,7 @@ type staffTunnelResponse struct {
 	ConsoleState      string                           `json:"console_state,omitempty"`
 	AdmissionRevision uint64                           `json:"admission_revision,omitempty"`
 	ReportSeq         uint64                           `json:"report_seq,omitempty"`
+	WakePending       *bool                            `json:"wake_pending,omitempty"`
 }
 
 func staffTunnelLeaseDeviceOp(op string) bool {
@@ -330,6 +332,13 @@ func parseStaffTunnelRequest(body []byte) (staffTunnelRequest, bool) {
 			}
 			fieldCount++
 		case "poll":
+			if flag, ok := fields["wake_hint"]; ok {
+				if string(flag) != "true" {
+					return staffTunnelRequest{}, false
+				}
+				request.wakeHint = true
+				fieldCount++
+			}
 			request.admissionRevision = uint64(positiveMilepostID(fields["admission_revision"]))
 			request.reportSeq = uint64(positiveMilepostID(fields["report_seq"]))
 			if !unmarshalStaffTunnelString(fields["console_state"], &request.consoleState) || !validStaffTunnelConsoleState(request.consoleState) ||

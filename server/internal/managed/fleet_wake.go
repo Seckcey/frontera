@@ -43,7 +43,13 @@ func (h *StaffTunnelHandler) wakeForStatus(ctx context.Context, req staffTunnelR
 	}
 	h.mu.Lock()
 	w := h.wake
-	if w == nil || h.online == nil || h.online.superseded || req.enrollment.Generation != h.online.enrollment.Generation || h.attempt != nil {
+	if h.online == nil || !h.online.fleet || h.online.superseded || req.enrollment.Generation != h.online.enrollment.Generation || h.attempt != nil {
+		h.mu.Unlock()
+		return
+	}
+	now := h.now()
+	h.online.demandUntil = now.Add(fleetIdleInterval)
+	if w == nil {
 		h.mu.Unlock()
 		return
 	}
@@ -51,7 +57,7 @@ func (h *StaffTunnelHandler) wakeForStatus(ctx context.Context, req staffTunnelR
 		close(w.demand)
 		w.requested = true
 	}
-	fresh := h.online.report.fresh(h.now())
+	fresh := h.online.report.fresh(now)
 	h.mu.Unlock()
 	if !fresh {
 		select {
@@ -72,7 +78,7 @@ func (f *DynamicFleet) subscribe(id int64, key []byte) (*fleetWake, func()) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed || d.online == nil || !d.online.fleet || d.online.superseded || !d.now().Before(d.online.expiresAt) || d.wake != nil || d.attempt != nil || !d.online.payload.Console() {
+	if d.closed || d.online == nil || !d.online.fleet || d.online.superseded || !d.now().Before(d.online.expiresAt) || d.attempt != nil || !d.online.payload.Console() {
 		return nil, nil
 	}
 	want := sha256.Sum256([]byte("frontera-wake-v1\n" + hex.EncodeToString(d.online.lease[:])))
@@ -80,6 +86,11 @@ func (f *DynamicFleet) subscribe(id int64, key []byte) (*fleetWake, func()) {
 		return nil, nil
 	}
 	w := &fleetWake{demand: make(chan struct{}), report: make(chan struct{}), cancel: make(chan struct{})}
+	d.closeWakeLocked() // Only after checking the live lease and key.
+	if d.now().Before(d.online.demandUntil) {
+		close(w.demand)
+		w.requested = true
+	}
 	d.wake = w
 	return w, func() {
 		d.mu.Lock()
@@ -91,7 +102,7 @@ func (f *DynamicFleet) subscribe(id int64, key []byte) (*fleetWake, func()) {
 }
 
 // The private loopback proxy rebuilds this one header from the edge IP
-// after deleting all caller headers. Direct loopback uses a single bucket.
+// after deleting all caller headers. An absent source counts only against the total.
 func wakeSource(r *http.Request) (netip.Addr, bool) {
 	peer, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil || !peer.Addr().IsLoopback() {
@@ -99,7 +110,7 @@ func wakeSource(r *http.Request) (netip.Addr, bool) {
 	}
 	ips := r.Header.Values("X-Frontera-Wake-Source")
 	if len(ips) == 0 {
-		return peer.Addr().Unmap(), true
+		return netip.Addr{}, true
 	}
 	ip, err := netip.ParseAddr(ips[0])
 	if len(ips) != 1 || err != nil || ip.Zone() != "" {
@@ -128,7 +139,9 @@ func (f *DynamicFleet) reserveWake(ip netip.Addr) bool {
 		return false
 	}
 	f.pending++
-	f.handshakes[ip]++
+	if ip.IsValid() {
+		f.handshakes[ip]++
+	}
 	return true
 }
 
@@ -136,6 +149,9 @@ func (f *DynamicFleet) releaseWake(ip netip.Addr) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pending--
+	if !ip.IsValid() {
+		return
+	}
 	f.handshakes[ip]--
 	if f.handshakes[ip] == 0 {
 		delete(f.handshakes, ip)
@@ -205,7 +221,7 @@ func (f *DynamicFleet) acceptWake(rw http.ResponseWriter, r *http.Request) (*web
 		return nil, nil, nil
 	}
 	conn.SetReadLimit(40)
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
 	kind, b, err := conn.Read(ctx)
 	if err == nil && kind == websocket.MessageBinary && len(b) == 40 {

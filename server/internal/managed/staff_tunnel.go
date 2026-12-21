@@ -52,6 +52,7 @@ type staffTunnelOnline struct {
 	expiresAt    time.Time
 	superseded   bool
 	awaitingPoll bool
+	demandUntil  time.Time                // A status request lives only on this fleet lease.
 	report       staffTunnelConsoleReport // Only of a console registration.
 }
 
@@ -691,12 +692,13 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 			awaitingPoll:         !req.payload.Console() && h.consoleLocked(now, req.enrollment.Generation),
 		}
 		h.pendingLease = nil
+		resp := h.registeredLocked(req, now)
 		if req.payload.Console() {
 			_, _ = h.acceptConsoleReportLocked(now, req)
 		}
 		h.mu.Unlock()
 		h.runRetireWork(work)
-		return registeredStaffTunnelResponse(req)
+		return resp
 	}
 	if h.online.superseded || !h.online.matches(req.enrollment, req.lease) || h.online.payload != req.payload {
 		h.mu.Unlock()
@@ -714,6 +716,7 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 	}
 	h.online.expiresAt = now.Add(h.online.onlineLifetime())
 	h.signalReportLocked()
+	resp := h.registeredLocked(req, now)
 	h.online.awaitingPoll = h.consoleLocked(now, req.enrollment.Generation)
 	cur := h.attempt
 	if !h.online.awaitingPoll && cur != nil && cur.phase == attemptPhaseLaunch &&
@@ -735,11 +738,18 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 	h.mu.Unlock()
 	h.runRetireWork(work)
 	h.runRetireWork(ended)
-	return registeredStaffTunnelResponse(req)
+	return resp
 }
 
-func registeredStaffTunnelResponse(req staffTunnelRequest) staffTunnelResponse {
+// Only an in-order, authenticated poll answers demand. Old bridges require
+// the original exact field set, even on a fleet registration.
+func (h *StaffTunnelHandler) registeredLocked(req staffTunnelRequest, now time.Time) staffTunnelResponse {
 	resp := staffTunnelResponse{State: "registered"}
+	if h.online.fleet && req.wakeHint {
+		pending := h.attempt == nil && now.Before(h.online.demandUntil)
+		resp.WakePending = &pending
+	}
+	h.online.demandUntil = time.Time{}
 	if req.payload.Console() {
 		resp.Payload, resp.AdmissionRevision, resp.ReportSeq = req.payload, req.admissionRevision, req.reportSeq
 	}
@@ -813,7 +823,8 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 			h.runRetireWork(genWork)
 			return unavailable
 		}
-		if req.enrollment != h.online.enrollment || h.attempt != nil || h.online.awaitingPoll ||
+		if (!h.online.fleet && req.actor != h.scope.StaffID) ||
+			req.enrollment != h.online.enrollment || h.attempt != nil || h.online.awaitingPoll ||
 			h.consoleLocked(now, req.enrollment.Generation) || h.online.payload != req.payload {
 			h.mu.Unlock()
 			return unavailable
@@ -1675,6 +1686,9 @@ func (h *StaffTunnelHandler) sanitizeResponse(req staffTunnelRequest, resp staff
 		return sanitizeStaffTunnelLeaseResponse(req, resp, unavailable)
 	}
 	if resp.Lease != "" || resp.Nonce != "" || resp.Generation != 0 || resp.RetiredGeneration != 0 {
+		return unavailable
+	}
+	if resp.WakePending != nil && (h.slots == nil || !req.wakeHint || req.op != "poll" || !req.payload.Console() || resp.State != "registered") {
 		return unavailable
 	}
 	taken, ok := takeConsoleFields(req, &resp)

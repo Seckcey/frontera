@@ -119,8 +119,10 @@ func takeConsoleFields(req staffTunnelRequest, resp *staffTunnelResponse) (staff
 		ConsoleState:      resp.ConsoleState,
 		AdmissionRevision: resp.AdmissionRevision,
 		ReportSeq:         resp.ReportSeq,
+		WakePending:       resp.WakePending,
 	}
 	resp.Payload, resp.ConsoleState, resp.AdmissionRevision, resp.ReportSeq = "", "", 0, 0
+	resp.WakePending = nil
 	if resp.CandidateSHA256 != "" {
 		return staffTunnelResponse{}, false
 	}
@@ -149,5 +151,6 @@ func (r staffTunnelResponse) withConsoleFields(taken staffTunnelResponse) staffT
 		return r
 	}
 	r.Payload, r.ConsoleState, r.AdmissionRevision, r.ReportSeq = taken.Payload, taken.ConsoleState, taken.AdmissionRevision, taken.ReportSeq
+	r.WakePending = taken.WakePending
 	return r
 }
