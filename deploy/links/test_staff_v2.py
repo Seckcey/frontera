@@ -171,6 +171,18 @@ class StaffV2RendererTests(unittest.TestCase):
         }
         self.assertIn("req.fhdr(Host) -m str staff.portal.io", render("gateway", boundary_links, boundary_cfg))
 
+    def test_fleet_wake_is_host_only(self):
+        config = {**make_config(), "dynamic_fleet": True}
+        gw = render("gateway", config=config)
+        head, host = gw.split("listen host")
+        self.assertNotIn("/frontera/v2/wake", head)
+        self.assertIn("/frontera/v2/wake", host)
+        self.assertNotIn("/frontera/v2/wake", render("milepost", config=config))
+        self.assertIn("maxconn 2176", host)
+        self.assertIn("req.hdr_ip(CF-Connecting-IP) if wake_request", host)
+        self.assertLess(host.index("del-header ^.*$"), host.index("set-header X-Frontera-Wake-Source"))
+        self.assertNotIn("X-Frontera-Wake-Source", head)
+
     def test_exact_route_acls_headers_and_tls_directives(self):
         gw = render("gateway")
         mp = render("milepost")
@@ -235,7 +247,8 @@ class StaffV2RendererTests(unittest.TestCase):
         ):
             for needle in (
                 bind_line,
-                "unless { method GET } { url -m str /frontera/v2/control /frontera/v2/media }",
+                "unless { method GET } { url -m str /frontera/v2/control /frontera/v2/media"
+                + (" /frontera/v2/wake" if section == host_sec else "") + " }",
                 f"unless {{ req.fhdr_cnt(Host) eq 1 }} {{ req.fhdr(Host) -m str {host_val} }}",
                 f"unless {{ req.fhdr_cnt(Origin) eq 1 }} {{ req.fhdr(Origin) -m str {origin_val} }}",
                 "unless { req.ver -m str 1.1 }",

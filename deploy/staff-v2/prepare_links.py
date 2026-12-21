@@ -619,7 +619,9 @@ def validate_links_and_config(links_raw, config_raw, mp_receipt):
                 "links client_sha256 does not match milepost-staff receipt leaf")
     require(len(set(link_ports)) == len(link_ports), "links ports must be distinct")
 
-    config = exact_fields(parse_strict_json(config_raw), *CONFIG_KEYS, label="unexpected gateway config members")
+    config = parse_strict_json(config_raw)
+    optional = ("dynamic_fleet",) if isinstance(config, dict) and type(config.get("dynamic_fleet")) is bool else ()
+    config = exact_fields(config, *CONFIG_KEYS, *optional, label="unexpected gateway config members")
     for key in SCOPE_KEYS:
         require(type(config[key]) is int and 1 <= config[key] <= MAX_INT64, "invalid scope identifier")
     secret_parts = canonical_parts(config["secret_file"])
