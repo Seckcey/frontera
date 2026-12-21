@@ -36,6 +36,15 @@ inline constexpr double join_ms = 12'000, first_frame_ms = 8'000, outstanding_fr
 // nobody can take it out any more, and the line has `picture_leaves_ms` to take it.
 inline constexpr double hand_over_ms = 30, picture_leaves_ms = staff_console::timing::outstanding_ms;
 inline constexpr std::int64_t pilot_lifetime_ms = 30 * 60 * 1'000;
+inline constexpr std::int64_t renewable_expiry = 253'402'300'799'000;
+constexpr bool accepts_expiry(Payload type, std::int64_t expiry, std::int64_t now) {
+    return now > 0 && expiry > now && (expiry - now <= pilot_lifetime_ms ||
+        (type == Payload::console && expiry == renewable_expiry));
+}
+static_assert(accepts_expiry(Payload::console, renewable_expiry, 1));
+static_assert(!accepts_expiry(Payload::pictures, renewable_expiry, 1));
+static_assert(!accepts_expiry(Payload::console, renewable_expiry - 1, 1));
+static_assert(accepts_expiry(Payload::pictures, pilot_lifetime_ms + 1, 1));
 inline constexpr std::size_t max_control_buffered = 65'536, max_media_buffered = 1'048'576;
 inline constexpr std::size_t early_packets = 4, early_packet_bytes = 2'048, early_total_bytes = 4'096;
 inline constexpr char fixed_host_origin[] = "https://frontera-host.invalid";

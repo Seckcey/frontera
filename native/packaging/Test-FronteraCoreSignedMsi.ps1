@@ -34,7 +34,7 @@ function Open-PinnedCoreMsi([string]$Path, [string]$Pin) {
     $stream = [Frontera.Packaging.NativeReview]::OpenPublisherEvidenceFile($Path)
     $held.Add($stream)
     [Frontera.Packaging.PackageAudit]::RequireOrdinaryFile($stream, $Path)
-    if ($stream.Length -le 0 -or $stream.Length -ge $(if ($Console) { 60000000 } else { 30000000 })) { throw 'The MSI size must be below 30,000,000 bytes.' }
+    if ($stream.Length -le 0 -or $stream.Length -ge 30000000) { throw 'The MSI size must be below 30,000,000 bytes.' }
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
@@ -117,15 +117,19 @@ function Assert-CoreMsiShape([string]$Path) {
         $expected = @(
             'EightWestAgentExe|EightWestAgent.exe|cmpAgentExe',
             'SharpSnmpLibDll|SharpSnmpLib.dll|cmpSharpSnmpLib',
-            'RustDeskSetup|rustdesk-setup.exe|cmpRustDeskSetup',
+            'FronteraExe|Frontera.exe|cmpFronteraHost',
+            'FronteraDll|BouncyCastle.Cryptography.dll|cmpFronteraDll',
+            'FronteraIndex|index.html|cmpFronteraUiIndex',
+            'FronteraMain|main.js|cmpFronteraUiMain',
+            'FronteraStyle|style.css|cmpFronteraUiStyle',
             'CuaRuntimeLicense|CUA-LICENSE.txt|cmpCuaLicense',
             'CuaRuntimeNotice|CUA-NOTICE.txt|cmpCuaNotice'
-        ) + $(if ($Console) {
+        ) + @(if ($Console) {
             'FronteraConsoleExe|Frontera.Console.exe|cmpFronteraConsole', 'FronteraPeerExe|Frontera.Peer.exe|cmpFronteraPeer',
             'FronteraConsoleCatalog|frontera-console.cat|cmpFronteraConsoleCatalog',
             'FronteraConsoleManifest|frontera-console.json|cmpFronteraConsoleManifest',
             'FronteraSodiumLicense|libsodium-LICENSE.txt|cmpFronteraSodiumLicense'
-        } else { @() }) + @(
+        }) + @(
             'CodexRuntimeLicense|LICENSE|cmpCodexLicense',
             'CodexRuntimeNotice|NOTICE|cmpCodexNotice',
             'WestyWebViewCore|Microsoft.Web.WebView2.Core.dll|cmpWestyWebViewCore',
@@ -140,10 +144,11 @@ function Assert-CoreMsiShape([string]$Path) {
         $files = @(Read-CoreMsiRows 'SELECT `File`,`FileName`,`Component_`,`Sequence` FROM `File` ORDER BY `Sequence`')
         if ($files.Count -ne $expected.Length) { throw 'Unexpected Milepost core File table.' }
         $components = @('cmpRegConfig')
+        $remaining = [Collections.Generic.HashSet[string]]::new([string[]]$expected, [StringComparer]::Ordinal)
         for ($i = 0; $i -lt $expected.Length; $i++) {
             $id, $name, $component, $sequence = $files[$i].Values
             $shortAndLong = $name.Split('|')
-            if ($shortAndLong.Count -gt 2 -or ($id + '|' + $shortAndLong[-1] + '|' + $component) -cne $expected[$i] -or
+            if ($shortAndLong.Count -gt 2 -or !$remaining.Remove($id + '|' + $shortAndLong[-1] + '|' + $component) -or
                 $sequence -cne [string]($i + 1)) { throw 'Unexpected Milepost core File table.' }
             $components += $component
         }

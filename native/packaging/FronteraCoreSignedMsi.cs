@@ -10,7 +10,7 @@ namespace Frontera.Packaging
 {
     public static class CoreSignedMsi
     {
-        private const int FileLimit = 30000000, ConsoleFileLimit = 60000000, StreamLimit = 256, ReadBlock = 65536;
+        private const int FileLimit = 30000000, StreamLimit = 256, ReadBlock = 65536;
         private const int ReadDenyWrite = 0x20, ReadExclusive = 0x10;
         private const string Summary = "\u0005SummaryInformation", Signature = "\u0005DigitalSignature",
             SignatureEx = "\u0005MsiDigitalSignatureEx";
@@ -18,11 +18,12 @@ namespace Frontera.Packaging
         private static readonly string Cabinet = PackedName("core.cab");
         private static readonly string[] CoreFiles =
         {
-            "EightWestAgentExe", "SharpSnmpLibDll", "RustDeskSetup", "CuaRuntimeLicense", "CuaRuntimeNotice",
+            "EightWestAgentExe", "SharpSnmpLibDll", "FronteraExe", "FronteraDll", "FronteraIndex",
+            "FronteraMain", "FronteraStyle", "CuaRuntimeLicense", "CuaRuntimeNotice",
             "CodexRuntimeLicense", "CodexRuntimeNotice", "WestyWebViewCore", "WestyWebViewForms",
             "WestyWebViewLoader", "WestyDesktopExe", "WestyDesktopConfig"
         };
-        // Only in the private pilot with the programs for the Windows screen. It goes to no Agent that has the lower size limit.
+        // Only the forward recovery package omits the Windows screen service.
         private static readonly string[] ConsoleFiles =
         {
             "FronteraPeerExe", "FronteraConsoleExe", "FronteraConsoleManifest", "FronteraConsoleCatalog", "FronteraSodiumLicense"
@@ -105,7 +106,7 @@ namespace Frontera.Packaging
         private static Dictionary<string, long> Inventory(IStorage storage, long fileLength, bool console)
         {
             const string badStorage = "Unexpected MSI compound storage class or element inventory.";
-            Require(storage != null && fileLength > 0 && fileLength < (console ? ConsoleFileLimit : FileLimit), badStorage);
+            Require(storage != null && fileLength > 0 && fileLength < FileLimit, badStorage);
             STATSTG root;
             storage.Stat(out root, 1);
             Require(root.type == 1 && root.clsid == DatabaseClass, badStorage);

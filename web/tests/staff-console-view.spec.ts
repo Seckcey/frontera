@@ -1594,6 +1594,20 @@ test('the page, the bootstrap and the signed manifest must name the same kind of
     }
     return state;
   };
+  const marker = { ...good, hardExpiryMs: 253_402_300_799_000 };
+  expect(await reached(true, { bootstrap: marker, manifest: marker })).toBe('active');
+  expect(await reached(true, { bootstrap: marker, manifest: good })).toBe('manifest refused');
+  expect(await reached(true, { bootstrap: good, manifest: marker })).toBe('manifest refused');
+  for (const delta of [-1, 1]) {
+    const near = { ...marker, hardExpiryMs: marker.hardExpiryMs + delta };
+    expect(await reached(true, { bootstrap: near, manifest: near })).toBe('Invalid session hard expiry');
+  }
+  const ordinary = { hardExpiryMs: marker.hardExpiryMs };
+  expect(await reached(false, { bootstrap: ordinary, manifest: ordinary })).toBe('Invalid session hard expiry');
+  await connect(({ session, renewPeer }) => {
+    renewPeer(CONSOLE_LEASE_MS + 1);
+    expect(session.state).not.toBe('active');
+  }, true, { bootstrap: marker, manifest: marker });
   expect(await reached(true, { bootstrap: good, manifest: good })).toBe('active');
   expect(await reached(false, {})).toBe('active');
   for (const other of others) {

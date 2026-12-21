@@ -19,7 +19,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$InventorySha256,
     [Parameter(Mandatory)][string]$InputDirectory,
     [Parameter(Mandatory)][hashtable]$PayloadSha256,
-    [Parameter(Mandatory)][string]$RustDeskInstaller,
+    [Parameter(Mandatory)][string]$FronteraWakeTarget,
     [Parameter(Mandatory)][string]$WixExe,
     [Parameter(Mandatory)][string]$UtilExtension,
     [Parameter(Mandatory)][string]$OutputParent,
@@ -328,7 +328,7 @@ function Assert-CoreSignedSet($Receipt, $Spec) {
     }
 }
 
-function New-CoreCandidate($Receipt, $Spec, $Console) {
+function New-CoreCandidate($Receipt, $Spec, $Desktop, $Console) {
     Assert-CoreSignedSet $Receipt $Spec
     $files = [ordered]@{}
     $scratch = Join-Path $Spec.Parent ('.frontera-core-build-' + [guid]::NewGuid().ToString('N'))
@@ -349,7 +349,6 @@ function New-CoreCandidate($Receipt, $Spec, $Console) {
         Assert-CoreExeVersion $files['SignedAgent'].Name $Spec.AgentVersion $Spec.SourceId
         Assert-CoreExeVersion $files['SignedCompanion'].Name $Spec.CompanionVersion $Spec.SourceId
         $files['InstallerSource'] = Open-CoreInput $Spec.Wxs
-        $files['RustDeskSetup'] = Open-CoreInput $Spec.RustDesk
         foreach ($key in $Spec.Notices.Keys) { $files[$key] = Open-CoreInput $Spec.Notices[$key] }
 
         [Frontera.Packaging.NativeReview]::CreateNewDirectory($scratch)
@@ -377,7 +376,6 @@ function New-CoreCandidate($Receipt, $Spec, $Console) {
         $members = [ordered]@{
             EightWestAgentExe = Copy-CoreInput $files['SignedAgent'] (Join-Path $bin 'EightWestAgent.exe') $Spec.SignedAgentHash
             WestyDesktopExe = Copy-CoreInput $files['SignedCompanion'] (Join-Path $westy 'WestyDesktop.exe') $Spec.SignedCompanionHash
-            RustDeskSetup = Copy-CoreInput $files['RustDeskSetup'] (Join-Path $inst 'rustdesk-setup.exe') $Spec.RustDeskPin
         }
         $dependencies = [ordered]@{
             SharpSnmpLibDll = 'SharpSnmpLib.dll'
@@ -392,6 +390,16 @@ function New-CoreCandidate($Receipt, $Spec, $Console) {
         foreach ($key in $Spec.Notices.Keys) {
             $members[$key] = Copy-CoreInput $files[$key] (Join-Path $scratch $Spec.NoticePaths[$key]) (Get-CoreHash $files[$key])
         }
+        $desktopBin = Join-Path $bin 'desktop'
+        [Frontera.Packaging.NativeReview]::CreateNewDirectory($desktopBin)
+        [Frontera.Packaging.NativeReview]::CreateNewDirectory((Join-Path $desktopBin 'ui'))
+        foreach ($entry in @('FronteraExe','Frontera.exe'), @('FronteraDll','BouncyCastle.Cryptography.dll'),
+            @('FronteraIndex','ui/index.html'), @('FronteraMain','ui/main.js'), @('FronteraStyle','ui/style.css')) {
+            $stream = $Desktop[$entry[1]]
+            $members[$entry[0]] = Copy-CoreInput $stream (Join-Path $desktopBin $entry[1]) (Get-CoreHash $stream)
+        }
+        $null = Get-MpDesktopDigests $desktopBin
+        Assert-MpFleetInputs $Spec.AgentVersion $Spec.Wake $Spec.SignedConsole
         $consoleDefine = @()
         $sizeLimit = 30000000
         if ($Console) {
@@ -403,10 +411,8 @@ function New-CoreCandidate($Receipt, $Spec, $Console) {
                 $members[$entry[0]] = Copy-CoreInput $Console[$entry[1]] (Join-Path $consoleBin $entry[1]) (Get-CoreHash $Console[$entry[1]])
             }
             $consoleDefine = @('-d', "FronteraConsoleBin=$consoleBin")
-            $sizeLimit = 60000000
         }
         Assert-MpSharpSnmpPublisher $members['SharpSnmpLibDll'].Path
-        $null = & $Spec.RustDeskVerifier -Path $members['RustDeskSetup'].Path -ExpectedSha256 $Spec.RustDeskPin
 
         $wix = $Spec.Wix
         $wixVersion = @(& $wix --version)
@@ -419,7 +425,7 @@ function New-CoreCandidate($Receipt, $Spec, $Console) {
         try {
             # Preserve the production binder layout and definitions; use the explicit local Util extension.
             & $wix build -arch x64 $wxs -ext $Spec.Util '-d' "EnrollDefault=$($Spec.Placeholder)" '-d' "AgentVersion=$($Spec.MsiVersion)" `
-                '-d' "WestyBin=$westy" @consoleDefine -b $bin -b $inst -intermediatefolder (Join-Path $scratch 'intermediate') -pdbtype none -o $msi | Out-Null
+                '-d' "WestyBin=$westy" '-d' "FronteraDesktopBin=$desktopBin" '-d' "FronteraWakeTarget=$($Spec.Wake)" @consoleDefine -b $bin -b $inst -intermediatefolder (Join-Path $scratch 'intermediate') -pdbtype none -o $msi | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Core candidate WiX build failed.' }
         } finally {
             Pop-Location
@@ -485,7 +491,6 @@ $agentUnsigned = Get-CoreLocalPath $UnsignedAgentExecutable
 $agentSigned = Get-CoreLocalPath $SignedAgentExecutable
 $companionUnsigned = Get-CoreLocalPath $UnsignedCompanionExecutable
 $companionSigned = Get-CoreLocalPath $SignedCompanionExecutable
-$rustDesk = Get-CoreLocalPath $RustDeskInstaller
 $consoleRoots = @(@($UnsignedConsoleDirectory, $SignedConsoleDirectory) | Where-Object { $_ } | ForEach-Object { Get-CoreLocalPath $_ -Directory })
 $wix = Get-CoreLocalPath $WixExe
 $util = Get-CoreLocalPath $UtilExtension
@@ -495,7 +500,7 @@ if ($MilepostSourceId -cnotmatch '\A[0-9a-f]{40}\z' -or $InventorySha256 -cnotma
 }
 foreach ($protected in @($mpRoot, $nativeRoot, $inputRoot, $reviewRoot, $signedRoot) + $consoleRoots + @(
     [IO.Path]::GetDirectoryName($agentSigned), [IO.Path]::GetDirectoryName($companionSigned),
-    [IO.Path]::GetDirectoryName($rustDesk), [IO.Path]::GetDirectoryName($wix), [IO.Path]::GetDirectoryName($util))) {
+    [IO.Path]::GetDirectoryName($wix), [IO.Path]::GetDirectoryName($util))) {
     if (Test-CoreWithin $parent $protected) { throw 'The output parent must be outside the source and input trees.' }
 }
 if ([IO.Path]::GetFileName($wix) -ine 'wix.exe' -or [IO.Path]::GetFileName($util) -ine 'WixToolset.Util.wixext.dll' -or
@@ -515,13 +520,6 @@ if ($inputs['EightWestAgentExe'].Path -ine $agentUnsigned -or $inputs['WestyDesk
     $inputs['WestyDesktopExe'].Hash -cne $ExpectedUnsignedCompanionExeSha256.ToLowerInvariant()) {
     throw 'The signed set must derive from the exact approved unsigned Core input files.'
 }
-$manifestPath = Get-CoreLocalPath (Join-Path $mpRoot 'agent/signing/signing-manifest.json')
-$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-$rustDeskPins = @($manifest.artifacts | Where-Object { $_.logicalName -ceq 'rustdesk-bundled-installer' })
-if ($rustDeskPins.Count -ne 1 -or $rustDeskPins[0].pinnedSha256 -notmatch '\A[a-fA-F0-9]{64}\z' -or
-    $rustDeskPins[0].neverResign -ne $true) {
-    throw 'The unchanged RustDesk vendor pin is missing or invalid.'
-}
 $agentProject = Get-CoreLocalPath (Join-Path $mpRoot 'agent/EightWestAgent/EightWestAgent.csproj')
 $companionProject = Get-CoreLocalPath (Join-Path $mpRoot 'agent/WestyDesktop/WestyDesktop.csproj')
 $agentVersion = Get-CoreVersion $agentProject
@@ -539,15 +537,13 @@ $coreSpec = [pscustomobject]@{
     MilepostRoot = $mpRoot; SourceId = $MilepostSourceId; Inventory = $InventorySha256
     AgentVersion = $agentVersion; MsiVersion = "$agentVersion.0"; CompanionVersion = $companionVersion
     Parent = $parent; Destination = $destination; Wix = $wix; Util = $util; Inputs = $inputs
-    Notices = $notices; NoticePaths = $noticePaths; RustDesk = $rustDesk
+    Notices = $notices; NoticePaths = $noticePaths; Wake = $FronteraWakeTarget
     SignedAgent = $agentSigned; SignedAgentHash = $ExpectedSignedAgentExeSha256.ToLowerInvariant()
     SignedCompanion = $companionSigned; SignedCompanionHash = $ExpectedSignedCompanionExeSha256.ToLowerInvariant()
     HelperSource = $ReviewedSourceId; HelperHash = $ExpectedSignedExeSha256.ToLowerInvariant()
     HelperManifest = $ExpectedReviewManifestSha256.ToLowerInvariant()
     Wxs = Get-CoreLocalPath (Join-Path $mpRoot 'agent/installer/Product.wxs')
     Validator = Get-CoreLocalPath (Join-Path $mpRoot 'agent/Test-MilepostMsi.ps1')
-    RustDeskVerifier = Get-CoreLocalPath (Join-Path $mpRoot 'agent/Test-RustDeskInstaller.ps1')
-    RustDeskPin = $rustDeskPins[0].pinnedSha256.ToLowerInvariant()
     UnsignedConsole = if ($consoleRoots.Count) { $consoleRoots[0] } else { $null }
     SignedConsole = if ($consoleRoots.Count) { $consoleRoots[1] } else { $null }
     ConsolePins = $ConsoleSha256
@@ -563,14 +559,15 @@ $verify = @{
     ExpectedUnsignedCompanionExeSha256 = $ExpectedUnsignedCompanionExeSha256
     ExpectedSignedCompanionExeSha256 = $ExpectedSignedCompanionExeSha256
     WithLockedPayload = {
-        param($verifiedSet)
+        param($verifiedSet, $desktopRoot, $desktopStreams)
+        $desktopHashes = Get-MpDesktopDigests $desktopRoot
         # The verifier also holds both signed Milepost executables read-only for this callback.
-        if (!$coreSpec.UnsignedConsole) { return New-CoreCandidate $verifiedSet $coreSpec }
+        if (!$coreSpec.UnsignedConsole) { return New-CoreCandidate $verifiedSet $coreSpec $desktopStreams $null }
         . (Join-Path $PSScriptRoot 'FronteraConsoleSet.ps1')
         Invoke-WithConsoleSet $coreSpec.UnsignedConsole $coreSpec.SignedConsole $coreSpec.ConsolePins $coreSpec.SignedAgentHash `
-            $verifiedSet.publisher_leaf_der_sha256 { param($agent, $peer, $helper) Get-MpFronteraConsoleManifest $agent $peer $helper } {
+            $verifiedSet.publisher_leaf_der_sha256 { param($agent, $peer, $helper) Get-MpFronteraConsoleManifest $agent $peer $helper $desktopHashes } {
             param($console)
-            New-CoreCandidate $verifiedSet $coreSpec $console
+            New-CoreCandidate $verifiedSet $coreSpec $desktopStreams $console
         }
     }
 }
