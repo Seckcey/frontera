@@ -455,6 +455,39 @@ func TestRelayStrictHTTPAndInvalidAdmission(t *testing.T) {
 	_ = good.CloseNow()
 }
 
+func TestLaneTotalsOnlyRefreshOnFleetGrant(t *testing.T) {
+	for _, fleet := range []bool{false, true} {
+		start := testBaseTime()
+		cfg := validConfig(start)
+		cfg.Payload, cfg.Renewable, cfg.GrantExpiry = PayloadConsoleV2, fleet, start.Add(time.Minute)
+		if fleet {
+			cfg.HardExpiry = time.UnixMilli(RenewableExpiryMs)
+		}
+		_, clock, sess, _, _, _ := setupActiveConfig(t, start, cfg)
+		_, first := sess.inputWindow()
+		frames := laneVolume{grant: first, frames: maxCtrlFrames}
+		bytes := laneVolume{grant: first, bytes: maxMediaBytes}
+		check := func(want bool) {
+			t.Helper()
+			_, grant := sess.inputWindow()
+			if frames.take(grant, 1, maxCtrlFrames, maxCtrlBytes) != want ||
+				bytes.take(grant, 1, maxMediaFrames, maxMediaBytes) != want {
+				t.Fatalf("fleet=%t: lane totals should admit=%t", fleet, want)
+			}
+		}
+		check(false)
+		now := clock.Advance(time.Second)
+		if err := sess.RefreshProgress(now); err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+		if err := sess.ExtendGrant(now.Add(time.Minute), now); err != nil {
+			t.Fatal(err)
+		}
+		check(fleet)
+	}
+}
+
 func TestRelayTwoRoleProgressBinaryAndConfirmedStop(t *testing.T) {
 	env := relayTestNewEnv(t)
 	sess := relayTestNewSession(t, env)

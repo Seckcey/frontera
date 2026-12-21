@@ -159,8 +159,13 @@ func validConfig(now time.Time) SessionConfig {
 func setupActiveSessionWithClock(t *testing.T) (*Authority, *testClock, *Session, testEndpoint, testEndpoint, time.Time) {
 	t.Helper()
 	now := testBaseTime()
+	return setupActiveConfig(t, now, validConfig(now))
+}
+
+func setupActiveConfig(t *testing.T, now time.Time, cfg SessionConfig) (*Authority, *testClock, *Session, testEndpoint, testEndpoint, time.Time) {
+	t.Helper()
 	auth, clk := newTestAuthority(t, now)
-	sess, err := auth.NewSession(validConfig(now), now)
+	sess, err := auth.NewSession(cfg, now)
 	if err != nil {
 		t.Fatalf("NewSession: %v", err)
 	}
@@ -2556,5 +2561,44 @@ func TestRenewableConsoleNeedsShortLiveGrant(t *testing.T) {
 	}
 	if err := s.ExtendGrant(now.Add(time.Minute+time.Millisecond), now); !errors.Is(err, ErrInvalidScope) {
 		t.Fatalf("extended beyond one minute: %v", err)
+	}
+}
+
+// Maintain both media leases and progress. Only the Milepost grant stops
+// advancing, so the last signed lease must be clipped to that grant.
+func TestFleetGrantLapseIsFinal(t *testing.T) {
+	start := testBaseTime()
+	cfg := validConfig(start)
+	cfg.Payload, cfg.Renewable = PayloadConsoleV2, true
+	cfg.HardExpiry, cfg.GrantExpiry = time.UnixMilli(RenewableExpiryMs), start.Add(time.Minute)
+	auth, clock, sess, viewer, host, now := setupActiveConfig(t, start, cfg)
+	end := start.Add(31 * time.Minute)
+	var seq uint64
+	keepAlive := func() {
+		t.Helper()
+		if err := sess.RefreshProgress(now); err != nil {
+			t.Fatal(err)
+		}
+		seq++
+		v := acquireLeaseHelper(t, auth.PublicKey(), sess, RoleViewer, viewer, seq, now)
+		h := acquireLeaseHelper(t, auth.PublicKey(), sess, RoleHost, host, seq, now)
+		if v.ExpiresMs > end.UnixMilli() || h.ExpiresMs > end.UnixMilli() || !sess.CanForward(now) {
+			t.Fatal("media outside the grant")
+		}
+	}
+	for now.Before(end) {
+		if now.Sub(start)%(30*time.Second) == 0 && !now.Add(time.Minute).After(end) {
+			if err := sess.ExtendGrant(now.Add(time.Minute), now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		keepAlive()
+		now = clock.Advance(5 * time.Second)
+	}
+	if s := sess.Status(now); s.State != StateExpired || s.Reason != ReasonLeaseExpired || s.ForwardingAllowed {
+		t.Fatalf("access survived loss of grant: %+v", s)
+	}
+	if sess.ExtendGrant(now.Add(time.Minute), now) == nil || sess.RefreshProgress(now) == nil || sess.CanForward(now) {
+		t.Fatal("late authority revived an expired connection")
 	}
 }

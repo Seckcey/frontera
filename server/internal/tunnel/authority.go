@@ -323,6 +323,7 @@ type Session struct {
 	hardExpiry    time.Time
 	joinDeadline  time.Time
 	hasGrantBound bool
+	renewable     bool
 	resCh         chan bool
 
 	mu                sync.Mutex
@@ -441,6 +442,7 @@ func (a *Authority) NewSession(cfg SessionConfig, now time.Time) (*Session, erro
 		hardExpiry:    hardExpiry,
 		joinDeadline:  joinDeadline,
 		hasGrantBound: hasGrantBound,
+		renewable:     cfg.Renewable,
 		resCh:         make(chan bool, 1),
 		anchorWall:    effCreate,
 		anchorMono:    0,

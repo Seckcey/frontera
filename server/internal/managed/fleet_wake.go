@@ -72,7 +72,7 @@ func (f *DynamicFleet) subscribe(id int64, key []byte) (*fleetWake, func()) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed || d.online == nil || d.online.superseded || !d.now().Before(d.online.expiresAt) || d.wake != nil || d.attempt != nil || !d.online.payload.Console() {
+	if d.closed || d.online == nil || !d.online.fleet || d.online.superseded || !d.now().Before(d.online.expiresAt) || d.wake != nil || d.attempt != nil || !d.online.payload.Console() {
 		return nil, nil
 	}
 	want := sha256.Sum256([]byte("frontera-wake-v1\n" + hex.EncodeToString(d.online.lease[:])))
@@ -105,7 +105,13 @@ func wakeSource(r *http.Request) (netip.Addr, bool) {
 	if len(ips) != 1 || err != nil || ip.Zone() != "" {
 		return netip.Addr{}, false
 	}
-	return ip.Unmap(), true
+	// Count a rotating IPv6 interface identifier against the same /64.
+	// Unmap first so an IPv4 client has one bucket in either notation.
+	ip = ip.Unmap()
+	if ip.Is6() {
+		ip = netip.PrefixFrom(ip, 64).Masked().Addr()
+	}
+	return ip, true
 }
 
 // Count only incomplete handshakes. A shared NAT may have many authenticated

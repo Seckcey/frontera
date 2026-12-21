@@ -1401,8 +1401,9 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   if (session.state !== 'joining') throw new Error('manifest refused');
   const digestBytes = sodium.crypto_hash_sha256(verifySignedEnvelope(manifest, authority.publicKey)!.bodyBytes);
   const digest = toBase64Url(digestBytes);
+  const hardExpiryMs = Number(marks.manifest?.hardExpiryMs ?? scope.hardExpiryMs);
   const lease = (role: string, seq: number, nonce: string, ttlMs = console ? CONSOLE_LEASE_MS : 3_000) =>
-    sign({ type: TYPE_LEASE, digest, role, seq, nonce, ttlMs, expiresMs: Math.min(Date.now() + Math.ceil(ttlMs), scope.hardExpiryMs) });
+    sign({ type: TYPE_LEASE, digest, role, seq, nonce, ttlMs, expiresMs: Math.min(Date.now() + Math.ceil(ttlMs), hardExpiryMs) });
   control.receive(JSON.stringify({ type: 'challenge', nonce: token(5) }));
   control.receive(lease('viewer', 1, token(5)));
   control.receive(JSON.stringify({ type: 'ready' }));
@@ -1417,8 +1418,13 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   let read = 2;
   let theirs = 1, mine = 1, asked = '';
   const raw = (kind: RecordKind, payload: Uint8Array) => media.receive(buffer(tx.encrypt(kind, theirs, payload)!));
-  const renewPeer = (ttlMs?: number) => { theirs++; raw(RecordKind.Lease, encodeUtf8(lease('host', theirs, token(60 + theirs), ttlMs))); };
-  const ask = () => JSON.stringify({ type: 'challenge', nonce: asked = token(100 + mine) });
+  const nonce = (sequence: number) => {
+    const bytes = Buffer.alloc(32);
+    bytes.writeUInt32BE(sequence);
+    return bytes.toString('base64url');
+  };
+  const renewPeer = (ttlMs?: number) => { theirs++; raw(RecordKind.Lease, encodeUtf8(lease('host', theirs, nonce(2 * theirs), ttlMs))); };
+  const ask = () => JSON.stringify({ type: 'challenge', nonce: asked = nonce(2 * mine + 1) });
   const copy = { // A renewal as the relay sends it over both lanes: the lease, and the next question.
     begin: () => control.receive(ask()),
     next: () => {
@@ -1689,6 +1695,25 @@ async function ahead(run: (wait: (ms: number) => void) => Promise<void>): Promis
     Date.now = wall;
   }
 }
+
+test('the fleet viewer crosses 24 hours with fresh signed leases and stops on the first lapse', async () => {
+  const fleet = { payload: PAYLOAD_CONSOLE, hardExpiryMs: 253_402_300_799_000 };
+  await ahead(async (wait) => {
+    await connect(({ session, renew, renewals, cleanup }) => {
+      for (let i = 0; i < 9_601; i++) {
+        wait(9_000);
+        renew();
+        if (session.state !== 'active') throw new Error(`ended after ${i} renewals`);
+      }
+      expect(renewals.at(-1)! - renewals[0]!).toBeGreaterThan(86_400_000);
+      wait(CONSOLE_LEASE_MS);
+      expect(session.state).not.toBe('active');
+      expect(cleanup()?.trigger).toBe('lease_expired');
+      renew();
+      expect(session.state).not.toBe('active');
+    }, true, { bootstrap: fleet, manifest: fleet });
+  });
+});
 
 test('a delayed lease uses up its own time, and the last one that came counts', async () => {
   await ahead(async (wait) => {

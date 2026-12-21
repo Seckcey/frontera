@@ -873,6 +873,44 @@ void kinds() {
 
 // ---- a session that follows the Windows screen
 
+void renewable_console() {
+    for (const auto kind : {Payload::pictures, Payload::console}) {
+        for (const auto delta : {-1, 0, 1}) {
+            if (kind == Payload::console && !delta) continue;
+            World world(kind);
+            world.scope.hard_expiry = renewable_expiry + delta;
+            check(!world.host->start(world.scope, world.bootstrap()) && world.port.connected.empty(),
+                  "only the exact console marker can replace the pilot deadline");
+        }
+    }
+    {
+        World wrong(Payload::console);
+        wrong.scope.hard_expiry = renewable_expiry;
+        wrong.begin();
+        wrong.open_lanes();
+        wrong.host->text(Lane::control, wrong.sign(wrong.manifest_body([](auto& fields) {
+            fields["hardExpiryMs"] = std::to_string(renewable_expiry - 1);
+        })));
+        check(wrong.seen.shown.empty() && wrong.host->reason() == "invalid_manifest", "the signed marker must match");
+    }
+    World world(Payload::console);
+    world.scope.hard_expiry = renewable_expiry;
+    world.ttl = frontera::staff_console::timing::lease_ms;
+    world.join();
+    const auto tomorrow = world.port.time.monotonic + 24 * 60 * 60 * 1'000;
+    while (world.port.time.monotonic <= tomorrow) {
+        world.port.pass(9'000);
+        world.challenge();
+        world.answer();
+        world.viewer_renews();
+        check(world.host->phase() == TransportPhase::active && world.host->leased_until() == world.port.time.monotonic + static_cast<double>(world.ttl),
+              "a fresh pair of leases keeps the fleet connection active");
+    }
+    world.port.pass(static_cast<double>(world.ttl));
+    world.host->tick();
+    world.stopping("lease_expired");
+}
+
 // Ten seconds, and only there.
 void long_leases() {
     namespace timing = frontera::staff_console::timing;
@@ -1154,6 +1192,7 @@ int main(int count, char** values) {
         pictures();
         sockets();
         kinds();
+        renewable_console();
         long_leases();
         console_budget();
         console_queue();

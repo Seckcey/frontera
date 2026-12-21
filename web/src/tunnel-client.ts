@@ -346,8 +346,8 @@ function validateBootstrapUpFront(
   bootstrap: TunnelBootstrap,
   callbacks: TunnelCallbacks | undefined,
 ): ValidatedBootstrap {
-  let renewable = false;
   /* staff-viewer:begin */
+  let renewable = false;
   if (expectedRole === 'viewer' && callbacks?.staffConsole) {
     const { payload, ...plain } = bootstrap;
     if (payload !== PAYLOAD_CONSOLE) throw new Error('Not a session that follows the Windows screen');
@@ -447,7 +447,7 @@ function validateBootstrapUpFront(
   if (
     !isSafePositiveInt(bootstrap.hardExpiryMs) ||
     bootstrap.hardExpiryMs <= startWallMs ||
-    (!renewable && bootstrap.hardExpiryMs - startWallMs > MAX_HARD_LIFETIME_MS)
+    /* staff-viewer:begin */!renewable && /* staff-viewer:end */bootstrap.hardExpiryMs - startWallMs > MAX_HARD_LIFETIME_MS
   ) {
     throw new Error('Invalid session hard expiry');
   }
@@ -476,7 +476,7 @@ function validateBootstrapUpFront(
     hardExpiryMs: bootstrap.hardExpiryMs,
     startWallMs,
     startMonoMs,
-    hardExpiryMonoDeadline: renewable ? Infinity : startMonoMs + (bootstrap.hardExpiryMs - startWallMs),
+    hardExpiryMonoDeadline: /* staff-viewer:begin */renewable ? Infinity : /* staff-viewer:end */startMonoMs + (bootstrap.hardExpiryMs - startWallMs),
     controlUrl,
     mediaUrl,
     controlTicket: bootstrap.tickets.control,
@@ -3095,14 +3095,17 @@ function runTunnelSession(
   }
 
   const initialHardRem = Math.max(1, Math.ceil(hardRemainingMs(cfg.startMonoMs, cfg.startWallMs)));
-  // A multi-century delay wraps in the browser. Join, progress and both signed
-  // lease deadlines still run on every console connection.
+  /* staff-viewer:begin */
+  // The marker would overflow a browser timer. Keep both short lease timers.
   if (Number.isFinite(cfg.hardExpiryMonoDeadline)) {
+  /* staff-viewer:end */
     hardExpiryTimer = setTimeout(() => {
       hardExpiryTimer = null;
       checkDeadlinesNow();
     }, initialHardRem);
+  /* staff-viewer:begin */
   }
+  /* staff-viewer:end */
 
   const joinBudget = Math.max(1, Math.ceil(Math.min(INITIAL_JOIN_BUDGET_MS, initialHardRem)));
   joinTimer = setTimeout(() => {

@@ -244,6 +244,60 @@ func TestFleetWakeSocket(t *testing.T) {
 	postStaffTunnel(t, f, w.pollPayload("desktop", 5, 2))
 }
 
+func TestIdleFallbackAndPilotIsolation(t *testing.T) {
+	for _, fleet := range []bool{false, true} {
+		w := newConsoleWorld(t)
+		f, err := newDynamicFleet(w.cfg, w.clock.Now, w.clock.Mono)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Shutdown(context.Background())
+		post := func(p map[string]any, want string) staffTunnelResponse {
+			t.Helper()
+			got, _ := postStaffTunnel(t, f, p)
+			if got.State != want {
+				t.Fatalf("fleet=%v %s = %q, want %q", fleet, p["op"], got.State, want)
+			}
+			return got
+		}
+		open := w.payload("registration_open", map[string]any{"public_key": w.dev.pubHex,
+			"nonce": strings.Repeat("11", 32), "candidate_sha256": w.candidate})
+		if fleet {
+			open["fleet"] = true
+		}
+		w.lease = post(open, "opened").Lease
+		post(w.pollPayload("desktop", 5, 1), "registered")
+		key := sha256.Sum256([]byte("frontera-wake-v1\n" + w.lease))
+		wake, release := f.subscribe(w.cfg.Scope.Destination.AgentID, key[:])
+		if !fleet {
+			if wake != nil {
+				t.Fatal("fixed pilot subscribed for fleet hints")
+			}
+			w.clock.Advance(45 * time.Second)
+			post(w.pollPayload("desktop", 5, 2), "unavailable")
+			continue
+		}
+		if wake == nil {
+			t.Fatal("missing fleet hint")
+		}
+		release()
+		// Losing the hint leaves the lease in place but never permits a
+		// stale desktop report to qualify the PC for an incoming connection.
+		for i, seconds := range []int{45, 55} {
+			w.clock.Advance(time.Duration(seconds) * time.Second)
+			stale := post(w.payload("status", nil), "waiting")
+			if stale.ConsoleState != "checking" || stale.Binding != "" {
+				t.Fatal("stale report admitted after wake loss")
+			}
+			post(w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5}), "unavailable")
+			post(w.pollPayload("desktop", 5, int64(i+2)), "registered")
+			post(w.payload("status", nil), "ready")
+		}
+		w.clock.Advance(150 * time.Second)
+		post(w.pollPayload("desktop", 5, 4), "unavailable")
+	}
+}
+
 func TestFleetCapacityAndRecovery(t *testing.T) {
 	cfg, _ := defaultTestConfig(t)
 	clock := newTestTunnelClock()
@@ -328,6 +382,43 @@ func TestWakePressureBySource(t *testing.T) {
 		t.Fatal("leaked source capacity")
 	}
 	f.releaseWake(src)
+}
+
+func TestWakeIPv6SharesOnePrefix(t *testing.T) {
+	f := &DynamicFleet{handshakes: make(map[netip.Addr]int)}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "[::1]:1234"
+	source := func(address string) netip.Addr {
+		t.Helper()
+		r.Header.Set("X-Frontera-Wake-Source", address)
+		ip, ok := wakeSource(r)
+		if !ok {
+			t.Fatal("invalid wake source")
+		}
+		return ip
+	}
+	for i := range fleetHandshakesPerSource {
+		addr := netip.MustParseAddr("2001:db8:12:34::").As16()
+		addr[15] = byte(i + 1)
+		if !f.reserveWake(source(netip.AddrFrom16(addr).String())) {
+			t.Fatal("rejected before the limit")
+		}
+	}
+	same := source("2001:db8:12:34:ffff:ffff:ffff:ffff")
+	other := source("2001:db8:12:35::1")
+	if f.reserveWake(same) || !f.reserveWake(other) {
+		t.Fatal("IPv6 limit must cover exactly one /64")
+	}
+	f.releaseWake(other)
+	for range fleetHandshakesPerSource {
+		f.releaseWake(same)
+	}
+	if f.pending != 0 || len(f.handshakes) != 0 {
+		t.Fatal("IPv6 prefix not reclaimed")
+	}
+	if source("::ffff:192.0.2.1") == source("::ffff:192.0.2.2") {
+		t.Fatal("mapped IPv4 addresses must remain distinct")
+	}
 }
 
 func TestFleetWithdrawalDuringConnect(t *testing.T) {
@@ -466,7 +557,7 @@ func TestFleetContinuesOnlyWithFreshGrants(t *testing.T) {
 	})
 	ticket := connect(t, b, operator, destination())
 	grant, audit := b.redeem(t.Context(), operator, ticket.Token, true, signDeviceProof(t, ticket.Challenge, 1))
-	for i := 0; i < 70; i++ {
+	for i := 0; i < 24*120+1; i++ {
 		if audit.Outcome != Allowed || grant.Binding.HardDeadline.UnixMilli() != tunnel.RenewableExpiryMs ||
 			!grant.ExpiresAt.Equal(clock.now().Add(time.Minute)) {
 			t.Fatalf("grant %d: outcome %v, expires %s", i, audit.Outcome, grant.ExpiresAt)
@@ -475,7 +566,7 @@ func TestFleetContinuesOnlyWithFreshGrants(t *testing.T) {
 		grant, audit = renew(t, b, operator, grant)
 	}
 	if audit.Outcome != Allowed {
-		t.Fatal("active staff could not renew beyond 30 minutes")
+		t.Fatal("active staff could not renew through a full day")
 	}
 	removed = true
 	if _, audit := renew(t, b, operator, grant); audit.Outcome == Allowed {

@@ -1,12 +1,7 @@
 LANGUAGE 0, 0
 1 VERSIONINFO
-<<<<<<< HEAD
-FILEVERSION 0,1,26,0
-PRODUCTVERSION 0,1,26,0
-=======
-FILEVERSION 0,1,25,0
-PRODUCTVERSION 0,1,25,0
->>>>>>> claude/frontera-fleet-native-78442df3
+FILEVERSION 0,1,27,0
+PRODUCTVERSION 0,1,27,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -15,13 +10,8 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "Frontera Console Helper\0"
-<<<<<<< HEAD
-            VALUE "FileVersion", "0.1.26.0\0"
-            VALUE "ProductVersion", "0.1.26\0"
-=======
-            VALUE "FileVersion", "0.1.25.0\0"
-            VALUE "ProductVersion", "0.1.25\0"
->>>>>>> claude/frontera-fleet-native-78442df3
+            VALUE "FileVersion", "0.1.27.0\0"
+            VALUE "ProductVersion", "0.1.27\0"
         END
     END
     BLOCK "VarFileInfo"

@@ -699,8 +699,6 @@ type laneConn struct {
 	maxOutQueueByte int64
 	burstFrames     float64
 	queuedBytes     atomic.Int64
-	inFrames        atomic.Uint64
-	inBytes         atomic.Uint64
 	faulted         bool
 }
 
@@ -1243,15 +1241,16 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 	}()
 
 	frameLim, byteLim, maxFrames, maxBytes := laneRateLimits(lc)
+	var volume laneVolume
 	abortConn := !isCtrl
 	for {
 		typ, raw, err := lc.conn.Read(laneCtx)
 		if err != nil {
 			break
 		}
-		now := h.now()
+		now, grant := h.sess.inputWindow()
 		okFrame := typ == msgType && len(raw) >= 1 && len(raw) <= lc.maxInFrameBytes &&
-			lc.inFrames.Add(1) <= maxFrames && lc.inBytes.Add(uint64(len(raw))) <= maxBytes &&
+			volume.take(grant, uint64(len(raw)), maxFrames, maxBytes) &&
 			frameLim.allow(now, 1) && byteLim.allow(now, float64(len(raw)))
 		if !okFrame {
 			if isCtrl {
@@ -1292,6 +1291,31 @@ func (h *sessionHub) serveLane(lc *laneConn) {
 	}
 	writerWG.Wait()
 	_ = lc.conn.CloseNow()
+}
+
+// One reader per lane. A fleet connection can outlast the fixed session
+// totals. Only a new grant refreshes those totals. Rate buckets never reset.
+type laneVolume struct {
+	grant         time.Time
+	frames, bytes uint64
+}
+
+func (s *Session) inputWindow() (now, grant time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.renewable {
+		grant = s.grantExpiry
+	}
+	return s.observeTrustedLocked(), grant
+}
+
+func (v *laneVolume) take(grant time.Time, size, maxFrames, maxBytes uint64) bool {
+	if grant.After(v.grant) {
+		*v = laneVolume{grant: grant}
+	}
+	v.frames++
+	v.bytes += size
+	return v.frames <= maxFrames && v.bytes <= maxBytes
 }
 
 func laneRateLimits(lc *laneConn) (rateBucket, rateBucket, uint64, uint64) {
