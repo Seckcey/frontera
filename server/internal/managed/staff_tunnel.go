@@ -52,7 +52,9 @@ type staffTunnelOnline struct {
 	expiresAt    time.Time
 	superseded   bool
 	awaitingPoll bool
-	idleReport   bool                     // This report did not schedule a prompt launch poll.
+	hinted       bool                     // Last poll opted into wake hints.
+	fastUntil    time.Time                // Agent polls each second after a positive hint.
+	prepareUntil time.Time                // Keep polling while the viewer loads.
 	demandUntil  time.Time                // A status request lives only on this fleet lease.
 	report       staffTunnelConsoleReport // Only of a console registration.
 }
@@ -746,10 +748,12 @@ func (h *StaffTunnelHandler) applyPoll(ctx context.Context, req staffTunnelReque
 // the original exact field set, even on a fleet registration.
 func (h *StaffTunnelHandler) registeredLocked(req staffTunnelRequest, now time.Time) staffTunnelResponse {
 	resp := staffTunnelResponse{State: "registered"}
-	h.online.idleReport = false
-	if h.online.fleet && req.wakeHint {
-		pending := h.attempt == nil && now.Before(h.online.demandUntil)
-		h.online.idleReport = !pending
+	h.online.hinted = h.online.fleet && req.wakeHint
+	if h.online.hinted {
+		pending := h.attempt == nil && (now.Before(h.online.demandUntil) || now.Before(h.online.prepareUntil))
+		if pending {
+			h.online.fastUntil = now.Add(3 * time.Second)
+		}
 		resp.WakePending = &pending
 	}
 	h.online.demandUntil = time.Time{}
@@ -789,8 +793,14 @@ func (h *StaffTunnelHandler) applyStatus(req staffTunnelRequest) staffTunnelResp
 		resp := h.consoleStatusLocked(now)
 		// Even a fresh idle report may be the last one for a minute. A status
 		// request has asked for fast polls. Wait for the PC to answer it.
-		if h.online.idleReport && resp.State == "ready" {
-			resp.State, resp.ConsoleState, resp.Binding = "waiting", staffTunnelConsoleChecking, ""
+		if h.online.hinted && resp.State == "ready" {
+			if !now.Before(h.online.fastUntil) {
+				resp.State, resp.ConsoleState, resp.Binding = "waiting", staffTunnelConsoleChecking, ""
+			} else {
+				// Cover the portal's 60 s prepared record plus request transit.
+				// Only status renews this window, never the PC's own polls.
+				h.online.prepareUntil = now.Add(65 * time.Second)
+			}
 		}
 		h.mu.Unlock()
 		h.runRetireWork(work)
@@ -906,6 +916,11 @@ func (h *StaffTunnelHandler) applyConnect(ctx context.Context, req staffTunnelRe
 		}
 		pending.ticket = ticket
 		pending.phase = attemptPhaseLaunch
+		if pending.fleet {
+			h.online.prepareUntil = time.Time{}
+			h.online.fastUntil = time.Time{}
+			h.wake.requestLocked()
+		}
 		h.mu.Unlock()
 		return staffTunnelResponse{
 			State:   "pending",

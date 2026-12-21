@@ -23,6 +23,13 @@ type fleetWake struct {
 	requested bool
 }
 
+func (w *fleetWake) requestLocked() {
+	if w != nil && !w.requested {
+		close(w.demand)
+		w.requested = true
+	}
+}
+
 func (h *StaffTunnelHandler) closeWakeLocked() {
 	if h.wake != nil {
 		close(h.wake.cancel)
@@ -53,10 +60,7 @@ func (h *StaffTunnelHandler) wakeForStatus(ctx context.Context, req staffTunnelR
 		h.mu.Unlock()
 		return
 	}
-	if !w.requested {
-		close(w.demand)
-		w.requested = true
-	}
+	w.requestLocked()
 	fresh := h.online.report.fresh(now)
 	h.mu.Unlock()
 	if !fresh {
@@ -78,7 +82,10 @@ func (f *DynamicFleet) subscribe(id int64, key []byte) (*fleetWake, func()) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed || d.online == nil || !d.online.fleet || d.online.superseded || !d.now().Before(d.online.expiresAt) || d.attempt != nil || !d.online.payload.Console() {
+	now := d.now()
+	launch := d.attempt != nil && d.attempt.phase == attemptPhaseLaunch && now.Before(d.attempt.ticket.ExpiresAt)
+	if d.closed || d.online == nil || !d.online.fleet || d.online.superseded || !now.Before(d.online.expiresAt) ||
+		(d.attempt != nil && !launch) || !d.online.payload.Console() {
 		return nil, nil
 	}
 	want := sha256.Sum256([]byte("frontera-wake-v1\n" + hex.EncodeToString(d.online.lease[:])))
@@ -87,9 +94,8 @@ func (f *DynamicFleet) subscribe(id int64, key []byte) (*fleetWake, func()) {
 	}
 	w := &fleetWake{demand: make(chan struct{}), report: make(chan struct{}), cancel: make(chan struct{})}
 	d.closeWakeLocked() // Only after checking the live lease and key.
-	if d.now().Before(d.online.demandUntil) {
-		close(w.demand)
-		w.requested = true
+	if launch || now.Before(d.online.demandUntil) || now.Before(d.online.prepareUntil) {
+		w.requestLocked()
 	}
 	d.wake = w
 	return w, func() {

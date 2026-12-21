@@ -102,7 +102,27 @@ func TestDynamicFleet(t *testing.T) {
 		t.Fatal("fresh poll did not satisfy status")
 	}
 	connect := w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5})
+	linked, unlink := f.subscribe(dest.AgentID, key[:])
+	if linked == nil {
+		t.Fatal("cannot subscribe before Connect")
+	}
+	defer unlink()
 	attempt := post(connect, "pending").Attempt
+	select {
+	case <-linked.demand:
+	default:
+		t.Error("Connect did not wake linked PC")
+	}
+	late, releaseLate := f.subscribe(dest.AgentID, key[:])
+	if late == nil {
+		t.Fatal("cannot subscribe during launch")
+	}
+	defer releaseLate()
+	select {
+	case <-late.demand:
+	default:
+		t.Fatal("launch missed new subscription")
+	}
 	other := maps.Clone(connect)
 	other["user_id"] = w.cfg.Scope.StaffID + 1
 	post(other, "unavailable")
@@ -455,7 +475,7 @@ func TestWakeReadDeadline(t *testing.T) {
 }
 
 func TestConnectWithWakeBlocked(t *testing.T) {
-	for _, mode := range []string{"pilot", "legacy-bridge", "hint", "expired", "click", "early-click", "bridge-downgrade"} {
+	for _, mode := range []string{"pilot", "legacy-bridge", "hint", "expired", "click", "early-click", "slow-open", "late-viewer", "fast-echo", "abandoned", "bridge-downgrade"} {
 		t.Run(mode, func(t *testing.T) {
 			w := newConsoleWorld(t)
 			f, err := newDynamicFleet(w.cfg, w.clock.Now, w.clock.Mono)
@@ -478,7 +498,7 @@ func TestConnectWithWakeBlocked(t *testing.T) {
 			}
 			w.lease = post(open, "opened")["lease"].(string)
 			first := w.pollPayload("desktop", 5, 1)
-			click := mode == "click" || mode == "early-click"
+			click := mode == "click" || mode == "early-click" || mode == "slow-open" || mode == "late-viewer"
 			if click || mode == "bridge-downgrade" {
 				first["wake_hint"] = true
 			}
@@ -503,6 +523,28 @@ func TestConnectWithWakeBlocked(t *testing.T) {
 				if post(poll, "registered")["wake_pending"] != true {
 					t.Fatal("no fast follow-up")
 				}
+			} else if mode == "fast-echo" || mode == "abandoned" {
+				poll["wake_hint"] = true
+				if post(poll, "registered")["wake_pending"] != true {
+					t.Fatal("missing demand")
+				}
+				if mode == "abandoned" {
+					post(w.payload("status", nil), "ready")
+					w.clock.Advance(65 * time.Second)
+				} else {
+					w.clock.Advance(time.Second)
+				}
+				poll["report_seq"] = 3
+				if post(poll, "registered")["wake_pending"] != false {
+					t.Fatal("poll renewed demand on its own")
+				}
+				if mode == "abandoned" {
+					post(w.payload("status", nil), "waiting")
+				} else {
+					w.clock.Advance(1999 * time.Millisecond)
+					post(w.payload("status", nil), "ready")
+				}
+				return
 			} else if mode == "hint" || mode == "expired" {
 				poll["wake_hint"] = true
 				w.clock.Advance(51 * time.Second)
@@ -532,6 +574,37 @@ func TestConnectWithWakeBlocked(t *testing.T) {
 				seq++
 			}
 			post(w.payload("status", nil), "ready")
+			if click {
+				// Blocked socket. Simulate the Agent's three-second timer from
+				// each positive reply. Only Open and viewer Connect recheck status.
+				openAt, viewerAt := 327*time.Millisecond, 1849*time.Millisecond
+				switch mode {
+				case "slow-open":
+					openAt, viewerAt = 2321*time.Millisecond, 3750*time.Millisecond
+				case "late-viewer":
+					openAt, viewerAt = 871*time.Millisecond, 60400*time.Millisecond
+				}
+				elapsed, fastUntil := time.Duration(0), 3*time.Second
+				next := time.Second
+				for _, at := range []time.Duration{openAt, viewerAt} {
+					for next <= at {
+						w.clock.Advance(next - elapsed)
+						elapsed = next
+						poll["report_seq"] = seq
+						seq++
+						if post(poll, "registered")["wake_pending"] == true {
+							fastUntil = elapsed + 3*time.Second
+						}
+						if elapsed >= fastUntil {
+							t.Fatalf("PC went idle at %v before viewer Connect", elapsed)
+						}
+						next += time.Second
+					}
+					w.clock.Advance(at - elapsed)
+					elapsed = at
+					post(w.payload("status", nil), "ready")
+				}
+			}
 			connect := w.payload("connect", map[string]any{"binding": w.dev.bindingHex, "admission_revision": 5})
 			if mode == "pilot" {
 				other := maps.Clone(connect)
@@ -540,7 +613,8 @@ func TestConnectWithWakeBlocked(t *testing.T) {
 			}
 			attempt := post(connect, "pending")["attempt"]
 			w.clock.Advance(time.Second)
-			launch := post(w.pollPayload("desktop", 5, int64(seq)), "launch")
+			poll["report_seq"] = seq
+			launch := post(poll, "launch")
 			if launch["attempt"] != attempt {
 				t.Fatal("lost launch")
 			}
