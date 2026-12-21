@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -444,6 +445,31 @@ func TestStaffTunnelConfigValidation(t *testing.T) {
 	}
 }
 
+func TestLaunchStampAfterWallRollback(t *testing.T) {
+	cfg, _ := defaultTestConfig(t)
+	clock := newTestTunnelClock()
+	h, err := newStaffTunnelHandler(cfg, clock.Now, clock.Mono)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown(context.Background())
+	dev := newTestDeviceIdentity(t)
+	poll := testStaffTunnelPoll(t, h, cfg.Scope, 1, dev)
+	postStaffTunnel(t, h, poll)
+	connect := baseOpPayload(cfg.Scope, 1, "connect", RoleAdmin)
+	connect["binding"] = dev.bindingHex
+	postStaffTunnel(t, h, connect)
+	want := clock.Now().Add(time.Second).UnixMilli()
+	clock.mu.Lock()
+	clock.wall = clock.wall.Add(-5 * time.Second)
+	clock.mono += time.Second
+	clock.mu.Unlock()
+	rec := <-startStaffTunnelPost(t, context.Background(), h, poll)
+	if !strings.Contains(rec.Body.String(), `"state":"launch"`) || rec.Header().Get("X-Frontera-Time-Ms") != fmt.Sprint(want) {
+		t.Fatal("launch must use the advancing issuer time across a wall rollback")
+	}
+}
+
 func TestStaffTunnelHTTPWireAndResponseGating(t *testing.T) {
 	cfg, _ := defaultTestConfig(t)
 	clock := newTestTunnelClock()
@@ -807,7 +833,15 @@ func testStaffTunnelRenewAndStop(t *testing.T, reportLock bool) {
 	assertExactJSONKeys(t, raw, "protocol", "state")
 
 	// 9. viewer -> connected(viewer bootstrap only, exact wss:// + viewer authority).
-	resp, raw = postStaffTunnel(t, h, viewerPayload)
+	before := sess.Status(h.now()).IssuerTime.UnixMilli()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, staffTunnelTestRequest(t, context.Background(), cfg.Secret, viewerPayload))
+	_, resp, raw = readStaffTunnelTestResponse(t, rec)
+	var stamp int64
+	if _, err := fmt.Sscan(rec.Header().Get("X-Frontera-Time-Ms"), &stamp); err != nil ||
+		stamp < before || stamp > sess.Status(h.now()).IssuerTime.UnixMilli() {
+		t.Fatal("viewer stamp outside session issuer interval")
+	}
 	if resp.State != "connected" || resp.Bootstrap == nil {
 		t.Fatalf("viewer = %+v, want connected", resp)
 	}

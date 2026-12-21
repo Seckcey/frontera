@@ -43,7 +43,7 @@ std::string describe(const control::Message& m) {
     case Op::open: put("enrollment", m.enrollment); put("connection", hex(m.connection)); break;
     case Op::begin:
         put("run", hex(m.run)); put("begin", hex(m.begin)); put("session", m.session); put("binding", m.binding); put("authority", m.authority); put("hard", m.hard_expiry);
-        put("viewer", m.viewer_origin); put("socket", m.socket_target); put("control", m.control_ticket); put("media", m.media_ticket); break;
+        put("viewer", m.viewer_origin); put("socket", m.socket_target); put("control", m.control_ticket); put("media", m.media_ticket); put("relay", m.relay_ms); put("qpc", m.sampled_us); break;
     case Op::permit: {
         const auto& p = m.permit;
         const auto& s = p.seen;
@@ -140,6 +140,8 @@ control::Message message(Op op) {
     made.viewer_origin = "https://viewer.example.com";
     made.socket_target = "wss://relay.example.net";
     made.hard_expiry = 1'800'000'000'000;
+    made.relay_ms = 1'799'999'900'000;
+    made.sampled_us = 5'000'000;
     made.permit.version = made.version = 1;
     made.reason = 1;
     made.exchange_key.fill(4);

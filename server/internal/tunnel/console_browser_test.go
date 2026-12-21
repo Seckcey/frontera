@@ -111,6 +111,7 @@ func consoleBrowser(t *testing.T, hostPath, browserPath string, script []byte, h
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
+		w.Header().Set("X-Frontera-Time-Ms", fmt.Sprint(sess.Status(time.Now()).IssuerTime.UnixMilli()))
 		writeJSON(w, map[string]any{
 			"role": RoleViewer, "sid": sess.IDString(), "binding": encodeB64URL(binding[:]), "purpose": PurposeStaff, "payload": PayloadConsoleV2, "viewerOrigin": viewerOrigin, "hostOrigin": hostOrigin,
 			"sourceOrigin": viewerOrigin, "socketTarget": "wss://" + viewerHost, "authorityPublicKey": encodeB64URL(auth.PublicKey()), "hardExpiryMs": sess.HardExpiry().UnixMilli(),

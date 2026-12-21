@@ -197,7 +197,7 @@ PeerSockets::~PeerSockets() {
     if (ready_) CloseHandle(ready_);
 }
 
-Clock PeerSockets::now() {
+Clock PeerSockets::sample() {
     FILETIME time{};
     GetSystemTimePreciseAsFileTime(&time);
     const auto wall = static_cast<std::int64_t>(std::uint64_t{time.dwHighDateTime} << 32 | time.dwLowDateTime);

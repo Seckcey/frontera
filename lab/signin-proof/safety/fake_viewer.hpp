@@ -51,7 +51,8 @@ struct Port final : TransportPort {
     int jump_at = 0; // At this question the clock has reached `jump_to`. Every question counts, also the one for the buffer.
     double jump_to = 0;
     void asked() { if (jump_at && !--jump_at) pass(jump_to - time.monotonic); }
-    Clock now() override { asked(); return time; }
+    std::int64_t pc_offset = 0; // Only this PC. The relay still signs with time.wall.
+    Clock sample() override { asked(); return {time.monotonic, time.wall + pc_offset}; }
     bool connect(Lane, const SocketAddress&, std::string_view, std::string_view) override { return true; }
     bool send(Lane lane, bool text, Bytes data, double until) override { if (time.monotonic >= until) return false; if (lane == Lane::media && !text) { media.push_back(std::move(data)); sent_at.push_back(time.monotonic); leaves_by.push_back(until); } else if (lane == Lane::control) last_text.assign(data.begin(), data.end()); return true; }
     std::size_t buffered(Lane lane) override { asked(); return lane == Lane::media ? waiting : 0; }

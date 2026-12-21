@@ -16,7 +16,7 @@ struct LineSockets final : TransportPort {
     std::size_t pending[2]{};
     std::function<double()> monotonic;
 
-    Clock now() override { return {monotonic(), line_desktop::now()}; }
+    Clock sample() override { return {monotonic(), line_desktop::now()}; }
     bool connect(Lane lane, const SocketAddress&, std::string_view, std::string_view) override {
         std::cout << "socket " << static_cast<int>(lane) << " open" << std::endl;
         return true;

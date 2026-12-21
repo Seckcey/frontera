@@ -64,7 +64,7 @@ struct Message {
     Id connection{};                                  // open
     Id run{}, begin{};                                // begin; begun has the second one
     std::string session, binding, authority, viewer_origin, socket_target, control_ticket, media_ticket; // begin
-    std::uint64_t hard_expiry = 0;                    // begin
+    std::uint64_t hard_expiry = 0, relay_ms = 0, sampled_us = 0; // begin: relay upper bound and shared QPC
     Permit permit;                                    // permit
     std::uint64_t version = 0;                        // revoke, screen
     std::uint32_t helper = 0, process = 0, size = 0;  // helper; helper_gone has the first one

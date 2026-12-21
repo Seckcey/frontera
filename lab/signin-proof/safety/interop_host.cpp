@@ -430,6 +430,9 @@ int main(int count, char** values) {
                 begin.run.fill(1);
                 begin.begin.fill(2);
                 words >> begin.session >> begin.binding >> begin.authority >> begin.hard_expiry >> begin.viewer_origin >> begin.socket_target >> begin.control_ticket >> begin.media_ticket;
+                // This loopback fixture and its relay run on the same test computer.
+                begin.sampled_us = shared_now();
+                begin.relay_ms = static_cast<std::uint64_t>(sockets.now().wall);
                 const auto key = key_from(begin.authority);
                 if (!words || !key) quit("begin");
                 authority = *key;

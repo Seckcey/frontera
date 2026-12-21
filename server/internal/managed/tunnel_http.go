@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -42,6 +43,7 @@ type staffTunnelRequest struct {
 }
 
 type staffTunnelResponse struct {
+	issuerMs          int64                            // Private HTTP metadata, never a JSON field.
 	Protocol          string                           `json:"protocol"`
 	State             string                           `json:"state"`
 	Binding           string                           `json:"binding,omitempty"`
@@ -191,6 +193,9 @@ func writeStaffTunnelResponse(w http.ResponseWriter, status int, response staffT
 		}
 	} else {
 		response.Protocol = staffTunnelProtocol
+		if response.issuerMs > 0 {
+			w.Header().Set("X-Frontera-Time-Ms", strconv.FormatInt(response.issuerMs, 10))
+		}
 	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(response)

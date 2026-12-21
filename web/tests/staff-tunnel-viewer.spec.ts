@@ -1357,7 +1357,7 @@ test('transport expiry clears pixels, keeps Stop live, and reports unconfirmed o
 type HarnessAction = 'connect' | 'progress' | 'viewer' | 'stop';
 
 function fulfillJson(route: Route, status: number, body: Record<string, unknown>): Promise<void> {
-  return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  return route.fulfill({ status, headers: { 'X-Frontera-Time-Ms': String(Date.now()) }, contentType: 'application/json', body: JSON.stringify(body) });
 }
 
 async function routeViewerHarness(
@@ -1807,7 +1807,7 @@ interface ConsoleHarness {
   emitCleanup: (trigger: string) => void;
 }
 
-async function openWith(page: Page, payloadMark: string | undefined, bootstrapPayload: unknown): Promise<{ posts: URLSearchParams[] }> {
+async function openWith(page: Page, payloadMark: string | undefined, bootstrapPayload: unknown, stamp = String(Date.now()), delay = 0): Promise<{ posts: URLSearchParams[] }> {
   const posts: URLSearchParams[] = [];
   await page.unrouteAll({ behavior: 'ignoreErrors' });
   await page.route('**/*', async (route) => {
@@ -1826,7 +1826,9 @@ async function openWith(page: Page, payloadMark: string | undefined, bootstrapPa
       viewer: [200, { state: 'connected', bootstrap: { ...sampleBootstrap(), ...(bootstrapPayload === undefined ? {} : { payload: bootstrapPayload }) } }],
       stop: [200, { state: 'stop_confirmed' }],
     } as Record<string, [number, unknown]>)[post.get('action') ?? '']!;
-    return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+    if (delay && post.get('action') === 'viewer') await new Promise(resolve => setTimeout(resolve, delay));
+    const headers = stamp ? { 'X-Frontera-Time-Ms': stamp } : {};
+    return route.fulfill({ status, headers, contentType: 'application/json', body: JSON.stringify(body) });
   });
   await page.goto(ENDPOINT_URL);
   return { posts };
@@ -1834,6 +1836,26 @@ async function openWith(page: Page, payloadMark: string | undefined, bootstrapPa
 
 const harness = <T>(page: Page, act: (h: ConsoleHarness) => T | Promise<T>): Promise<T> =>
   page.evaluate(`(${act.toString()})(globalThis.__ftFakeTransport)`) as Promise<T>;
+
+test('console viewer names a slow claim and never replays it', async ({ page }) => {
+  const logs: string[] = [];
+  page.on('console', message => logs.push(message.text()));
+  const { posts } = await openWith(page, 'console', PAYLOAD, undefined, 2050);
+  await expect.poll(() => posts.map(p => p.get('action')).filter(a => a !== 'progress')).toEqual(['connect', 'viewer', 'stop']);
+  expect(logs).toContain('Frontera: time_late');
+});
+
+test('console viewer refuses absent, malformed or duplicate clock samples before starting', async ({ page }) => {
+  for (const stamp of ['', '0', '1797264000000x', '1797264000000, 1797264000000']) {
+    const diagnostics: string[] = [];
+    page.on('console', message => diagnostics.push(message.text()));
+    const { posts } = await openWith(page, 'console', PAYLOAD, stamp);
+    const reason = !stamp ? 'missing' : stamp.includes(',') ? 'duplicate' : 'malformed';
+    await expect.poll(() => posts.map((post) => post.get('action'))).toEqual(['connect', 'progress', 'viewer', 'stop']);
+    expect((await getHarnessSummary(page)).startCalls).toBe(0);
+    expect(diagnostics).toContain('Frontera: time_' + reason);
+  }
+});
 
 test('a session that follows the Windows screen starts only when the page and the bootstrap agree', async ({ page }) => {
   const mismatch = 'This viewer does not fit this Frontera session. Session ended, confirmed by the computer. Go back to the computer and connect again.';

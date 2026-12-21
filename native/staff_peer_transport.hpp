@@ -87,13 +87,21 @@ struct TransportEnd {
 class TransportPort {
 public:
     virtual ~TransportPort() = default;
-    virtual Clock now() = 0;
+    // The Agent samples QPC before its upper bound on relay time. BEGIN
+    // crosses a pipe, so its transit must count against every deadline too.
+    bool bind_clock(std::uint64_t sampled_us, std::uint64_t relay_ms);
+    Clock now();
     virtual bool connect(Lane lane, const SocketAddress& address, std::string_view path, std::string_view origin) = 0;
     // `until` is on the monotonic clock. What could not be given to the network by then never is, and the lane ends instead,
     // because the records on it are counted.
     virtual bool send(Lane lane, bool text, Bytes data, double until = std::numeric_limits<double>::infinity()) = 0;
     virtual std::size_t buffered(Lane lane) = 0; // Accepted here and not yet given to the network.
     virtual void close(Lane lane) = 0;           // Nothing about this lane is reported afterwards.
+
+private:
+    virtual Clock sample() = 0;
+    Clock anchor_{};
+    double last_ = 0;
 };
 
 // Every answer of false ends the attempt.

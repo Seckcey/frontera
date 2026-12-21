@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -477,7 +478,14 @@ func TestStaffTunnelHTTPValidOperations(t *testing.T) {
 			}
 
 			rec := httptest.NewRecorder()
+			tc.stubResp.issuerMs = 1800000000000
 			h.ServeHTTP(rec, newStaffTunnelHTTPRequest(http.MethodPost, staffTunnelPath, body))
+			if tc.stubResp.State != "" && tc.stubResp.State != staffTunnelUnavailableState {
+				stamp, err := strconv.ParseInt(rec.Result().Header.Get("X-Frontera-Time-Ms"), 10, 64)
+				if err != nil || stamp != tc.stubResp.issuerMs {
+					t.Fatal("missing or stale relay time on authenticated reply")
+				}
+			}
 			if rec.Code != http.StatusOK {
 				t.Fatalf("%s returned HTTP %d, want 200", tc.name, rec.Code)
 			}
@@ -497,6 +505,7 @@ func TestStaffTunnelHTTPValidOperations(t *testing.T) {
 				t.Fatalf("%s decode response: %v", tc.name, err)
 			}
 			wantResp := tc.stubResp
+			wantResp.issuerMs = 0 // The stamp belongs only in the header.
 			wantResp.Protocol = staffTunnelProtocol
 			if !reflect.DeepEqual(gotResp, wantResp) {
 				t.Fatalf("%s response mismatch: state=%q protocol=%q", tc.name, gotResp.State, gotResp.Protocol)

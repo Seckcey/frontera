@@ -28,7 +28,7 @@ public:
     explicit PeerSockets(SocketOptions options = {});
     ~PeerSockets() override; // Closes everything at once.
 
-    Clock now() override;
+    Clock sample() override;
     bool connect(Lane lane, const SocketAddress& address, std::string_view path, std::string_view origin) override;
     bool send(Lane lane, bool text, Bytes data, double until = std::numeric_limits<double>::infinity()) override;
     std::size_t buffered(Lane lane) override;

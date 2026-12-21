@@ -238,6 +238,13 @@ func newStaffTunnelHandler(
 		return nil, errInvalidStaffTunnelOrigin
 	}
 
+	// A launch precedes the registration and session. Advance the broker and
+	// registration issuer together, including across backwards wall steps.
+	if mono == nil {
+		start := time.Now()
+		mono = func() time.Duration { return time.Since(start) }
+	}
+	clock = advancingClock(clock, mono)
 	h := &StaffTunnelHandler{
 		scope:              cfg.Scope,
 		slots:              cfg.slots,
@@ -568,6 +575,25 @@ func (h *StaffTunnelHandler) startOutcomeReaderLocked(outcome *staffTunnelOutcom
 	}()
 }
 
+func advancingClock(wall func() time.Time, mono func() time.Duration) func() time.Time {
+	var mu sync.Mutex
+	var high time.Time
+	var last time.Duration
+	return func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		now, tick := wall().Round(0), mono()
+		if !high.IsZero() {
+			high = high.Add(max(0, tick-last))
+		}
+		if now.After(high) {
+			high = now
+		}
+		last = tick
+		return high
+	}
+}
+
 func (h *StaffTunnelHandler) newRegistration(
 	scope staffTunnelScope,
 	onlineExpiry, grantExpiry, issuedAt time.Time,
@@ -583,7 +609,13 @@ func (h *StaffTunnelHandler) apply(ctx context.Context, req staffTunnelRequest) 
 		ctx = context.Background()
 	}
 	resp := h.dispatch(ctx, req)
-	return h.sanitizeResponse(req, resp)
+	clean := h.sanitizeResponse(req, resp)
+	if clean.State == "launch" {
+		clean.issuerMs = h.now().UnixMilli()
+	} else if req.op == "viewer" && clean.State == "connected" {
+		clean.issuerMs = resp.issuerMs
+	}
+	return clean
 }
 
 func (h *StaffTunnelHandler) dispatch(ctx context.Context, req staffTunnelRequest) staffTunnelResponse {
@@ -1398,7 +1430,8 @@ func (h *StaffTunnelHandler) applyViewer(ctx context.Context, req staffTunnelReq
 	binding := scope.bindingBytes()
 	viewerOrigin, hostOrigin, _ := scope.origins()
 	return staffTunnelResponse{
-		State: "connected",
+		State:    "connected",
+		issuerMs: st.IssuerTime.UnixMilli(),
 		Bootstrap: &staffTunnelBootstrap{
 			Role:               string(tunnel.RoleViewer),
 			SID:                sess.IDString(),

@@ -159,11 +159,12 @@ export interface ConsoleNumbers {
 export interface TunnelCallbacks {
   readonly staffViewer?: true;
   /* staff-viewer:begin */
+  readonly relayTime?: { readonly unixMs: number; readonly sentMono: number };
   // Chosen before connecting, never guessed. The bootstrap and the signed manifest must then both name frontera_console_v2, and
   // every picture, answer and input record carries it: screens that change, one picture at a time. Without it this client works as
   // it always has, and refuses a bootstrap or manifest that names a payload.
   // `onRenewed` tells when this viewer got its own lease renewed, on the clock of performance.now(). The host gets it right after that.
-  readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void; readonly onRenewed?: (at: number, delay: number) => void };
+  readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void; readonly onRenewed?: (at: number, delay: number, displayUntil: number) => void };
   /* staff-viewer:end */
   readonly onActive?: () => void;
   readonly onGrant?: (sequence: number, ttlRemainingMs: number) => void;
@@ -268,6 +269,7 @@ interface ValidatedBootstrap {
   readonly authorityPublicKeyBytes: Uint8Array;
   readonly hardExpiryMs: number;
   readonly startWallMs: number;
+  readonly wallNow: () => number;
   readonly startMonoMs: number;
   readonly hardExpiryMonoDeadline: number;
   readonly controlUrl: string;
@@ -282,6 +284,7 @@ interface InflightChallenge {
   readonly sentMonoMs: number;
   /* staff-viewer:begin */
   readonly sentWallMs: number;
+  readonly sentLocalMs: number; // Sleep detection only, never a signed clock.
   /* staff-viewer:end */
 }
 
@@ -347,8 +350,10 @@ function validateBootstrapUpFront(
   callbacks: TunnelCallbacks | undefined,
 ): ValidatedBootstrap {
   /* staff-viewer:begin */
+  const relayTime = expectedRole === 'viewer' && callbacks?.staffViewer ? callbacks.relayTime : undefined;
   let renewable = false;
   if (expectedRole === 'viewer' && callbacks?.staffConsole) {
+    if (!relayTime) throw new Error('Missing relay time');
     const { payload, ...plain } = bootstrap;
     if (payload !== PAYLOAD_CONSOLE) throw new Error('Not a session that follows the Windows screen');
     renewable = bootstrap.hardExpiryMs === RENEWABLE_EXPIRY_MS;
@@ -442,8 +447,26 @@ function validateBootstrapUpFront(
     throw new Error('Invalid tunnel WebSocket endpoints');
   }
 
-  const startWallMs = Date.now();
   const startMonoMs = performance.now();
+  let wallNow = () => Date.now();
+  /* staff-viewer:begin */
+  if (relayTime) {
+    const { unixMs, sentMono } = relayTime;
+    if (!isSafePositiveInt(unixMs) || unixMs < 1_000_000_000_000 || unixMs >= 10_000_000_000_000 ||
+        !Number.isFinite(sentMono) || sentMono < 0 || sentMono > startMonoMs || startMonoMs - sentMono > 2_000) {
+      throw new Error('Invalid relay time');
+    }
+    // The relay issued its sample after the request left. Use the earliest
+    // possible send time, including rounding, for every signed cutoff.
+    let last = startMonoMs;
+    wallNow = () => {
+      const now = performance.now();
+      last = now >= last ? now : Infinity;
+      return unixMs + 1 + Math.ceil(last - sentMono);
+    };
+  }
+  /* staff-viewer:end */
+  const startWallMs = wallNow();
   if (
     !isSafePositiveInt(bootstrap.hardExpiryMs) ||
     bootstrap.hardExpiryMs <= startWallMs ||
@@ -475,6 +498,7 @@ function validateBootstrapUpFront(
     authorityPublicKeyBytes,
     hardExpiryMs: bootstrap.hardExpiryMs,
     startWallMs,
+    wallNow,
     startMonoMs,
     hardExpiryMonoDeadline: /* staff-viewer:begin */renewable ? Infinity : /* staff-viewer:end */startMonoMs + (bootstrap.hardExpiryMs - startWallMs),
     controlUrl,
@@ -828,15 +852,15 @@ function runTunnelSession(
     sentFrames.clear();
   };
 
-  const hardRemainingMs = (nowMono = performance.now(), nowWall = Date.now()): number => {
+  const hardRemainingMs = (nowMono = performance.now(), nowWall = cfg.wallNow()): number => {
     return Math.min(cfg.hardExpiryMs - nowWall, cfg.hardExpiryMonoDeadline - nowMono);
   };
 
-  const isHardExpired = (nowMono = performance.now(), nowWall = Date.now()): boolean => {
+  const isHardExpired = (nowMono = performance.now(), nowWall = cfg.wallNow()): boolean => {
     return nowWall >= cfg.hardExpiryMs || nowMono >= cfg.hardExpiryMonoDeadline;
   };
 
-  const isLocalLeaseLive = (nowMono = performance.now(), nowWall = Date.now()): boolean => {
+  const isLocalLeaseLive = (nowMono = performance.now(), nowWall = cfg.wallNow()): boolean => {
     return (
       hasLocalLease &&
       !isHardExpired(nowMono, nowWall) &&
@@ -845,7 +869,7 @@ function runTunnelSession(
     );
   };
 
-  const isPeerLeaseLive = (nowMono = performance.now(), nowWall = Date.now()): boolean => {
+  const isPeerLeaseLive = (nowMono = performance.now(), nowWall = cfg.wallNow()): boolean => {
     return (
       hasPeerLease &&
       !isHardExpired(nowMono, nowWall) &&
@@ -854,7 +878,7 @@ function runTunnelSession(
     );
   };
 
-  const localRemainingMs = (nowMono = performance.now(), nowWall = Date.now()): number => {
+  const localRemainingMs = (nowMono = performance.now(), nowWall = cfg.wallNow()): number => {
     if (!isLocalLeaseLive(nowMono, nowWall)) return 0;
     return Math.max(
       0,
@@ -868,7 +892,7 @@ function runTunnelSession(
     );
   };
 
-  const peerRemainingMs = (nowMono = performance.now(), nowWall = Date.now()): number => {
+  const peerRemainingMs = (nowMono = performance.now(), nowWall = cfg.wallNow()): number => {
     if (!isPeerLeaseLive(nowMono, nowWall)) return 0;
     return Math.max(
       0,
@@ -882,7 +906,7 @@ function runTunnelSession(
     );
   };
 
-  const effectiveGrantRemainingMs = (nowMono = performance.now(), nowWall = Date.now()): number => {
+  const effectiveGrantRemainingMs = (nowMono = performance.now(), nowWall = cfg.wallNow()): number => {
     return Math.min(localRemainingMs(nowMono, nowWall), peerRemainingMs(nowMono, nowWall));
   };
 
@@ -1005,7 +1029,7 @@ function runTunnelSession(
     const deadline = nextFrameLivenessMonoDeadline();
     if (deadline === null) return;
     const nowMono = performance.now();
-    const nowWall = Date.now();
+    const nowWall = cfg.wallNow();
     const remHard = hardRemainingMs(nowMono, nowWall);
     if (remHard <= 0) {
       checkDeadlinesNow();
@@ -1273,7 +1297,7 @@ function runTunnelSession(
     }
     const challengeSnapshot = pendingStopChallenge;
     const nowMono = performance.now();
-    const nowWall = Date.now();
+    const nowWall = cfg.wallNow();
     if (
       isHardExpired(nowMono, nowWall) ||
       (stopWindowMonoDeadline > 0 && nowMono >= stopWindowMonoDeadline) ||
@@ -1303,7 +1327,7 @@ function runTunnelSession(
     pendingStopChallenge = null;
 
     const postMono = performance.now();
-    const postWall = Date.now();
+    const postWall = cfg.wallNow();
     if (
       isTerminal() ||
       getState() !== 'stopping' ||
@@ -1382,7 +1406,7 @@ function runTunnelSession(
     }
 
     const nowMono = performance.now();
-    const nowWall = Date.now();
+    const nowWall = cfg.wallNow();
     const remHard = hardRemainingMs(nowMono, nowWall);
     if (remHard <= 0) {
       finalizeUnconfirmedNow('hard_expiry');
@@ -1403,7 +1427,7 @@ function runTunnelSession(
   checkDeadlinesNow = (): void => {
     if (isTerminal()) return;
     const nowMono = performance.now();
-    const nowWall = Date.now();
+    const nowWall = cfg.wallNow();
     const curState = getState();
     if (isHardExpired(nowMono, nowWall)) {
       if (curState === 'stopping') {
@@ -1478,7 +1502,7 @@ function runTunnelSession(
   const emitGrantIfLive = (): void => {
     if (!isForwardingLive()) return;
     const nowMono = performance.now();
-    const nowWall = Date.now();
+    const nowWall = cfg.wallNow();
     if (
       isHardExpired(nowMono, nowWall) ||
       !isLocalLeaseLive(nowMono, nowWall) ||
@@ -1566,7 +1590,8 @@ function runTunnelSession(
 
     const sentMonoMs = performance.now();
     /* staff-viewer:begin */
-    const sentWallMs = Date.now();
+    const sentWallMs = cfg.wallNow();
+    const sentLocalMs = staffConsole ? Date.now() : 0;
     /* staff-viewer:end */
     if (!sendControlText(envelope)) {
       enterStopping('control_send_failed', false);
@@ -1581,7 +1606,7 @@ function runTunnelSession(
       nonce,
       sentMonoMs,
       /* staff-viewer:begin */
-      sentWallMs,
+      sentWallMs, sentLocalMs,
       /* staff-viewer:end */
     };
   };
@@ -1742,7 +1767,7 @@ function runTunnelSession(
       viewerTick = requestAnimationFrame(onViewerDisplay);
     }
     /* staff-viewer:end */
-    const nowWall = Date.now();
+    const nowWall = cfg.wallNow();
     const remHard = hardRemainingMs(nowMono, nowWall);
     const cappedFirstFrameMs = Math.min(FIRST_FRAME_BUDGET_MS, remHard);
     firstFrameMonoDeadline = Math.min(nowMono + Math.max(0, cappedFirstFrameMs), cfg.hardExpiryMonoDeadline);
@@ -1776,7 +1801,7 @@ function runTunnelSession(
       return false;
     }
     const recvMono = performance.now();
-    const recvWall = Date.now();
+    const recvWall = cfg.wallNow();
     if (isHardExpired(recvMono, recvWall) || (!isInitialReady && !isPeerLeaseLive(recvMono, recvWall))) {
       checkDeadlinesNow();
       return false;
@@ -1805,7 +1830,7 @@ function runTunnelSession(
     if (isStoppingOrTerminal()) return false;
 
     const commitMono = performance.now();
-    const commitWall = Date.now();
+    const commitWall = cfg.wallNow();
     const curState = getState();
     const firstReady = role === 'viewer' ? viewerFirstFramePainted : hostFirstFrameAcked;
     const livenessDeadline = nextFrameLivenessMonoDeadline();
@@ -2483,7 +2508,7 @@ function runTunnelSession(
     }
 
     const recvMono = performance.now();
-    const recvWall = Date.now();
+    const recvWall = cfg.wallNow();
     const verified = verifySignedEnvelope(
       frame.rawText,
       cfg.authorityPublicKeyBytes,
@@ -2530,7 +2555,7 @@ function runTunnelSession(
           localSignB64,
           authorityPublicKeyB64: cfg.authorityPublicKeyB64,
         },
-        Date.now(),
+        cfg.wallNow(),
       );
       if (!verifiedManifest) {
         enterStopping('invalid_manifest', true);
@@ -2656,7 +2681,7 @@ function runTunnelSession(
       }
 
       const commitMono = performance.now();
-      const commitWall = Date.now();
+      const commitWall = cfg.wallNow();
       const curState = getState();
       const firstReady = role === 'viewer' ? viewerFirstFramePainted : hostFirstFrameAcked;
       const livenessDeadline = nextFrameLivenessMonoDeadline();
@@ -2722,7 +2747,7 @@ function runTunnelSession(
       }
 
       /* staff-viewer:begin */
-      if (!hasLocalLease && role === 'viewer' && callbacks.staffViewer) {
+      if (!hasLocalLease && role === 'viewer' && callbacks.staffViewer && !callbacks.relayTime) {
         viewerClock = StaffLeaseClock.fromFirstReply(lease, sentMonoMs, challengeSnapshot.sentWallMs);
       }
       /* staff-viewer:end */
@@ -2743,7 +2768,7 @@ function runTunnelSession(
       worstDisplayGap = 0;
       lastDisplayAt = commitMono;
       try {
-        staffConsole?.onRenewed?.(commitMono, replyMs);
+        staffConsole?.onRenewed?.(commitMono, replyMs, challengeSnapshot.sentLocalMs + (monoDeadline - sentMonoMs));
       } catch {
         enterStopping('callback_error', true);
         return;
@@ -2794,7 +2819,7 @@ function runTunnelSession(
       if (isTerminal()) return;
 
       const nowMono = performance.now();
-      const nowWall = Date.now();
+      const nowWall = cfg.wallNow();
       /* production-host:begin */
       if (!notifyHostProof((proof) => proof.onEvidence('STOP', frame.rawText)) || isTerminal()) return;
       /* production-host:end */

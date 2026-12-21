@@ -1775,6 +1775,7 @@ test.describe('Tunnel transport unit contracts', () => {
     fn: (h: PairedLoopbackHarness, at: (ms: number) => void, release: () => void,
          onHost: <T>(read: () => T) => T, nativeUntil: () => number) => void,
     pairedDelivery?: PairedLoopbackOptions['pairedDelivery'],
+    pc?: { offset: number },
   ) {
     await sodium.ready;
     const epoch = Date.now();
@@ -1789,7 +1790,7 @@ test.describe('Tunnel transport unit contracts', () => {
     let delayed: (() => void) | undefined;
     let until = 0;
     try {
-      Object.defineProperty(Date, 'now', { configurable: true, value: () => epoch + now + (hostClock ? 0 : 1_477) });
+      Object.defineProperty(Date, 'now', { configurable: true, value: () => epoch + now + (hostClock ? 0 : (pc?.offset ?? 1_477)) });
       Object.defineProperty(globalThis.performance, 'now', { configurable: true, value: () => 10_000 + now });
       await withPairedLoopbackHarness({
         initialHostTtlMs: 3_000, initialViewerTtlMs: 3_000, allowClientStop: true,
@@ -1801,7 +1802,8 @@ test.describe('Tunnel transport unit contracts', () => {
           else deliver();
         },
         makeCallbacks: () => ({
-          viewer: { staffViewer: true, onFrame: (frame) => { frame.present(() => true); } },
+          viewer: { staffViewer: true, ...(pc && { relayTime: { sentMono: 9_990, unixMs: epoch } }),
+            onFrame: (frame) => { frame.present(() => true); } },
           host: { onGrant: (_, ttl) => { until = now + ttl; }, hostProof: { onEvidence: () => true, onFrameSent: () => true, onFrameAcknowledged: () => true } },
         }),
       }, (h) => fn(h, (ms) => { now = ms; }, () => {
@@ -1816,6 +1818,29 @@ test.describe('Tunnel transport unit contracts', () => {
       else delete (globalThis.performance as unknown as Record<string, unknown>)['now'];
     }
   }
+
+  test('relay time bounds viewer leases despite PC offsets and wall changes', async () => {
+    for (const seconds of [-900, -2, 2, 350, 900]) {
+      const pc = { offset: seconds * 1000 };
+      await withFastViewer((h, at) => {
+        const snapshot = () => h.viewerSession.getSnapshot();
+        expect(snapshot().state).toBe('active');
+        expect(snapshot().localLeaseRemainingMs).toBeLessThanOrEqual(2_990);
+        pc.offset = 1_800_000;
+        at(400);
+        h.sendChallenge('viewer');
+        h.sendChallenge('host');
+        h.drainInboundQueue();
+        expect(snapshot().localLeaseSeq).toBe(2);
+        pc.offset = -1_800_000;
+        at(1_000);
+        expect(snapshot().state).toBe('active');
+        expect(snapshot().localLeaseRemainingMs).toBeLessThanOrEqual(2_390);
+        at(3_390);
+        expect(snapshot().state).toBe('stopping');
+      }, undefined, pc);
+    }
+  });
 
   test('a host wake services one due nonce, never early or after the peer lease expires', async () => {
     await withFastViewer((h, at, _release, onHost) => {
@@ -2591,7 +2616,7 @@ interface PairedLoopbackOptions {
   readonly pairedDelivery?: (seq: number, wire: string, send: (lane: 'control' | 'media', wire: string) => void) => void;
   readonly authorityBehindMs?: number;
   readonly authorityNow?: () => number;
-  readonly deliverOnHostClock?: (deliver: () => void) => void;
+  readonly deliverOnHostClock?: <T>(deliver: () => T) => T;
   readonly forwardViewerLease?: (seq: number, deliver: () => void) => void;
   readonly forwardViewerMedia?: (deliver: () => void) => void;
   readonly forwardHostMedia?: (bytes: number, deliver: () => void) => void;
@@ -2753,7 +2778,7 @@ async function withPairedLoopbackHarness(
     const authorityPubB64 = toBase64Url(authorityKeys.publicKey);
     const sidB64 = toBase64Url(sodium.randombytes_buf(16));
     const bindingB64 = toBase64Url(sodium.randombytes_buf(32));
-    const hardExpiryMs = Date.now() + 30_000;
+    const hardExpiryMs = (opts.authorityNow?.() ?? Date.now()) + 30_000;
 
     const viewerPrep = await prepareTunnel('viewer');
     const hostPrep = await prepareTunnel('host');
@@ -2785,7 +2810,8 @@ async function withPairedLoopbackHarness(
     viewerSession = viewerPrep.start(makeBootstrap('viewer', viewerOrigin), roleCallbacks?.viewer);
 
     setLocationOrigin(hostOrigin);
-    hostSession = hostPrep.start(makeBootstrap('host', hostOrigin), roleCallbacks?.host);
+    const atHost = opts.deliverOnHostClock ?? (<T>(act: () => T) => act());
+    hostSession = atHost(() => hostPrep.start(makeBootstrap('host', hostOrigin), roleCallbacks?.host));
 
     const [vControl, vMedia, hControl, hMedia] = PairedLoopbackSocket.instances;
     if (!vControl || !vMedia || !hControl || !hMedia) {
@@ -2907,8 +2933,10 @@ async function withPairedLoopbackHarness(
 
     vControl.openFromServer();
     vMedia.openFromServer();
-    hControl.openFromServer();
-    hMedia.openFromServer();
+    atHost(() => {
+      hControl.openFromServer();
+      hMedia.openFromServer();
+    });
     drainInboundQueue();
 
     const signedManifest = signJsonEnvelope(
@@ -2960,7 +2988,7 @@ async function withPairedLoopbackHarness(
             digest: manifestDigest,
             reason,
             confirmed,
-            endedMs: Date.now(),
+            endedMs: opts.authorityNow?.() ?? Date.now(),
           },
           authorityKeys.privateKey,
         ),

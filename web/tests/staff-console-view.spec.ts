@@ -496,6 +496,17 @@ async function controlStill(page: Page, kind = 'ordinary'): Promise<void> {
   await page.evaluate(() => { window.h.sent.length = 0; window.h.looks.length = 0; });
 }
 
+test('sleep with a paused monotonic clock covers the picture and suspends input until renewal', async ({ page }) => {
+  await controlStill(page);
+  await renew(page);
+  await page.clock.setSystemTime(20_000);
+  await page.keyboard.press('a');
+  expect(await inputs(page)).toEqual([]);
+  expect((await looks(page)).at(-1)).toBe('covered');
+  await renew(page);
+  expect((await looks(page)).at(-1)).toBe('live');
+});
+
 test('the desktop stays clear for five seconds and stops taking input after 1.5 seconds', async ({ page }) => {
   await controlStill(page);
   const active = (await look(page)).status;
@@ -1361,7 +1372,11 @@ class MemorySocket {
   receive(data: string | ArrayBuffer) { this.onmessage?.({ data }); }
 }
 
-interface Marks { readonly bootstrap?: Record<string, unknown>; readonly manifest?: Record<string, unknown> }
+interface Marks { readonly omitTime?: boolean; readonly bootstrap?: Record<string, unknown>; readonly manifest?: Record<string, unknown> }
+test('console transport refuses a missing relay sample', async () => {
+  await expect(connect(() => {}, true, { ...CONSOLE, omitTime: true })).rejects.toThrow('Missing relay time');
+});
+
 const CONSOLE: Marks = { bootstrap: { payload: PAYLOAD_CONSOLE }, manifest: { payload: PAYLOAD_CONSOLE } };
 
 async function connect(run: (world: Awaited<ReturnType<typeof start>>) => void | Promise<void>, console = true, marks: Marks = console ? CONSOLE : {}): Promise<void> {
@@ -1391,7 +1406,7 @@ async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
   let cleanup: { trigger?: string; numbers?: ConsoleNumbers } | undefined;
   const renewals: number[] = [];
   const session = viewer.start({ role: 'viewer', ...scope, sourceOrigin: scope.viewerOrigin, socketTarget: 'wss://viewer.example.com', authorityPublicKey: toBase64Url(authority.publicKey), tickets: { control: token(3), media: token(4) }, ...marks.bootstrap },
-    { ...(console ? { staffViewer: true as const, staffConsole: { onMessage: (message: ConsoleMessage) => { messages.push(message); }, onRenewed: (at: number) => { renewals.push(at); } } } : {}),
+    { ...(console ? { staffViewer: true as const, ...(marks.omitTime ? {} : { relayTime: { unixMs: Date.now(), sentMono: performance.now() } }), staffConsole: { onMessage: (message: ConsoleMessage) => { messages.push(message); }, onRenewed: (at: number) => { renewals.push(at); } } } : {}),
       onCleanup: (trigger, _, numbers) => { cleanup ??= { trigger, numbers }; }, onEnd: (status) => { end = status; } });
   const [control, media] = sockets as [MemorySocket, MemorySocket];
   control.open();

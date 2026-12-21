@@ -45,10 +45,12 @@ void (async () => {
     clearCanvas: (target) => { target.width = 0; target.height = 0; },
     onStatus: () => undefined, onFirstPaint: () => undefined, onLook: () => undefined, onSize: () => undefined,
   });
-  const bootstrap = await (await post('/register', JSON.stringify({ kx: prepared.kx, sign: prepared.sign }))).json() as TunnelBootstrap;
+  const sentMono = performance.now();
+  const reply = await post('/register', JSON.stringify({ kx: prepared.kx, sign: prepared.sign }));
+  const bootstrap = await reply.json() as TunnelBootstrap;
   session = prepared.start(bootstrap, {
-    staffViewer: true,
-    staffConsole: { onMessage: view.receive, onRenewed: view.renewed },
+    staffViewer: true, relayTime: { unixMs: Number(reply.headers.get('X-Frontera-Time-Ms')), sentMono },
+    staffConsole: { onMessage: view.receive, onRenewed: (at, _, until) => view.renewed(at, until) },
     onCleanup: () => view.close(),
     onEnd: (status) => say(`ended ${status.signedEnded ? 'signed' : 'unsigned'} ${status.confirmed ? 'confirmed' : 'unconfirmed'} ${status.reason}`),
   });

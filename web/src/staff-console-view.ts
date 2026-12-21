@@ -3,7 +3,7 @@
 // picture on the canvas. A picture of a screen that is gone is never painted, and no key ever belongs to one.
 
 import type { RemoteInput } from './input';
-import { CONSOLE_SLOW_MS, type ConsoleMessage, MAX_SCREEN_DIMENSION, offersQuality, offersTabMove, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
+import { CONSOLE_LEASE_MS, CONSOLE_SLOW_MS, type ConsoleMessage, MAX_SCREEN_DIMENSION, offersQuality, offersTabMove, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
 import { type FrameRef, type LineLook, ViewerLine, ViewerScreen } from './staff-console-state';
 import { tilePictureFits } from './staff-console-tiles';
 import { readJpegSize } from './staff-jpeg';
@@ -83,7 +83,7 @@ export interface ConsoleView {
   readonly input: StaffCanvasInputBinding;
   readonly start: () => void; // The connection is up, and the first screen is still to come.
   readonly receive: (message: ConsoleMessage) => void;
-  readonly renewed: (at: number) => void; // This viewer's own lease was renewed, also before and between screens.
+  readonly renewed: (at: number, until?: number) => void; // This viewer's own lease was renewed, also before and between screens.
   readonly refreshStatus: () => void;
   readonly redraw: () => void; // The picture takes another number of pixels of the display now.
   readonly counts: Readonly<ConsoleCounts>;
@@ -155,6 +155,10 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let line: ViewerLine | null = null; // For the current screen.
   let look: LineLook = 'live'; // What the page was told last.
   let renewedAt: number | null = null;
+  // performance.now can pause in sleep. A wall jump may also be a clock
+  // correction, so cover the screen until renewal without ending the session.
+  let displayUntil = Infinity;
+  const slept = () => Date.now() >= displayUntil;
   let typing = true; // The line does not stand in the way. It can do so a moment before the page is told.
   let pausedAt: number | null = null;
   let lineTimer: ReturnType<typeof setTimeout> | undefined;
@@ -201,7 +205,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     clearTimeout(lineTimer);
     if (closed) return;
     const now = performance.now();
-    const seen = line?.look(now) ?? 'live';
+    const suspended = slept();
+    const seen = suspended ? 'covered' : line?.look(now) ?? 'live';
     options.onHealth?.(stalled && !shown ? 'covered' : seen);
     if (typing !== (seen === 'live')) {
       typing = !typing;
@@ -221,7 +226,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     pausedAt = (ordinary ? seen !== 'live' : seen === 'paused') ? pausedAt ?? now : null;
     const explainAt = pausedAt === null ? null : ordinary && line ?
       line.ordinaryWarningAt(pausedAt) : pausedAt + TELL_PAUSE_MS;
-    untold = explainAt !== null && now < explainAt;
+    untold = !suspended && explainAt !== null && now < explainAt;
     const next = stalled && !shown ? 'covered' : untold ? 'live' : seen;
     if (next !== look) {
       if (next === 'covered') counts.covered++;
@@ -309,7 +314,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   // goes for what was done while the line was silent.
   const mayControl = (at = performance.now()): boolean =>
     !closed && !visibility.waiting && !pendingMove && shown !== null && current !== null && takesInput(current.kind, current.control) && at >= controlSince &&
-    (lettingGo || line?.look(performance.now()) === 'live') && live();
+    (lettingGo || (!slept() && line?.look(performance.now()) === 'live')) && live();
 
   const say = (text: string | null): void => {
     note = text;
@@ -380,7 +385,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     },
     fillsStage: options.fillsStage,
     onlyNewKeys: true,
-    waits: () => shown !== null && (visibility.waiting || pendingMove > 0 || line?.look(performance.now()) !== 'live'),
+    waits: () => shown !== null && (slept() || visibility.waiting || pendingMove > 0 || line?.look(performance.now()) !== 'live'),
     onPausedInput: () => {
       if (current?.kind !== 'ordinary' || pendingMove) return;
       followLine(); // A key may beat the browser's timer.
@@ -637,10 +642,11 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   };
 
   // Four times a second, so nothing else is done as long as everything is well. The timer looks again in time.
-  const renewed = (at: number): void => {
+  const renewed = (at: number, until = Date.now() + CONSOLE_LEASE_MS): void => {
     renewedAt = at;
+    displayUntil = until;
     line?.renewed(at);
-    if (line && line.look(at) !== 'live') followLine();
+    if (line && (slept() || look === 'covered' || line.look(at) !== 'live')) followLine();
   };
 
   const start = (): void => {

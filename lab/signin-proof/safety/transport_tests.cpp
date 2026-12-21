@@ -69,7 +69,7 @@ struct Port final : TransportPort {
     bool jump_wall_only = false;
     std::function<void(const char*)> audit = [](const char*) {}; // Told of everything that takes effect, at that moment.
 
-    Clock now() override {
+    Clock sample() override {
         if (jump_in && !--jump_in) { if (jump_wall_only) time.wall += static_cast<std::int64_t>(jump_ms); else pass(jump_ms); }
         return time;
     }

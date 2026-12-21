@@ -156,6 +156,14 @@ func validConfig(now time.Time) SessionConfig {
 	}
 }
 
+func TestIssuerStampAfterRollback(t *testing.T) {
+	_, clock, sess, _, _, now := setupActiveSessionWithClock(t)
+	wall := clock.AdvanceMonoRollbackWall(250*time.Millisecond, 5*time.Second)
+	if got := sess.Status(wall).IssuerTime; !got.Equal(now.Add(250 * time.Millisecond)) {
+		t.Fatalf("issuer time after rollback = %v", got)
+	}
+}
+
 func setupActiveSessionWithClock(t *testing.T) (*Authority, *testClock, *Session, testEndpoint, testEndpoint, time.Time) {
 	t.Helper()
 	now := testBaseTime()

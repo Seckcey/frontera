@@ -212,6 +212,7 @@ type Tickets struct {
 
 // Status reports a consistent snapshot of session readiness and forwarding policy.
 type Status struct {
+	IssuerTime         time.Time `json:"-"` // Same high-water sample as the lease checks.
 	State              State
 	Reason             string
 	ManifestIssued     bool
@@ -1032,6 +1033,7 @@ func (s *Session) Status(now time.Time) Status {
 	}
 
 	return Status{
+		IssuerTime:         effNow,
 		State:              s.state,
 		Reason:             s.reason,
 		ManifestIssued:     s.manifestIssued,

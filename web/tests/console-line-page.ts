@@ -40,16 +40,18 @@ async function run() {
     },
   });
   const prepared = await prepareTunnel('viewer');
-  const bootstrap = await (await post('/register', { kx: prepared.kx, sign: prepared.sign })).json() as TunnelBootstrap;
+  const sentMono = performance.now();
+  const reply = await post('/register', { kx: prepared.kx, sign: prepared.sign });
+  const bootstrap = await reply.json() as TunnelBootstrap;
   let stopping = false;
   let trigger: string | undefined;
   const submit = () => post('/result', { looks, controls, paints, keys, fault, until: time(), stopping, trigger });
   session = prepared.start(bootstrap, {
-    staffViewer: true,
+    staffViewer: true, relayTime: { unixMs: Number(reply.headers.get('X-Frontera-Time-Ms')), sentMono },
     staffConsole: { onMessage: message => {
       if (message.op === 'screen' && (message.kind !== 'ordinary' || !message.control)) fault = 'expected controllable desktop';
       view.receive(message);
-    }, onRenewed: view.renewed },
+    }, onRenewed: (at, _, until) => view.renewed(at, until) },
     onCleanup: reason => {
       trigger = reason;
       view.close();

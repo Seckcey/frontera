@@ -20,7 +20,8 @@ template <class F, class M> bool walk(F& f, M& m) {
     case Op::open: return f.number(m.enrollment) && m.enrollment && m.enrollment <= max_enrollment && f.raw(m.connection) && any(m.connection);
     case Op::begin:
         return f.raw(m.run) && any(m.run) && f.raw(m.begin) && any(m.begin) && word(m.session, 22) && word(m.binding, 43) && word(m.authority, 43) && f.number(m.hard_expiry) && m.hard_expiry &&
-               m.hard_expiry <= max_safe && word(m.viewer_origin, 512) && word(m.socket_target, 512) && word(m.control_ticket, 43) && word(m.media_ticket, 43);
+               m.hard_expiry <= max_safe && word(m.viewer_origin, 512) && word(m.socket_target, 512) && word(m.control_ticket, 43) && word(m.media_ticket, 43) &&
+               moment(m.relay_ms) && m.relay_ms >= 1'000'000'000'000 && m.relay_ms < m.hard_expiry && moment(m.sampled_us);
     case Op::permit: {
         auto& p = m.permit;
         auto& s = p.seen;

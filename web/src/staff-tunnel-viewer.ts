@@ -162,6 +162,7 @@ interface FormCredentials {
 
 interface ActionReply {
   readonly status: number;
+  readonly relayTime?: { readonly unixMs: number; readonly sentMono: number };
   readonly body: Record<string, unknown>;
 }
 
@@ -274,6 +275,7 @@ async function sendActionRequest(
   const timeout = setTimeout(abortRequest, allowedMs);
   workSignal?.addEventListener('abort', abortRequest, { once: true });
   try {
+    const sentMono = performance.now();
     const response = await fetch(credentials.endpointUrl, {
       method: 'POST',
       headers: {
@@ -303,7 +305,17 @@ async function sendActionRequest(
       return null;
     }
     const body = parseUniqueJsonObject(rawText, MAX_JSON_RESPONSE_BYTES);
-    return body === null ? null : { status: response.status, body };
+    if (body === null) return null;
+    if (credentials.console && action === 'viewer' && response.status === 200) {
+      const stamp = response.headers.get('X-Frontera-Time-Ms');
+      const trip = performance.now() - sentMono;
+      const reason = stamp === null ? 'time_missing' : stamp.includes(',') ? 'time_duplicate' :
+        !/^[1-9][0-9]{12}$/.test(stamp) ? 'time_malformed' : trip < 0 ? 'time_clock_error' :
+        trip > 2_000 ? 'time_late' : null;
+      if (reason) console.info(`Frontera: ${reason}`);
+      else return { status: response.status, body, relayTime: { unixMs: Number(stamp), sentMono } };
+    }
+    return { status: response.status, body };
   } catch {
     return null;
   } finally {
@@ -1248,6 +1260,10 @@ function bootStaffTunnelViewer(): void {
       return;
     }
 
+    if (consoleSession && !viewerReply.relayTime) {
+      cleanup('unavailable');
+      return;
+    }
     preparedTunnel = null;
     tunnelWasStarted = true;
     setStatusText('Joining encrypted tunnel…');
@@ -1257,11 +1273,12 @@ function bootStaffTunnelViewer(): void {
         viewerReply.body.bootstrap as unknown as TunnelBootstrap,
         {
           staffViewer: true,
+          ...(viewerReply.relayTime ? { relayTime: viewerReply.relayTime } : {}),
           onActive: handleTunnelActive,
           ...(consoleView ? { staffConsole: {
             onMessage: consoleView.receive,
-            onRenewed: (at: number, delay: number) => {
-              consoleView?.renewed(at);
+            onRenewed: (at: number, delay: number, displayUntil: number) => {
+              consoleView?.renewed(at, displayUntil);
               connection?.renewed(at, delay);
             },
           } } : { onFrame: handleTunnelFrame }),

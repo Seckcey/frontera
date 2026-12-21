@@ -432,6 +432,8 @@ struct World {
         made.binding = relay.scope.binding;
         made.authority = relay.scope.authority_key;
         made.hard_expiry = static_cast<std::uint64_t>(relay.scope.hard_expiry);
+        made.sampled_us = static_cast<std::uint64_t>(port.time.monotonic * 1'000);
+        made.relay_ms = static_cast<std::uint64_t>(port.time.wall);
         made.viewer_origin = relay.scope.viewer_origin;
         made.socket_target = relay.scope.socket_target;
         made.control_ticket = token(3);
@@ -714,6 +716,34 @@ struct World {
         check(!stage.live, "nothing is left");
     }
 };
+
+void wrong_clock() {
+    TestPort unset;
+    check(!unset.bind_clock(5'000'000, 999'999'999'999), "no 1970 or short relay time in BEGIN");
+    TestPort port;
+    check(port.bind_clock(4'750'000, 1'700'000'000'000) && port.now().wall == 1'700'000'000'250, "BEGIN queue time is spent");
+    check(!port.bind_clock(5'000'000, 1'700'000'000'000), "no replay or move to a younger clock");
+    port.time.monotonic--;
+    const auto fault = port.now();
+    check(fault.wall >= renewable_expiry && fault.monotonic == static_cast<double>(renewable_expiry), "QPC regression invalidates every lease");
+    port.pass(5);
+    check(port.now().wall >= renewable_expiry, "clock fault stays latched");
+    for (const auto seconds : {-900, -2, 2, 350, 900}) {
+        World it;
+        it.port.pc_offset = seconds * 1'000;
+        it.start().run(400);
+        check(it.shown && it.agent.count(Op::granted), "a skewed PC gets the first grant");
+        it.port.pc_offset = 1'800'000;
+        it.run(1'000);
+        it.port.pc_offset = -1'800'000;
+        it.run(1'000);
+        check(it.agent.count(Op::granted) >= 2 && !it.agent.count(Op::closing), "neither wall step interrupts renewal");
+        it.stop();
+        it.turn();
+        check(it.relay_stops() && it.agent.last(Op::ended)->confirmed, "signed Stop uses relay time");
+        it.finish();
+    }
+}
 
 void whole() {
     World it;
@@ -2708,7 +2738,7 @@ void real_pictures() {
 // Without arguments everything runs. With some, only the groups that they name.
 int main(int count, char** values) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || !crypto::ready()) return 1;
-    const std::vector<std::pair<std::string, void (*)()>> groups{{"quality_choices", quality_choices}, {"whole", whole}, {"permissions", permissions}, {"helpers", helpers}, {"stops", stops}, {"typing", typing}, {"chaos", chaos}, {"real_pictures", real_pictures}, {"silences", silences},
+    const std::vector<std::pair<std::string, void (*)()>> groups{{"wrong_clock", wrong_clock}, {"quality_choices", quality_choices}, {"whole", whole}, {"permissions", permissions}, {"helpers", helpers}, {"stops", stops}, {"typing", typing}, {"chaos", chaos}, {"real_pictures", real_pictures}, {"silences", silences},
         {"slow_recovery", slow_recovery}, {"bursts", bursts}, {"desktop_permit_gaps", desktop_permit_gaps}, {"one_picture_in_the_queue", one_picture_in_the_queue}, {"stops_in_silence", stops_in_silence}, {"late_receipts", late_receipts}, {"new_beginnings", new_beginnings},
         {"control_comes_later", control_comes_later}, {"placements", placements}, {"outcomes", outcomes}, {"reasons", reasons}, {"departures", departures}, {"first_failures", first_failures}, {"pauses", pauses}, {"only_the_viewer_waits", only_the_viewer_waits}, {"slow_lines", slow_lines}, {"long_day", long_day}, {"storms", storms}};
     const std::set<std::string> wanted(values + 1, values + count);

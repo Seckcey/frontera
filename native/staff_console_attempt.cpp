@@ -209,6 +209,7 @@ void ConsoleAttempt::begin(const control::Message& message) {
     tell(reply);
     begun_told_ = true;
     if (stopping_ || !transport_) return;
+    if (!sockets_.bind_clock(message.sampled_us, message.relay_ms)) return stop(End::clock, "clock_error", "agent");
     const TransportScope scope{message.session, message.binding, message.viewer_origin, fixed_host_origin, message.socket_target, message.authority, static_cast<std::int64_t>(message.hard_expiry)};
     const auto clock = sockets_.now();
     scope_.binding = message.binding;

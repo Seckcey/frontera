@@ -95,6 +95,27 @@ void ConsoleBudget::painted(double published, double now, std::size_t bytes) {
     bytes_ = std::clamp(next, least, most);
 }
 
+bool TransportPort::bind_clock(std::uint64_t sampled_us, std::uint64_t relay_ms) {
+    if (anchor_.wall || !sampled_us || relay_ms < 1'000'000'000'000 || relay_ms >= static_cast<std::uint64_t>(renewable_expiry)) return false;
+    last_ = static_cast<double>(sampled_us) / 1'000;
+    anchor_ = {last_, static_cast<std::int64_t>(relay_ms)};
+    return now().wall < renewable_expiry;
+}
+
+Clock TransportPort::now() {
+    auto reading = sample();
+    if (!anchor_.wall) return reading; // Before BEGIN and standalone transport fixtures.
+    if (!(reading.monotonic >= last_) || reading.monotonic > static_cast<double>(renewable_expiry)) {
+        last_ = std::numeric_limits<double>::infinity();
+        // Keep the fault latched, but return a finite value for observers
+        // that convert elapsed milliseconds to an integer.
+        return {static_cast<double>(renewable_expiry), renewable_expiry};
+    }
+    last_ = reading.monotonic;
+    reading.wall = anchor_.wall + static_cast<std::int64_t>(std::ceil(reading.monotonic - anchor_.monotonic));
+    return reading;
+}
+
 PeerTransport::PeerTransport(HostKeys keys, TransportPort& port, TransportObserver& observer, Payload payload)
     : port_(port), observer_(observer), keys_(std::move(keys)), exchange_key_(to_base64url(keys_.exchange.open)), signing_key_(to_base64url(keys_.signing.open)), payload_(payload) {}
 
