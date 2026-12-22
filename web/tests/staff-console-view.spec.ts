@@ -957,7 +957,222 @@ test('a picture that fails while a key is down lets go of it on the same screen'
   expect((await look(page)).sent).toEqual(['input 1.1 #1 5 key', 'input 1.1 #1 6 release', 'resync 1.1 #2']);
 });
 
-test('what was done before a new picture belongs to the one before, or to none, and nothing stays down', async ({ page }) => {
+const refused = 'Some input did not arrive. Check the remote screen.';
+const keyStream = (page: Page) => page.evaluate(() => window.h.sent.flatMap(m =>
+  m.op === 'input' && m.input.type === 'key' ? [m.input.key + (m.input.down ? '+' : '-')] : []));
+
+for (const ms of [3, 20, 60]) test(`desktop input during a ${ms} ms visible copy follows its receipt exactly once`, async ({ page }) => {
+  await control(page);
+  await page.exposeFunction('typeDuringCopy', () => page.keyboard.press('v'));
+  await page.evaluate(ms => {
+    const canvas = document.querySelector('canvas')!;
+    const context = canvas.getContext('2d')!, draw = context.drawImage.bind(context);
+    let start = 0, end = 0;
+    canvas.addEventListener('keydown', e => {
+      if (e.isTrusted && start <= e.timeStamp && e.timeStamp < end) canvas.dataset.overlap = 'yes';
+    });
+    context.drawImage = ((...args: unknown[]) => {
+      start = performance.now();
+      void (window as unknown as { typeDuringCopy(): Promise<void> }).typeDuringCopy();
+      while (performance.now() < start + ms) { /* hold this browser's renderer during the copy */ }
+      (draw as (...args: unknown[]) => void)(...args);
+      end = performance.now();
+    }) as typeof draw;
+  }, ms);
+  // Browser dispatch may itself take longer than a short draw. Require an observed overlap.
+  for (let n = 2; n <= 10; n++) {
+    await picture(page, 1, 1, n, '#00f');
+    await page.waitForFunction(n => window.h.sent.some(m => m.op === 'ack' && m.frame[7] === n) &&
+      window.h.sent.some(m => m.op === 'input' && m.input.type === 'key' && !m.input.down) || window.h.status.startsWith('Some input'), n);
+    expect((await look(page)).sent).toEqual([`ack 1.1 #${n}`, `input 1.1 #${n} ${2 * n + 1} key`, `input 1.1 #${n} ${2 * n + 2} key`]);
+    if (await page.locator('canvas').getAttribute('data-overlap')) return;
+    await page.evaluate(() => { window.h.sent.length = 0; });
+  }
+  throw Error('No trusted keydown during the draw');
+});
+
+test('desktop input at 60 ms per key stays in exact order over repeated repaints', async ({ page }) => {
+  await control(page);
+  await page.evaluate(async () => {
+    const h = window.h, blue = await h.jpeg(400, 250, 'blue'), red = await h.jpeg(400, 250, 'red');
+    const context = document.querySelector('canvas')!.getContext('2d')!, draw = context.drawImage.bind(context);
+    context.drawImage = ((...args: unknown[]) => {
+      const until = performance.now() + 20;
+      while (performance.now() < until) { /* slow visible copy */ }
+      (draw as (...args: unknown[]) => void)(...args);
+    }) as typeof draw;
+    let n = 1;
+    const timer = setInterval(() => {
+      if (n >= 120) return clearInterval(timer);
+      if (h.view.counts.pictures !== n) return;
+      h.view.renewed(performance.now());
+      h.view.receive({ op: 'frame', generation: 1, mapping: 1, jpeg: (n % 2 ? blue : red).slice(),
+        frame: new Uint8Array([0, 0, 0, 0, 0, 0, 0, ...Array(17).fill(++n)]) });
+    }, 43);
+  });
+  const expected: string[] = [];
+  for (const burst of ['abcdefghijklmnopqrstuvwxyz0123456789', '9876543210zyxwvutsrqponmlkjihgfedcba']) {
+    const before = await page.evaluate(() => window.h.view.counts.pictures);
+    const start = Date.now();
+    for (let i = 0; i < burst.length; i++) {
+      await page.waitForTimeout(Math.max(0, start + i * 60 - Date.now()));
+      const key = burst[i]!;
+      await page.keyboard.press(key);
+      expected.push(key + '+', key + '-');
+    }
+    expect(await page.evaluate(() => window.h.view.counts.pictures) - before).toBeGreaterThan(15);
+    expect(await keyStream(page)).toEqual(expected);
+    await page.waitForTimeout(150);
+  }
+});
+
+test('desktop input accepts exactly 100 ms before the latest draw for keys, moves, clicks and wheel', async ({ page }) => {
+  await controlStill(page);
+  await page.clock.runFor(150);
+  await next(page, 3);
+  await page.evaluate(() => {
+    const canvas = document.querySelector('canvas')!;
+    canvas.setPointerCapture = () => {}; // Synthetic pointer IDs are not registered with the browser.
+    const pointer = { button: 0, pointerId: 1, clientX: 50, clientY: 50 };
+    for (const age of [101, 100]) {
+      for (const event of [new KeyboardEvent('keydown', { key: 'x', keyCode: 88 } as KeyboardEventInit),
+        new WheelEvent('wheel', { deltaY: 120 }), new PointerEvent('pointerdown', pointer)]) {
+        Object.defineProperty(event, 'timeStamp', { value: window.h.paintedAt - age });
+        canvas.dispatchEvent(event);
+      }
+    }
+  });
+  expect(await inputs(page)).toEqual(['key', 'wheel', 'move', 'button']);
+  expect((await look(page)).status).toBe(refused);
+});
+
+test('desktop input overtaken by a draw uses the draw time for both halves of a press', async ({ page }) => {
+  await controlStill(page);
+  await page.clock.runFor(120);
+  await next(page, 3);
+  await page.clock.runFor(35);
+  const times = await page.evaluate(() => {
+    const h = window.h;
+    for (const type of ['keydown', 'keyup']) {
+      const key = new KeyboardEvent(type, { key: 'x', keyCode: 88 } as KeyboardEventInit);
+      Object.defineProperty(key, 'timeStamp', { value: h.paintedAt - 10 });
+      document.querySelector('canvas')!.dispatchEvent(key);
+    }
+    return h.sent.flatMap(m => m.op === 'input' ? [m.elapsedMs] : []);
+  });
+  expect(times).toHaveLength(2);
+  expect(times[1]).toBe(times[0]);
+});
+
+test('desktop input missed before another control takes focus is still reported', async ({ page }) => {
+  await control(page);
+  await say(page, 'switch', 2);
+  await page.keyboard.press('x');
+  await page.locator('button').focus();
+  await say(page, 'screen', 2, 2, 'ordinary', 'local');
+  await picture(page, 2, 2, 2, 'blue', 400, 250, true);
+  await expect(page.locator('button')).toBeFocused();
+  expect(await keyStream(page)).toEqual([]);
+  expect((await look(page)).status).toBe(refused);
+});
+
+test('desktop input returns at the first receipt after a short switch, with no replay from the gap', async ({ page }) => {
+  await controlStill(page);
+  await say(page, 'switch', 2);
+  await page.keyboard.press('a');
+  await page.clock.runFor(368);
+  await say(page, 'screen', 2, 2, 'ordinary', 'local');
+  await page.keyboard.press('b');
+  await expect(page.locator('canvas')).not.toBeFocused();
+  await next(page, 3, 'blue', 2);
+  await page.keyboard.press('c');
+  expect(await keyStream(page)).toEqual(['c+', 'c-']);
+  expect((await look(page)).status).toBe(refused);
+});
+
+test('desktop input cannot cross the first draw even by 1 ms after focus returns', async ({ page }) => {
+  await control(page);
+  await say(page, 'switch', 2);
+  await say(page, 'screen', 2, 2, 'ordinary', 'local');
+  await picture(page, 2, 2, 2, 'blue', 400, 250, true);
+  await expect(page.locator('canvas')).toBeFocused({ timeout: 500 });
+  expect((await look(page)).status).not.toBe(refused);
+  await page.evaluate(() => {
+    const key = new KeyboardEvent('keydown', { key: 'x', keyCode: 88 } as KeyboardEventInit);
+    Object.defineProperty(key, 'timeStamp', { value: window.h.paintedAt - 1 });
+    document.querySelector('canvas')!.dispatchEvent(key);
+  });
+  expect(await keyStream(page)).toEqual([]);
+  expect((await look(page)).status).toBe(refused);
+});
+
+for (const cause of ['Escape', 'blur', 'hidden', 'other control', 'user left', 'timeout', 'sign_in', 'locked', 'uac']) {
+  test(`desktop input cannot reclaim focus after ${cause}`, async ({ page }) => {
+    await controlStill(page);
+    if (cause === 'user left') await page.locator('button').focus();
+    await say(page, 'switch', 2);
+    if (cause === 'Escape') await page.keyboard.press('Escape');
+    if (cause === 'blur') await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')); });
+    if (cause === 'hidden') { await hidden(page, true); await hidden(page, false); }
+    if (cause === 'other control') {
+      await page.locator('button').focus();
+      await page.locator('button').blur(); // The person has since left it, too.
+    }
+    if (cause === 'timeout') await page.clock.runFor(2_001);
+    if (['sign_in', 'locked', 'uac'].includes(cause)) {
+      await say(page, 'screen', 2, 2, cause);
+      await say(page, 'switch', 3); // Even before the intervening screen's first picture.
+    }
+    const generation = ['sign_in', 'locked', 'uac'].includes(cause) ? 3 : 2;
+    await say(page, 'screen', generation, generation, 'ordinary', 'local');
+    await next(page, 3, 'blue', generation);
+    await page.keyboard.press('x');
+    await expect(page.locator('canvas')).not.toBeFocused();
+    expect(await keyStream(page)).toEqual([]);
+  });
+}
+
+test('desktop input stays released when the view closes during the switch', async ({ page }) => {
+  await control(page);
+  await say(page, 'switch', 2);
+  await say(page, 'screen', 2, 2, 'ordinary', 'local');
+  await page.evaluate(() => { window.h.holdDecode = true; });
+  await picture(page, 2, 2, 2, 'blue');
+  await expect.poll(async () => (await look(page)).open).toBe(1);
+  await page.evaluate(() => { window.h.view.close(); window.h.releaseDecode(); });
+  await expect.poll(async () => (await look(page)).open).toBe(0);
+  await page.keyboard.press('x');
+  expect((await look(page)).sent).toEqual(['cleared 1.1 #1']);
+  await expect(page.locator('canvas')).not.toBeFocused();
+});
+
+test('desktop input warning lasts four seconds through successful typing and yields to Escape', async ({ page }) => {
+  await controlStill(page);
+  const miss = async () => {
+    await page.evaluate(() => { window.h.sendFails = true; });
+    await page.keyboard.press('a');
+    await page.evaluate(() => { window.h.sendFails = false; });
+  };
+  await miss();
+  const start = await clock(page);
+  for (let i = 1; i <= 5; i++) {
+    await to(page, start + i * 700);
+    await next(page, i + 2);
+    await page.keyboard.press('b');
+    expect((await look(page)).status).toBe(refused);
+  }
+  await to(page, start + 3_999);
+  await page.keyboard.press('c');
+  expect((await look(page)).status).toBe(refused);
+  await to(page, start + 4_001);
+  await page.keyboard.press('d');
+  expect((await look(page)).status).not.toBe(refused);
+  await miss();
+  await page.keyboard.press('Escape');
+  expect((await look(page)).status).toContain('Keyboard released');
+});
+
+test('input before acknowledgment stays on the prior picture and old presses are refused', async ({ page }) => {
   for (const kind of ['ordinary', 'sign_in']) {
     await control(page, kind);
     // The browser hands them over right after the new picture is on the canvas, and before the host hears of it.
@@ -981,10 +1196,10 @@ test('what was done before a new picture belongs to the one before, or to none, 
     expect((await look(page)).sent, kind).toEqual(['input 1.1 #1 5 key', 'input 1.1 #1 6 key', 'input 1.1 #1 7 key', 'ack 1.1 #2']);
 
     // These come even later. A key that goes down then is for no picture at all, but one that goes up is let go now.
-    await page.evaluate((key) => {
+    await page.evaluate(({ key, kind }) => {
       const press = (0, eval)(key) as (type: string, name: string, code: number, when: number) => void;
-      press('keydown', 'c', 67, window.h.paintedAt - 1);
-    }, key);
+      press('keydown', 'c', 67, window.h.paintedAt - (kind === 'ordinary' ? 101 : 1));
+    }, { key, kind });
     const lost = await look(page);
     expect(lost.sent.length, 'nothing of it is sent').toBe(kind === 'ordinary' ? 4 : 5);
     expect(lost.status.startsWith('Typing stopped.'), 'a password with a hole in it is not typed on').toBe(kind === 'sign_in');

@@ -2375,6 +2375,19 @@ test('a technician can step Stop without moving the shared pointer back to the t
   }
 });
 
+test('desktop input stays released across a switch requested by the Stop tab shortcut', async ({ page }) => {
+  await consolePage(page);
+  await showLines(page, 800, 600, 1, false, true, true);
+  const canvas = page.locator('#ft-screen');
+  await canvas.click();
+  await page.keyboard.press('Alt+ArrowDown');
+  expect(await harness(page, h => h.consoleSent())).toContain('moveTab');
+  await showLines(page, 800, 600, 2, false, true, true);
+  await expect(canvas).not.toBeFocused();
+  await page.keyboard.press('x');
+  expect((await harness(page, h => h.consoleSent())).at(-1)).toBe('ack');
+});
+
 test('held Enter cannot repeat a tab step after a refusal, silence or a switch', async ({ page }) => {
   await consolePage(page);
   await showLines(page, 800, 600, 1, false, true, true);
@@ -2602,8 +2615,8 @@ test('a short host pause gives feedback only in the status bar and moves nothing
   expect(await boxes(page)).toEqual(before);
   await pause(false);
   await expect(page.locator('#ft-status')).toHaveText(refused);
-  await page.keyboard.press('b'); // A new press replaces the warning. The refused one is never replayed.
-  await expect(page.locator('#ft-status')).toHaveText('Desktop. Your keyboard and mouse now go to this computer. Esc releases them.');
+  await page.keyboard.press('b');
+  await expect(page.locator('#ft-status')).toHaveText(refused);
   await expect(page.locator('#ft-root')).not.toHaveAttribute('data-line', /./);
   // The line is silent now, as nothing comes here. Then the words are the other ones again.
   await expect(page.locator('#ft-root')).toHaveAttribute('data-line', 'covered');

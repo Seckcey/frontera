@@ -55,7 +55,13 @@ private:
 // The panel's thread, played. Its word can change at any moment and from any thread.
 class PlayedPanel final : public PanelPort {
 public:
-    PanelEvidence now() const override { const std::scoped_lock held(lock_); return evidence_; }
+    PanelEvidence now() const override {
+        const std::scoped_lock held(lock_);
+        auto copy = evidence_;
+        if (during_read) during_read(copy);
+        return copy;
+    }
+    std::function<void(PanelEvidence&)> during_read;
     std::uint64_t interruptions() const noexcept override { return interruptions_; }
     bool deciding = false;
     bool deciding_step() const noexcept override { return deciding; }
@@ -142,7 +148,8 @@ struct Desk final : InputDesk {
 // One that types nothing and says what the test wants.
 struct Told final : ConsoleInput {
     InputAccount said;
-    void permit(const InputPermit&) override {}
+    std::function<std::optional<std::uint64_t>()> proof;
+    void permit(const InputPermit& permit) override { proof = permit.panel_proof; }
     void published(const InputPicture&) override {}
     bool painted(const SignedAck&) override { return false; }
     bool dispatch(const InputDispatch&) override { return false; }
@@ -291,6 +298,19 @@ struct World {
 };
 
 void parts() {
+    {
+        auto input = std::make_unique<Told>();
+        const auto told = input.get();
+        World it(true, true, std::move(input));
+        it.types = true;
+        it.run(300'000);
+        check(told->proof && told->proof().has_value(), "an ordinary typing permit");
+        it.panel->during_read = [&](PanelEvidence& panel) { panel.at = ++*it.now; };
+        check(told->proof().has_value(), "a fresh proof published while taking the snapshot is not in the future");
+        it.panel->during_read = [&](PanelEvidence& panel) { panel.at = *it.now; *it.now += panel_fresh_us; };
+        check(!told->proof(), "waiting for the panel counts against freshness");
+        it.panel->during_read = {};
+    }
     for (const auto position : {0u, 1u, 1'000'001u, 3'000'001u}) {
         World it(true, true, nullptr, position);
         it.panel->move(2'250'001);

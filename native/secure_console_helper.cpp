@@ -73,11 +73,12 @@ bool Allowance::panel_fits_held(std::uint32_t breaks, std::uint64_t at) const {
     return proven(panel, at) && panel.breaks == breaks;
 }
 
-std::optional<std::uint64_t> Allowance::panel_proof(std::uint32_t breaks, std::uint64_t at) const {
+std::optional<std::uint64_t> Allowance::panel_proof(std::uint32_t breaks, const std::function<std::uint64_t()>& clock) const {
     const std::scoped_lock held(lock_);
     if (!now_.panel) return std::nullopt;
     const auto panel = now_.panel->now(); // One look, so the number belongs to this very proof.
-    return proven(panel, at) && panel.breaks == breaks && panel.control ? std::optional(panel.quiet) : std::nullopt; // This one is for typing. Whoever sits there has to be able to read that first.
+    // A proof can be published while we wait for the snapshot, or go stale in that same wait.
+    return proven(panel, clock()) && panel.breaks == breaks && panel.control ? std::optional(panel.quiet) : std::nullopt;
 }
 
 bool Allowance::fits(const CaptureRef& ref, std::uint64_t at) const {
@@ -153,7 +154,7 @@ void ConsoleHelper::refresh() {
     input_.permit({permit_->stamp, permit_->kind, permit_->prelogon, permit_->control, now.ref.session, helper_, permit_->context, permit_->page_revision, now.ref.desktop, now.ref.layout, now.until,
                    permit_->manifest, permit_->viewer, [cancelled = attachment_.input_cancelled] { return !cancelled || cancelled(); },
                    // Asked again right before every key. Stop on the panel counts here at once as well.
-                   ordinary_ ? std::function<std::optional<std::uint64_t>()>([allowance = allowance_, clock = clock_, breaks = breaks_] { return allowance->panel_proof(breaks, clock()); }) : nullptr,
+                   ordinary_ ? std::function<std::optional<std::uint64_t>()>([allowance = allowance_, clock = clock_, breaks = breaks_] { return allowance->panel_proof(breaks, clock); }) : nullptr,
                    ordinary_ ? std::function<std::uint64_t()>([panel = attachment_.panel] { return panel->interruptions(); }) : nullptr,
                    [panel = attachment_.panel](bool down, std::function<bool()> valid) { if (panel) panel->move_tab(down, std::move(valid)); }});
 }

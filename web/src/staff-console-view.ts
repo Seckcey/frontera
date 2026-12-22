@@ -2,7 +2,7 @@
 // staff-console-state.ts. This is the part that touches the page: it decodes, paints, clears and sends input for exactly the
 // picture on the canvas. A picture of a screen that is gone is never painted, and no key ever belongs to one.
 
-import type { RemoteInput } from './input';
+import { type RemoteInput, typingKey } from './input';
 import { CONSOLE_LEASE_MS, CONSOLE_SLOW_MS, type ConsoleMessage, MAX_SCREEN_DIMENSION, offersQuality, offersTabMove, type PictureQuality, type ScreenKind, type StopCoverage, takesInput, type Tile, tileCount, tileRect } from './staff-console-records';
 import { type FrameRef, type LineLook, ViewerLine, ViewerScreen } from './staff-console-state';
 import { tilePictureFits } from './staff-console-tiles';
@@ -25,6 +25,9 @@ const INPUT_PER_SECOND = { all: 120, key: 60, button: 30, wheel: 30 } as const;
 
 // On protected screens allow a moment for input that belongs to the preceding picture.
 const EVENTS_ARRIVE_MS = 8;
+const DESKTOP_DRAW_MS = 100;
+const RETURN_FOCUS_MS = 2_000;
+const REFUSAL_MS = 4_000;
 
 // Names that stand for no key and no character. The host would have to guess what was typed.
 const NO_KEY = ['Dead', 'Process', 'Unidentified'];
@@ -178,6 +181,8 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   let interrupted = false; // The line was silent when a screen ended on which a key may be missing.
   let paused: string | null = null; // Something was done, and then the host closed the screen. Not all of it may have arrived.
   let note: string | null = null; // For the technician, until the next key or click arrives.
+  let refusalTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastDraw = 0;
   let sequence = 0;
   let began = 0;
   let controlSince = 0; // When this screen's first picture appeared, or when the line came back.
@@ -278,8 +283,32 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     options.onStatus(`${state}${stop}`);
   };
 
-  // Control ends before focus does, so that letting go of keys here sends nothing for a screen that is gone. The host lets go of
-  // them where they were pressed. The technician has to select the screen again before typing.
+  // One view belongs to one connection. Only a switch that takes the keyboard away
+  // can return it. Remember whether typing was missed, never the keys themselves.
+  let missedDuringSwitch = false;
+  let returning: { until: number; listeners: AbortController } | undefined;
+  const cancelReturn = (): void => {
+    returning?.listeners.abort();
+    returning = undefined;
+  };
+  const rememberFocus = (): void => {
+    if (returning || current?.kind !== 'ordinary' || !input.isInputActive()) return;
+    const listeners = new AbortController();
+    const signal = listeners.signal;
+    returning = { until: performance.now() + RETURN_FOCUS_MS, listeners };
+    options.signal.addEventListener('abort', cancelReturn, { signal, once: true });
+    window.addEventListener('blur', cancelReturn, { signal });
+    document.addEventListener('focusin', cancelReturn, { signal, capture: true });
+    document.addEventListener('pointerdown', cancelReturn, { signal, capture: true });
+    document.addEventListener('keydown', event => {
+      if (!returning) return;
+      if (event.key === 'Escape' || event.key === 'Tab' || performance.now() > returning.until) return cancelReturn();
+      if (event.target === document.body && typingKey(event.keyCode) && event.key !== 'Shift' &&
+          !event.altKey && !event.ctrlKey && !event.metaKey) missedDuringSwitch = true;
+    }, { signal, capture: true });
+  };
+
+  // Control ends before focus does. The host releases held keys on the old screen.
   const drop = (): void => {
     work++;
     lastPress = -Infinity;
@@ -302,6 +331,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   // Nothing that failed, or that the host does not know about, may look like a live picture. The screen is still the same one, so
   // what was held there is let go first. Then it begins again, but not for a second picture in a row that cannot be shown.
   const lose = (): void => {
+    cancelReturn();
     counts.failed++;
     input.releaseFocus();
     drop();
@@ -317,6 +347,12 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     (lettingGo || (!slept() && line?.look(performance.now()) === 'live')) && live();
 
   const say = (text: string | null): void => {
+    if (text === REFUSED) {
+      clearTimeout(refusalTimer);
+      refusalTimer = setTimeout(() => {
+        if (note === REFUSED) say(null);
+      }, REFUSAL_MS);
+    }
     note = text;
     refreshStatus();
   };
@@ -363,9 +399,13 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
         else if (press) say(REFUSED);
         return false;
       }
-      // Letting go is never too late and never belongs to an earlier picture, so it counts from now. Otherwise a key could stay down.
+      // Check control above with the original time. A desktop draw can overtake
+      // queued input. Count it at that draw, once, on the acknowledged frame.
       const now = performance.now();
-      const done = event.type === 'release' || ('down' in event && !event.down) ? now : Math.min(at, now);
+      const overtaken = !secure && at < lastDraw && lastDraw - at <= DESKTOP_DRAW_MS;
+      // Even an older release must still go out now, or a key could stay down.
+      const releasing = event.type === 'release' || ('down' in event && !event.down);
+      const done = overtaken ? lastDraw : releasing ? now : Math.min(at, now);
       // When it happened, counted from the start of this screen. It never goes back.
       const elapsedMs = Math.min(0xffff_ffff, Math.max(elapsed, Math.floor(done - began)));
       if (!send({ op: 'input', generation: shown.generation, mapping: shown.mapping, frame: shown.id, sequence: sequence + 1, elapsedMs, input: event }, done)) {
@@ -379,7 +419,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
         lastPress = now;
         pressed = true;
         if (event.type === 'key') typed = true;
-        if (note) say(null);
+        if (note && note !== REFUSED) say(null);
       }
       return true;
     },
@@ -407,6 +447,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
   // The input binding releases held keys first. A frame already decoding when
   // visibility changes may still be acknowledged, but cannot restore input.
   const visibilityChanged = (): void => {
+    cancelReturn();
     visibility.changed();
     followLine();
     refreshStatus();
@@ -563,6 +604,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (closed || own !== work || !screen.mayPaint(ref) || !line) return; // A newer screen has already cleared everything.
     const answer = screen.painted(ref, done);
     if (!answer || !send(answer, drawn)) return lose();
+    lastDraw = drawn;
     const answered = performance.now();
     line.painted(ready, answered);
     if (visibility.resume(visibleAtArrival)) controlSince = drawn;
@@ -587,7 +629,18 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       options.onFirstPaint();
     }
     followLine();
-    refreshStatus();
+    if (returning) {
+      const { until } = returning;
+      cancelReturn();
+      if (current?.kind === 'ordinary' && performance.now() <= until && !document.hidden &&
+          document.activeElement === document.body && document.hasFocus() && mayControl()) {
+        canvas.focus({ preventScroll: true });
+      }
+    }
+    if (missedDuringSwitch) {
+      missedDuringSwitch = false;
+      say(REFUSED);
+    } else refreshStatus();
     quality(choice);
   };
 
@@ -598,7 +651,14 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
     if (closed) return;
     const { clear, decode, cleared } = screen.receive(message);
     const [old, stopped] = [look === 'slow' || look === 'covered', !typing];
-    if (clear) drop();
+    if (clear) {
+      if (message.op === 'switch') rememberFocus();
+      if (message.op === 'screen' && (message.kind !== 'ordinary' || !message.control)) {
+        cancelReturn();
+        missedDuringSwitch = false;
+      }
+      drop();
+    }
     if (message.op === 'switch' && clear) {
       interrupted = stopped && current !== null && current.kind !== 'ordinary';
       stalled = old;
@@ -616,7 +676,7 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
       paused = interrupted && (message.kind === 'sign_in' || message.kind === 'locked') ? CHECK_SIGN_IN : message.kind !== before ? null :
         message.kind === 'sign_in' && typed ? CHANGED_WHILE_TYPING : message.kind === 'locked' && pressed ? CONTROL_STOPPED : null;
       pressed = typed = interrupted = false;
-      note = null;
+      if (message.kind !== 'ordinary' || !message.control || note !== REFUSED) note = null;
       current = { kind: message.kind, coverage: message.coverage, width: message.width, height: message.height, control: message.control };
       line = new ViewerLine(performance.now(), renewedAt, message.kind === 'ordinary');
       hostPaused = false;
@@ -657,9 +717,11 @@ export function createConsoleView(options: ConsoleViewOptions): ConsoleView {
 
   const close = (): void => {
     if (closed) return;
+    cancelReturn();
     document.removeEventListener('visibilitychange', visibilityChanged);
     clearTimeout(explainTimer);
     clearTimeout(lineTimer);
+    clearTimeout(refusalTimer);
     options.onMovement?.(false);
     input.dispose(); // While it may still say that held keys are let go.
     closed = true;
