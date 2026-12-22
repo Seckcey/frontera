@@ -7,11 +7,9 @@ import sodium from 'libsodium-wrappers-sumo';
 import { openConsoleProof, signConsole } from '../src/staff-console-proof';
 import { CONSOLE_LEASE_MS, type ConsoleMessage, decodeConsole, encodeConsole, MAX_SCREEN_DIMENSION, PAYLOAD_CONSOLE, type TileFormat, tileRect } from '../src/staff-console-records';
 import { readJpegSize } from '../src/staff-jpeg';
-import { type ConsoleNumbers, prepareTunnel, type TunnelEndStatus } from '../src/tunnel-client';
-import {
-  encodeUtf8, MAX_HOST_MEDIA_BYTES, MAX_VIEWER_MEDIA_BYTES, PURPOSE_STAFF, RecordKind, RecordStreamRx, RecordStreamTx, signJsonEnvelope,
-  StreamDirection, toBase64Url, TYPE_LEASE, TYPE_MANIFEST, verifySignedEnvelope,
-} from '../src/tunnel-records';
+import type { ConsoleView } from '../src/staff-console-view';
+import { RecordKind } from '../src/tunnel-records';
+import { CONSOLE, id, type Marks, MemorySocket, start } from './console-transport-fixture';
 
 const SOURCE = fileURLToPath(new URL('../src/staff-console-view.ts', import.meta.url));
 
@@ -25,18 +23,19 @@ interface Harness {
   live: boolean;
   paintedAt: number;
   sendFails: boolean;
+  tunnel?: Awaited<ReturnType<typeof start>>;
   holdDecode: boolean;
   bitmaps: { made: number; closed: number };
   looks: string[];
   size: (number[] | null)[];
-  view: { start: () => void; receive: (message: ConsoleMessage) => void; quality: (mode: 'automatic' | 'text' | 'faster') => void; renewed: (at: number) => void; counts: Record<string, number>; close: () => void };
+  view: ConsoleView;
   jpeg: (width: number, height: number, color: string) => Promise<Uint8Array>;
   releaseDecode: () => void;
   color: () => number[] | null;
 }
-declare global { interface Window { h: Harness } }
+declare global { interface Window { h: Harness; consoleTransport: typeof import('./console-transport-fixture') } }
 
-async function open(page: Page): Promise<void> {
+async function open(page: Page, connected = false): Promise<void> {
   const bundle = await build({
     stdin: {
       contents: `
@@ -57,6 +56,7 @@ async function open(page: Page): Promise<void> {
         h.view = createConsoleView({
           canvas, live: () => h.live, fillsStage: () => false, signal: new AbortController().signal,
           send: (message, at = performance.now()) => { // The connection sends nothing that was done before its picture was painted.
+            if (h.tunnel) return h.tunnel.session.sendConsole(message, at);
             if (h.sendFails || (message.op === 'input' && at < h.paintedAt)) return false;
             if (message.op === 'ack') h.paintedAt = at;
             h.sent.push(message);
@@ -76,12 +76,14 @@ async function open(page: Page): Promise<void> {
     },
     bundle: true, write: false, platform: 'browser', format: 'iife', target: 'es2022',
   });
-  await page.goto('about:blank'); // A page of its own each time.
+  if (connected) {
+    await page.route('https://viewer.example.com/**', route => route.fulfill({ contentType: 'text/html', body: '' }));
+    await page.goto('https://viewer.example.com/');
+  } else await page.goto('about:blank'); // A page of its own each time.
   await page.setContent('<canvas tabindex="0" style="width:400px;height:250px"></canvas><button>elsewhere</button>');
   await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
 }
 
-const id = (sequence: number): number[] => [0, 0, 0, 0, 0, 0, 0, sequence, ...Array<number>(16).fill(sequence)];
 const red = [4, 0, 0], blue = [0, 0, 4];
 const TYPING_STOPPED = 'Typing stopped. Some keys may not have arrived. Click the screen, clear the password box and type it again.';
 const CONTROL_STOPPED = 'Control stopped. Your last key or click may not have arrived. Check the screen, then click it to continue.';
@@ -1571,28 +1573,9 @@ test('Stop clears at once and nothing follows it', async ({ page }) => {
 
 // ---- the connection part, with the real encryption and a host played by the test
 
-class MemorySocket {
-  static readonly OPEN = 1;
-  static readonly CONNECTING = 0;
-  readyState = 0;
-  bufferedAmount = 0;
-  onopen?: (() => void) | null;
-  onerror?: (() => void) | null;
-  onclose?: (() => void) | null;
-  onmessage?: ((event: { data: string | ArrayBuffer }) => void) | null;
-  readonly sent: Array<string | ArrayBuffer> = [];
-  open() { this.readyState = 1; this.onopen?.(); }
-  close() { this.readyState = 3; }
-  send(data: string | ArrayBuffer) { this.sent.push(data); }
-  receive(data: string | ArrayBuffer) { this.onmessage?.({ data }); }
-}
-
-interface Marks { readonly omitTime?: boolean; readonly bootstrap?: Record<string, unknown>; readonly manifest?: Record<string, unknown> }
 test('console transport refuses a missing relay sample', async () => {
   await expect(connect(() => {}, true, { ...CONSOLE, omitTime: true })).rejects.toThrow('Missing relay time');
 });
-
-const CONSOLE: Marks = { bootstrap: { payload: PAYLOAD_CONSOLE }, manifest: { payload: PAYLOAD_CONSOLE } };
 
 async function connect(run: (world: Awaited<ReturnType<typeof start>>) => void | Promise<void>, console = true, marks: Marks = console ? CONSOLE : {}): Promise<void> {
   await sodium.ready;
@@ -1608,80 +1591,92 @@ async function connect(run: (world: Awaited<ReturnType<typeof start>>) => void |
   }
 }
 
-async function start(sockets: MemorySocket[], console: boolean, marks: Marks) {
-  const token = (byte: number, size = 32) => Buffer.alloc(size, byte).toString('base64url');
-  const viewer = await prepareTunnel('viewer');
-  const hostKx = sodium.crypto_kx_keypair();
-  const hostSign = sodium.crypto_sign_keypair();
-  const authority = sodium.crypto_sign_keypair();
-  const scope = { sid: token(1, 16), binding: token(2), purpose: PURPOSE_STAFF, viewerOrigin: 'https://viewer.example.com', hostOrigin: 'https://frontera-host.invalid', hardExpiryMs: Date.now() + 60_000 } as const;
-  const sign = (payload: Record<string, unknown>) => signJsonEnvelope(payload, authority.privateKey);
-  const messages: ConsoleMessage[] = [];
-  let end: TunnelEndStatus | undefined;
-  let cleanup: { trigger?: string; numbers?: ConsoleNumbers } | undefined;
-  const renewals: number[] = [];
-  const session = viewer.start({ role: 'viewer', ...scope, sourceOrigin: scope.viewerOrigin, socketTarget: 'wss://viewer.example.com', authorityPublicKey: toBase64Url(authority.publicKey), tickets: { control: token(3), media: token(4) }, ...marks.bootstrap },
-    { ...(console ? { staffViewer: true as const, ...(marks.omitTime ? {} : { relayTime: { unixMs: Date.now(), sentMono: performance.now() } }), staffConsole: { onMessage: (message: ConsoleMessage) => { messages.push(message); }, onRenewed: (at: number) => { renewals.push(at); } } } : {}),
-      onCleanup: (trigger, _, numbers) => { cleanup ??= { trigger, numbers }; }, onEnd: (status) => { end = status; } });
-  const [control, media] = sockets as [MemorySocket, MemorySocket];
-  control.open();
-  media.open();
-  const manifest = sign({ type: TYPE_MANIFEST, ...scope, viewerKx: viewer.kx, hostKx: toBase64Url(hostKx.publicKey), viewerSign: viewer.sign, hostSign: toBase64Url(hostSign.publicKey), ...marks.manifest });
-  control.receive(manifest);
-  if (session.state !== 'joining') throw new Error('manifest refused');
-  const digestBytes = sodium.crypto_hash_sha256(verifySignedEnvelope(manifest, authority.publicKey)!.bodyBytes);
-  const digest = toBase64Url(digestBytes);
-  const hardExpiryMs = Number(marks.manifest?.hardExpiryMs ?? scope.hardExpiryMs);
-  const lease = (role: string, seq: number, nonce: string, ttlMs = console ? CONSOLE_LEASE_MS : 3_000) =>
-    sign({ type: TYPE_LEASE, digest, role, seq, nonce, ttlMs, expiresMs: Math.min(Date.now() + Math.ceil(ttlMs), hardExpiryMs) });
-  control.receive(JSON.stringify({ type: 'challenge', nonce: token(5) }));
-  control.receive(lease('viewer', 1, token(5)));
-  control.receive(JSON.stringify({ type: 'ready' }));
-  const keys = sodium.crypto_kx_server_session_keys(hostKx.publicKey, hostKx.privateKey, Buffer.from(viewer.kx, 'base64url'));
-  const tx = new RecordStreamTx(new Uint8Array(keys.sharedTx), digestBytes, StreamDirection.HostToViewer, MAX_HOST_MEDIA_BYTES);
-  const buffer = (bytes: Uint8Array) => Uint8Array.from(bytes).buffer;
-  media.receive(buffer(tx.header));
-  media.receive(buffer(tx.encrypt(RecordKind.Ready, 1, encodeUtf8(lease('host', 1, token(6))))!));
-  const records = media.sent.filter((data): data is ArrayBuffer => data instanceof ArrayBuffer);
-  const rx = RecordStreamRx.open(new Uint8Array(records[0]!), new Uint8Array(keys.sharedRx), digestBytes, StreamDirection.ViewerToHost, MAX_VIEWER_MEDIA_BYTES)!;
-  expect(rx.decrypt(new Uint8Array(records[1]!))?.kind).toBe(RecordKind.Ready);
-  let read = 2;
-  let theirs = 1, mine = 1, asked = '';
-  const raw = (kind: RecordKind, payload: Uint8Array) => media.receive(buffer(tx.encrypt(kind, theirs, payload)!));
-  const nonce = (sequence: number) => {
-    const bytes = Buffer.alloc(32);
-    bytes.writeUInt32BE(sequence);
-    return bytes.toString('base64url');
-  };
-  const renewPeer = (ttlMs?: number) => { theirs++; raw(RecordKind.Lease, encodeUtf8(lease('host', theirs, nonce(2 * theirs), ttlMs))); };
-  const ask = () => JSON.stringify({ type: 'challenge', nonce: asked = nonce(2 * mine + 1) });
-  const copy = { // A renewal as the relay sends it over both lanes: the lease, and the next question.
-    begin: () => control.receive(ask()),
-    next: () => {
-      mine++;
-      const wire = `FR1\n${lease('viewer', mine, asked)}\n${ask()}`;
-      media.receive(wire);
-      return wire;
-    },
-    late: (wire: string) => control.receive(wire),
-  };
-  const screen = (generation: number, mapping: number): ConsoleMessage => ({ op: 'screen', generation, mapping, kind: 'sign_in', coverage: 'milepost', width: 1280, height: 800, control: true });
-  return {
-    session, messages, renewals, raw, screen, renewPeer, copy, cleanup: () => cleanup,
-    renew: () => { control.receive(ask()); mine++; control.receive(lease('viewer', mine, asked)); renewPeer(); },
-    host: (message: ConsoleMessage) => raw(RecordKind.Frame, encodeConsole(message, 'host')!),
-    frame: (generation: number, mapping: number, sequence: number): ConsoleMessage => ({ op: 'frame', generation, mapping, frame: new Uint8Array(id(sequence)), jpeg: new Uint8Array([1, 2, 3]) }),
-    answers: () => {
-      const list = media.sent.filter((data): data is ArrayBuffer => data instanceof ArrayBuffer).slice(read).map((packet) => rx.decrypt(new Uint8Array(packet))!);
-      read += list.length;
-      return list.map((record) => {
-        const proof = openConsoleProof(record.payload, digestBytes, new Uint8Array(Buffer.from(viewer.sign, 'base64url')));
-        expect(proof, 'this viewer has signed it, for this connection').not.toBeNull();
-        return { kind: record.kind, message: decodeConsole(proof!.message, 'viewer'), paintedMs: proof!.paintedMs };
+for (const held of [true, false]) {
+  test(`renewal queues the lease before a synchronous ${held ? 'release' : 'resync'} from the sign-in view`, async ({ page }) => {
+    await open(page, true);
+    const bundle = await build({
+      entryPoints: [fileURLToPath(new URL('./console-transport-fixture.ts', import.meta.url))],
+      bundle: true, write: false, platform: 'browser', format: 'iife', globalName: 'consoleTransport', target: 'es2022',
+    });
+    await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+    await page.evaluate(async () => {
+      const { start, MemorySocket, CONSOLE, id } = window.consoleTransport;
+      const sockets: MemorySocket[] = [];
+      Object.defineProperty(window, 'WebSocket', { value: class extends MemorySocket { constructor() { super(); sockets.push(this); } } });
+      const h = window.h;
+      const tunnel = await start(sockets, true, {
+        ...CONSOLE, onMessage: h.view.receive, onRenewed: (at, _, until) => h.view.renewed(at, until),
       });
-    },
-    end: () => end,
-  };
+      h.tunnel = tunnel;
+      tunnel.host({ op: 'switch', generation: 1, mapping: 0 });
+      tunnel.host(tunnel.screen(1, 1));
+      tunnel.host({ op: 'frame', generation: 1, mapping: 1, frame: new Uint8Array(id(1)), jpeg: await h.jpeg(1280, 800, 'red') });
+    });
+    await expect.poll(() => page.evaluate(() => window.h.firstPaints)).toBe(1);
+    if (held) {
+      await page.locator('canvas').focus();
+      await page.keyboard.down('a');
+    }
+    const result = await page.evaluate(() => {
+      const tunnel = window.h.tunnel!;
+      const before = tunnel.answers().map(({ message }) => message?.op === 'input' ? message.input.type : message?.op);
+      // Deliver the renewal before the overdue line timer gets its turn.
+      const now = performance.now.bind(performance);
+      performance.now = () => now() + 1_600;
+      tunnel.renew();
+      const after = tunnel.answers().map(({ kind, leaseSeq, message }) =>
+        [kind, leaseSeq, message?.op === 'input' ? message.input.type : message?.op ?? 'lease']);
+      return { before, after, state: tunnel.session.state };
+    });
+    expect(result.before).toEqual(held ? ['ack', 'key'] : ['ack']);
+    expect(result.state).toBe('active');
+    expect(result.after).toEqual([
+      [RecordKind.Lease, 2, 'lease'],
+      ...(held ? [[RecordKind.Input, 2, 'release']] : []),
+      [RecordKind.FrameAck, 2, 'resync'],
+    ]);
+  });
+}
+
+test('the first renewal waits for Ready and is skipped if Ready fails', async () => {
+  for (const fail of [false, true]) {
+    const order: string[] = [];
+    const connection = connect(() => {}, true, {
+      ...CONSOLE, onRenewed: () => order.push('renewed'),
+      beforeReady: media => {
+        const send = media.send.bind(media);
+        media.send = packet => {
+          if (order.includes('header') && fail) throw new Error('Ready failed');
+          send(packet);
+          order.push(order.includes('header') ? 'Ready' : 'header');
+        };
+      },
+    });
+    if (fail) await expect(connection).rejects.toThrow('media_send_failed');
+    else await connection;
+    expect(order).toEqual(fail ? ['header'] : ['header', 'Ready', 'renewed']);
+  }
+});
+
+for (const failure of ['send', 'stop', 'throw'] as const) {
+  test(`renewal callback respects ${failure} during lease delivery`, async () => {
+    let calls = 0;
+    await ahead(async wait => connect(({ session, media, renew, answers, cleanup }) => {
+      expect(calls).toBe(1);
+      const send = media.send.bind(media);
+      media.send = packet => {
+        if (failure === 'send') throw new Error('send failed');
+        send(packet);
+        if (failure === 'stop') session.stop();
+      };
+      wait(500);
+      renew();
+      expect(calls).toBe(failure === 'throw' ? 2 : 1);
+      expect(answers().map(r => [r.kind, r.leaseSeq])).toEqual(failure === 'send' ? [] : [[RecordKind.Lease, 2]]);
+      expect(session.state).toBe('stopping');
+      if (failure !== 'stop') expect(cleanup()?.trigger).toBe(failure === 'send' ? 'media_send_failed' : 'callback_error');
+    }, true, { ...CONSOLE, onRenewed: () => { if (++calls > 1 && failure === 'throw') throw new Error('callback failed'); } }));
+  });
 }
 
 test('the connection carries screens, pictures, answers and input, each in its own record', async () => {

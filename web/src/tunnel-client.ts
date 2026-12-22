@@ -163,7 +163,7 @@ export interface TunnelCallbacks {
   // Chosen before connecting, never guessed. The bootstrap and the signed manifest must then both name frontera_console_v2, and
   // every picture, answer and input record carries it: screens that change, one picture at a time. Without it this client works as
   // it always has, and refuses a bootstrap or manifest that names a payload.
-  // `onRenewed` tells when this viewer got its own lease renewed, on the clock of performance.now(). The host gets it right after that.
+  // Report the original performance.now() acceptance time once Ready or Lease is queued for the host.
   readonly staffConsole?: { readonly onMessage: (message: ConsoleMessage) => void; readonly onRenewed?: (at: number, delay: number, displayUntil: number) => void };
   /* staff-viewer:end */
   readonly onActive?: () => void;
@@ -684,6 +684,7 @@ function runTunnelSession(
   let worstDisplayGap = 0;
   let viewerClock: StaffLeaseClock | null = null;
   let lastLocalCommit = 0;
+  let localDisplayUntil = 0;
   let lastPeerCommit = 0;
   let renewalObservation: RenewalObservation | undefined;
   const staffConsole = role === 'viewer' ? callbacks.staffConsole : undefined;
@@ -2380,6 +2381,18 @@ function runTunnelSession(
     enterStopping('forbidden_viewer_record', true);
   };
 
+  /* staff-viewer:begin */
+  // The view can synchronously release input or request a resync under the new sequence.
+  const notifyRenewed = (): void => {
+    if (isStoppingOrTerminal()) return;
+    try {
+      staffConsole?.onRenewed?.(lastLocalCommit, replyMs, localDisplayUntil);
+    } catch {
+      enterStopping('callback_error', true);
+    }
+  };
+  /* staff-viewer:end */
+
   const maybeInitiateEncryptedHandshake = (): void => {
     checkDeadlinesNow();
     if (
@@ -2444,6 +2457,9 @@ function runTunnelSession(
     }
 
     localReadySent = true;
+    /* staff-viewer:begin */
+    notifyRenewed();
+    /* staff-viewer:end */
 
     if (preReadyMediaQueue.length > 0) {
       const queued = preReadyMediaQueue.splice(0, preReadyMediaQueue.length);
@@ -2767,12 +2783,7 @@ function runTunnelSession(
       replyMs = Math.max(0, Math.min(9999, Math.round(commitMono - sentMonoMs)));
       worstDisplayGap = 0;
       lastDisplayAt = commitMono;
-      try {
-        staffConsole?.onRenewed?.(commitMono, replyMs, challengeSnapshot.sentLocalMs + (monoDeadline - sentMonoMs));
-      } catch {
-        enterStopping('callback_error', true);
-        return;
-      }
+      localDisplayUntil = challengeSnapshot.sentLocalMs + (monoDeadline - sentMonoMs);
       /* staff-viewer:end */
       currentLocalLeaseWire = frame.rawText;
 
@@ -2792,6 +2803,9 @@ function runTunnelSession(
           }
           return;
         }
+        /* staff-viewer:begin */
+        notifyRenewed();
+        /* staff-viewer:end */
         emitGrantIfLive();
       }
       return;
